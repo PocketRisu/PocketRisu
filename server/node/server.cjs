@@ -1669,6 +1669,8 @@ function stopTunnel() {
 // ── Update check ─────────────────────────────────────────────────────────────
 const UPDATE_CHECK_DISABLED = process.env.RISU_UPDATE_CHECK === 'false';
 const UPDATE_CHECK_URL = process.env.RISU_UPDATE_URL || 'https://risu-update-worker.nodridan.workers.dev/check';
+
+const PUBLIC_STATS_DISABLED = process.env.PUBLIC_STATS_CHECK === 'false';
 const PUBLIC_STATS_URL = (process.env.RISU_UPDATE_URL || 'https://risu-update-worker.nodridan.workers.dev/check').replace(/\/check$/, '/api/public-stats');
 
 // Re-read on each call so non-portable updates (docker/git pull) without a
@@ -8946,6 +8948,7 @@ app.post('/api/inlays/compress', sessionAuthMiddleware, async (req, res) => {
 
 // ── Public stats proxy ───────────────────────────────────────────────────────
 app.get('/api/public-stats', async (req, res) => {
+	if (PUBLIC_STATS_DISABLED) { res.json({ disabled: true }); return; }
     try {
         const r = await fetch(PUBLIC_STATS_URL);
         if (!r.ok) { res.status(r.status).json({ error: 'upstream error' }); return; }
