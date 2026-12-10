@@ -4,12 +4,13 @@
 
 # Installation Guide
 
-PocketRisu can be installed in four ways.
+PocketRisu can be installed in five ways.
 
 - [1. Portable Package](#1-portable-package) — Pre-compiled binary. No Node.js required.
 - [2. Docker](#2-docker) — Container environment.
 - [3. Install Script](#3-install-script) — Automatic build from source. For Linux/macOS servers.
 - [4. Git Clone](#4-git-clone) — Manual source build. For developers / advanced users.
+- [5. Deploy on Floo](#5-deploy-on-floo) — Hosted deployment with a public URL. No server of your own required.
 
 
 ## System Requirements
@@ -214,6 +215,31 @@ pnpm build
 # Restart server
 pnpm runserver
 ```
+
+
+---
+
+## 5. Deploy on Floo
+
+[Floo](https://getfloo.com) is a platform for building and running production web apps with your agent: hosting, Postgres, auth, scheduled jobs, and storage, managed through MCP. PocketRisu can run on Floo as a hosted Node.js app, so you get a persistent public URL without keeping a PC or server of your own online, and without the Quick Tunnel or Tailscale setup from the [Remote Access Guide](remote.md).
+
+### Run
+
+1. Connect your agent to the Floo MCP server at `https://api.getfloo.com/mcp` (Streamable HTTP; sign in with OAuth, or send your Floo API key as an `Authorization: Bearer` header). See the [Floo MCP docs](https://getfloo.com/docs/guides/mcp) for setup in your client.
+2. Ask your agent to deploy PocketRisu from this repository on Floo, using the repo's `Dockerfile` (or equivalently: build with `pnpm install && pnpm build`, then start with `pnpm runserver`).
+3. Set these environment variables on the app in Floo:
+   - `PORT` — the port Floo routes traffic to. PocketRisu reads `PORT` and defaults to `6001`.
+   - `RISU_TUNNEL_DISABLED=true` — Floo already gives the app a public URL, so the built-in Quick Tunnel is not needed.
+4. Attach persistent storage at `/app/save` (see Data Location below) before you start using the instance.
+5. Open the app's Floo URL in your browser and set a PocketRisu password right away. The URL is reachable from the internet, unlike a local `localhost:6001` install, so do not leave the instance without a password.
+
+### Update
+
+Ask your agent to redeploy the app from the latest source. Data in the persistent `save/` storage is preserved across redeploys, the same way the Docker volume is preserved across `docker compose pull`.
+
+### Data Location
+
+All data (chats, characters, etc.) is stored in the `save/` folder, including its SQLite databases. On Floo this folder must live on persistent storage mounted at `/app/save`, mirroring the `risuai-save` volume in `docker-compose.yml`. Without persistent storage, a redeploy starts from an empty `save/` folder and your data is lost, so verify the mount is in place and keep a `.bin` backup of anything you cannot afford to lose.
 
 
 ---
