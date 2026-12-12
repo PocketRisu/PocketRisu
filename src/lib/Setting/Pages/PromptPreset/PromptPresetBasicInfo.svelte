@@ -18,6 +18,7 @@
     const activeIndex = $derived(DBState.db.botPresetsId);
 
     async function uploadIcon() {
+        const target = DBState.db.botPresets[activeIndex];
         const sel = await selectSingleFile(['png', 'jpg', 'jpeg', 'webp']);
         if (!sel) return;
         const canvas = document.createElement('canvas');
@@ -26,13 +27,20 @@
         const img = new Image();
         //@ts-expect-error Uint8Array buffer type (ArrayBufferLike) is incompatible with BlobPart's ArrayBuffer
         const blob = new Blob([sel.data], { type: "image/png" });
-        img.src = URL.createObjectURL(blob);
-        await img.decode();
-        canvas.width = 48;
-        canvas.height = 48;
-        ctx.drawImage(img, 0, 0, 48, 48);
-        const data = canvas.toDataURL('image/jpeg', 0.7);
-        DBState.db.botPresets[activeIndex].image = data;
+        const url = URL.createObjectURL(blob);
+        try {
+            img.src = url;
+            await img.decode();
+            if (!target || target !== DBState.db.botPresets[activeIndex]) return;
+            canvas.width = 48;
+            canvas.height = 48;
+            ctx.drawImage(img, 0, 0, 48, 48);
+            target.image = canvas.toDataURL('image/jpeg', 0.7);
+        } catch (error) {
+            notifyError(error);
+        } finally {
+            URL.revokeObjectURL(url);
+        }
     }
 
     function removeIcon() {
