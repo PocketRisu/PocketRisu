@@ -139,6 +139,8 @@ docker compose pull && docker compose up -d
 
 所有数据(聊天、角色等)存储在 Docker 卷 `risuai-save` 中。更新时数据保留。
 
+如需隐藏公开使用统计并停止获取数据，请设置服务器环境变量 `RISU_PUBLIC_STATS_CHECK=false` 后重启。更新检查由 `RISU_UPDATE_CHECK` 单独控制。
+
 
 ---
 

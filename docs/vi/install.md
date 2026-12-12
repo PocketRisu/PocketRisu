@@ -139,6 +139,8 @@ docker compose pull && docker compose up -d
 
 Tất cả dữ liệu (cuộc trò chuyện, nhân vật, v.v.) được lưu trong Docker volume `risuai-save`. Dữ liệu được bảo toàn khi cập nhật.
 
+Để ẩn và ngừng truy vấn thống kê sử dụng công khai, hãy đặt biến môi trường `RISU_PUBLIC_STATS_CHECK=false` rồi khởi động lại máy chủ. Việc kiểm tra bản cập nhật được điều khiển riêng bằng `RISU_UPDATE_CHECK`.
+
 
 ---
 

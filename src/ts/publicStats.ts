@@ -13,8 +13,8 @@ export async function fetchPublicStats(): Promise<void> {
     try {
         const res = await fetch('/api/public-stats')
         if (!res.ok) return
-        const data: PublicStats = await res.json()
-        publicStatsStore.set(data)
+        const data: PublicStats | { disabled: true } = await res.json()
+        publicStatsStore.set('disabled' in data ? null : data)
     } catch {
         // silently ignore
     }
