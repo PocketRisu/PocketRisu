@@ -1,389 +1,69 @@
-name: Create GitHub Release with Portable Packages
+name: Verify and attach v1.19.0 portable packages to a draft
 
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: write
 
 jobs:
-  build:
+  attach:
+    if: github.repository == 'PocketRisu/PocketRisu' && github.ref == 'refs/heads/codex/v1.19.0-portable-recovery'
     runs-on: ubuntu-latest
+    env:
+      GH_REPO: PocketRisu/PocketRisu
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
+      - name: Confirm the immutable release tag and successful rebuild
+        run: |
+          test "$(gh api repos/PocketRisu/PocketRisu/git/ref/tags/v1.19.0 --jq .object.sha)" = "314100ae77afed97c441acfb4b7ec97f26a7632f"
+          test "$(gh run view 48995045556 --json headSha,conclusion --jq '.headSha + "/" + .conclusion')" = "9991befcdfb2299dd7ca06eeace2567a96bf10e5/success"
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v6
+      - uses: actions/download-artifact@v8
         with:
-          node-version: 24
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build
-        run: pnpm build
-        env:
-          NODE_OPTIONS: '--max-old-space-size=4096'
-
-      - name: Upload build artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: app-build
-          path: |
-            dist/
-            server/
-            package.json
-            pnpm-lock.yaml
-            update.sh
-          retention-days: 1
-
-  portable:
-    needs: build
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            platform: win
-            arch: x64
-          - os: ubuntu-latest
-            platform: linux
-            arch: x64
-          - os: ubuntu-24.04-arm
-            platform: linux
-            arch: arm64
-          - os: macos-latest
-            platform: macos
-            arch: arm64
-    runs-on: ${{ matrix.os }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-        with:
-          sparse-checkout: |
-            scripts
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v6
-        with:
-          node-version: 24
-
-      - name: Download build artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: app-build
-          path: portable/
-
-      # dist/ is prebuilt, so the portable only needs the server's runtime
-      # dependency closure (~40MB) — not the full prod node_modules (~1GB).
-      # The dependency list and its lockfile are committed at
-      # scripts/portable/server-deps/; regenerating here verifies the committed
-      # list still matches what the server actually requires, and the frozen
-      # install keeps transitive versions reproducible.
-      - name: Install server production dependencies
-        shell: bash
-        run: |
-          mkdir -p portable/scripts
-          cp scripts/updater.cjs portable/scripts/updater.cjs
-          node scripts/portable/gen-server-deps.cjs portable server-deps-check
-          # --strip-trailing-cr: the Windows runner checks the committed file out with CRLF
-          if ! diff -q --strip-trailing-cr server-deps-check/package.json scripts/portable/server-deps/package.json >/dev/null; then
-            echo "scripts/portable/server-deps/ is stale — server dependencies changed."
-            echo "Regenerate it (see the header of scripts/portable/gen-server-deps.cjs)."
-            diff server-deps-check/package.json scripts/portable/server-deps/package.json || true
-            exit 1
-          fi
-          mkdir server-deps
-          cp scripts/portable/server-deps/package.json scripts/portable/server-deps/pnpm-lock.yaml server-deps/
-          cd server-deps
-          echo "node-linker=hoisted" > .npmrc
-          pnpm install --prod --frozen-lockfile
-          mv node_modules ../portable/node_modules
-
-      - name: Extract version
-        id: version
-        shell: bash
-        run: |
-          if [[ "$GITHUB_REF_NAME" == v* ]]; then
-            echo "version=${GITHUB_REF_NAME#v}" >> $GITHUB_OUTPUT
-          else
-            echo "version=$(node -e "console.log(require('./portable/package.json').version)")" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Download Node.js binary (Windows)
-        if: matrix.platform == 'win'
-        shell: bash
-        run: |
-          NODE_VERSION="24.14.1"
-          mkdir -p portable/bin
-          curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-win-x64.zip" -o node.zip
-          7z x -y node.zip "node-v${NODE_VERSION}-win-x64/node.exe"
-          cp "node-v${NODE_VERSION}-win-x64/node.exe" portable/bin/node.exe
-
-      - name: Download Node.js binary (Linux)
-        if: matrix.platform == 'linux'
-        shell: bash
-        run: |
-          NODE_VERSION="24.14.1"
-          NODE_ARCH="${{ matrix.arch }}"
-          mkdir -p portable/bin
-          curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz" -o node.tar.xz
-          tar -xJf node.tar.xz
-          cp "node-v${NODE_VERSION}-linux-${NODE_ARCH}/bin/node" portable/bin/node
-          chmod +x portable/bin/node
-
-      - name: Download Node.js binary (macOS)
-        if: matrix.platform == 'macos'
-        shell: bash
-        run: |
-          NODE_VERSION="24.14.1"
-          mkdir -p portable/bin
-          curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-darwin-arm64.tar.gz" -o node.tar.gz
-          tar -xzf node.tar.gz
-          cp "node-v${NODE_VERSION}-darwin-arm64/bin/node" portable/bin/node
-          chmod +x portable/bin/node
-
-      - name: Download cloudflared (Windows)
-        if: matrix.platform == 'win'
-        shell: bash
-        run: |
-          curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe" -o portable/bin/cloudflared.exe
-
-      - name: Download cloudflared (Linux)
-        if: matrix.platform == 'linux'
-        shell: bash
-        run: |
-          if [ "${{ matrix.arch }}" = "arm64" ]; then
-            CLOUDFLARED_ARCH="arm64"
-          else
-            CLOUDFLARED_ARCH="amd64"
-          fi
-          curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${CLOUDFLARED_ARCH}" -o portable/bin/cloudflared
-          chmod +x portable/bin/cloudflared
-
-      - name: Download cloudflared (macOS)
-        if: matrix.platform == 'macos'
-        shell: bash
-        run: |
-          curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64.tgz" -o cloudflared.tgz
-          tar -xzf cloudflared.tgz
-          mv cloudflared portable/bin/cloudflared
-          chmod +x portable/bin/cloudflared
-
-      - name: Build Windows launcher (.exe)
-        if: matrix.platform == 'win'
-        shell: bash
-        run: |
-          node scripts/portable/png2ico.cjs \
-            portable/dist/logo_16.png \
-            portable/dist/logo_32.png \
-            portable/dist/logo_256.png \
-            scripts/portable/icon.ico
-          cd scripts/portable
-          GCC_DIR="$(dirname "$(which gcc)")"
-          "$GCC_DIR/windres" launcher.rc -O coff -o launcher.res
-          gcc -municode -O2 -o ../../portable/PocketRisu.exe launcher.c launcher.res -lshell32
-          rm -f launcher.res icon.ico
-
-      - name: Create macOS app bundle
-        if: matrix.platform == 'macos'
-        shell: bash
-        run: |
-          VERSION="${{ steps.version.outputs.version }}"
-          APP="portable/PocketRisu.app"
-          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-          ICONSET="$(mktemp -d)/AppIcon.iconset"
-          mkdir -p "$ICONSET"
-          for size in 16 32 128 256 512; do
-            sips -z $size $size portable/dist/logo_512.png --out "$ICONSET/icon_${size}x${size}.png" >/dev/null 2>&1
-          done
-          for size in 32 64 256 512; do
-            half=$((size / 2))
-            sips -z $size $size portable/dist/logo_512.png --out "$ICONSET/icon_${half}x${half}@2x.png" >/dev/null 2>&1
-          done
-          cp "$ICONSET/icon_512x512.png" "$ICONSET/icon_512x512@2x.png"
-          iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
-          cat > "$APP/Contents/Info.plist" << PLIST
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-              <key>CFBundleExecutable</key>
-              <string>PocketRisu</string>
-              <key>CFBundleName</key>
-              <string>PocketRisu</string>
-              <key>CFBundleIdentifier</key>
-              <string>com.pocketrisu</string>
-              <key>CFBundleVersion</key>
-              <string>${VERSION}</string>
-              <key>CFBundleShortVersionString</key>
-              <string>${VERSION}</string>
-              <key>CFBundleIconFile</key>
-              <string>AppIcon</string>
-              <key>CFBundlePackageType</key>
-              <string>APPL</string>
-              <key>LSMinimumSystemVersion</key>
-              <string>11.0</string>
-          </dict>
-          </plist>
-          PLIST
-          cat > "$APP/Contents/MacOS/PocketRisu" << 'LAUNCHER'
-          #!/bin/bash
-          PORTABLE_DIR="$(cd "$(dirname "$0")/../../.." && pwd)"
-          cd "$PORTABLE_DIR"
-          PORT="${PORT:-6001}"
-          if [ ! -f "bin/node" ]; then
-              osascript -e 'display dialog "PocketRisu.app must remain inside the PocketRisu portable folder." buttons {"OK"} default button 1 with icon stop'
-              exit 1
-          fi
-          (sleep 2 && open "http://localhost:$PORT") &
-          osascript << ENDSCRIPT
-          tell application "Terminal"
-              activate
-              do script "cd '$PORTABLE_DIR' && PORT=$PORT exec ./bin/node server/node/server.cjs"
-          end tell
-          ENDSCRIPT
-          LAUNCHER
-          chmod +x "$APP/Contents/MacOS/PocketRisu"
-
-      - name: Add update script (Windows)
-        if: matrix.platform == 'win'
-        shell: bash
-        run: |
-          printf '@echo off\r\n"%%~dp0bin\\node.exe" "%%~dp0scripts\\updater.cjs"\r\nif errorlevel 1 goto :fail\r\nif exist "%%~dp0.update-tmp" (\r\nif exist "%%~dp0.update-tmp\\new-bin\\" (\r\nxcopy /E /I /Y "%%~dp0.update-tmp\\new-bin\\*" "%%~dp0bin\\" >nul\r\nif errorlevel 1 goto :fail\r\n) else (\r\nif not exist "%%~dp0.update-tmp\\skip-bin-update" goto :fail\r\n)\r\nif not exist "%%~dp0.update-tmp\\latest-version" goto :fail\r\ncopy /Y "%%~dp0.update-tmp\\latest-version" "%%~dp0.installed-version" >nul\r\nif errorlevel 1 goto :fail\r\nrmdir /s /q "%%~dp0.update-tmp" 2>nul\r\n)\r\necho Update complete.\r\npause\r\nexit /b 0\r\n:fail\r\necho Update finalization failed. Existing installation was left in place where possible.\r\npause\r\nexit /b 1\r\n' > portable/update.bat
-
-      - name: Add launcher scripts (Unix)
-        if: matrix.platform != 'win'
-        shell: bash
-        run: |
-          cat > portable/start.sh << 'EOF'
-          #!/bin/bash
-          SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-          cd "$SCRIPT_DIR"
-          PORT="${PORT:-6001}"
-          if command -v xdg-open >/dev/null 2>&1; then
-              xdg-open "http://localhost:$PORT" 2>/dev/null &
-          elif command -v open >/dev/null 2>&1; then
-              open "http://localhost:$PORT" 2>/dev/null &
-          fi
-          bin/node server/node/server.cjs
-          EOF
-          cat > portable/update.sh << 'EOF'
-          #!/bin/bash
-          SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-          cd "$SCRIPT_DIR"
-          bin/node scripts/updater.cjs
-          rm -rf .update-tmp 2>/dev/null
-          EOF
-          chmod +x portable/start.sh portable/update.sh
-
-      - name: Add portable marker
-        shell: bash
-        run: |
-          touch portable/.portable
-
-      # Boot the assembled portable with its bundled Node and trimmed
-      # node_modules; catches any server dependency the generator missed.
-      - name: Smoke test server boot
-        shell: bash
-        run: |
-          cd portable
-          if [ "${{ matrix.platform }}" = "win" ]; then NODE=bin/node.exe; else NODE=bin/node; fi
-          PORT=6099 "./$NODE" server/node/server.cjs > smoke.log 2>&1 &
-          SERVER_PID=$!
-          OK=0
-          for i in $(seq 1 30); do
-            if curl -fsS -o /dev/null http://127.0.0.1:6099/ 2>/dev/null; then OK=1; break; fi
-            sleep 1
-          done
-          kill $SERVER_PID 2>/dev/null || true
-          wait $SERVER_PID 2>/dev/null || true
-          if [ "$OK" != "1" ]; then
-            echo "Server failed to respond on port 6099. Boot log:"
-            cat smoke.log
-            exit 1
-          fi
-          echo "Server booted and served / successfully."
-          # Remove boot side effects so they don't ship in the archive. The
-          # server creates backups/ at boot; shipped, older updaters replaced
-          # the user's backups/ with it.
-          # Retried: on Windows, file locks can outlive the process briefly.
-          for i in 1 2 3; do
-            rm -rf save backups smoke.log 2>/dev/null && break
-            sleep 2
-          done
-          if [ -e save ] || [ -e backups ] || [ -e smoke.log ]; then
-            echo "Failed to remove smoke test artifacts."
-            exit 1
-          fi
-
-      - name: Package portable (Windows)
-        if: matrix.platform == 'win'
-        shell: bash
-        run: |
-          VERSION="${{ steps.version.outputs.version }}"
-          NAME="PocketRisu-v${VERSION}-win-x64"
-          LEGACY_NAME="RisuAI-NodeOnly-v${VERSION}-win-x64"
-          cd portable
-          7z a -tzip "../${NAME}.zip" .
-          # Dual asset: legacy filename for v1.5.x in-app self-update.
-          # v1.5.x server.cjs has the old "RisuAI-NodeOnly-" prefix hardcoded;
-          # this copy lets that code path keep working through the transition.
-          cp "../${NAME}.zip" "../${LEGACY_NAME}.zip"
-
-      - name: Package portable (Unix)
-        if: matrix.platform != 'win'
-        shell: bash
-        run: |
-          VERSION="${{ steps.version.outputs.version }}"
-          NAME="PocketRisu-v${VERSION}-${{ matrix.platform }}-${{ matrix.arch }}"
-          LEGACY_NAME="RisuAI-NodeOnly-v${VERSION}-${{ matrix.platform }}-${{ matrix.arch }}"
-          mv portable "$NAME"
-          tar -czf "${NAME}.tar.gz" "$NAME"
-          rm -rf "$NAME"
-          # Dual asset: legacy filename for v1.5.x in-app self-update.
-          # v1.5.x server.cjs has the old "RisuAI-NodeOnly-" prefix hardcoded;
-          # this copy lets that code path keep working through the transition.
-          cp "${NAME}.tar.gz" "${LEGACY_NAME}.tar.gz"
-
-      - name: Upload portable artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: portable-${{ matrix.platform }}-${{ matrix.arch }}
-          path: |
-            PocketRisu-*
-            RisuAI-NodeOnly-*
-          retention-days: 1
-
-  release:
-    needs: portable
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download all portable artifacts
-        uses: actions/download-artifact@v8
-        with:
+          run-id: 48995045556
+          github-token: ${{ github.token }}
           pattern: portable-*
-          merge-multiple: true
+          path: packages
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: ${{ github.ref_name }}
-          generate_release_notes: true
-          draft: true
-          files: |
-            PocketRisu-*
-            RisuAI-NodeOnly-*
+      - name: Verify the four portable packages and their legacy copies
+        shell: python
+        run: |
+          import pathlib, hashlib, json, zipfile, tarfile, re
+          root=pathlib.Path.cwd()
+          d=root/'packages'
+          def digest(path):
+           h=hashlib.sha256()
+           with open(path,'rb') as f:
+            for c in iter(lambda:f.read(1024*1024),b''):h.update(c)
+           return 'sha256:'+h.hexdigest()
+          sums={}
+          for platform,ext in [('linux-x64','.tar.gz'),('linux-arm64','.tar.gz'),('macos-arm64','.tar.gz'),('win-x64','.zip')]:
+           name='PocketRisu-v1.19.0-'+platform
+           package=d/('portable-'+platform)/(name+ext)
+           legacy=package.with_name(package.name.replace('PocketRisu-','RisuAI-NodeOnly-'))
+           assert package.stat().st_size>10_000_000 and digest(package)==digest(legacy)
+           sums[package.name]=sums[legacy.name]=digest(package)
+           if ext=='.zip':
+            with zipfile.ZipFile(package) as z:
+             assert z.testzip() is None
+             files=z.namelist()
+             assert {'PocketRisu.exe','bin/node.exe','bin/cloudflared.exe','update.bat'}<=set(files)
+             version=json.loads(z.read('package.json'))['version']
+           else:
+            with tarfile.open(package,'r:gz') as t:
+             files=[p.removeprefix(name+'/') for p in t.getnames()]
+             version=json.load(t.extractfile(name+'/package.json'))['version']
+             assert {'bin/node','bin/cloudflared','update.sh'}<=set(files)
+           assert version=='1.19.0'
+           assert {'.portable','server/node/server.cjs','server/node/splitChats.mjs','dist/index.html','scripts/updater.cjs'}<=set(files)
+           assert any(re.match(r'dist/assets/glue-.*\.wasm$',p) for p in files)
+           assert not any(p.split('/')[0] in {'save','backups','smoke.log','..'} for p in files)
+           print(package.name,len(files),version,sums[package.name],flush=True)
+          assert len(sums)==8 and sorted(x.name for x in d.glob('*/*'))==sorted(sums)
+          print('ASSET_SUMS='+json.dumps(sums,sort_keys=True))
+
+      - name: Create the draft with all eight verified files
+        run: |
+          gh release create v1.19.0 --draft --verify-tag --title v1.19.0 --notes "PocketRisu v1.19.0" packages/portable-*/*
