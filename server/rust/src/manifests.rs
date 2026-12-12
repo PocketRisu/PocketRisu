@@ -11,25 +11,26 @@ use std::sync::{Mutex, PoisonError};
 
 pub const MANIFEST_FORMAT_VERSION: i64 = 1;
 const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
-const TRIMMED_EXTENSIONS: [&str; 14] = [
-    "webp", "png", "jpg", "jpeg", "gif", "mp4", "webm", "avi", "m4p", "m4v", "mp3", "wav", "ogg", "webm",
-];
+const TRIMMED_EXTENSIONS: [&str; 13] =
+    ["webp", "png", "jpg", "jpeg", "gif", "mp4", "webm", "avi", "m4p", "m4v", "mp3", "wav", "ogg"];
 
 pub fn is_owner_kind(kind: &str) -> bool {
     matches!(kind, "module" | "character" | "persona-module")
 }
 
+/// `trimAssetName` in assetManifestStore.cjs. Callers pass a lowercased name, so
+/// the extension is matched as written; the character class is Node's `[_ -.]/g`,
+/// which is a range from space to `.` and so also drops `!"#$%&'()*+/` — an asset
+/// name that reaches the fuzzy matcher through a different server must score the
+/// same here as there.
 pub fn trim_asset_name(str: &str) -> String {
     let mut out = str.to_string();
     for ext in TRIMMED_EXTENSIONS {
-        if out.to_lowercase().ends_with(&format!(".{ext}")) {
-            out = out[..out.len() - ext.len() - 1].to_string();
+        if let Some(stripped) = out.strip_suffix(&format!(".{ext}")) {
+            out = stripped.to_string();
         }
     }
-    out.trim()
-        .chars()
-        .filter(|c| !matches!(c, '_' | ' ' | '-' | '.'))
-        .collect()
+    out.trim().chars().filter(|c| !matches!(c, '_' | '\u{20}'..='\u{2e}')).collect()
 }
 
 pub fn string_distance(a: &str, b: &str) -> usize {
@@ -1071,6 +1072,8 @@ mod tests {
     fn trim_and_distance() {
         assert_eq!(trim_asset_name("Cat - Girl.png"), "CatGirl");
         assert_eq!(trim_asset_name("a.webp"), "a");
+        assert_eq!(trim_asset_name("a+b(c) #1.webp"), "abc1");
+        assert_eq!(trim_asset_name("CatGirl"), "CatGirl");
         assert_eq!(string_distance("kitten", "sitting"), 3);
     }
 
