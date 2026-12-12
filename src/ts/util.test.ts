@@ -91,3 +91,25 @@ describe('getPersonaPrompt', () => {
         expect(getPersonaPrompt()).toBe('')
     })
 })
+
+describe('browser file picker', () => {
+    it('settles a native cancel without reporting an invalid extension or leaving an input behind', async () => {
+        const { selectSingleFile } = await import('./util')
+        const result = selectSingleFile(['zip'])
+        const input = document.querySelector<HTMLInputElement>('input[type=file]')!
+        input.dispatchEvent(new Event('cancel'))
+        expect(input.isConnected).toBe(false)
+        expect(await result).toBeNull()
+    })
+
+    it('normalizes dotted extensions and returns the selected file', async () => {
+        const { selectFileByDom } = await import('./util')
+        const result = selectFileByDom(['.JSON'])
+        const input = document.querySelector<HTMLInputElement>('input[type=file]')!
+        const file = new File(['{}'], 'Card.JSON')
+        Object.defineProperty(input, 'files', { value: [file] })
+        input.dispatchEvent(new Event('change'))
+        expect(await result).toEqual([file])
+        expect(input.isConnected).toBe(false)
+    })
+})

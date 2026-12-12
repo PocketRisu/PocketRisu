@@ -28,6 +28,7 @@ export interface alertData{
     datalist?: [string, string][],
     stackTrace?: string;
     defaultValue?: string
+    files?: File[]
     hideText?: boolean
     actions?: AlertAction[]
 }
@@ -173,7 +174,9 @@ export async function alertAddCharacter() {
     })
     await waitAlert()
 
-    return get(alertStoreImported).msg
+    const { msg: choice, files } = get(alertStoreImported)
+    if (files) alertStoreImported.set({ type: 'none', msg: '' })
+    return { choice, files }
 }
 
 export async function alertLogin(){
