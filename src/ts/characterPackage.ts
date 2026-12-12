@@ -613,9 +613,11 @@ export async function exportCharacterPackage(
 
 // ── Import (new character) ──
 
-export async function importCharacterPackage(): Promise<void> {
+export async function importCharacterPackage(picked?: File): Promise<void> {
     try {
-        const file = await selectSingleFile(['zip'])
+        const file = picked
+            ? { name: picked.name, data: new Uint8Array(await picked.arrayBuffer()) }
+            : await selectSingleFile(['zip'])
         if (!file) return
 
         const parsed = await parseAndValidatePackage(file)

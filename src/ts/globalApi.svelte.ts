@@ -400,6 +400,9 @@ export async function saveAsset(data: Uint8Array, customId: string = '', fileNam
  * @returns {Promise<Uint8Array>} - A promise that resolves to the data of the loaded asset file.
  */
 export async function loadAsset(id: string) {
+    if (id && (typeof id !== 'string' || !id.startsWith('assets/') || id.split(/[\\/]/).includes('..'))) {
+        throw new Error('Invalid asset id')
+    }
     return await forageStorage.getItem(id) as unknown as Uint8Array
 }
 

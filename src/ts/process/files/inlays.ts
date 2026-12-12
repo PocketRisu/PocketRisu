@@ -549,6 +549,13 @@ export async function getInlayAsset(id: string) {
     return { ...toCoreInlayAsset(img), data }
 }
 
+// Keep the additional metadata read off the chat rendering path.
+export async function getInlayAssetForPlugin(id: string) {
+    const [asset, meta] = await Promise.all([getInlayAsset(id), getInlayMeta(id)])
+    if (!asset || !(meta?.createdAt > 0)) return asset
+    return { ...asset, created: meta.createdAt }
+}
+
 // Returns with Blob
 export async function getInlayAssetBlob(id: string) {
     const img = await getInlayStorage().getItem<InlayAsset | null>(id)

@@ -54,7 +54,7 @@ vi.stubGlobal("fetch", async (url: string) => {
     };
 });
 
-import { encode, encodeWithTokenizer, strongBan } from "./tokenizer";
+import { ChatTokenizer, encode, encodeWithTokenizer, strongBan } from "./tokenizer";
 
 const sample = "안녕하세요, 오늘은 날씨가 정말 좋네요. 你好，世界。こんにちは。Hello, world!";
 const ids = async (tokens: Promise<ArrayLike<number>>) => Array.from(await tokens);
@@ -154,3 +154,41 @@ describe("gemma tokenizer", () => {
         expect(await ids(encodeWithTokenizer("Hello world", "gemma"))).toEqual([9259, 1902]);
     });
 });
+
+describe("model preset chat counts", () => {
+    const preset = (override = "", recommended = "gemma", adapterKind = "google-gemini") => ({
+        tokenizerOverride: override, userValues: {},
+        profileSnapshot: { adapterKind, modelId: "gemini", recommendedTokenizer: recommended, schema: [] },
+    } as unknown as import("./preset/types").ModelPreset)
+    const message = { role: "user" as const, content: sample }
+
+    it("uses Auto, then an explicit override, without reusing the wrong cached count", async () => {
+        database.useTokenizerCaching = true
+        try {
+            database.customTokenizer = "llama3"
+            database.aiModel = "gpt-4o"
+            const gemma = (await encodeWithTokenizer(sample, "gemma")).length
+            const llama = (await encodeWithTokenizer(sample, "llama3")).length
+            expect(gemma).not.toBe(llama)
+            expect(await ChatTokenizer.forPreset(preset()).tokenizeChat(message)).toBe(gemma + 3)
+            database.aiModel = "reverse_proxy"
+            expect(await ChatTokenizer.forPreset(preset()).tokenizeChat(message)).toBe(gemma + 3)
+            expect(await ChatTokenizer.forPreset(preset("llama3")).tokenizeChat(message)).toBe(llama + 3)
+            expect(await ChatTokenizer.forPreset(preset("", ""), 0).tokenizeChat(message)).toBe(llama)
+        } finally { database.useTokenizerCaching = false }
+    })
+
+    it("matches the classic custom tik vocabulary without changing the cl100k API", async () => {
+        database.customTokenizer = "tik"
+        const expected = (await encode(sample, "openrouter")).length
+        expect(expected).not.toBe((await encodeWithTokenizer(sample, "tik")).length)
+        expect(await ChatTokenizer.forPreset(preset("tik"), 0).tokenizeChat(message)).toBe(expected)
+    })
+
+    it("uses the adapter default for content, names and thoughts when no setting exists", async () => {
+        const count = (await encodeWithTokenizer(sample, "gemma")).length
+        expect(await ChatTokenizer.forPreset(preset("", ""), 0).tokenizeChat({
+            ...message, name: sample, thoughts: [sample],
+        }, { countThoughts: true })).toBe(count * 3 + 2)
+    })
+})
