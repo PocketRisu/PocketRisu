@@ -36,6 +36,13 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    let acceptor = match resolve_tls(&config) {
+        Ok(acceptor) => acceptor,
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(2);
+        }
+    };
     let state = pocketrisu_server::state::AppState::new(Arc::new(shared), save_dir.clone(), dist_dir.clone());
     let app = pocketrisu_server::routes::build_app(state.clone());
 
@@ -47,11 +54,11 @@ async fn main() {
         });
     let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
     state.port.store(bound_port, std::sync::atomic::Ordering::Relaxed);
-    println!("listening on http://{}:{}", host.map(|h| h.to_string()).unwrap_or_else(|| "127.0.0.1".into()), bound_port);
+    let scheme = if acceptor.is_some() { "https" } else { "http" };
+    let host_str = host.map(|h| h.to_string()).unwrap_or_else(|| "127.0.0.1".into());
+    println!("listening on {scheme}://{host_str}:{bound_port}");
     println!(
-        "PocketRisu server listening on http://{}:{} (save dir: {})",
-        host.map(|h| h.to_string()).unwrap_or_else(|| "127.0.0.1".into()),
-        bound_port,
+        "PocketRisu server listening on {scheme}://{host_str}:{bound_port} (save dir: {})",
         save_dir.display()
     );
 
@@ -78,17 +85,52 @@ async fn main() {
         }
     };
 
-    axum::serve(listener, app).with_graceful_shutdown(shutdown).await.ok();
+    match acceptor {
+        Some(acceptor) => pocketrisu_server::tls::serve_https(listener, acceptor, app, shutdown).await,
+        None => {
+            axum::serve(listener, app).with_graceful_shutdown(shutdown).await.ok();
+        }
+    }
+}
+
+/// TLS is enabled when a certificate pair is available: explicit `--tls-cert`/
+/// `--tls-key`, otherwise the `server/node/ssl/certificate` pair server.cjs uses.
+/// An absent default pair keeps plain HTTP, as in the Node backend.
+fn resolve_tls(
+    config: &pocketrisu_server::routes::Config,
+) -> Result<Option<tokio_rustls::TlsAcceptor>, String> {
+    if config.no_tls {
+        return Ok(None);
+    }
+    let paths = match (config.tls_cert.clone(), config.tls_key.clone()) {
+        (Some(cert), Some(key)) => Some((cert, key)),
+        _ => std::env::current_dir()
+            .ok()
+            .and_then(|cwd| pocketrisu_server::tls::default_cert_paths(&cwd)),
+    };
+    let Some((cert, key)) = paths else { return Ok(None) };
+    match pocketrisu_server::tls::load_acceptor(&cert, &key) {
+        Ok(acceptor) => Ok(Some(acceptor)),
+        Err(err) if config.tls_cert.is_some() => Err(format!("TLS setup failed: {err}")),
+        // Auto-detected default certificate: warn and stay on HTTP, like server.cjs.
+        Err(err) => {
+            eprintln!("[Server] SSL setup errors: {err}");
+            Ok(None)
+        }
+    }
 }
 
 fn usage() {
     eprintln!(
-        "usage: pocketrisu-server [--dist <dir>] [--port <port>] [--host <ip>] [--save <dir>]\n\
+        "usage: pocketrisu-server [--dist <dir>] [--port <port>] [--host <ip>] [--save <dir>] [--allow-non-loopback] [--tls-cert <file> --tls-key <file>] [--no-tls]\n\
          \n\
-         --dist  serve the built frontend from <dir> (index.html, assets/, dist/)\n\
-         --port  listen port (default {}, env PORT)\n\
-         --host  bind address (default loopback, env HOST)\n\
-         --save  save directory (default ./save)",
+         --dist   serve the built frontend from <dir> (index.html, assets/, dist/)\n\
+         --port   listen port (default {}, env PORT)\n\
+         --host   bind address (default loopback, env HOST)\n\
+         --save   save directory (default ./save)\n\
+         --allow-non-loopback  allow a non-loopback --host/--bind/HOST (env POCKETRISU_ALLOW_NON_LOOPBACK=1)\n\
+         --tls-cert/--tls-key  serve HTTPS with this PEM pair (default: server/node/ssl/certificate/server.{{crt,key}})\n\
+         --no-tls  never enable HTTPS even when a certificate pair is present",
         pocketrisu_server::routes::DEFAULT_PORT
     );
 }

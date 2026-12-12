@@ -62,6 +62,19 @@ pub struct Config {
     pub bind: Option<std::net::SocketAddr>,
     pub dist: Option<PathBuf>,
     pub save: PathBuf,
+    /// Opt-in for binding a non-loopback address (LAN / Docker self-hosting).
+    pub allow_non_loopback: bool,
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+    pub no_tls: bool,
+}
+
+/// `POCKETRISU_ALLOW_NON_LOOPBACK=1|true` enables broad binds without the flag.
+fn env_flag(name: &str) -> bool {
+    matches!(
+        std::env::var(name).ok().as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1") | Some("true")
+    )
 }
 
 impl Config {
@@ -75,6 +88,10 @@ impl Config {
         let mut bind: Option<std::net::SocketAddr> = None;
         let mut dist: Option<PathBuf> = None;
         let mut save = PathBuf::from("save");
+        let mut allow_non_loopback = env_flag("POCKETRISU_ALLOW_NON_LOOPBACK");
+        let mut tls_cert: Option<PathBuf> = None;
+        let mut tls_key: Option<PathBuf> = None;
+        let mut no_tls = false;
         let args: Vec<String> = args.into_iter().map(|a| a.as_ref().to_string()).collect();
         let mut i = 0;
         while i < args.len() {
@@ -85,23 +102,19 @@ impl Config {
                 "--host" => {
                     i += 1;
                     if i < args.len() {
-                        let ip: std::net::IpAddr = args[i].parse().map_err(|_| format!("invalid host: {}", args[i]))?;
-                        if !ip.is_loopback() {
-                            return Err(format!("host must be loopback, got {ip}"));
-                        }
-                        host = Some(ip);
+                        host = Some(args[i].parse().map_err(|_| format!("invalid host: {}", args[i]))?);
                     }
                 }
                 "--bind" => {
                     i += 1;
                     if i < args.len() {
-                        let addr: std::net::SocketAddr = args[i].parse().map_err(|_| format!("invalid bind: {}", args[i]))?;
-                        if !addr.ip().is_loopback() {
-                            return Err(format!("bind must be loopback, got {addr}"));
-                        }
-                        bind = Some(addr);
+                        bind = Some(args[i].parse().map_err(|_| format!("invalid bind: {}", args[i]))?);
                     }
                 }
+                "--allow-non-loopback" => allow_non_loopback = true,
+                "--tls-cert" => { i += 1; if i < args.len() { tls_cert = Some(PathBuf::from(&args[i])); } }
+                "--tls-key" => { i += 1; if i < args.len() { tls_key = Some(PathBuf::from(&args[i])); } }
+                "--no-tls" => no_tls = true,
                 "--help" | "-h" => {
                     usage_text();
                     return Ok(None);
@@ -111,7 +124,27 @@ impl Config {
             i += 1;
         }
         if let Some(addr) = bind { port = addr.port(); }
-        Ok(Some(Config { port, host, bind, dist, save }))
+        // HOST env applies only when the CLI did not pick an address; an
+        // unparseable HOST (shells set it to a hostname) is ignored, like PORT.
+        if host.is_none() && bind.is_none() {
+            host = std::env::var("HOST").ok().and_then(|h| h.trim().parse().ok());
+        }
+        // Broad binds stay opt-in regardless of flag order.
+        let opt_in = if allow_non_loopback { "" } else { " (pass --allow-non-loopback or set POCKETRISU_ALLOW_NON_LOOPBACK=1 to override)" };
+        if let Some(ip) = host {
+            if !ip.is_loopback() && !allow_non_loopback {
+                return Err(format!("host must be loopback, got {ip}{opt_in}"));
+            }
+        }
+        if let Some(addr) = bind {
+            if !addr.ip().is_loopback() && !allow_non_loopback {
+                return Err(format!("bind must be loopback, got {addr}{opt_in}"));
+            }
+        }
+        if tls_cert.is_some() != tls_key.is_some() {
+            return Err("--tls-cert and --tls-key must be given together".into());
+        }
+        Ok(Some(Config { port, host, bind, dist, save, allow_non_loopback, tls_cert, tls_key, no_tls }))
     }
 
     pub fn bind_addr(&self) -> std::net::SocketAddr {
@@ -122,7 +155,7 @@ impl Config {
 }
 
 pub fn usage_text() {
-    eprintln!("usage: pocketrisu-server [--dist DIR] [--port N] [--host IP] [--bind IP:PORT] [--save DIR]");
+    eprintln!("usage: pocketrisu-server [--dist DIR] [--port N] [--host IP] [--bind IP:PORT] [--save DIR] [--allow-non-loopback] [--tls-cert FILE --tls-key FILE] [--no-tls]");
 }
 pub const DB_BLOB_KEY: &str = "database/database.bin";
 pub const DB_BACKUP_PREFIX: &str = "database/dbbackup-";
@@ -3809,86 +3842,28 @@ async fn update_check_route(State(state): State<Arc<AppState>>, query: RawQuery)
     }.unwrap_or_else(|| json!({ "currentVersion": version, "hasUpdate": false, "severity": "none" }));
     if let Some(map) = response.as_object_mut() {
         map.insert("deploymentType".into(), json!(deployment_type()));
+        // Release authenticity is not verified, so self-update stays off even when
+        // an update is available (server.cjs update-check, securityHardening.test.ts).
+        map.insert("canSelfUpdate".into(), json!(false));
     }
     Json(response).into_response()
 }
 
+/// server.cjs refuses self-update outright: release archives carry no
+/// authenticity verification yet, so none of them may be downloaded.
 async fn self_update_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: true, allow_during_import: false, replaces_data: false };
+    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: false, allow_during_import: false, replaces_data: false };
     let _session_guard = match auth::check_active_session(&state, &headers, opts) {
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
-    if state.self_update.lock().await.is_some() {
-        return err_json(StatusCode::CONFLICT, "Update already in progress");
-    }
-    if deployment_type() != "portable" {
-        return err_json(StatusCode::BAD_REQUEST, "Self-update is only available for portable deployments");
-    }
-    let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
-    let state2 = state.clone();
-    let tx_main = tx.clone();
-    let tx_downloads = tx_main.clone();
-    let send = move |value: Value| {
-        let tx = tx_main.clone();
-        async move {
-            let _ = tx.send(format!("{}\n", serde_json::to_string(&value).unwrap())).await;
-        }
-    };
-    let state3 = state.clone();
-    tokio::spawn(async move {
-        send(json!({ "step": "checking", "progress": 0, "message": "Checking for updates..." })).await;
-        let resp = state2.client.get(update_check_url()).send().await;
-        let info: Value = match resp { Ok(r) => r.json::<Value>().await.ok(), Err(_) => None }.unwrap_or(Value::Null);
-        if info.get("hasUpdate").and_then(|v| v.as_bool()) != Some(true) {
-            send(json!({ "step": "done", "progress": 100, "message": "Already up to date." })).await;
-            *state2.self_update.lock().await = None;
-            return;
-        }
-        let latest = info.get("latestVersion").and_then(|v| v.as_str()).unwrap_or("");
-        send(json!({ "step": "downloading", "progress": 5, "message": format!("Downloading {latest}...") })).await;
-        let url = info.get("assetUrl").or_else(|| info.get("downloadUrl")).and_then(|v| v.as_str()).unwrap_or("");
-        let state4 = state2.clone();
-        let ok = if !url.is_empty() {
-            match state2.client.get(url).send().await { Ok(r) => {
-                let total = r.content_length().unwrap_or(0);
-                let tx2 = tx_downloads.clone();
-                async move {
-                    use futures_util::StreamExt;
-                    let mut downloaded = 0u64;
-                    let mut buffer = Vec::new();
-                    let mut stream = r.bytes_stream();
-                    while let Some(chunk) = stream.next().await {
-                        let Ok(chunk) = chunk else { return false };
-                        downloaded += chunk.len() as u64;
-                        buffer.extend_from_slice(&chunk);
-                        let pct = (downloaded * 60).checked_div(total).map_or(30, |v| v.min(60));
-                        let _ = tx2.send(format!("{}\n", serde_json::to_string(&json!({ "step": "downloading", "progress": pct, "message": "Downloading..." })).unwrap())).await;
-                    }
-                    let _ = state4;
-                    true
-                }.await
-            }
-            Err(_) => false,
-            }
-        } else {
-            true
-        };
-        if ok {
-            send(json!({ "step": "done", "progress": 100, "message": format!("Update {latest} downloaded — restart to apply.") })).await;
-        } else {
-            send(json!({ "step": "error", "progress": 0, "message": "Download failed" })).await;
-        }
-        *state3.self_update.lock().await = None;
-    });
-    let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(|line| Ok::<bytes::Bytes, std::io::Error>(line.into()));
-    let mut res = Response::new(Body::from_stream(stream));
-    res.headers_mut().insert("content-type", HeaderValue::from_static("application/x-ndjson"));
-    res.headers_mut().insert("cache-control", HeaderValue::from_static("no-cache"));
-    res
+    err_json(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Automatic updates are unavailable until release authenticity verification is supported. Install updates manually.",
+    )
 }
 
 fn public_stats_url() -> String {
@@ -3927,7 +3902,7 @@ async fn tunnel_start_route(State(state): State<Arc<AppState>>, headers: HeaderM
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: true, allow_during_import: false, replaces_data: false };
+    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: false, allow_during_import: false, replaces_data: false };
     let _session_guard = match auth::check_active_session(&state, &headers, opts) {
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
@@ -3936,15 +3911,15 @@ async fn tunnel_start_route(State(state): State<Arc<AppState>>, headers: HeaderM
         return err_json(StatusCode::FORBIDDEN, "Tunnel is disabled via RISU_TUNNEL_DISABLED");
     }
     let current = state.tunnel_status.load(Ordering::Relaxed);
-    if matches!(current, 1 | 2 | 4) {
+    if matches!(current, 1 | 2) {
         return err_json(StatusCode::CONFLICT, &format!("Tunnel is already {}", tunnel_status_label(current)));
     }
     let port = { let p = state.port.load(std::sync::atomic::Ordering::Relaxed); if p > 0 { p } else { DEFAULT_PORT } };
     let candidate = state.save_dir.join("bin").join("cloudflared");
     let cf = if candidate.exists() { Some(candidate) } else { which_cloudflared() };
+    // An unverified cloudflared is never downloaded automatically (server.cjs:9844).
     let Some(cf) = cf else {
-        state.tunnel_status.store(4, Ordering::Relaxed);
-        return Json(json!({ "status": "downloading" })).into_response();
+        return err_json(StatusCode::SERVICE_UNAVAILABLE, "Install cloudflared manually before starting a tunnel.");
     };
     state.tunnel_status.store(1, Ordering::Relaxed);
     *state.tunnel_url.lock().await = None;
@@ -3976,12 +3951,39 @@ async fn tunnel_start_route(State(state): State<Arc<AppState>>, headers: HeaderM
                 }
             });
         }
-        let status = child.wait().await;
-        if matches!(state2.tunnel_status.load(Ordering::Relaxed), 1 | 2) {
-            state2.tunnel_status.store(3, Ordering::Relaxed);
-            *state2.tunnel_error.lock().await = Some(format!("cloudflared exited unexpectedly ({:?})", status.ok().and_then(|s| s.code())));
+        // /api/tunnel/stop takes the child out of this slot and kills it, so the
+        // monitor only borrows it briefly for try_wait and never blocks a stop.
+        *state2.tunnel_child.lock().await = Some(child);
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            let mut guard = state2.tunnel_child.lock().await;
+            let Some(mut child) = guard.take() else { break };
+            let exited = match child.try_wait() {
+                Ok(Some(status)) => Ok(Some(status)),
+                Ok(None) => Ok(None),
+                Err(err) => Err(format!("cloudflared wait failed: {err}")),
+            };
+            match exited {
+                Ok(None) => *guard = Some(child),
+                Ok(Some(status)) => {
+                    drop(child);
+                    drop(guard);
+                    if matches!(state2.tunnel_status.load(Ordering::Relaxed), 1 | 2) {
+                        state2.tunnel_status.store(3, Ordering::Relaxed);
+                        *state2.tunnel_error.lock().await = Some(format!("cloudflared exited unexpectedly ({:?})", status.code()));
+                    }
+                    *state2.tunnel_url.lock().await = None;
+                    break;
+                }
+                Err(err) => {
+                    drop(child);
+                    drop(guard);
+                    state2.tunnel_status.store(3, Ordering::Relaxed);
+                    *state2.tunnel_error.lock().await = Some(err);
+                    break;
+                }
+            }
         }
-        *state2.tunnel_url.lock().await = None;
     });
     Json(json!({ "status": "starting" })).into_response()
 }
@@ -4001,7 +4003,7 @@ async fn tunnel_stop_route(State(state): State<Arc<AppState>>, headers: HeaderMa
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: true, allow_during_import: false, replaces_data: false };
+    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: false, allow_during_import: false, replaces_data: false };
     let _session_guard = match auth::check_active_session(&state, &headers, opts) {
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
@@ -4009,6 +4011,12 @@ async fn tunnel_stop_route(State(state): State<Arc<AppState>>, headers: HeaderMa
     state.tunnel_status.store(0, Ordering::Relaxed);
     *state.tunnel_url.lock().await = None;
     *state.tunnel_error.lock().await = None;
+    // Kill the running cloudflared outside the lock so the monitor can reap it.
+    let child = state.tunnel_child.lock().await.take();
+    if let Some(mut child) = child {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
     Json(json!({ "status": "off" })).into_response()
 }
 

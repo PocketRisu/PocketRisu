@@ -276,7 +276,8 @@ pub fn render_setup_page(app_version: &str, csp_nonce: &str) -> String {
       <ul>
         <li>
           <strong>Same PC (Windows / macOS):</strong> Run <code>pnpm runserver</code> or
-          <code>node server/node/server.cjs</code> and use <code>http://127.0.0.1:6001</code>.
+          <code>node server/node/server.cjs</code> (or the Rust <code>pocketrisu-server</code>) and use
+          <code>http://127.0.0.1:6001</code>.
         </li>
         <li>
           <strong>Same Wi-Fi / LAN (Android / another PC):</strong> Enter
@@ -287,8 +288,11 @@ pub fn render_setup_page(app_version: &str, csp_nonce: &str) -> String {
           (<code>https://&lt;machine&gt;.&lt;tailnet&gt;.ts.net</code>), HTTPS reverse proxy URL, or Quick Tunnel URL.
         </li>
         <li>
-          The experimental Rust prototype server (<code>server/rust</code>) currently only exposes
-          <code>/healthz</code> and static serving; full application API routes require the Node backend.
+          The Rust server <code>pocketrisu-server</code> (<code>pnpm build:rust</code> then
+          <code>pnpm runserver:rust</code>) implements the same full API as
+          <code>node server/node/server.cjs</code> and works with this app; it listens on
+          <code>http://127.0.0.1:16177</code> unless you pass <code>--host</code>/<code>--port</code>.
+          Only pre-release Rust prototype builds served just <code>/healthz</code> and static files.
         </li>
       </ul>
     </section>
