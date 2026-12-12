@@ -190,12 +190,14 @@ export async function requestChatData(arg:requestDataArgument, model:ModelModeEx
                         displayData: JSON.stringify(arg.formated)
                     })
         
-                    const got = JSON.parse(d.displayData)
-                    if(!got || !Array.isArray(got)){
-                        throw new Error('Invalid return')
+                    if(d){
+                        const got = JSON.parse(d.displayData)
+                        if(!got || !Array.isArray(got)){
+                            throw new Error('Invalid return')
+                        }
+                        arg.formated = got
+                        console.log('Trigger time', performance.now() - perf)
                     }
-                    arg.formated = got
-                    console.log('Trigger time', performance.now() - perf)
                 }
             }
             catch(e){
