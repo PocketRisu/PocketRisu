@@ -1,0 +1,90 @@
+{
+  "id": "vercel:minimax-m4",
+  "version": 1,
+  "updatedAt": 1797075345920,
+  "displayName": "MiniMax M4",
+  "displayNameI18n": {
+    "ko": "MiniMax M4"
+  },
+  "providerBaseId": "vercel",
+  "description": "MiniMax M4 via Vercel AI Gateway (minimax/minimax-m4).",
+  "descriptionI18n": {
+    "ko": "MiniMax M4 (Vercel AI Gateway, minimax/minimax-m4)."
+  },
+  "tags": [
+    "vercel",
+    "minimax"
+  ],
+  "sortOrder": 599,
+  "modelId": "minimax/minimax-m4",
+  "endpoint": {
+    "kind": "static",
+    "url": "https://ai-gateway.vercel.sh/v1/chat/completions"
+  },
+  "auth": {
+    "kind": "bearer",
+    "fields": [
+      "apiKey"
+    ]
+  },
+  "defaults": {},
+  "schema": [
+    {
+      "key": "reasoning_effort",
+      "type": "string",
+      "label": "Reasoning Effort",
+      "enum": [
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "medium",
+          "label": "Medium"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        },
+        {
+          "value": "xhigh",
+          "label": "Extra High"
+        },
+        {
+          "value": "max",
+          "label": "Max"
+        }
+      ],
+      "mapsTo": {
+        "target": "body",
+        "path": "reasoning.effort"
+      }
+    }
+  ],
+  "uiSchema": {
+    "groups": [],
+    "fields": []
+  },
+  "capabilities": [
+    "streaming",
+    "reasoning",
+    "vision",
+    "tools",
+    "json"
+  ],
+  "sourceUrls": [
+    "https://ai-gateway.vercel.sh/v1/models",
+    "https://vercel.com/docs/ai-gateway",
+    "https://vercel.com/docs/ai-gateway/sdks-and-apis/openai-chat-completions/reasoning"
+  ],
+  "limits": {
+    "known": true,
+    "contextWindowTokens": 1000000,
+    "maxOutputTokens": 262144,
+    "sourceUrls": [
+      "https://ai-gateway.vercel.sh/v1/models"
+    ]
+  },
+  "recommendedTokenizer": "tik",
+  "profileStatus": "current"
+}

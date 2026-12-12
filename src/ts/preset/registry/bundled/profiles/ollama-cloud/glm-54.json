@@ -1,0 +1,84 @@
+{
+  "id": "ollama-cloud:glm-54",
+  "version": 1,
+  "updatedAt": 1797075345920,
+  "displayName": "GLM 5.4",
+  "displayNameI18n": {
+    "ko": "GLM 5.4"
+  },
+  "providerBaseId": "ollama-cloud",
+  "description": "GLM 5.4 hosted on Ollama Cloud (glm-5.4:cloud).",
+  "descriptionI18n": {
+    "ko": "GLM 5.4 (Ollama Cloud, glm-5.4:cloud)."
+  },
+  "tags": [
+    "ollama",
+    "cloud",
+    "glm"
+  ],
+  "sortOrder": 615,
+  "modelId": "glm-5.4:cloud",
+  "endpoint": {
+    "kind": "static",
+    "url": "https://ollama.com/v1/chat/completions"
+  },
+  "auth": {
+    "kind": "bearer",
+    "fields": [
+      "apiKey"
+    ]
+  },
+  "defaults": {},
+  "schema": [
+    {
+      "key": "reasoning_effort",
+      "type": "string",
+      "label": "Reasoning Effort",
+      "enum": [
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        },
+        {
+          "value": "max",
+          "label": "Max"
+        }
+      ],
+      "mapsTo": {
+        "target": "body",
+        "path": "reasoning_effort"
+      }
+    }
+  ],
+  "uiSchema": {
+    "groups": [],
+    "fields": []
+  },
+  "capabilities": [
+    "streaming",
+    "reasoning",
+    "vision",
+    "tools",
+    "json"
+  ],
+  "sourceUrls": [
+    "https://ollama.com/v1/models",
+    "https://ollama.com/library/glm-5.4",
+    "https://docs.ollama.com/api/openai-compatibility"
+  ],
+  "limits": {
+    "known": true,
+    "contextWindowTokens": 1048576,
+    "maxOutputTokens": 131072,
+    "sourceUrls": [
+      "https://ollama.com/library/glm-5.4",
+      "https://ollama.com/api/show"
+    ]
+  },
+  "recommendedTokenizer": "tik",
+  "profileStatus": "current"
+}

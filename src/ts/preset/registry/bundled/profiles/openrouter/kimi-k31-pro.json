@@ -1,0 +1,94 @@
+{
+  "id": "openrouter:kimi-k31-pro",
+  "version": 1,
+  "updatedAt": 1797075345920,
+  "displayName": "Kimi K3.1 Pro",
+  "displayNameI18n": {
+    "ko": "Kimi K3.1 Pro"
+  },
+  "providerBaseId": "openrouter",
+  "description": "Kimi K3.1 Pro via OpenRouter (moonshotai/kimi-k3.1-pro).",
+  "descriptionI18n": {
+    "ko": "Kimi K3.1 Pro (OpenRouter, moonshotai/kimi-k3.1-pro)."
+  },
+  "tags": [
+    "openrouter",
+    "kimi"
+  ],
+  "sortOrder": 563,
+  "modelId": "moonshotai/kimi-k3.1-pro",
+  "endpoint": {
+    "kind": "static",
+    "url": "https://openrouter.ai/api/v1/chat/completions"
+  },
+  "auth": {
+    "kind": "bearer",
+    "fields": [
+      "apiKey"
+    ]
+  },
+  "defaults": {},
+  "schema": [
+    {
+      "key": "reasoning_effort",
+      "type": "string",
+      "label": "Reasoning Effort",
+      "enum": [
+        {
+          "value": "none",
+          "label": "None"
+        },
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        },
+        {
+          "value": "max",
+          "label": "Max"
+        }
+      ],
+      "mapsTo": {
+        "target": "body",
+        "path": "reasoning.effort"
+      }
+    }
+  ],
+  "uiSchema": {
+    "groups": [],
+    "fields": [
+      {
+        "key": "top_a",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 6
+      }
+    ]
+  },
+  "capabilities": [
+    "streaming",
+    "reasoning",
+    "vision",
+    "tools",
+    "json"
+  ],
+  "sourceUrls": [
+    "https://openrouter.ai/api/v1/models",
+    "https://openrouter.ai/docs",
+    "https://openrouter.ai/moonshotai/kimi-k3.1-pro"
+  ],
+  "limits": {
+    "known": true,
+    "contextWindowTokens": 1048576,
+    "maxOutputTokens": 693000,
+    "sourceUrls": [
+      "https://openrouter.ai/api/v1/models"
+    ]
+  },
+  "recommendedTokenizer": "tik",
+  "profileStatus": "current"
+}
