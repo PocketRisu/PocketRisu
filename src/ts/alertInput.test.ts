@@ -22,6 +22,8 @@ test('ordinary inputs remain visible and preserve their suggestions and default'
     expect(get(alertStore)).toMatchObject({ type: 'input', hideText: false, defaultValue: 'existing', datalist: [['name', 'Name']] })
     alertStore.set({ type: 'none', msg: 'renamed' })
     expect(await pending).toBe('renamed')
+    // non-hideText inputs leave the store state untouched (parity)
+    expect(get(alertStore)).toMatchObject({ type: 'none', msg: 'renamed' })
 })
 
 test('password inputs request masking and return the unchanged value', async () => {
@@ -29,6 +31,14 @@ test('password inputs request masking and return the unchanged value', async () 
     expect(get(alertStore)).toMatchObject({ type: 'input', hideText: true, defaultValue: '' })
     alertStore.set({ type: 'none', msg: 'dummy-password' })
     expect(await pending).toBe('dummy-password')
+})
+
+test('submitted passwords are scrubbed from the store once alertInput returns', async () => {
+    const pending = alertInput('Password', undefined, undefined, { hideText: true })
+    alertStore.set({ type: 'none', msg: 'cua-test-pass' })
+    expect(await pending).toBe('cua-test-pass')
+    // the plaintext secret must not remain readable in the shared alert store
+    expect(get(alertStore)).toMatchObject({ type: 'none', msg: '' })
 })
 
 test('a following ordinary input does not inherit password masking', async () => {

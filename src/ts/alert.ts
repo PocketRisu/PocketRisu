@@ -419,7 +419,15 @@ export async function alertInput(msg:string, datalist?:[string, string][], defau
 
     await waitAlert()
 
-    return get(alertStoreImported).msg
+    const submitted = get(alertStoreImported)
+    const result = submitted.msg
+    // Secrets must not linger in alertStore after the dialog resolves:
+    // AlertComp (and any devtools/AX-tree inspector reading the last rendered
+    // dialog text) would otherwise keep showing the plaintext password.
+    if (options.hideText && submitted.type === 'none' && submitted.msg === result) {
+        alertStoreImported.set({ type: 'none', msg: '' })
+    }
+    return result
 }
 
 export async function alertModuleSelect(){
