@@ -1093,21 +1093,23 @@ pub fn claim_pending_send(state: &AppState, chat_id: &str, generation_id: Option
 }
 
 /// Mirror server/node/model-jobs.cjs `pendingSendLimiter` (30 req / 30 s,
-/// `skipSuccessfulRequests: true`): check before auth, refund on 2xx/3xx.
-fn pending_send_key(headers: &HeaderMap) -> String {
-    let ip = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| headers.get("x-real-ip").and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()))
-        .unwrap_or("local");
+/// `skipSuccessfulRequests: true`, `validate: { xForwardedForHeader: false }`):
+/// check before auth, refund on 2xx/3xx. The key is the peer address from
+/// `ConnectInfo` only — a spoofed `x-forwarded-for`/`x-real-ip` must not buy
+/// a fresh bucket.
+fn pending_send_key(remote: Option<std::net::SocketAddr>) -> String {
+    let ip = remote
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_else(|| "local".into());
     format!("pending-sends:{ip}")
 }
 
-fn with_pending_send_limit(state: &AppState, headers: &HeaderMap, run: impl FnOnce() -> Response) -> Response {
-    let key = pending_send_key(headers);
+fn with_pending_send_limit(
+    state: &AppState,
+    remote: crate::httpx::MaybeConnectInfo,
+    run: impl FnOnce() -> Response,
+) -> Response {
+    let key = pending_send_key(remote.0);
     let (allowed, _) = state.rate_limiters.hit(&key, PENDING_SEND_LIMIT, PENDING_SEND_WINDOW_MS);
     if !allowed {
         let mut res = (
@@ -1126,8 +1128,8 @@ fn with_pending_send_limit(state: &AppState, headers: &HeaderMap, run: impl FnOn
     res
 }
 
-pub async fn create_pending_send_route(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Json<Value>) -> Response {
-    with_pending_send_limit(&state, &headers, || {
+pub async fn create_pending_send_route(State(state): State<Arc<AppState>>, headers: HeaderMap, remote: crate::httpx::MaybeConnectInfo, body: Json<Value>) -> Response {
+    with_pending_send_limit(&state, remote, || {
         if let Err(fail) = crate::auth::check_auth(&state, &headers, false) {
             return (fail.status, Json(fail.body)).into_response();
         }
@@ -1136,8 +1138,8 @@ pub async fn create_pending_send_route(State(state): State<Arc<AppState>>, heade
     })
 }
 
-pub async fn list_pending_sends_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    with_pending_send_limit(&state, &headers, || {
+pub async fn list_pending_sends_route(State(state): State<Arc<AppState>>, headers: HeaderMap, remote: crate::httpx::MaybeConnectInfo) -> Response {
+    with_pending_send_limit(&state, remote, || {
         if let Err(fail) = crate::auth::check_auth(&state, &headers, false) {
             return (fail.status, Json(fail.body)).into_response();
         }
@@ -1145,8 +1147,8 @@ pub async fn list_pending_sends_route(State(state): State<Arc<AppState>>, header
     })
 }
 
-pub async fn delete_pending_send_route(State(state): State<Arc<AppState>>, headers: HeaderMap, axum::extract::Path(chat_id): axum::extract::Path<String>) -> Response {
-    with_pending_send_limit(&state, &headers, || {
+pub async fn delete_pending_send_route(State(state): State<Arc<AppState>>, headers: HeaderMap, remote: crate::httpx::MaybeConnectInfo, axum::extract::Path(chat_id): axum::extract::Path<String>) -> Response {
+    with_pending_send_limit(&state, remote, || {
         if let Err(fail) = crate::auth::check_auth(&state, &headers, false) {
             return (fail.status, Json(fail.body)).into_response();
         }
@@ -1154,8 +1156,8 @@ pub async fn delete_pending_send_route(State(state): State<Arc<AppState>>, heade
     })
 }
 
-pub async fn delete_pending_send_generation_route(State(state): State<Arc<AppState>>, headers: HeaderMap, axum::extract::Path(chat_id): axum::extract::Path<String>, body: Json<Value>) -> Response {
-    with_pending_send_limit(&state, &headers, || {
+pub async fn delete_pending_send_generation_route(State(state): State<Arc<AppState>>, headers: HeaderMap, remote: crate::httpx::MaybeConnectInfo, axum::extract::Path(chat_id): axum::extract::Path<String>, body: Json<Value>) -> Response {
+    with_pending_send_limit(&state, remote, || {
         if let Err(fail) = crate::auth::check_auth(&state, &headers, false) {
             return (fail.status, Json(fail.body)).into_response();
         }
@@ -1166,8 +1168,8 @@ pub async fn delete_pending_send_generation_route(State(state): State<Arc<AppSta
     })
 }
 
-pub async fn claim_pending_send_generation_route(State(state): State<Arc<AppState>>, headers: HeaderMap, axum::extract::Path(chat_id): axum::extract::Path<String>, body: Json<Value>) -> Response {
-    with_pending_send_limit(&state, &headers, || {
+pub async fn claim_pending_send_generation_route(State(state): State<Arc<AppState>>, headers: HeaderMap, remote: crate::httpx::MaybeConnectInfo, axum::extract::Path(chat_id): axum::extract::Path<String>, body: Json<Value>) -> Response {
+    with_pending_send_limit(&state, remote, || {
         if let Err(fail) = crate::auth::check_auth(&state, &headers, false) {
             return (fail.status, Json(fail.body)).into_response();
         }
@@ -1180,8 +1182,8 @@ pub async fn claim_pending_send_generation_route(State(state): State<Arc<AppStat
     })
 }
 
-pub async fn claim_pending_send_route(State(state): State<Arc<AppState>>, headers: HeaderMap, axum::extract::Path(chat_id): axum::extract::Path<String>) -> Response {
-    with_pending_send_limit(&state, &headers, || {
+pub async fn claim_pending_send_route(State(state): State<Arc<AppState>>, headers: HeaderMap, remote: crate::httpx::MaybeConnectInfo, axum::extract::Path(chat_id): axum::extract::Path<String>) -> Response {
+    with_pending_send_limit(&state, remote, || {
         if let Err(fail) = crate::auth::check_auth(&state, &headers, false) {
             return (fail.status, Json(fail.body)).into_response();
         }
@@ -1332,17 +1334,16 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = Arc::new(crate::db::open_db(&dir).unwrap());
         let state = AppState::new(db, dir.clone(), None);
-        let headers = HeaderMap::new();
         for _ in 0..35 {
-            let res = with_pending_send_limit(&state, &headers, || StatusCode::OK.into_response());
+            let res = with_pending_send_limit(&state, crate::httpx::MaybeConnectInfo(None), || StatusCode::OK.into_response());
             assert_eq!(res.status(), StatusCode::OK);
             assert_eq!(res.headers().get("ratelimit-limit").unwrap(), "30");
         }
         for _ in 0..30 {
-            let res = with_pending_send_limit(&state, &headers, || StatusCode::BAD_REQUEST.into_response());
+            let res = with_pending_send_limit(&state, crate::httpx::MaybeConnectInfo(None), || StatusCode::BAD_REQUEST.into_response());
             assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         }
-        let blocked = with_pending_send_limit(&state, &headers, || StatusCode::BAD_REQUEST.into_response());
+        let blocked = with_pending_send_limit(&state, crate::httpx::MaybeConnectInfo(None), || StatusCode::BAD_REQUEST.into_response());
         assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
         // Null generationId must not claim a non-null generation row (matches model-jobs.cjs).
         let (st, _) = register_pending_send(&state, "chat-x", Some("gen-1"));
@@ -1350,6 +1351,39 @@ mod tests {
         assert_eq!(claim_pending_send(&state, "chat-x", Some(None)), json!({ "claimed": false }));
         assert_eq!(claim_pending_send(&state, "chat-x", Some(Some("gen-1"))), json!({ "claimed": true }));
         assert_eq!(claim_pending_send(&state, "chat-x", Some(Some("gen-1"))), json!({ "claimed": false }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// model-jobs.cjs pendingSendLimiter validates `xForwardedForHeader:
+    /// false`: the bucket follows the peer address, never a spoofed header.
+    #[test]
+    fn pending_send_limiter_keys_by_peer_address_not_forged_headers() {
+        use std::net::SocketAddr;
+        let remote = crate::httpx::MaybeConnectInfo("203.0.113.7:5555".parse::<SocketAddr>().ok());
+        assert_eq!(pending_send_key(remote.0), "pending-sends:203.0.113.7");
+        // No ConnectInfo (e.g. a service-level oneshot) is "local", and a
+        // spoofed x-forwarded-for/x-real-ip changes nothing.
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "198.51.100.1, 10.0.0.1".parse().unwrap());
+        headers.insert("x-real-ip", "198.51.100.2".parse().unwrap());
+        assert_eq!(pending_send_key(None), "pending-sends:local");
+
+        let dir = std::env::temp_dir().join(format!("prust-mj-ip-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(crate::db::open_db(&dir).unwrap());
+        let state = AppState::new(db, dir.clone(), None);
+        // A single remote saturating its own bucket must not block another.
+        let other = crate::httpx::MaybeConnectInfo("203.0.113.8:1".parse::<SocketAddr>().ok());
+        for _ in 0..30 {
+            let res = with_pending_send_limit(&state, remote, || StatusCode::BAD_REQUEST.into_response());
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        }
+        let blocked = with_pending_send_limit(&state, remote, || StatusCode::BAD_REQUEST.into_response());
+        assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        let free = with_pending_send_limit(&state, other, || StatusCode::BAD_REQUEST.into_response());
+        assert_eq!(free.status(), StatusCode::BAD_REQUEST);
+        let local = with_pending_send_limit(&state, crate::httpx::MaybeConnectInfo(None), || StatusCode::BAD_REQUEST.into_response());
+        assert_eq!(local.status(), StatusCode::BAD_REQUEST, "forged XFF must not open the remote's bucket");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

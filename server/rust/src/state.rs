@@ -6,7 +6,7 @@ pub use crate::db::{Db, SharedDb};
 use crate::manifests::ManifestStore;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
@@ -287,6 +287,12 @@ pub struct AppState {
     pub request_log_store: crate::request_logs::RequestLogs,
     pub tunnel_status: AtomicU8,
     pub tunnel_error: TokioMutex<Option<String>>,
+    /// Duration of the last successful debounced database write (server.cjs
+    /// lastDbPersistMs), reported in /api/patch timings. -1 = never persisted.
+    pub last_db_persist_ms: AtomicI64,
+    /// True when the listener serves HTTPS (tls.rs acceptor); the cloudflared
+    /// tunnel must then use --no-tls-verify and an https:// URL (server.cjs activeHttpsMode).
+    pub is_https: AtomicBool,
 }
 
 pub struct SelfUpdateState {
@@ -450,6 +456,8 @@ impl AppState {
             }),
             tunnel_status: AtomicU8::new(0),
             tunnel_error: TokioMutex::new(None),
+            last_db_persist_ms: AtomicI64::new(-1),
+            is_https: AtomicBool::new(false),
         });
         // Ensure persistent identifiers.
         if db.kv_get("jwtSecret").is_none() {

@@ -274,12 +274,8 @@ fn load_db_cache_if_missing(state: &AppState) -> Result<bool, String> {
     let Some(raw) = state.db.kv_get(DB_BLOB_KEY) else { return Ok(false) };
     let decoded = decode_database_with_persistent_chat_ids(state, &raw);
     let Ok((db_obj, _)) = decoded else { return Ok(false) };
-    let dbg_decoded: Vec<&String> = db_obj.as_object().map(|m| m.keys().collect()).unwrap_or_default();
     let db_obj = backups::init_chat_store_from_disk(state, &db_obj);
-    let dbg_inited: Vec<&String> = db_obj.as_object().map(|m| m.keys().collect()).unwrap_or_default();
     let view0 = strip_for_client(state, &db_obj, true);
-    let dbg_stripped: Vec<&String> = view0.as_object().map(|m| m.keys().collect()).unwrap_or_default();
-    let _ = std::fs::write("/tmp/keys.log", format!("{dbg_decoded:?} | {dbg_inited:?} | {dbg_stripped:?}\n"));
     let view = normalize_json(&view0);
     let mut cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
     cache.set_db(view);
@@ -304,6 +300,9 @@ fn schedule_db_persist(state: Arc<AppState>, source: &'static str) {
 }
 
 fn persist_db_cache(state: &AppState) -> Result<Option<String>, String> {
+    // server.cjs persistDbCacheWithChats: the elapsed wall time of a
+    // successful write is reported to the next /api/patch as lastPersistMs.
+    let persist_started = std::time::Instant::now();
     // The CACHED view only — db_cache_view() would cold-load, and the cold
     // load flushes, which is how a flush used to recurse into itself.
     let cached = state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).db.clone();
@@ -323,6 +322,7 @@ fn persist_db_cache(state: &AppState) -> Result<Option<String>, String> {
         // was the only record that memory is ahead of disk.
         state.db.kv_set(DB_BLOB_KEY, &encoded).map_err(|e| e.to_string())?;
         let _ = state.db.create_backup_and_rotate(false);
+        state.last_db_persist_ms.store(persist_started.elapsed().as_millis() as i64, Ordering::Relaxed);
         return Ok(Some(String::new()));
     }
     let view = cached.clone().ok_or("Database cache empty")?;
@@ -354,6 +354,7 @@ fn persist_db_cache(state: &AppState) -> Result<Option<String>, String> {
     }
     *state.db_etag.lock().unwrap_or_else(|e| e.into_inner()) = Some(etag.clone());
     let _ = state.db.create_backup_and_rotate(false);
+    state.last_db_persist_ms.store(persist_started.elapsed().as_millis() as i64, Ordering::Relaxed);
     Ok(Some(etag))
 }
 
@@ -1153,10 +1154,6 @@ async fn read_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
             return Response::new(Body::from(""));
         }
         let view = db_cache_view(&state).unwrap();
-        {
-            let keys: Vec<&String> = view.as_object().map(|m| m.keys().collect()).unwrap_or_default();
-            let _ = std::fs::write("/tmp/readview.log", format!("{keys:?}\n"));
-        }
         let value = encode_risu_save_legacy(&view);
         let etag = md5_hex(&value);
         if headers.get("if-none-match").and_then(|v| v.to_str().ok()) == Some(etag.as_str()) {
@@ -1373,6 +1370,9 @@ fn apply_plugin_kv_ops(state: &AppState, kv_ops: &[Value]) {
 }
 
 async fn patch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Body) -> Response {
+    // server.cjs patchStartedAt: every stage timing the client's save
+    // dashboard reads (saveMetrics.ts PatchServerTimings) is relative to this.
+    let patch_started = std::time::Instant::now();
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
@@ -1401,6 +1401,11 @@ async fn patch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
         return err_json(StatusCode::BAD_REQUEST, "Invaild Path");
     };
     let is_db = decoded_key == DB_BLOB_KEY;
+    // server.cjs queueStorageOperation: every /api/patch serializes behind the
+    // storage queue. Nothing inside patch_route re-locks patch_lock (only
+    // backups.rs's account-import swap does), so holding it here cannot deadlock.
+    let _patch_guard = state.patch_lock.lock().await;
+    let queue_ms = patch_started.elapsed().as_millis() as u64;
     if is_db {
         let loaded = match load_db_cache_if_missing(&state) {
             Ok(loaded) => loaded,
@@ -1436,6 +1441,7 @@ async fn patch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
     // server.cjs: the DB part is partitioned off first, then the hash is
     // checked — an all-plugin-op (or empty) patch still has to match it.
     let rest = Value::Array(partition.rest.clone());
+    let hash_started = std::time::Instant::now();
     let server_hash = {
         let gen = state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).gen;
         let mut cache = state.patch_cache.lock().await;
@@ -1445,6 +1451,7 @@ async fn patch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
             format!("{:x}", calculate_hash(&current))
         }
     };
+    let hash_ms = hash_started.elapsed().as_millis() as u64;
     if expected_hash != server_hash {
         let (key_hashes, character_hashes, duplicate_ids) = if is_db {
             database_hash_diagnostics(&current)
@@ -1467,6 +1474,7 @@ async fn patch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
     // Nothing to apply: the client already matches the server.
     if rest.as_array().map(|a| a.is_empty()).unwrap_or(false) {
         apply_plugin_kv_ops(&state, &partition.kv_ops);
+        let etag_started = std::time::Instant::now();
         let etag = if is_db {
             let etag = if partition.kv_ops.is_empty() {
                 state.db_etag.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
@@ -1478,8 +1486,20 @@ async fn patch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
         } else {
             Value::Null
         };
-        return Json(json!({ "success": true, "appliedOperations": partition.kv_ops.len(), "etag": etag })).into_response();
+        let etag_ms = etag_started.elapsed().as_millis() as u64;
+        let mut timings = json!({
+            "queueMs": queue_ms,
+            "hashMs": hash_ms,
+            "etagMs": etag_ms,
+            "totalMs": patch_started.elapsed().as_millis() as u64,
+        });
+        let last_persist_ms = state.last_db_persist_ms.load(Ordering::Relaxed);
+        if last_persist_ms >= 0 {
+            timings["lastPersistMs"] = json!(last_persist_ms);
+        }
+        return Json(json!({ "success": true, "appliedOperations": partition.kv_ops.len(), "etag": etag, "timings": timings })).into_response();
     }
+    let apply_started = std::time::Instant::now();
     let snapshot = if is_db { clone_patch_snapshot(&current, &rest) } else { current.clone() };
     let (applied, applied_count) = match apply_patch(snapshot, &rest) {
         Ok(result) => result,
@@ -1524,6 +1544,8 @@ async fn patch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
         let encoded = msgpack::encode(&next);
         let _ = state.db.kv_set(&decoded_key, &encoded);
     }
+    let apply_ms = apply_started.elapsed().as_millis() as u64;
+    let etag_started = std::time::Instant::now();
     let etag = if is_db {
         let etag = compute_db_etag(&state, &next);
         *state.db_etag.lock().unwrap_or_else(|e| e.into_inner()) = Some(etag.clone());
@@ -1531,7 +1553,19 @@ async fn patch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
     } else {
         Value::Null
     };
-    Json(json!({ "success": true, "appliedOperations": applied_count, "etag": etag })).into_response()
+    let etag_ms = etag_started.elapsed().as_millis() as u64;
+    let mut timings = json!({
+        "queueMs": queue_ms,
+        "hashMs": hash_ms,
+        "applyMs": apply_ms,
+        "etagMs": etag_ms,
+        "totalMs": patch_started.elapsed().as_millis() as u64,
+    });
+    let last_persist_ms = state.last_db_persist_ms.load(Ordering::Relaxed);
+    if last_persist_ms >= 0 {
+        timings["lastPersistMs"] = json!(last_persist_ms);
+    }
+    Json(json!({ "success": true, "appliedOperations": applied_count, "etag": etag, "timings": timings })).into_response()
 }
 
 async fn db_flush_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -1703,7 +1737,8 @@ async fn request_logs_usage_route(State(state): State<Arc<AppState>>, headers: H
     let q = httpx::query_json(&query);
     let mut usage = state.request_log_store.usage(&q);
     if let Some(map) = usage.as_object_mut() {
-        map.insert("dimensions".into(), crate::request_logs::usage_dimensions());
+        map.insert("dimensions".into(), state.request_log_store.usage_dimensions());
+        map.insert("success".into(), json!(true));
     }
     Json(usage).into_response()
 }
@@ -1733,7 +1768,15 @@ async fn request_logs_delete_route(State(state): State<Arc<AppState>>, headers: 
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
+    // request-logs.cjs registers DELETE with the activeSession guard: a
+    // read-only session must not wipe the logs.
+    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: true, allow_during_import: false, replaces_data: false };
+    let _session_guard = match auth::check_active_session(&state, &headers, opts) {
+        Ok(auth) => auth,
+        Err(fail) => return auth_resp(fail),
+    };
     let _ = state.request_log_store.clear();
+    // Statistics outlive the bodies, so wiping them is opt-in (usage=1).
     if httpx::query_json(&query).get("usage").and_then(|v| v.as_str()) == Some("1") {
         let _ = state.request_log_store.clear_usage();
     }
@@ -2951,52 +2994,57 @@ async fn backup_server_save_route(State(state): State<Arc<AppState>>, headers: H
     let dir2 = dir.clone();
     let filename2 = filename.clone();
     tokio::spawn(async move {
-        let inlay_files = inlay::list_inlay_files(&state2.save_dir);
+        // Same reassembly as /api/backup/export (server.cjs:6430): the database
+        // entry is a full-export reassembly (lazy chat bodies + plugin storage
+        // ride inside database.risudat), and assets/coldstorage/inlay_meta/
+        // inlay/inlay_sidecar ship as their own entries.
         let tmp = dir2.join(format!("{filename2}.tmp"));
         let final_path = dir2.join(&filename2);
-        let mut written: u64 = 0;
-        let mut ok = true;
-        if let Ok(file) = std::fs::File::create(&tmp) {
+        let ndjson = |frame: Value| format!("{}\n", serde_json::to_string(&frame).unwrap());
+        let result: Result<(), String> = async {
+            let (entries, db_value) = backups::collect_export_entries(&state2, false, false, false)
+                .map_err(|err| format!("Backup collect failed: {err}"))?;
+            let total_entries = entries.len() + usize::from(db_value.is_some());
+            let total_bytes: u64 = entries.iter().map(|entry| entry.size as u64).sum::<u64>()
+                + db_value.as_ref().map(|value| value.len() as u64).unwrap_or(0);
+            let file = std::fs::File::create(&tmp).map_err(|err| format!("Backup write failed: {err}"))?;
             let mut out = std::io::BufWriter::new(file);
-            if let Some(raw) = state2.db.kv_get(DB_BLOB_KEY) {
-                let entry = backups::encode_backup_entry("database.risudat", &raw);
-                let _ = out.write_all(&entry);
-                written += entry.len() as u64;
-            }
-            for (key, _) in state2.db.kv_list_with_sizes("assets/").unwrap_or_default() {
-                if let Some(value) = state2.db.kv_get(&key) {
-                    let entry = backups::encode_backup_entry(key.trim_start_matches("assets/"), &value);
-                    let _ = out.write_all(&entry);
-                    written += entry.len() as u64;
+            let mut written: usize = 0;
+            let mut bytes_written: u64 = 0;
+            for entry in &entries {
+                let data = match &entry.kind {
+                    backups::EntryKind::Kv(key) => state2.db.kv_get(key),
+                    backups::EntryKind::Buffer(buffer) => Some(buffer.clone()),
+                    backups::EntryKind::File(path) => std::fs::read(path).ok(),
+                };
+                if let Some(data) = data {
+                    out.write_all(&backups::encode_backup_entry(&entry.backup_name, &data))
+                        .map_err(|err| format!("Backup write failed: {err}"))?;
+                    bytes_written += data.len() as u64;
+                }
+                written += 1;
+                if written.is_multiple_of(50) || written == entries.len() {
+                    let _ = tx.send(ndjson(json!({ "type": "progress", "current": written, "total": total_entries, "bytes": bytes_written, "totalBytes": total_bytes }))).await;
                 }
             }
-            for entry in &inlay_files {
-                if let Ok(buffer) = std::fs::read(&entry.file_path) {
-                    let framed = backups::encode_backup_entry(&format!("inlay/{}.{}", entry.id, entry.ext), &buffer);
-                    let _ = out.write_all(&framed);
-                    written += framed.len() as u64;
-                }
+            if let Some(db_value) = &db_value {
+                out.write_all(&backups::encode_backup_entry("database.risudat", db_value))
+                    .map_err(|err| format!("Backup write failed: {err}"))?;
+                bytes_written += db_value.len() as u64;
             }
-            for entry in &inlay_files {
-                if let Some(sidecar) = inlay::inlay_sidecar_path(&state2.save_dir, &entry.id) {
-                    if let Ok(buffer) = std::fs::read(&sidecar) {
-                        let framed = backups::encode_backup_entry(&format!("inlay_sidecar/{}", entry.id), &buffer);
-                        let _ = out.write_all(&framed);
-                        written += framed.len() as u64;
-                    }
-                }
-            }
-            let _ = out.flush();
-        } else {
-            ok = false;
+            let _ = tx.send(ndjson(json!({ "type": "progress", "current": total_entries, "total": total_entries, "bytes": bytes_written, "totalBytes": total_bytes }))).await;
+            out.flush().map_err(|err| format!("Backup write failed: {err}"))?;
+            drop(out);
+            // Atomic rename: only expose the file after a successful write.
+            std::fs::rename(&tmp, &final_path).map_err(|err| format!("Backup rename failed: {err}"))?;
+            let size = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+            let _ = tx.send(ndjson(json!({ "type": "done", "ok": true, "filename": filename2, "size": size, "dir": dir2.to_string_lossy() }))).await;
+            Ok(())
         }
-        if ok && out_finish(&tmp, &final_path).is_err() {
-            ok = false;
-        }
-        if ok {
-            let _ = tx.send(format!("{}\n", serde_json::to_string(&json!({ "type": "done", "ok": true, "filename": filename2, "bytes": written })).unwrap())).await;
-        } else {
-            let _ = tx.send(format!("{}\n", serde_json::to_string(&json!({ "type": "error", "message": "Backup write failed" })).unwrap())).await;
+        .await;
+        if let Err(message) = result {
+            let _ = std::fs::remove_file(&tmp);
+            let _ = tx.send(ndjson(json!({ "type": "error", "message": message }))).await;
         }
     });
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(|line| Ok::<bytes::Bytes, std::io::Error>(line.into()));
@@ -3005,10 +3053,6 @@ async fn backup_server_save_route(State(state): State<Arc<AppState>>, headers: H
     res.headers_mut().insert("content-type", HeaderValue::from_static("application/x-ndjson"));
     res.headers_mut().insert("cache-control", HeaderValue::from_static("no-cache"));
     res
-}
-
-fn out_finish(tmp: &std::path::Path, final_path: &std::path::Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, final_path)
 }
 
 async fn backup_server_restore_route(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Json<Value>) -> Response {
@@ -3947,6 +3991,16 @@ fn tunnel_status_label(status: u8) -> &'static str {
     }
 }
 
+/// server.cjs startTunnelProcess: an HTTPS listener needs `--no-tls-verify`
+/// and an https:// loopback URL, plain HTTP a plain http:// URL.
+pub fn cloudflared_tunnel_args(port: u16, is_https: bool) -> Vec<String> {
+    if is_https {
+        vec!["tunnel".into(), "--no-tls-verify".into(), "--url".into(), format!("https://localhost:{port}")]
+    } else {
+        vec!["tunnel".into(), "--url".into(), format!("http://localhost:{port}")]
+    }
+}
+
 async fn tunnel_start_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
@@ -3975,8 +4029,9 @@ async fn tunnel_start_route(State(state): State<Arc<AppState>>, headers: HeaderM
     *state.tunnel_error.lock().await = None;
     let state2 = state.clone();
     tokio::spawn(async move {
+        let args = cloudflared_tunnel_args(port, state2.is_https.load(Ordering::Relaxed));
         let child = tokio::process::Command::new(&cf)
-            .args(["tunnel", "--url", &format!("http://localhost:{port}")])
+            .args(&args)
             .stderr(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .spawn();

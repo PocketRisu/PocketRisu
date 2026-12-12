@@ -44,6 +44,9 @@ async fn main() {
         }
     };
     let state = pocketrisu_server::state::AppState::new(Arc::new(shared), save_dir.clone(), dist_dir.clone());
+    // /api/tunnel/start mirrors server.cjs activeHttpsMode: an https listener
+    // needs `cloudflared tunnel --no-tls-verify --url https://localhost:<port>`.
+    state.is_https.store(acceptor.is_some(), std::sync::atomic::Ordering::Relaxed);
     let app = pocketrisu_server::routes::build_app(state.clone());
 
     let listener = tokio::net::TcpListener::bind(addr)
@@ -88,7 +91,13 @@ async fn main() {
     match acceptor {
         Some(acceptor) => pocketrisu_server::tls::serve_https(listener, acceptor, app, shutdown).await,
         None => {
-            axum::serve(listener, app).with_graceful_shutdown(shutdown).await.ok();
+            // ConnectInfo<SocketAddr> for the pending-send rate limiter
+            // (model-jobs.cjs validate:{xForwardedForHeader:false}); tls.rs
+            // already inserts it on the HTTPS path.
+            axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+                .with_graceful_shutdown(shutdown)
+                .await
+                .ok();
         }
     }
 }
