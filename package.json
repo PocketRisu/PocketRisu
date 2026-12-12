@@ -26,7 +26,10 @@
     "test": "vitest run && vitest run --config vitest.config.server.ts",
     "test:compat": "vitest run --config vitest.config.compat.ts",
     "test:server": "vitest run --config vitest.config.server.ts",
-    "runserver": "node server/node/server.cjs"
+    "runserver": "node server/node/server.cjs",
+    "build:rust": "cargo build --locked --manifest-path server/rust/Cargo.toml --workspace",
+    "runserver:rust": "cargo run --locked -q --manifest-path server/rust/Cargo.toml --bin pocketrisu-server",
+    "test:rust": "cargo test --locked --manifest-path server/rust/Cargo.toml --workspace"
   },
   "dependencies": {
     "@adobe/css-tools": "4.4.4",

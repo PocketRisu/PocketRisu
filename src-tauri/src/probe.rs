@@ -204,8 +204,9 @@ pub async fn probe_backend(client: &reqwest::Client, base_url: &str) -> ProbeOut
     }
 
     if status_code == 404 {
-        // Distinguish the limited prototype Rust server (which only exposes /healthz + static dist)
-        // from an arbitrary 404 endpoint so users receive actionable setup guidance.
+        // Kept for backwards compatibility with legacy prototype pocketrisu-server
+        // binaries, which exposed only /healthz + static dist and 404'd every
+        // /api/* route; current builds implement the full PocketRisu API.
         let healthz_url = format!("{base}/healthz");
         if let Ok(health_resp) = client.get(&healthz_url).send().await {
             if health_resp.status().is_success() {
@@ -216,8 +217,8 @@ pub async fn probe_backend(client: &reqwest::Client, base_url: &str) -> ProbeOut
                             latency_ms,
                             detail: format!(
                                 "{base} answered /healthz with {{\"status\":\"ok\"}}, but /api/test_auth returned HTTP 404. \
-                                 The prototype Rust server does not implement PocketRisu's application API (auth, SQLite storage, assets, proxy) yet. \
-                                 Connect PocketRisu Desktop to a full PocketRisu backend such as server/node/server.cjs."
+                                 The legacy prototype Rust server does not implement PocketRisu's application API (auth, SQLite storage, assets, proxy). \
+                                 Connect PocketRisu Desktop to a current pocketrisu-server or server/node/server.cjs backend."
                             ),
                         };
                     }

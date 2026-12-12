@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,11 +44,33 @@ struct RunningServer {
     _stderr_thread: thread::JoinHandle<()>,
 }
 
+/// Ambient vars that would otherwise flip the loopback default, the update-check
+/// path or tunnel availability depending on the developer's shell.
+const MANAGED_ENV: &[&str] = &[
+    "HOST",
+    "PORT",
+    "POCKETRISU_ALLOW_NON_LOOPBACK",
+    "POCKETRISU_DEPLOYMENT_TYPE",
+    "RISU_TUNNEL_DISABLED",
+    "RISU_UPDATE_CHECK",
+    "RISU_UPDATE_URL",
+];
+
 impl RunningServer {
     fn spawn(args: &[&str], current_dir: Option<&Path>) -> Self {
+        Self::spawn_with(args, current_dir, &[])
+    }
+
+    fn spawn_with(args: &[&str], current_dir: Option<&Path>, envs: &[(&str, &str)]) -> Self {
         let bin = env!("CARGO_BIN_EXE_pocketrisu-server");
         let mut cmd = Command::new(bin);
         cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        for var in MANAGED_ENV {
+            cmd.env_remove(var);
+        }
+        for (key, value) in envs {
+            cmd.env(key, value);
+        }
         if let Some(dir) = current_dir {
             cmd.current_dir(dir);
         }
@@ -105,18 +127,25 @@ impl RunningServer {
             );
         }
 
-        let prefix = "listening on http://";
+        let prefix = "listening on ";
         let trimmed = line.trim();
-        let addr_str = trimmed
+        let rest = trimmed
             .strip_prefix(prefix)
             .unwrap_or_else(|| panic!("unexpected startup line: {trimmed:?}"));
+        let (scheme, addr_str) = rest
+            .split_once("://")
+            .unwrap_or_else(|| panic!("unexpected startup line: {trimmed:?}"));
+        assert!(scheme == "http" || scheme == "https", "unexpected scheme: {scheme:?}");
         let addr: SocketAddr = addr_str
             .parse()
             .unwrap_or_else(|e| panic!("invalid listen addr {addr_str:?}: {e}"));
-        assert_eq!(
-            addr.ip(),
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            "server must bind strictly to IPv4 loopback 127.0.0.1"
+        let opted_out = args.contains(&"--allow-non-loopback")
+            || envs
+                .iter()
+                .any(|(k, _)| *k == "HOST" || *k == "POCKETRISU_ALLOW_NON_LOOPBACK");
+        assert!(
+            addr.ip().is_loopback() || opted_out,
+            "server must bind loopback unless non-loopback is opted in, got {addr}"
         );
 
         Self {
@@ -128,6 +157,10 @@ impl RunningServer {
     }
 
     fn request(&self, method: &str, path: &str) -> HttpResponse {
+        self.request_with(method, path, &[])
+    }
+
+    fn request_with(&self, method: &str, path: &str, headers: &[(&str, &str)]) -> HttpResponse {
         let mut stream = TcpStream::connect_timeout(&self.addr, Duration::from_secs(3))
             .expect("connect to loopback server");
         stream
@@ -137,13 +170,15 @@ impl RunningServer {
             .set_write_timeout(Some(Duration::from_secs(3)))
             .expect("set write timeout");
 
-        let extra_header = if method == "GET" || method == "HEAD" {
-            ""
-        } else {
-            "Content-Length: 0\r\n"
-        };
+        let mut extra = String::new();
+        if method != "GET" && method != "HEAD" {
+            extra.push_str("Content-Length: 0\r\n");
+        }
+        for (name, value) in headers {
+            extra.push_str(&format!("{name}: {value}\r\n"));
+        }
         let raw_req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {}\r\n{extra_header}Connection: close\r\n\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\n{extra}Connection: close\r\n\r\n",
             self.addr
         );
         stream
@@ -156,6 +191,61 @@ impl RunningServer {
             .expect("read HTTP response");
         HttpResponse::parse(&raw_resp)
     }
+
+    /// Raw bytes returned for a plaintext request; a TLS-only listener answers
+    /// with nothing because the handshake fails.
+    fn plaintext_probe(&self, method: &str, path: &str) -> Vec<u8> {
+        let mut stream = TcpStream::connect_timeout(&self.addr, Duration::from_secs(3))
+            .expect("connect to server");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("set read timeout");
+        let raw_req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            self.addr
+        );
+        stream
+            .write_all(raw_req.as_bytes())
+            .expect("write plaintext request");
+        let mut raw = Vec::new();
+        let _ = stream.read_to_end(&mut raw);
+        raw
+    }
+}
+
+/// HTTPS GET through rustls, trusting only the committed test certificate.
+#[allow(deprecated)] // ring provider: deprecated only for post-quantum support
+fn tls_request(addr: SocketAddr, ca_pem: &[u8], method: &str, path: &str) -> HttpResponse {
+    use rustls::pki_types::pem::PemObject as _;
+    use rustls::pki_types::{CertificateDer, ServerName};
+
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(ca_pem) {
+        roots.add(cert.expect("parse fixture cert")).expect("trust fixture cert");
+    }
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("tls protocol versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+
+    let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).expect("connect");
+    tcp.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set read timeout");
+    let mut conn = rustls::ClientConnection::new(
+        Arc::new(config),
+        ServerName::try_from("localhost").expect("server name"),
+    )
+    .expect("tls connection");
+    let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+    let extra = if method == "GET" || method == "HEAD" { "" } else { "Content-Length: 0\r\n" };
+    let raw_req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n{extra}Connection: close\r\n\r\n");
+    tls.write_all(raw_req.as_bytes()).expect("write HTTPS request");
+    let mut raw_resp = Vec::new();
+    tls.read_to_end(&mut raw_resp).expect("read HTTPS response");
+    HttpResponse::parse(&raw_resp)
 }
 
 impl Drop for RunningServer {
@@ -399,4 +489,304 @@ fn serves_explicit_dist_with_node_injection_and_fails_honestly() {
     );
     assert!(!traversal.body.contains("outside-dist"));
     traversal.assert_not_html();
+}
+
+// ── Non-loopback opt-in, optional TLS, update/tunnel hardening ──────────────
+
+fn tls_fixtures() -> (PathBuf, PathBuf) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tls");
+    (dir.join("server.crt"), dir.join("server.key"))
+}
+
+fn jwt_for(save_dir: &Path) -> String {
+    let db = pocketrisu_server::db::open_db(save_dir).expect("open test db");
+    db.kv_set("jwtSecret", b"test-jwt-secret").expect("seed jwt secret");
+    drop(db);
+    pocketrisu_server::auth::create_server_jwt("test-jwt-secret")
+}
+
+/// Minimal one-shot HTTP responder used as the update-check upstream.
+fn spawn_update_upstream(body: &'static str) -> u16 {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind update upstream");
+    let port = listener.local_addr().expect("upstream port").port();
+    thread::spawn(move || {
+        for stream in listener.incoming().take(4) {
+            let Ok(mut stream) = stream else { continue };
+            let mut request = [0u8; 512];
+            let _ = stream.read(&mut request);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    port
+}
+
+fn wait_for_file(path: &Path, needle: &str, secs: u64) -> bool {
+    for _ in 0..secs * 10 {
+        if fs::read_to_string(path).is_ok_and(|text| text.contains(needle)) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+#[test]
+fn non_loopback_bind_requires_opt_in() {
+    let cfg = Config::parse_args(["--host", "0.0.0.0", "--allow-non-loopback"])
+        .expect("--allow-non-loopback accepts --host")
+        .expect("not help");
+    assert_eq!(cfg.bind_addr().ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+
+    let cfg = Config::parse_args(["--bind", "0.0.0.0:16177", "--allow-non-loopback"])
+        .expect("--allow-non-loopback accepts --bind")
+        .expect("not help");
+    assert_eq!(
+        cfg.bind_addr(),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 16177)
+    );
+
+    // The opt-in is order-independent, and loopback stays allowed without it.
+    let cfg = Config::parse_args(["--allow-non-loopback", "--host", "10.0.0.5"])
+        .expect("flag before --host works")
+        .expect("not help");
+    assert_eq!(cfg.bind_addr().ip(), IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)));
+    let cfg = Config::parse_args(["--host", "127.0.0.2"])
+        .expect("loopback needs no opt-in")
+        .expect("not help");
+    assert_eq!(cfg.bind_addr().ip(), IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)));
+}
+
+#[test]
+fn tls_flags_require_both_paths() {
+    assert!(Config::parse_args(["--tls-cert", "server.crt"]).is_err());
+    assert!(Config::parse_args(["--tls-key", "server.key"]).is_err());
+}
+
+#[test]
+fn allow_non_loopback_env_binds_wildcard() {
+    let server = RunningServer::spawn_with(
+        &["--port", "0", "--host", "0.0.0.0"],
+        None,
+        &[("POCKETRISU_ALLOW_NON_LOOPBACK", "1")],
+    );
+    assert_eq!(server.addr.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    assert_eq!(server.request("GET", "/healthz").status, 200);
+}
+
+#[test]
+fn host_env_honoured_only_when_loopback_or_opted_in() {
+    let bin = env!("CARGO_BIN_EXE_pocketrisu-server");
+    let output = Command::new(bin)
+        .args(["--port", "0"])
+        .env("HOST", "0.0.0.0")
+        .output()
+        .expect("run binary with HOST=0.0.0.0");
+    assert!(!output.status.success(), "HOST=0.0.0.0 must be refused without opt-in");
+
+    let server = RunningServer::spawn_with(
+        &["--port", "0"],
+        None,
+        &[("HOST", "0.0.0.0"), ("POCKETRISU_ALLOW_NON_LOOPBACK", "true")],
+    );
+    assert_eq!(server.addr.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    assert_eq!(server.request("GET", "/healthz").status, 200);
+
+    // Shells export HOST as a hostname; unparseable values are ignored, like PORT.
+    let server = RunningServer::spawn_with(&["--port", "0"], None, &[("HOST", "pocketrisu.local")]);
+    assert_eq!(server.addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+}
+
+#[test]
+fn serves_https_with_explicit_tls_cert_and_key() {
+    let (crt, key) = tls_fixtures();
+    assert!(crt.exists() && key.exists(), "committed TLS fixtures must exist");
+    let server = RunningServer::spawn_with(
+        &[
+            "--port", "0",
+            "--tls-cert", crt.to_str().unwrap(),
+            "--tls-key", key.to_str().unwrap(),
+            "--allow-non-loopback",
+        ],
+        None,
+        &[],
+    );
+
+    let ca = fs::read(&crt).expect("read fixture certificate");
+    let health = tls_request(server.addr, &ca, "GET", "/healthz");
+    assert_eq!(health.status, 200);
+    assert_eq!(health.body.trim(), r#"{"status":"ok"}"#);
+
+    let plain = server.plaintext_probe("GET", "/healthz");
+    assert!(
+        !plain.starts_with(b"HTTP/"),
+        "plaintext request must not be served on the HTTPS port, got {plain:?}"
+    );
+}
+
+#[test]
+fn no_tls_flag_keeps_plain_http_with_certificates_present() {
+    let (crt, key) = tls_fixtures();
+    let server = RunningServer::spawn(
+        &[
+            "--port", "0",
+            "--tls-cert", crt.to_str().unwrap(),
+            "--tls-key", key.to_str().unwrap(),
+            "--no-tls",
+        ],
+        None,
+    );
+    let health = server.request("GET", "/healthz");
+    assert_eq!(health.status, 200);
+    assert_eq!(health.body.trim(), r#"{"status":"ok"}"#);
+}
+
+#[test]
+fn update_check_always_reports_self_update_unsupported() {
+    // .invalid never resolves, so the online-check failure fallback is exercised.
+    let server = RunningServer::spawn_with(
+        &["--port", "0"],
+        None,
+        &[("RISU_UPDATE_URL", "http://pocketrisu-update.invalid/check")],
+    );
+    let resp = server.request("GET", "/api/update-check");
+    assert_eq!(resp.status, 200);
+    assert!(
+        resp.body.contains("\"canSelfUpdate\":false"),
+        "update-check must refuse self-update, got {}",
+        resp.body
+    );
+
+    let disabled = RunningServer::spawn_with(&["--port", "0"], None, &[("RISU_UPDATE_CHECK", "false")]);
+    let resp = disabled.request("GET", "/api/update-check");
+    assert_eq!(resp.status, 200);
+    assert!(
+        resp.body.contains("\"canSelfUpdate\":false"),
+        "disabled update-check must refuse self-update, got {}",
+        resp.body
+    );
+}
+
+#[test]
+fn update_check_refuses_self_update_when_online_check_succeeds() {
+    let upstream = r#"{"currentVersion":"1.0.0","latestVersion":"9.9.9","hasUpdate":true,"severity":"minor","canSelfUpdate":true}"#;
+    let port = spawn_update_upstream(upstream);
+    let url = format!("http://127.0.0.1:{port}/check");
+    let server = RunningServer::spawn_with(&["--port", "0"], None, &[("RISU_UPDATE_URL", url.as_str())]);
+
+    let resp = server.request("GET", "/api/update-check");
+    assert_eq!(resp.status, 200);
+    assert!(
+        resp.body.contains("\"hasUpdate\":true"),
+        "upstream update must be reported, got {}",
+        resp.body
+    );
+    assert!(
+        resp.body.contains("\"canSelfUpdate\":false"),
+        "a successful check must still refuse self-update, got {}",
+        resp.body
+    );
+}
+
+#[test]
+fn refuses_unverified_self_update_and_cloudflared_download() {
+    let temp = TempDir::new("hardening");
+    let save = temp.path().join("save");
+    let jwt = jwt_for(&save);
+    // PATH="" keeps the cloudflared lookup empty, as in securityHardening.test.ts.
+    let server = RunningServer::spawn_with(
+        &["--port", "0", "--save", save.to_str().unwrap()],
+        None,
+        &[("PATH", "")],
+    );
+
+    let update = server.request_with("POST", "/api/self-update", &[("risu-auth", jwt.as_str())]);
+    assert_eq!(update.status, 503);
+    assert!(
+        update.body.contains(
+            "Automatic updates are unavailable until release authenticity verification is supported"
+        ),
+        "self-update body: {}",
+        update.body
+    );
+
+    let tunnel = server.request_with("POST", "/api/tunnel/start", &[("risu-auth", jwt.as_str())]);
+    assert_eq!(tunnel.status, 503);
+    assert!(
+        tunnel.body.contains("Install cloudflared manually before starting a tunnel"),
+        "tunnel start body: {}",
+        tunnel.body
+    );
+
+    let stop = server.request_with("POST", "/api/tunnel/stop", &[("risu-auth", jwt.as_str())]);
+    assert_eq!(stop.status, 200);
+    assert!(stop.body.contains("\"status\":\"off\""), "tunnel stop body: {}", stop.body);
+
+    // Auth still runs before the refusals.
+    assert_eq!(server.request("POST", "/api/self-update").status, 400);
+    assert_eq!(server.request("POST", "/api/tunnel/start").status, 400);
+}
+
+/// `kill -0`: true while the pid exists (including the pre-reap zombie window).
+fn process_alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[test]
+#[cfg(unix)]
+fn tunnel_stop_kills_cloudflared_child() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = TempDir::new("tunnel-child");
+    let save = temp.path().join("save");
+    let bin_dir = save.join("bin");
+    fs::create_dir_all(&bin_dir).expect("create save/bin");
+    let log = temp.path().join("cloudflared.log");
+    let script = bin_dir.join("cloudflared");
+    // /api/tunnel/stop kills with SIGKILL, so the pid is observed from here.
+    fs::write(
+        &script,
+        "#!/bin/sh\necho \"started $$\" >> \"$FAKE_CF_LOG\"\n\
+         echo \"https://fake-tunnel.trycloudflare.com\" >&2\n\
+         while :; do sleep 0.2; done\n",
+    )
+    .expect("write fake cloudflared");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod fake cloudflared");
+
+    let jwt = jwt_for(&save);
+    let server = RunningServer::spawn_with(
+        &["--port", "0", "--save", save.to_str().unwrap()],
+        None,
+        &[("PATH", ""), ("FAKE_CF_LOG", log.to_str().unwrap())],
+    );
+
+    let start = server.request_with("POST", "/api/tunnel/start", &[("risu-auth", jwt.as_str())]);
+    assert_eq!(start.status, 200, "tunnel start body: {}", start.body);
+    assert!(start.body.contains("\"status\":\"starting\""), "body: {}", start.body);
+    assert!(wait_for_file(&log, "started", 5), "fake cloudflared never started");
+    let pid: u32 = fs::read_to_string(&log)
+        .expect("read cloudflared log")
+        .lines()
+        .find_map(|line| line.strip_prefix("started ").and_then(|pid| pid.trim().parse().ok()))
+        .expect("fake cloudflared pid");
+    assert!(process_alive(pid), "fake cloudflared should be running after /api/tunnel/start");
+
+    let stop = server.request_with("POST", "/api/tunnel/stop", &[("risu-auth", jwt.as_str())]);
+    assert_eq!(stop.status, 200, "tunnel stop body: {}", stop.body);
+    for _ in 0..50 {
+        if !process_alive(pid) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!process_alive(pid), "tunnel/stop did not kill the cloudflared child process");
 }
