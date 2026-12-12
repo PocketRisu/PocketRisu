@@ -1028,7 +1028,8 @@ pub async fn import_route(State(state): State<Arc<AppState>>, headers: HeaderMap
     if accept.contains("application/x-ndjson") {
         // server.cjs ndjson import: progress lines while reading, heartbeats
         // while processing, one done (or error) line at the end.
-        let hb_ms = std::env::var("BACKUP_NDJSON_HEARTBEAT_MS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|v| *v >= 100).unwrap_or(5000);
+        // server.cjs clamps a too-small setting up to 100 rather than ignoring it.
+        let hb_ms = std::env::var("BACKUP_NDJSON_HEARTBEAT_MS").ok().and_then(|v| v.parse::<u64>().ok()).map(|v| v.max(100)).unwrap_or(5000);
         let total_bytes = content_length;
         let mut chunks: Vec<bytes::Bytes> = Vec::new();
         let mut total = 0u64;

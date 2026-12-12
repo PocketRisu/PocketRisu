@@ -276,13 +276,18 @@ impl SessionLock {
         let g = lock(&self.inner); g.active.as_ref().and_then(|a| a.id.clone())
     }
 
+    /// Side-effect-free view for the client's reload-on-return check. `stale`
+    /// is the only state that forces a reload; a session with no recorded boot
+    /// is `unknown`, never `stale`, so a lost registration cannot turn every
+    /// focus into a reload loop.
     pub fn peek(&self, id: &str) -> &'static str {
         let inner = lock(&self.inner);
         if id.is_empty() {
             return "active";
         }
         let Some(active) = &inner.active else {
-            return if inner.boots.get(id) == Some(&0) { "stale" } else { "active" };
+            // No holder at all: the session is free to take the lock.
+            return if inner.boots.get(id) == Some(&0) { "stale" } else { "free" };
         };
         if active.id.as_deref() == Some(id) {
             return "active";
@@ -382,7 +387,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = Arc::new(crate::db::open_db(&dir).unwrap());
         let lock = SessionLock::new(db);
-        assert_eq!(lock.peek("a"), "active");
+        // session-lock.test.ts: a store with no holder is `free`, not `active`.
+        assert_eq!(lock.peek("a"), "free");
         lock.register("a", false);
         assert_eq!(lock.peek("a"), "active");
         assert!(lock.check_write("a", false).ok);
@@ -403,6 +409,40 @@ mod tests {
         assert!(!lock.claim("a"));
         assert!(lock.claim("c"));
         assert_eq!(lock.peek("c"), "active");
+    }
+
+    /// The ladder the client's reload-on-return check reads, mirroring
+    /// session-lock.test.ts.
+    #[test]
+    fn peek_ladder_matches_the_node_states() {
+        let dir = std::env::temp_dir().join(format!("prust-lock3-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(crate::db::open_db(&dir).unwrap());
+        let lock = SessionLock::new(db);
+        assert_eq!(lock.peek("pc"), "free");
+        lock.register("pc", false);
+        assert!(lock.check_write("pc", false).ok);
+        assert_eq!(lock.peek("pc"), "active");
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        lock.register("phone", false);
+        assert_eq!(lock.peek("phone"), "fresh");
+        assert!(lock.check_write("phone", true).took_over);
+        assert_eq!(lock.peek("pc"), "stale");
+        assert_eq!(lock.peek(""), "active");
+        // A session whose boot registration never arrived is `unknown`: judging
+        // it stale would turn every focus into a reload the page cannot break.
+        assert_eq!(lock.peek("never-registered"), "unknown");
+        // A session that reported missed writes is frozen: it must reload
+        // before it may write again.
+        lock.register("old", true);
+        assert_eq!(lock.peek("old"), "stale");
+        assert!(!lock.check_write("old", true).ok);
+        assert!(!lock.claim("old"));
+        // Only a fresh boot of that session replaces the frozen registration.
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        lock.register("old", false);
+        assert!(lock.check_write("old", true).ok);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

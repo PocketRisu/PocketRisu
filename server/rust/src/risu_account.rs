@@ -6,7 +6,7 @@
 //! from the staged files. The token lives in memory only.
 
 use crate::backups;
-use crate::risu_save::{decode_risu_save_with, encode_risu_save_legacy};
+use crate::risu_save::{decode_risu_save_with, encode_risu_save_compressed};
 use crate::state::AppState;
 use flate2::read::GzDecoder;
 use serde_json::{json, Map, Value};
@@ -15,7 +15,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 const DEFAULT_ACCOUNT_URL: &str = "https://sv.risuai.xyz";
 const COLD_STORAGE_HEADER: &str = "\u{ef01}COLDSTORAGE\u{ef01}";
@@ -25,6 +25,13 @@ const REQUEST_TIMEOUT_MS: u64 = 120_000;
 const MAX_LISTED_MISSING: usize = 200;
 const REMOTE_CHARACTER_TYPES: [u8; 2] = [2, 7];
 const MAX_COLD_ITEM_BYTES: usize = 512 * 1024 * 1024;
+/// risu-account-import.cjs MAX_STAGED_BYTES: everything the import may keep on
+/// disk, counted over the whole staging tree before every write, so a staged
+/// download from before a restart is still held to the same quota.
+const MAX_STAGED_BYTES: u64 = 1024 * 1024 * 1024;
+/// risu-account-import.cjs `maxBytes`: one account response, checked against
+/// Content-Length before the body is read and again while it streams.
+const MAX_RESPONSE_BYTES: u64 = 100 * 1024 * 1024;
 const DISK_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
 const RETRY_DELAYS_MS: [u64; 3] = [2000, 5000, 15000];
 const MAX_RETRY_AFTER_MS: u64 = 60_000;
@@ -43,7 +50,43 @@ impl AccountError {
 }
 
 fn now_ms() -> u128 {
-    UNIX_EPOCH.elapsed().map(|d| d.as_millis()).unwrap_or(0) + crate::state::now_ms() as u128
+    // state::now_ms() is already the wall-clock epoch in milliseconds; adding
+    // UNIX_EPOCH.elapsed() on top of it reported twice the current time.
+    crate::state::now_ms() as u128
+}
+
+/// risu-account-import.cjs assertStagingLimit: total size of everything already
+/// staged (plus what is about to be written) must stay under MAX_STAGED_BYTES,
+/// and anything in the staging tree that is not a plain file or directory is
+/// rejected.
+fn assert_staging_limit(root: &Path, additional_bytes: u64) -> Result<(), AccountError> {
+    let too_large = || AccountError::new("Account staging exceeds size limit", "ACCOUNT_STAGING_TOO_LARGE", 413);
+    let invalid = |detail: String| AccountError::new(&detail, "ACCOUNT_STAGING_INVALID", 400);
+    let mut total = additional_bytes;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(entry) = stack.pop() {
+        let meta = match std::fs::symlink_metadata(&entry) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(invalid(format!("Account staging: {error}"))),
+        };
+        if meta.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&entry) {
+                for child in entries.flatten() {
+                    stack.push(child.path());
+                }
+            }
+            continue;
+        }
+        if !meta.is_file() {
+            return Err(invalid("Invalid staged file".to_string()));
+        }
+        total = total.saturating_add(meta.len());
+        if total > MAX_STAGED_BYTES {
+            return Err(too_large());
+        }
+    }
+    Ok(())
 }
 
 fn safe_name(value: &str) -> bool {
@@ -333,6 +376,7 @@ struct Inner {
     started: Option<Started>,
 }
 
+#[derive(Debug)]
 struct Response {
     status: u16,
     body: Vec<u8>,
@@ -343,12 +387,18 @@ struct Response {
 pub struct RisuAccountImport {
     inner: tokio::sync::Mutex<Inner>,
     next_request_at: std::sync::atomic::AtomicU64,
+    /// risu-account-import.cjs `downloadedBytes`: bytes streamed from the
+    /// account since the last prepare, held against MAX_STAGED_BYTES.
+    downloaded_bytes: std::sync::atomic::AtomicU64,
     base_url: String,
     origin: String,
     gap_ms: u64,
     staging: PathBuf,
     save_dir: PathBuf,
     state: std::sync::OnceLock<Arc<AppState>>,
+    /// The account API is called with `redirect: 'manual'` in Node, so a 3xx is
+    /// an unexpected status rather than something to follow.
+    http: std::sync::OnceLock<reqwest::Client>,
 }
 
 fn assets_dir(staging: &Path) -> PathBuf {
@@ -430,12 +480,14 @@ impl RisuAccountImport {
                 started,
             }),
             next_request_at: std::sync::atomic::AtomicU64::new(0),
+            downloaded_bytes: std::sync::atomic::AtomicU64::new(0),
             origin: url_origin(&base_url),
             base_url,
             gap_ms,
             staging,
             save_dir: save_dir.to_path_buf(),
             state: std::sync::OnceLock::new(),
+            http: std::sync::OnceLock::new(),
         })
     }
 
@@ -460,7 +512,7 @@ impl RisuAccountImport {
         let steps = job.and_then(|j| j.steps.as_ref());
         let remaining = if inner.state == "downloading" {
             steps.map(|s| estimate_seconds(
-                s.cold.total.unwrap_or(0) - s.cold.done + s.assets.total.unwrap_or(0) - s.assets.done,
+                s.cold.total.unwrap_or(0).saturating_sub(s.cold.done) + s.assets.total.unwrap_or(0).saturating_sub(s.assets.done),
                 self.gap_ms,
             ))
         } else {
@@ -566,6 +618,19 @@ fn civil_to_epoch_ms(y: u32, m: u32, d: u32, hh: u32, mm: u32, ss: u32) -> u128 
 }
 
 impl RisuAccountImport {
+    /// `redirect: 'manual'` parity with the Node client: a 3xx answer is
+    /// reported to the caller as an unexpected status, never followed.
+    fn http_client(&self) -> reqwest::Client {
+        self.http
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new())
+            })
+            .clone()
+    }
+
     /// One request at a time, starting at least `gap_ms` after the previous
     /// one ended.
     fn request(&self, url_path: &str, headers: &[(&str, &str)], abort: &AtomicBool) -> Result<Response, AccountError> {
@@ -574,10 +639,18 @@ impl RisuAccountImport {
         if wait > 0 {
             pause_for(wait, abort)?;
         }
-        let client = self.state.get().unwrap().client.clone();
+        let result = self.request_once(url_path, headers, &token);
+        // Node advances the pacing window in a `finally`: a failed request
+        // still spaces out the next one.
+        self.next_request_at.store((now_ms() + self.gap_ms as u128) as u64, Ordering::Relaxed);
+        result
+    }
+
+    fn request_once(&self, url_path: &str, headers: &[(&str, &str)], token: &str) -> Result<Response, AccountError> {
+        let client = self.http_client();
         let mut req = client
             .get(format!("{}{url_path}", self.base_url))
-            .header("x-risu-auth", &token)
+            .header("x-risu-auth", token)
             .timeout(Duration::from_millis(REQUEST_TIMEOUT_MS));
         for (key, value) in headers {
             req = req.header(*key, *value);
@@ -585,12 +658,49 @@ impl RisuAccountImport {
         // Runs on a blocking thread: the client's own runtime drives it.
         let resp = futures::executor::block_on(req.send())
             .map_err(|e| {
-                AccountError::new(&redact(&e.to_string(), &token), "ACCOUNT_REQUEST_FAILED", 424)
+                AccountError::new(&redact(&e.to_string(), token), "ACCOUNT_REQUEST_FAILED", 424)
             })?;
         let retry_after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(str::to_string);
         let status = resp.status().as_u16();
-        let body = futures::executor::block_on(resp.bytes()).map(|b| b.to_vec()).unwrap_or_default();
-        self.next_request_at.store((now_ms() + self.gap_ms as u128) as u64, Ordering::Relaxed);
+        // Content-Length is checked before a single byte is buffered, so an
+        // oversized answer is refused instead of allocated.
+        let declared = resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite());
+        if let Some(declared) = declared {
+            let declared = declared.max(0.0) as u64;
+            let staged = self.downloaded_bytes.load(Ordering::Relaxed);
+            if declared > MAX_RESPONSE_BYTES || staged + declared > MAX_STAGED_BYTES {
+                drop(resp);
+                return Err(AccountError::new("Account response exceeds size limit", "ACCOUNT_RESPONSE_TOO_LARGE", 413));
+            }
+        }
+        let mut body: Vec<u8> = Vec::new();
+        let mut total = 0u64;
+        let mut stream = resp.bytes_stream();
+        loop {
+            let chunk = match futures::executor::block_on(futures::stream::StreamExt::next(&mut stream)) {
+                Some(Ok(chunk)) => chunk,
+                Some(Err(err)) => {
+                    return Err(AccountError::new(
+                        &redact(&format!("body read failed: {err}"), token),
+                        "ACCOUNT_REQUEST_FAILED",
+                        424,
+                    ))
+                }
+                None => break,
+            };
+            total += chunk.len() as u64;
+            let staged = self.downloaded_bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed) + chunk.len() as u64;
+            if total > MAX_RESPONSE_BYTES || staged > MAX_STAGED_BYTES {
+                // Dropping the stream cancels the rest of the body.
+                return Err(AccountError::new("Account response exceeds size limit", "ACCOUNT_RESPONSE_TOO_LARGE", 413));
+            }
+            body.extend_from_slice(&chunk);
+        }
         Ok(Response { status, body, retry_after, unreadable: false })
     }
 }
@@ -638,7 +748,15 @@ impl RisuAccountImport {
                     }
                     result = Some(resp);
                 }
-                Err(err) => failure = Some(err),
+                Err(err) => {
+                    // Node rethrows an abort and every AccountImportError; only
+                    // transport failures are retried. Retrying a response that
+                    // was refused for its size just downloads it again.
+                    if abort.load(Ordering::Relaxed) || err.code != "ACCOUNT_REQUEST_FAILED" {
+                        return Err(err);
+                    }
+                    failure = Some(err);
+                }
             }
             let retryable = failure.is_some() || bad_content || result.as_ref().map(|r| r.status == 429 || r.status >= 500).unwrap_or(false);
             if !retryable {
@@ -717,6 +835,7 @@ impl RisuAccountImport {
             inner.last_error = None;
             inner.last_result = None;
             inner.token = Some(new_token.clone());
+            self.downloaded_bytes.store(0, Ordering::Relaxed);
         };
         let me = self.clone();
         let handle = tokio::spawn(async move {
@@ -765,6 +884,11 @@ impl RisuAccountImport {
     }
 
     fn run_prepare(&self, abort: &AtomicBool, id: Option<String>) -> Result<(Job, Value), AccountError> {
+        // A restart loses the in-memory counter, so a resumed import is held to
+        // the quota by what is already on disk (risu-account-import.cjs).
+        if self.inner.blocking_lock().started.is_some() {
+            assert_staging_limit(&self.staging, 0)?;
+        }
         let database = self.with_retry("database", || self.read_key(DATABASE_KEY, true, abort), None, abort)?;
         if database.status == 403 {
             return Err(AccountError::new("The RisuAI account rejected the login.", "ACCOUNT_LOGIN_FAILED", 400));
@@ -806,9 +930,11 @@ impl RisuAccountImport {
         let _ = std::fs::create_dir_all(&assets_dir);
         let _ = std::fs::create_dir_all(&cold_dir);
         if started.is_none() {
-            let encoded = encode_risu_save_legacy(&db);
+            // encodeRisuSaveLegacy(db, 'compression'): the staged database is
+            // stored compressed, the same bytes the account itself holds.
+            let encoded = encode_risu_save_compressed(&db);
             self.ensure_disk_space(encoded.len() as u64)?;
-            write_file_atomic(&self.staging.join("database.risudat"), &encoded).map_err(|e| AccountError::new(&e.to_string(), "ACCOUNT_STAGING", 400))?;
+            self.write_staged(&self.staging.join("database.risudat"), &encoded)?;
         }
         let assets_staged = assets.iter().filter(|key| assets_dir.join(key.trim_start_matches("assets/")).exists()).count() as u64;
         let cold_staged = cold.iter().filter(|id| cold_dir.join(id).exists()).count() as u64;
@@ -839,7 +965,8 @@ impl RisuAccountImport {
             meta.as_object_mut().unwrap().insert("summary".into(), summary.clone());
             meta.as_object_mut().unwrap().insert("files".into(), json!(started.files));
         }
-        write_file_atomic(&self.staging.join("meta.json"), &serde_json::to_vec(&meta).unwrap()).map_err(|e| AccountError::new(&e.to_string(), "ACCOUNT_STAGING", 400))?;
+        let meta_json = serde_json::to_vec(&meta).unwrap();
+        self.write_staged(&self.staging.join("meta.json"), &meta_json)?;
         if abort.load(Ordering::Relaxed) {
             return Err(AccountError::new("aborted", "ACCOUNT_ABORTED", 400));
         }
@@ -860,11 +987,20 @@ impl RisuAccountImport {
     }
 
     fn ensure_disk_space(&self, bytes: u64) -> Result<(), AccountError> {
+        // The staging quota is checked first: free disk says nothing about how
+        // much this import itself is allowed to keep.
+        assert_staging_limit(&self.staging, bytes)?;
         let (ok, _) = backups::check_disk_space(&self.save_dir, bytes + DISK_RESERVE_BYTES);
         if !ok {
             return Err(AccountError::new("Not enough free disk space to keep downloading", "ACCOUNT_DISK_FULL", 507));
         }
         Ok(())
+    }
+
+    /// writeFileAtomic: the staged quota covers every file about to be written.
+    fn write_staged(&self, path: &Path, data: &[u8]) -> Result<(), AccountError> {
+        assert_staging_limit(&self.staging, data.len() as u64)?;
+        write_file_atomic(path, data).map_err(|e| AccountError::new(&e.to_string(), "ACCOUNT_STAGING", 400))
     }
 
     fn set_progress(&self, progress: Progress) {
@@ -877,7 +1013,6 @@ impl RisuAccountImport {
         let mut unresolved = 0u64;
         let mut remote_failure: Option<AccountError> = None;
         let mut resolved: HashSet<String> = HashSet::new();
-        let damaged: Vec<String> = Vec::new();
         let base = self
             .inner
             .blocking_lock()
@@ -886,7 +1021,7 @@ impl RisuAccountImport {
             .map(|p| p.progress)
             .unwrap_or(Progress { done: 0, total: None, bytes: 0, phase: Some("database") });
         let mut progress = base;
-        let db = {
+        let (mut db, damaged) = {
             let mut errors: Vec<(String, u8, String)> = Vec::new();
             let mut resolve = |name: String, ty: u8| -> Option<Vec<u8>> {
                 if remote_failure.is_some() {
@@ -922,19 +1057,16 @@ impl RisuAccountImport {
                 }
             };
             match decode_risu_save_with(body, Some(&mut resolve), &mut errors) {
-                Ok(db) => db,
+                Ok(db) => {
+                    // onBlockError: a block the decoder cannot read is left out
+                    // of the import and listed so the user sees it before
+                    // applying (node names an unnamed block by its type).
+                    let damaged: Vec<String> =
+                        errors.into_iter().map(|(name, ty, _)| if name.is_empty() { format!("#{ty}") } else { name }).collect();
+                    (db, damaged)
+                }
                 Err(err) => return Err(AccountError::new(&err, "ACCOUNT_DB_UNREADABLE", 422)),
             }
-        };
-        let db = {
-            let mut db = db;
-            if let Some(map) = db.as_object_mut() {
-                for name in &damaged {
-                    let _ = name;
-                }
-                map.remove("account");
-            }
-            db
         };
         if let Some(failure) = remote_failure {
             return Err(failure);
@@ -946,13 +1078,26 @@ impl RisuAccountImport {
         if !readable {
             return Err(AccountError::new("The RisuAI account database could not be read.", "ACCOUNT_DB_UNREADABLE", 422));
         }
-        let account_id = id.filter(|s| !s.is_empty()).map(str::to_string).or_else(|| {
-            db.get("account").and_then(|a| a.get("id")).and_then(|v| v.as_str()).map(str::to_string)
-        });
-        // onBlockError: a block the decoder cannot read is listed, not imported.
-        let account_id = account_id.unwrap_or_default().chars().take(100).collect();
-        let _ = &damaged;
-        Ok(Plan { db, account_id, unresolved_remotes: unresolved, damaged_count: damaged.len() as u64, damaged_names: damaged })
+        // The account copy of the database carries the RisuAI login in
+        // `account`; its id names the account before the member is dropped.
+        let account_id: String = id
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| db.get("account").and_then(|a| a.get("id")).and_then(|v| v.as_str()).map(str::to_string))
+            .unwrap_or_default()
+            .chars()
+            .take(100)
+            .collect();
+        if let Some(map) = db.as_object_mut() {
+            map.remove("account");
+        }
+        Ok(Plan {
+            db,
+            account_id,
+            unresolved_remotes: unresolved,
+            damaged_count: damaged.len() as u64,
+            damaged_names: damaged.into_iter().take(20).collect(),
+        })
     }
 
     fn read_approved_database(&self, id: Option<&str>, body: &[u8], abort: &AtomicBool) -> Result<Plan, AccountError> {
@@ -1155,7 +1300,7 @@ impl RisuAccountImport {
                     self.push_missing("cold", &id, 200, "unreadable");
                 } else {
                     self.ensure_disk_space(resp.body.len() as u64)?;
-                    write_file_atomic(&cold_dir.join(&id), &resp.body).map_err(|e| AccountError::new(&e.to_string(), "ACCOUNT_STAGING", 400))?;
+                    self.write_staged(&cold_dir.join(&id), &resp.body)?;
                     let mut inner = self.inner.blocking_lock();
                     if let Some(steps) = inner.job.as_mut().and_then(|j| j.steps.as_mut()) {
                         steps.cold.bytes += resp.body.len() as u64;
@@ -1190,10 +1335,17 @@ impl RisuAccountImport {
                         }
                     }
                 }
-                if let Some(steps) = job.steps.as_mut() {
-                    steps.cold.done += 1;
-                    steps.cold.total = Some(steps.cold.done + queue.len() as u64);
-                    steps.assets.total = Some(job.assets.len() as u64);
+            }
+            // Node counts a cold item as processed whether or not it arrived —
+            // a 404 still advances the plan, and `remainingSeconds` reads these.
+            {
+                let mut inner = self.inner.blocking_lock();
+                if let Some(job) = inner.job.as_mut() {
+                    if let Some(steps) = job.steps.as_mut() {
+                        steps.cold.done += 1;
+                        steps.cold.total = Some(steps.cold.done + queue.len() as u64);
+                        steps.assets.total = Some(job.assets.len() as u64);
+                    }
                 }
             }
         }
@@ -1244,7 +1396,7 @@ impl RisuAccountImport {
                 self.push_missing("asset", key, 200, "unreadable");
             } else {
                 self.ensure_disk_space(resp.body.len() as u64)?;
-                write_file_atomic(&assets_dir.join(&name), &resp.body).map_err(|e| AccountError::new(&e.to_string(), "ACCOUNT_STAGING", 400))?;
+                self.write_staged(&assets_dir.join(&name), &resp.body)?;
                 self.bump_step(|steps| steps.assets.bytes += resp.body.len() as u64);
             }
             self.bump_step(|steps| steps.assets.done += 1);
@@ -1385,7 +1537,8 @@ impl RisuAccountImport {
                 inner.token = None;
                 inner.job = None;
                 inner.started = None;
-                inner.state = "idle".to_string();
+                // Stays `applying` until the staged files are gone, so a new
+                // prepare cannot stage files this cleanup would then delete.
             }
             Err(error) => {
                 inner.last_error = Some(ErrInfo { message: error.message, code: Some(error.code) });
@@ -1438,5 +1591,153 @@ impl RisuAccountImport {
         let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(staging)).await;
         self.inner.lock().await.cancelling = false;
         Ok(json!({ "ok": true }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("prust-account-{label}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// now_ms() once added `UNIX_EPOCH.elapsed()` on top of a value that is
+    /// already the epoch in milliseconds, which reported twice the time.
+    #[test]
+    fn now_ms_is_the_wall_clock_once() {
+        let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+        let now = now_ms();
+        assert!(now.abs_diff(wall) < 5_000, "now_ms drifted from the clock: {now} vs {wall}");
+        assert!(now.abs_diff(crate::state::now_ms() as u128) < 5_000);
+    }
+
+    #[test]
+    fn staging_quota_covers_every_staged_file() {
+        let dir = temp_dir("quota");
+        let staging = dir.join("account_import_staging");
+        std::fs::create_dir_all(staging.join("assets")).unwrap();
+        let file = staging.join("assets/saved.bin");
+        std::fs::File::create(&file).unwrap().set_len(MAX_STAGED_BYTES - 10).unwrap();
+        // Files staged before a restart still count against the quota.
+        assert!(assert_staging_limit(&staging, 10).is_ok());
+        let err = assert_staging_limit(&staging, 11).unwrap_err();
+        assert_eq!(err.code, "ACCOUNT_STAGING_TOO_LARGE");
+        assert_eq!(err.status, 413);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/etc/hosts", staging.join("link")).unwrap();
+            assert_eq!(assert_staging_limit(&staging, 0).unwrap_err().code, "ACCOUNT_STAGING_INVALID");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn import_for(port: u16, staging: &Path) -> Arc<RisuAccountImport> {
+        let base_url = format!("http://127.0.0.1:{port}");
+        Arc::new(RisuAccountImport {
+            inner: tokio::sync::Mutex::new(Inner {
+                state: "idle".to_string(),
+                token: Some("token".to_string()),
+                job: None,
+                preparing: None,
+                cancelling: false,
+                last_error: None,
+                last_result: None,
+                started: None,
+            }),
+            next_request_at: std::sync::atomic::AtomicU64::new(0),
+            downloaded_bytes: std::sync::atomic::AtomicU64::new(0),
+            origin: url_origin(&base_url),
+            base_url,
+            gap_ms: 0,
+            staging: staging.to_path_buf(),
+            save_dir: staging.to_path_buf(),
+            state: std::sync::OnceLock::new(),
+            http: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// A stand-in for sv.risuai.xyz: one canned response per connection.
+    fn fake_account(headers: &'static str, chunks: usize, chunk_len: usize, chunked: bool) -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // The thread keeps the listener for the life of the test process.
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut head = [0u8; 4096];
+                let _ = stream.read(&mut head);
+                let _ = stream.write_all(headers.as_bytes());
+                for _ in 0..chunks {
+                    if chunked && stream.write_all(format!("{chunk_len:x}\r\n").as_bytes()).is_err() {
+                        break;
+                    }
+                    if stream.write_all(&vec![0u8; chunk_len]).is_err() {
+                        break;
+                    }
+                    if chunked && stream.write_all(b"\r\n").is_err() {
+                        break;
+                    }
+                }
+                if chunked {
+                    let _ = stream.write_all(b"0\r\n\r\n");
+                }
+                let _ = stream.flush();
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+        });
+        port
+    }
+
+    fn request(import: &Arc<RisuAccountImport>) -> Result<Response, AccountError> {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let me = import.clone();
+        rt.block_on(async move {
+            tokio::task::spawn_blocking(move || me.request_once("/api/account/read/x", &[], "token"))
+                .await
+                .unwrap()
+        })
+    }
+
+    #[test]
+    fn oversized_response_is_refused_from_the_header() {
+        let dir = temp_dir("declared");
+        let port = fake_account("HTTP/1.1 200 OK\r\ncontent-length: 104857601\r\n\r\n", 0, 0, false);
+        let import = import_for(port, &dir);
+        let err = request(&import).unwrap_err();
+        assert_eq!(err.code, "ACCOUNT_RESPONSE_TOO_LARGE");
+        assert_eq!(err.status, 413);
+        // Nothing was buffered: the body was refused before it was read.
+        assert_eq!(import.downloaded_bytes.load(Ordering::Relaxed), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn response_that_does_not_fit_the_staged_quota_is_refused() {
+        let dir = temp_dir("staged-cap");
+        let port = fake_account("HTTP/1.1 200 OK\r\ncontent-length: 1048576\r\n\r\n", 1, 1024 * 1024, false);
+        let import = import_for(port, &dir);
+        import.downloaded_bytes.store(MAX_STAGED_BYTES - 512 * 1024, Ordering::Relaxed);
+        let err = request(&import).unwrap_err();
+        assert_eq!(err.code, "ACCOUNT_RESPONSE_TOO_LARGE");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A chunked answer announces no length, so only reading it reveals that it
+    /// no longer fits the quota the import has left.
+    #[test]
+    fn an_unannounced_body_that_outgrows_the_quota_fails_mid_stream() {
+        let dir = temp_dir("mid-stream");
+        let port = fake_account("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n", 3, 1024 * 1024, true);
+        let import = import_for(port, &dir);
+        import.downloaded_bytes.store(MAX_STAGED_BYTES - 2 * 1024 * 1024, Ordering::Relaxed);
+        let err = request(&import).unwrap_err();
+        assert_eq!(err.code, "ACCOUNT_RESPONSE_TOO_LARGE");
+        // Some bytes had already arrived and were counted.
+        assert!(import.downloaded_bytes.load(Ordering::Relaxed) > MAX_STAGED_BYTES - 2 * 1024 * 1024);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

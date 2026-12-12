@@ -15,6 +15,24 @@ pub const MAGIC_COMPRESSED_HEADER: [u8; 11] = [0, 82, 73, 83, 85, 83, 65, 86, 69
 pub const MAGIC_STREAM_COMPRESSED_HEADER: [u8; 11] = [0, 82, 73, 83, 85, 83, 65, 86, 69, 0, 9];
 pub const MAGIC_RISUSAVE_HEADER: [u8; 9] = *b"RISUSAVE\0";
 
+/// utils.cjs: every decompression path is bounded to 256 MiB — `gunzipStream`
+/// and `boundedDecompress` pass `maxOutputLength: 256 * 1024 * 1024`, and the
+/// RISUSAVE block loop additionally caps the TOTAL expanded output of all
+/// blocks in one file at the same ceiling (a gzip bomb of many small blocks
+/// must fail, not exhaust memory).
+pub const MAX_EXPANDED_BYTES: usize = 256 * 1024 * 1024;
+/// The marker utils.cjs keeps on the error (`error.code ===
+/// 'ERR_BUFFER_TOO_LARGE'`) so callers skip their lenient fallbacks.
+pub const ERR_BUFFER_TOO_LARGE: &str = "ERR_BUFFER_TOO_LARGE";
+
+fn too_large() -> String {
+    format!("{ERR_BUFFER_TOO_LARGE}: Decoded database exceeds size limit")
+}
+
+fn is_too_large(error: &str) -> bool {
+    error.starts_with(ERR_BUFFER_TOO_LARGE)
+}
+
 const RISU_SAVE_TYPE_ROOT: u8 = 1;
 const RISU_SAVE_TYPE_CHARACTER_WITH_CHAT: u8 = 2;
 const RISU_SAVE_TYPE_BOTPRESET: u8 = 4;
@@ -64,7 +82,9 @@ fn gunzip_auto(data: &[u8], max_output: usize) -> Result<Vec<u8>, String> {
         if out.len() <= max_output {
             return Ok(out);
         }
-        return Err("gunzip output too large".into());
+        // zlib's maxOutputLength: the ceiling is a hard failure, not "this is
+        // not gzip, try the next decoder".
+        return Err(too_large());
     }
     Err("payload is not deflated".into())
 }
@@ -95,11 +115,25 @@ fn compress_raw(data: &[u8]) -> Vec<u8> {
 
 fn inflate_raw(data: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    let mut decoder = flate2::read::DeflateDecoder::new(data);
+    let decoder = flate2::read::DeflateDecoder::new(data);
     decoder
+        .take((MAX_EXPANDED_BYTES + 1) as u64)
         .read_to_end(&mut out)
         .map_err(|e| e.to_string())?;
+    if out.len() > MAX_EXPANDED_BYTES {
+        return Err(too_large());
+    }
     Ok(out)
+}
+
+/// JS falsiness (`!value`) for the values JSON can carry.
+fn js_falsy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => true,
+        Some(Value::Number(n)) => n.as_f64().map(|f| f == 0.0).unwrap_or(false),
+        Some(Value::String(s)) => s.is_empty(),
+        _ => false,
+    }
 }
 
 const PRESET_TEMPLATE_JSON: &str = include_str!("preset_template.json");
@@ -136,8 +170,12 @@ pub struct DecodeReport {
 }
 
 /// `data` is the payload AFTER the 9-byte RISUSAVE magic — the caller strips it.
-fn decode_blocks(data: &[u8], on_block_error: &mut dyn FnMut(String, u8, String)) -> Vec<Block> {
+/// `Err` only for the size ceiling (utils.cjs rethrows `ERR_BUFFER_TOO_LARGE`
+/// instead of reporting it as a per-block error); a block that merely fails to
+/// decompress is reported and skipped.
+fn decode_blocks(data: &[u8], on_block_error: &mut dyn FnMut(String, u8, String)) -> Result<Vec<Block>, String> {
     let mut blocks = Vec::new();
+    let mut decoded_bytes: usize = 0;
     let mut offset = 0;
     while offset < data.len() {
         let mut name = String::new();
@@ -146,6 +184,7 @@ fn decode_blocks(data: &[u8], on_block_error: &mut dyn FnMut(String, u8, String)
             on_block_error(name.clone(), block_type, "Truncated block header".into());
             break;
         }
+        // utils.cjs `offset + 3 > data.length` guard on the name-length byte.
         block_type = data[offset];
         let compression = data[offset + 1] == 1;
         offset += 2;
@@ -171,8 +210,11 @@ fn decode_blocks(data: &[u8], on_block_error: &mut dyn FnMut(String, u8, String)
         let block_data = &data[offset..offset + length];
         offset += length;
         let content_bytes = if compression {
-            match gunzip_auto(block_data, 512 * 1024 * 1024) {
+            match gunzip_auto(block_data, MAX_EXPANDED_BYTES) {
                 Ok(bytes) => bytes,
+                // utils.cjs: a block whose gunzip hit maxOutputLength aborts
+                // the whole decode; only other failures are reported + skipped.
+                Err(e) if is_too_large(&e) => return Err(e),
                 Err(e) => {
                     on_block_error(name.clone(), block_type, e);
                     continue;
@@ -181,13 +223,19 @@ fn decode_blocks(data: &[u8], on_block_error: &mut dyn FnMut(String, u8, String)
         } else {
             block_data.to_vec()
         };
+        // utils.cjs counts every block's expanded length, compressed or not,
+        // against one ceiling for the whole file.
+        decoded_bytes = decoded_bytes.saturating_add(content_bytes.len());
+        if decoded_bytes > MAX_EXPANDED_BYTES {
+            return Err(too_large());
+        }
         blocks.push(Block {
             name,
             block_type,
             content: String::from_utf8_lossy(&content_bytes).into_owned(),
         });
     }
-    blocks
+    Ok(blocks)
 }
 
 fn apply_blocks(
@@ -207,7 +255,9 @@ fn apply_blocks(
                 let root: Value = serde_json::from_str(&block.content).map_err(|e| e.to_string())?;
                 if let Some(root_map) = root.as_object() {
                     for (k, v) in root_map {
-                        if !db.contains_key(k) && !k.starts_with("__") {
+                        // utils.cjs `if (!db[rootKey] && !rootKey.startsWith('__'))`:
+                        // an existing but falsy member is overwritten, not kept.
+                        if js_falsy(db.get(k)) && !k.starts_with("__") {
                             db.insert(k.clone(), v.clone());
                         }
                     }
@@ -257,6 +307,8 @@ fn apply_blocks(
             }
             RISU_SAVE_TYPE_REMOTE => {
                 if resolve_remote.is_some() {
+                    // utils.cjs bounds remote bodies the same way it does block
+                    // payloads; a resolver returning gigabytes must not pass.
                     let info: Value = serde_json::from_str(&block.content).map_err(|e| e.to_string())?;
                     let name = info.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
                     let remote_type = info.get("type").and_then(|t| t.as_u64()).unwrap_or(0) as u8;
@@ -267,6 +319,9 @@ fn apply_blocks(
                         resolved_remotes.push(name.clone());
                         let f = resolve_remote.as_mut().unwrap();
                         if let Some(resolved) = f(name.clone(), remote_type) {
+                            if resolved.len() > MAX_EXPANDED_BYTES {
+                                return Err(too_large());
+                            }
                             blocks.push(Block {
                                 name,
                                 block_type: remote_type,
@@ -359,6 +414,11 @@ pub fn decode_risu_save_with(
             Ok(db)
         }
         Err(first) => {
+            // utils.cjs rethrows `ERR_BUFFER_TOO_LARGE` before its fallbacks:
+            // retrying a bomb through more decompressors only costs memory.
+            if is_too_large(&first) {
+                return Err(first);
+            }
             // Lenient fallbacks (utils.cjs): "\0\0RISU" prefix, raw inflate,
             // msgpack or JSON of the buffer.
             let prefix = [0u8, 0, 82, 73, 83, 85];
@@ -374,9 +434,11 @@ pub fn decode_risu_save_with(
                 Box::new(flate2::read::ZlibDecoder::new(data)),
                 Box::new(flate2::read::MultiGzDecoder::new(data)),
             ];
-            for mut inflate in inflated {
+            for inflate in inflated {
+                // boundedDecompress: maxOutputLength 256 MiB — a bomb must not
+                // be inflated past the ceiling here either.
                 let mut buf = Vec::new();
-                if inflate.read_to_end(&mut buf).is_err() {
+                if inflate.take((MAX_EXPANDED_BYTES + 1) as u64).read_to_end(&mut buf).is_err() || buf.len() > MAX_EXPANDED_BYTES {
                     continue;
                 }
                 if let Ok(text) = String::from_utf8(buf.clone()) {
@@ -400,7 +462,7 @@ fn decode_risu_save_inner(
 ) -> Result<Value, String> {
     match check_header(data) {
         "compressed" => {
-            let body = gunzip_strict(&data[11..], 512 * 1024 * 1024)?;
+            let body = gunzip_strict(&data[11..], MAX_EXPANDED_BYTES)?;
             msgpack::decode(&body).ok_or_else(|| "compressed payload is not msgpack".to_string())
         }
         "raw" => {
@@ -412,14 +474,20 @@ fn decode_risu_save_inner(
             }
         }
         "stream" => {
-            let body = gunzip_strict(&data[11..], 512 * 1024 * 1024)?;
+            let body = gunzip_strict(&data[11..], MAX_EXPANDED_BYTES)?;
             msgpack::decode(&body).ok_or_else(|| "stream payload is not msgpack".to_string())
         }
         "risusave" => {
             let mut report = std::mem::take(on_block_error);
-            let mut blocks = decode_blocks(&data[9..], &mut |name, ty, err| {
+            let mut blocks = match decode_blocks(&data[9..], &mut |name, ty, err| {
                 report.push((name, ty, err));
-            });
+            }) {
+                Ok(blocks) => blocks,
+                Err(e) => {
+                    *on_block_error = report;
+                    return Err(e);
+                }
+            };
             let mut resolver = resolve_remote;
             let db = apply_blocks(&mut blocks, &mut |name, ty, err| {
                 report.push((name, ty, err));
@@ -504,6 +572,94 @@ pub fn decode_with_remotes(db: &SharedDb, data: &[u8]) -> Result<Value, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One RisuSave block (after the magic) flagged gzip-compressed.
+    fn block(block_type: u8, name: &str, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![block_type, 1, name.len() as u8];
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn save(blocks: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = MAGIC_RISUSAVE_HEADER.to_vec();
+        for b in blocks {
+            out.extend_from_slice(b);
+        }
+        out
+    }
+
+    #[test]
+    fn corrupt_gzip_block_is_reported_and_the_rest_decodes() {
+        // mirrors server/node/risuSaveGzip.test.ts
+        let not_gzip = b"this is not a gzip stream at all";
+        let data = save(&[
+            block(RISU_SAVE_TYPE_ROOT, "root", &gzip(br#"{"username":"kept"}"#)),
+            block(RISU_SAVE_TYPE_CHARACTER_WITH_CHAT, "broken", not_gzip),
+            block(RISU_SAVE_TYPE_CHARACTER_WITH_CHAT, "char-1", &gzip(br#"{"chaId":"char-1","name":"Alice","chats":[]}"#)),
+        ]);
+        let mut damaged: Vec<(String, u8, String)> = Vec::new();
+        let db = decode_risu_save_with(&data, None, &mut damaged).unwrap();
+        assert_eq!(damaged.iter().map(|(n, _, _)| n.as_str()).collect::<Vec<_>>(), vec!["broken"]);
+        assert_eq!(db["username"], "kept");
+        assert_eq!(db["characters"][0]["name"], "Alice");
+    }
+
+    #[test]
+    fn corrupt_stream_compressed_save_fails() {
+        // mirrors the second risuSaveGzip.test.ts case
+        let mut data = MAGIC_STREAM_COMPRESSED_HEADER.to_vec();
+        data.extend_from_slice(b"this is not a gzip stream at all");
+        assert!(decode_risu_save(&data).is_err());
+    }
+
+    #[test]
+    fn expanded_budget_is_shared_across_all_blocks() {
+        // 27 blocks × 10 MiB = 270 MiB of expanded output from a tiny
+        // compressed payload: the cumulative 256 MiB ceiling must fail it.
+        let ten_mib = vec![0u8; 10 * 1024 * 1024];
+        let compressed = gzip(&ten_mib);
+        let blocks: Vec<Vec<u8>> = (0..27).map(|i| block(0, &format!("pad-{i}"), &compressed)).collect();
+        let data = save(&blocks);
+        let mut damaged = Vec::new();
+        let err = decode_risu_save_with(&data, None, &mut damaged).unwrap_err();
+        assert!(err.starts_with(ERR_BUFFER_TOO_LARGE), "{err}");
+    }
+
+    #[test]
+    fn oversized_single_block_fails_hard() {
+        // One block whose own gunzip output passes the ceiling aborts the whole
+        // decode (utils.cjs rethrows ERR_BUFFER_TOO_LARGE instead of reporting
+        // it through onBlockError).
+        let big = vec![0u8; MAX_EXPANDED_BYTES + 1];
+        let compressed = gzip(&big);
+        let data = save(&[block(0, "bomb", &compressed)]);
+        let mut damaged = Vec::new();
+        let err = decode_risu_save_with(&data, None, &mut damaged).unwrap_err();
+        assert!(err.starts_with(ERR_BUFFER_TOO_LARGE), "{err}");
+        assert!(damaged.is_empty(), "a ceiling hit is not a per-block error: {damaged:?}");
+    }
+
+    #[test]
+    fn root_block_falsy_members_are_overwritten() {
+        // utils.cjs `if (!db[rootKey])` — an existing falsy value is replaced.
+        let data = save(&[
+            block(RISU_SAVE_TYPE_ROOT, "root", &gzip(br#"{"count":0,"empty":"","username":"first"}"#)),
+            block(RISU_SAVE_TYPE_ROOT, "root2", &gzip(br#"{"count":7,"empty":"x","username":"second"}"#)),
+        ]);
+        let mut damaged = Vec::new();
+        let db = decode_risu_save_with(&data, None, &mut damaged).unwrap();
+        assert_eq!(db["count"], 7);
+        assert_eq!(db["empty"], "x");
+        assert_eq!(db["username"], "first");
+    }
 
     #[test]
     fn legacy_roundtrip() {

@@ -80,6 +80,12 @@ fn str_value(value: Option<&Value>, max: Option<usize>) -> Option<String> {
     }
 }
 
+/// `toNonNegInt` in request-logs.cjs: the usage table counts what the client did
+/// not report as zero, and a negative count is a client bug, not a credit.
+fn to_non_neg_int(value: Option<&Value>) -> i64 {
+    to_int(value).filter(|n| *n >= 0).unwrap_or(0)
+}
+
 fn to_int(value: Option<&Value>) -> Option<i64> {
     value.and_then(|v| v.as_f64()).map(|f| f.round() as i64)
 }
@@ -95,9 +101,27 @@ pub struct NormalizedEntry {
     pub usage: Vec<rusqlite::types::Value>,
 }
 
+/// JS truthiness: the client sends `success: 1` or `streaming: "true"` for these
+/// flags, and `entry.success ? 1 : 0` counts both as set — reading them as
+/// `as_bool()` logged a successful request as a failure.
+fn js_truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().map(|f| f != 0.0 && !f.is_nan()).unwrap_or(true),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(_)) | Some(Value::Object(_)) => true,
+    }
+}
+
 fn normalize_entry(entry: &Value) -> NormalizedEntry {
-    let timestamp = to_int(entry.get("timestamp"))
-        .filter(|t| *t > 0)
+    // request-logs.cjs takes the entry's own finite number as-is, zero included,
+    // and only falls back to the clock when the field is not a number.
+    let timestamp = entry
+        .get("timestamp")
+        .and_then(|v| v.as_f64())
+        .filter(|t| t.is_finite())
+        .map(|t| t as i64)
         .unwrap_or_else(|| crate::state::now_ms() as i64);
     let category = entry
         .get("category")
@@ -127,7 +151,12 @@ fn normalize_entry(entry: &Value) -> NormalizedEntry {
     let size_bytes = (headers.as_ref().map(|(t, _)| t.len()).unwrap_or(0)
         + body.as_ref().map(|(t, _)| t.len()).unwrap_or(0)
         + response.as_ref().map(|(t, _)| t.len()).unwrap_or(0)) as i64;
-    let url = mask_sensitive(&js_slice(&str_value(entry.get("url"), Some(8192)).unwrap_or_default(), 8192));
+    // Masked first (several providers put the key in the query string), then cut
+    // to the 2048 characters the column holds.
+    let url: String = {
+        let raw = str_value(entry.get("url"), Some(8192)).unwrap_or_default();
+        str_value(Some(&Value::String(mask_sensitive(&raw))), Some(2048)).unwrap_or_default()
+    };
     let error_message = entry.get("errorMessage").and_then(|v| v.as_str()).map(|e| {
         js_slice(&mask_sensitive(&js_slice(e, 8000)), 2000)
     });
@@ -143,10 +172,10 @@ fn normalize_entry(entry: &Value) -> NormalizedEntry {
         url.into(),
         str_value(entry.get("method"), Some(16)).map(Into::into).unwrap_or(rusqlite::types::Value::Null),
         to_int(entry.get("status")).map(Into::into).unwrap_or(rusqlite::types::Value::Null),
-        (entry.get("success").and_then(|v| v.as_bool()).unwrap_or(false) as i64).into(),
-        (entry.get("aborted").and_then(|v| v.as_bool()).unwrap_or(false) as i64).into(),
+        (js_truthy(entry.get("success")) as i64).into(),
+        (js_truthy(entry.get("aborted")) as i64).into(),
         route.map(|r| r.to_string().into()).unwrap_or(rusqlite::types::Value::Null),
-        (entry.get("streaming").and_then(|v| v.as_bool()).unwrap_or(false) as i64).into(),
+        (js_truthy(entry.get("streaming")) as i64).into(),
         to_int(entry.get("durationMs")).map(Into::into).unwrap_or(rusqlite::types::Value::Null),
         to_int(entry.get("firstTokenMs")).map(Into::into).unwrap_or(rusqlite::types::Value::Null),
         to_int(entry.get("inputTokens")).map(Into::into).unwrap_or(rusqlite::types::Value::Null),
@@ -169,13 +198,13 @@ fn normalize_entry(entry: &Value) -> NormalizedEntry {
         source.to_string().into(),
         str_value(entry.get("model"), Some(128)).map(Into::into).unwrap_or(rusqlite::types::Value::Null),
         str_value(entry.get("provider"), Some(64)).map(Into::into).unwrap_or(rusqlite::types::Value::Null),
-        (entry.get("success").and_then(|v| v.as_bool()).unwrap_or(false) as i64).into(),
-        (entry.get("streaming").and_then(|v| v.as_bool()).unwrap_or(false) as i64).into(),
+        (js_truthy(entry.get("success")) as i64).into(),
+        (js_truthy(entry.get("streaming")) as i64).into(),
         to_int(entry.get("durationMs")).map(Into::into).unwrap_or(rusqlite::types::Value::Null),
-        to_int(entry.get("inputTokens")).unwrap_or(0).into(),
-        to_int(entry.get("outputTokens")).unwrap_or(0).into(),
-        to_int(entry.get("cachedTokens")).unwrap_or(0).into(),
-        to_int(entry.get("reasoningTokens")).unwrap_or(0).into(),
+        to_non_neg_int(entry.get("inputTokens")).into(),
+        to_non_neg_int(entry.get("outputTokens")).into(),
+        to_non_neg_int(entry.get("cachedTokens")).into(),
+        to_non_neg_int(entry.get("reasoningTokens")).into(),
     ];
     NormalizedEntry { row, usage }
 }
@@ -257,7 +286,13 @@ impl RequestLogs {
         } else {
             entries
         };
-        let prepared: Vec<NormalizedEntry> = capped.iter().map(normalize_entry).collect();
+        // An entry without a URL is not a request: request-logs.cjs drops it
+        // rather than storing a row the usage charts would have to explain.
+        let prepared: Vec<NormalizedEntry> = capped
+            .iter()
+            .filter(|entry| entry.is_object() && entry.get("url").and_then(|v| v.as_str()).is_some())
+            .map(normalize_entry)
+            .collect();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         for entry in &prepared {
@@ -678,6 +713,39 @@ mod tests {
         let usage = logs.usage(&json!({}));
         assert_eq!(usage["total"]["inputTokens"], 10);
         assert_eq!(usage["byModel"][0]["requests"], 1);
+    }
+
+    /// How the columns behave for values the client did not send as booleans or
+    /// numbers, matching request-logs.cjs' JS coercions.
+    #[test]
+    fn flags_and_absent_counts_follow_the_node_coercions() {
+        let dir = std::env::temp_dir().join(format!("prust-reqlogs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let logs = RequestLogs::open(&dir).unwrap();
+        logs.add_batch(&[json!({
+            "timestamp": 0,
+            "category": "llm",
+            "source": "main",
+            "success": 1,
+            "streaming": "true",
+            "aborted": "",
+            "url": format!("https://example.test/{}", "q".repeat(5000)),
+        })])
+            .unwrap();
+        let rows = logs.query(&json!({}), false);
+        let full = logs.get(rows[0]["id"].as_i64().unwrap()).unwrap();
+        // A number or a non-empty string is truthy in JS; "" is not.
+        assert_eq!(full["success"], true);
+        assert_eq!(full["streaming"], true);
+        assert_eq!(full["aborted"], false);
+        // The entry's own timestamp is kept, zero included.
+        assert_eq!(full["timestamp"], 0);
+        assert_eq!(full["url"].as_str().unwrap().chars().count(), 2048);
+        // Tokens nobody counted stay NULL in the request row, and the entry
+        // without a url is not stored at all.
+        assert!(full["inputTokens"].is_null(), "{full}");
+        assert_eq!(logs.add_batch(&[json!({ "category": "llm" }), Value::Null]).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
