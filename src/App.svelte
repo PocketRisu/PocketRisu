@@ -221,13 +221,19 @@
 
             <span class="text-sm mt-2 text-textcolor2">{LoadingStatusState.text}</span>
         </div>
-    {:else if $settingsOpen}
+    {:else if $settingsOpen && !$MobileGUI}
         <Settings />
     {:else if $MobileGUI}
         <div class="w-full h-full flex flex-col">
             <MobileHeader />
-            <MobileBody />
-            <MobileFooter />
+            {#if $settingsOpen}
+                <div class="w-full flex-1 min-h-0">
+                    <Settings />
+                </div>
+            {:else}
+                <MobileBody />
+                <MobileFooter />
+            {/if}
         </div>
     {:else}
         {#if (!$DynamicGUI)}
