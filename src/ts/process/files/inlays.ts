@@ -412,11 +412,13 @@ function getSafeCharacterName(name: unknown, fallbackId: string, index: number):
 
 export async function postInlayAsset(img: { name: string, data: Uint8Array }) {
     const extention = img.name.split('.').at(-1)
-    const imgObj = new Image()
-
     if (inlayImageExts.includes(extention)) {
-        imgObj.src = URL.createObjectURL(new Blob([asBuffer(img.data)], { type: `image/${extention}` }))
-        return await writeInlayImage(imgObj, { name: img.name, ext: extention })
+        const src = URL.createObjectURL(new Blob([asBuffer(img.data)], { type: `image/${extention}` }))
+        try {
+            return await writeInlayImageFromSrc(src, img.name)
+        } finally {
+            URL.revokeObjectURL(src)
+        }
     }
 
     if (inlayAudioExts.includes(extention)) {
@@ -547,6 +549,13 @@ export async function getInlayAsset(id: string) {
         await getInlayInfoStorage().setItem(id, buildInlayExplorerInfo(toCoreInlayAsset(img)))
     }
     return { ...toCoreInlayAsset(img), data }
+}
+
+// Keep the additional metadata read off the chat rendering path.
+export async function getInlayAssetForPlugin(id: string) {
+    const [asset, meta] = await Promise.all([getInlayAsset(id), getInlayMeta(id)])
+    if (!asset || !(meta?.createdAt > 0)) return asset
+    return { ...asset, created: meta.createdAt }
 }
 
 // Returns with Blob
@@ -805,15 +814,16 @@ export async function reencodeImage(img: Uint8Array) {
     if (getImageType(img) === 'PNG') return img
     const canvas = document.createElement('canvas')
     const imgObj = new Image()
-    imgObj.src = URL.createObjectURL(new Blob([asBuffer(img)], { type: `image/png` }))
-    await imgObj.decode()
-    let drawHeight = imgObj.height
-    let drawWidth = imgObj.width
-    canvas.width = drawWidth
-    canvas.height = drawHeight
-    const ctx = canvas.getContext('2d')
-    ctx.drawImage(imgObj, 0, 0, drawWidth, drawHeight)
-    const b64 = canvas.toDataURL('image/png').split(',')[1]
-    const b = Buffer.from(b64, 'base64')
-    return b
+    const src = URL.createObjectURL(new Blob([asBuffer(img)], { type: 'image/png' }))
+    try {
+        imgObj.src = src
+        await imgObj.decode()
+        canvas.width = imgObj.width
+        canvas.height = imgObj.height
+        const ctx = canvas.getContext('2d')
+        ctx.drawImage(imgObj, 0, 0, imgObj.width, imgObj.height)
+        return Buffer.from(canvas.toDataURL('image/png').split(',')[1], 'base64')
+    } finally {
+        URL.revokeObjectURL(src)
+    }
 }

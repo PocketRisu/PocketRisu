@@ -1,0 +1,91 @@
+{
+  "id": "ollama-cloud:kimi-k31-pro",
+  "version": 1,
+  "updatedAt": 1797075345920,
+  "displayName": "Kimi K3.1 Pro",
+  "displayNameI18n": {
+    "ko": "Kimi K3.1 Pro"
+  },
+  "providerBaseId": "ollama-cloud",
+  "description": "Kimi K3.1 Pro hosted on Ollama Cloud (kimi-k3.1-pro:cloud).",
+  "descriptionI18n": {
+    "ko": "Kimi K3.1 Pro (Ollama Cloud, kimi-k3.1-pro:cloud)."
+  },
+  "tags": [
+    "ollama",
+    "cloud",
+    "kimi"
+  ],
+  "sortOrder": 616,
+  "modelId": "kimi-k3.1-pro:cloud",
+  "endpoint": {
+    "kind": "static",
+    "url": "https://ollama.com/v1/chat/completions"
+  },
+  "auth": {
+    "kind": "bearer",
+    "fields": [
+      "apiKey"
+    ]
+  },
+  "defaults": {},
+  "schema": [
+    {
+      "key": "reasoning_effort",
+      "type": "string",
+      "label": "Reasoning Effort",
+      "enum": [
+        {
+          "value": "none",
+          "label": "None"
+        },
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "medium",
+          "label": "Medium"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        },
+        {
+          "value": "max",
+          "label": "Max"
+        }
+      ],
+      "mapsTo": {
+        "target": "body",
+        "path": "reasoning_effort"
+      }
+    }
+  ],
+  "uiSchema": {
+    "groups": [],
+    "fields": []
+  },
+  "capabilities": [
+    "streaming",
+    "reasoning",
+    "vision",
+    "tools",
+    "json"
+  ],
+  "sourceUrls": [
+    "https://ollama.com/v1/models",
+    "https://ollama.com/library/kimi-k3.1-pro",
+    "https://docs.ollama.com/api/openai-compatibility"
+  ],
+  "limits": {
+    "known": true,
+    "contextWindowTokens": 1048576,
+    "sourceUrls": [
+      "https://ollama.com/library/kimi-k3.1-pro",
+      "https://ollama.com/api/show"
+    ]
+  },
+  "recommendedTokenizer": "tik",
+  "profileStatus": "current"
+}

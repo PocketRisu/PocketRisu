@@ -68,3 +68,46 @@ describe('searchSettings — advanced settings tabs and moved items', () => {
         expect(hitsFor('image', 'adv.newImgBeta')).toEqual([{ route: SettingsRoute.InlayImageGallery, subTab: 1 }])
     })
 })
+
+describe('settings search destinations', () => {
+    test.each(['장기기억', '장기 기억', 'hypamemory', 'long term memory'])('opens the memory preset list for %s', query => {
+        expect(searchSettings(query, ctx)).toContainEqual(expect.objectContaining({
+            route: SettingsRoute.LongTermMemory, subTab: 0,
+        }))
+    })
+
+    test.each(['임베딩', 'embedding'])('opens the embedding tab for %s', query => {
+        expect(searchSettings(query, ctx)).toContainEqual(expect.objectContaining({
+            route: SettingsRoute.LongTermMemory, subTab: 1,
+        }))
+    })
+
+    test('the named disclosure itself is a target even if its editor has no label', () => {
+        expect(hitsFor('presetRegex', 'promptPreset.advanced.regex')).toEqual([{ route: SettingsRoute.PromptPreset, subTab: 3 }])
+    })
+
+    test.each(['main prompt', 'global note', '메인 프롬프트', 'jailbreak'])('uses the preset editor for %s even without a template', query => {
+        expect(hitsFor(query, 'promptPreset.editor')).toEqual([{ route: SettingsRoute.PromptPreset, subTab: 1 }])
+        expect(searchSettings(query, ctx).some(hit => hit.route === SettingsRoute.Prompt)).toBe(false)
+    })
+
+    test('template search opens the section with the opt-in switch', () => {
+        expect(hitsFor('prompt template', 'promptPreset.advanced.template')).toEqual([{ route: SettingsRoute.PromptPreset, subTab: 3 }])
+    })
+
+    test('does not point at the retired Other Bots tab', () => {
+        expect(searchSettings('memory', ctx)).not.toContainEqual(expect.objectContaining({
+            route: SettingsRoute.OtherBots, subTab: 0,
+        }))
+    })
+
+    test.each([
+        ['API 키 관리', SettingsRoute.ModelPreset, 1],
+        ['api key manager', SettingsRoute.ModelPreset, 1],
+        ['모델 프리셋 설정', SettingsRoute.ModelPreset, 2],
+        ['인레이 설정', SettingsRoute.InlayImageGallery, 1],
+        ['sidebar', SettingsRoute.Accessibility, 2],
+    ] as const)('finds the tab for %s', (query, route, subTab) => {
+        expect(searchSettings(query, ctx)).toContainEqual(expect.objectContaining({ route, subTab }))
+    })
+})

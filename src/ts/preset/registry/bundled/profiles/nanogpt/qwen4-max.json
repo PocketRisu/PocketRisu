@@ -1,0 +1,85 @@
+{
+  "id": "nanogpt:qwen4-max",
+  "version": 1,
+  "updatedAt": 1797075345920,
+  "displayName": "Qwen4 Max",
+  "displayNameI18n": {
+    "ko": "Qwen4 Max"
+  },
+  "providerBaseId": "nanogpt",
+  "description": "Qwen4 Max via NanoGPT (qwen/qwen4-max).",
+  "descriptionI18n": {
+    "ko": "Qwen4 Max (NanoGPT, qwen/qwen4-max)."
+  },
+  "tags": [
+    "nanogpt",
+    "qwen"
+  ],
+  "sortOrder": 557,
+  "modelId": "qwen/qwen4-max",
+  "endpoint": {
+    "kind": "static",
+    "url": "https://nano-gpt.com/api/v1/chat/completions"
+  },
+  "auth": {
+    "kind": "bearer",
+    "fields": [
+      "apiKey"
+    ]
+  },
+  "defaults": {},
+  "schema": [
+    {
+      "key": "reasoning_effort",
+      "type": "string",
+      "label": "Reasoning Effort",
+      "enum": [
+        {
+          "value": "none",
+          "label": "None"
+        },
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        },
+        {
+          "value": "xhigh",
+          "label": "Extra High"
+        }
+      ],
+      "mapsTo": {
+        "target": "body",
+        "path": "reasoning_effort"
+      }
+    }
+  ],
+  "uiSchema": {
+    "groups": [],
+    "fields": []
+  },
+  "capabilities": [
+    "streaming",
+    "reasoning",
+    "vision",
+    "tools",
+    "json"
+  ],
+  "sourceUrls": [
+    "https://nano-gpt.com/api/v1/models?detailed=true",
+    "https://nano-gpt.com/docs"
+  ],
+  "limits": {
+    "known": true,
+    "contextWindowTokens": 1000000,
+    "maxOutputTokens": 131072,
+    "sourceUrls": [
+      "https://nano-gpt.com/api/v1/models?detailed=true"
+    ]
+  },
+  "recommendedTokenizer": "tik",
+  "profileStatus": "current"
+}

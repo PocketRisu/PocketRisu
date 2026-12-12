@@ -137,6 +137,8 @@ docker compose pull && docker compose up -d
 
 채팅·캐릭터 등 모든 데이터는 Docker 볼륨(`risuai-save`)에 저장됩니다. 업데이트해도 데이터는 유지됩니다.
 
+공개 이용 통계를 표시하거나 조회하지 않으려면 서버 환경 변수에 `RISU_PUBLIC_STATS_CHECK=false`를 설정하고 재시작하세요. 업데이트 확인은 `RISU_UPDATE_CHECK`로 따로 설정합니다.
+
 
 ---
 

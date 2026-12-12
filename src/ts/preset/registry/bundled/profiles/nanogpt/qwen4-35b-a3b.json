@@ -1,0 +1,83 @@
+{
+  "id": "nanogpt:qwen4-35b-a3b",
+  "version": 1,
+  "updatedAt": 1797075345920,
+  "displayName": "Qwen4 35B A3B",
+  "displayNameI18n": {
+    "ko": "Qwen4 35B A3B"
+  },
+  "providerBaseId": "nanogpt",
+  "description": "Qwen4 35B A3B via NanoGPT (qwen/qwen4-35b-a3b).",
+  "descriptionI18n": {
+    "ko": "Qwen4 35B A3B (NanoGPT, qwen/qwen4-35b-a3b)."
+  },
+  "tags": [
+    "nanogpt",
+    "qwen"
+  ],
+  "sortOrder": 558,
+  "modelId": "qwen/qwen4-35b-a3b",
+  "endpoint": {
+    "kind": "static",
+    "url": "https://nano-gpt.com/api/v1/chat/completions"
+  },
+  "auth": {
+    "kind": "bearer",
+    "fields": [
+      "apiKey"
+    ]
+  },
+  "defaults": {},
+  "schema": [
+    {
+      "key": "reasoning_effort",
+      "type": "string",
+      "label": "Reasoning Effort",
+      "enum": [
+        {
+          "value": "none",
+          "label": "None"
+        },
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "medium",
+          "label": "Medium"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        }
+      ],
+      "mapsTo": {
+        "target": "body",
+        "path": "reasoning_effort"
+      }
+    }
+  ],
+  "uiSchema": {
+    "groups": [],
+    "fields": []
+  },
+  "capabilities": [
+    "streaming",
+    "reasoning",
+    "tools"
+  ],
+  "sourceUrls": [
+    "https://nano-gpt.com/api/v1/models?detailed=true",
+    "https://nano-gpt.com/docs"
+  ],
+  "limits": {
+    "known": true,
+    "contextWindowTokens": 1048576,
+    "maxOutputTokens": 32768,
+    "sourceUrls": [
+      "https://nano-gpt.com/api/v1/models?detailed=true"
+    ]
+  },
+  "recommendedTokenizer": "tik",
+  "profileStatus": "current"
+}

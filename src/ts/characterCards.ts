@@ -17,6 +17,7 @@ import type { OnnxModelFiles } from "./process/transformers"
 import { CharXImporter, CharXSkippableChecker, CharXWriter } from "./process/processzip"
 import { exportModuleLegacy, readModule, type RisuModule } from "./process/modules"
 import { filterBlockedRealmCards, isRealmCreatorBlocked } from "./realmBlocking"
+import { cardDownloadName } from "./cardExport"
 import { normalizeOnboarding } from "./onboarding"
 
 
@@ -31,10 +32,10 @@ export function isTrustedHubOrigin(origin: string) {
     return import.meta.env.DEV && (origin === 'http://127.0.0.1' || origin.startsWith('http://127.0.0.1:'));
 }
 
-export async function importCharacter() {
+export async function importCharacter(pickedFiles?: File[]) {
     try {
-        const files = await selectFileByDom(["*"], 'multiple')
-        if(!files){
+        const files = pickedFiles ?? await selectFileByDom(["*"], 'multiple')
+        if(!files.length){
             return
         }
 
@@ -657,21 +658,17 @@ function convertOffSpecCards(charaData:OldTavernChar|CharacterCardV2Risu, imgp:s
 }
 
 export async function exportChar(charaID:number):Promise<string> {
-    const db = getDatabase({snapshot: true})
-    let char = safeStructuredClone(db.characters[charaID])
-
-    if(!char.image){
-        const res = await fetch('/none.webp')
-        const data = new Uint8Array(await res.arrayBuffer())
-        char.image = await saveAsset(data)
-    }
-
-    const option = await alertCardExport()
+    const source = getDatabase().characters[charaID]
+    if (!source) return 'cancel'
+    // Cards never include chat history. Keep the clicked character stable
+    // across the dialog without traversing unrelated characters or messages.
+    const char = safeStructuredClone({ ...source, chats: [] })
+    const option = await alertCardExport('', { name: char.name, hasAssets: isCharacterHasAssets(char) })
     if(option.type === ''){
-        exportCharacterCard(char, option.type2 === 'json' ? 'json' : (option.type2 === 'charx' ? 'charx' : option.type2 === 'charxJpeg' ? 'charxJpeg' : 'png'), {spec: 'v3'})
+        await exportCharacterCard(char, option.type2 === 'json' ? 'json' : (option.type2 === 'charx' ? 'charx' : option.type2 === 'charxJpeg' ? 'charxJpeg' : 'png'), {spec: 'v3'})
     }
     else if(option.type === 'ccv2'){
-        exportCharacterCard(char,'png', {spec: 'v2'})
+        await exportCharacterCard(char,'png', {spec: 'v2'})
     }
     else if(option.type !== ''){
         return option.type
@@ -1247,8 +1244,6 @@ export async function exportCharacterCard(char:character, type:'png'|'json'|'cha
     spec?:'v2'|'v3'
     onProgress?:(msg:string, pct:number) => void
 } = {}) {
-    char = await hydrateCharacterAssets(safeStructuredClone(char))
-    let img = await readCardExportImage(char.image)
     const spec:'v2'|'v3' = arg.spec ?? 'v2' //backward compatibility
     const onProgress = arg.onProgress ?? ((msg:string, pct:number) => {
         if (pct >= 100) {
@@ -1258,18 +1253,14 @@ export async function exportCharacterCard(char:character, type:'png'|'json'|'cha
         }
     })
     try{
+        char = await hydrateCharacterAssets(safeStructuredClone({ ...char, chats: [] }))
+        let img = await readCardExportImage(char.image)
         char.image = ''
         img = type === 'png' ? (await reencodeImage(img)) : img
         const localWriter = arg.writer ?? (new LocalWriter())
         if(!arg.writer && type !== 'json'){
-            const nameExt = {
-                'png': ['Image File', 'png'],
-                'json': ['JSON File', 'json'],
-                'charx': ['CharX File', 'charx'],
-                'charxJpeg': ['CharX Embeded Jpeg', 'jpeg']
-            }
-            const ext = nameExt[type]
-            await (localWriter as LocalWriter).init(ext[0], [ext[1]])
+            const { base, extension } = cardDownloadName(char.name, type)
+            await (localWriter as LocalWriter).init(base, [extension])
         }
         const writer = (type === 'charx' || type === 'charxJpeg') ? (new CharXWriter(localWriter)) : type === 'json' ? (new BlankWriter()) : (new PngChunk.streamWriter(img, localWriter))
         await writer.init()
@@ -1505,6 +1496,8 @@ export async function exportCharacterCard(char:character, type:'png'|'json'|'cha
 
     }
     catch(e){
+        // Only the outer exporter can decide whether the package completed.
+        if (arg.writer) throw e
         alertError(e)
     }
 }

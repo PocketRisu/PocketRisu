@@ -1,0 +1,81 @@
+{
+  "id": "nanogpt:glm-54",
+  "version": 1,
+  "updatedAt": 1797075345920,
+  "displayName": "GLM 5.4",
+  "displayNameI18n": {
+    "ko": "GLM 5.4"
+  },
+  "providerBaseId": "nanogpt",
+  "description": "GLM 5.4 via NanoGPT (z-ai/glm-5.4).",
+  "descriptionI18n": {
+    "ko": "GLM 5.4 (NanoGPT, z-ai/glm-5.4)."
+  },
+  "tags": [
+    "nanogpt",
+    "glm"
+  ],
+  "sortOrder": 555,
+  "modelId": "z-ai/glm-5.4",
+  "endpoint": {
+    "kind": "static",
+    "url": "https://nano-gpt.com/api/v1/chat/completions"
+  },
+  "auth": {
+    "kind": "bearer",
+    "fields": [
+      "apiKey"
+    ]
+  },
+  "defaults": {},
+  "schema": [
+    {
+      "key": "reasoning_effort",
+      "type": "string",
+      "label": "Reasoning Effort",
+      "enum": [
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        },
+        {
+          "value": "max",
+          "label": "Max"
+        }
+      ],
+      "mapsTo": {
+        "target": "body",
+        "path": "reasoning_effort"
+      }
+    }
+  ],
+  "uiSchema": {
+    "groups": [],
+    "fields": []
+  },
+  "capabilities": [
+    "streaming",
+    "reasoning",
+    "vision",
+    "tools",
+    "json"
+  ],
+  "sourceUrls": [
+    "https://nano-gpt.com/api/v1/models?detailed=true",
+    "https://nano-gpt.com/docs"
+  ],
+  "limits": {
+    "known": true,
+    "contextWindowTokens": 1048576,
+    "maxOutputTokens": 131072,
+    "sourceUrls": [
+      "https://nano-gpt.com/api/v1/models?detailed=true"
+    ]
+  },
+  "recommendedTokenizer": "tik",
+  "profileStatus": "current"
+}

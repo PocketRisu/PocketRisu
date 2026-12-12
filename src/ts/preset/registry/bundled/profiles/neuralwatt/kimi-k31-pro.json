@@ -1,0 +1,88 @@
+{
+  "id": "neuralwatt:kimi-k31-pro",
+  "version": 1,
+  "updatedAt": 1797075345920,
+  "displayName": "Kimi K3.1 Pro",
+  "displayNameI18n": {
+    "ko": "Kimi K3.1 Pro"
+  },
+  "providerBaseId": "neuralwatt",
+  "description": "Kimi K3.1 Pro via NeuralWatt (kimi-k3.1-pro).",
+  "descriptionI18n": {
+    "ko": "Kimi K3.1 Pro (NeuralWatt, kimi-k3.1-pro)."
+  },
+  "tags": [
+    "neuralwatt",
+    "kimi"
+  ],
+  "sortOrder": 549,
+  "modelId": "kimi-k3.1-pro",
+  "endpoint": {
+    "kind": "static",
+    "url": "https://api.neuralwatt.com/v1/chat/completions"
+  },
+  "auth": {
+    "kind": "bearer",
+    "fields": [
+      "apiKey"
+    ]
+  },
+  "defaults": {},
+  "schema": [
+    {
+      "key": "reasoning_effort",
+      "type": "string",
+      "label": "Reasoning Effort",
+      "enum": [
+        {
+          "value": "none",
+          "label": "None"
+        },
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "medium",
+          "label": "Medium"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        },
+        {
+          "value": "max",
+          "label": "Max"
+        }
+      ],
+      "mapsTo": {
+        "target": "body",
+        "path": "reasoning_effort"
+      }
+    }
+  ],
+  "uiSchema": {
+    "groups": [],
+    "fields": []
+  },
+  "capabilities": [
+    "streaming",
+    "reasoning",
+    "vision",
+    "tools",
+    "json"
+  ],
+  "sourceUrls": [
+    "https://api.neuralwatt.com/v1/models",
+    "https://portal.neuralwatt.com/models"
+  ],
+  "limits": {
+    "known": true,
+    "contextWindowTokens": 1048560,
+    "sourceUrls": [
+      "https://api.neuralwatt.com/v1/models"
+    ]
+  },
+  "recommendedTokenizer": "tik",
+  "profileStatus": "current"
+}

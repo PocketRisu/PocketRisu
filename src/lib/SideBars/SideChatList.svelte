@@ -220,7 +220,8 @@
                             if(e.key === 'Enter'){
                                 e.currentTarget.click()
                             }
-                        }} class="text-textcolor2 hover:text-primary mr-1 cursor-pointer" onclick={() => {
+                        }} class="text-textcolor2 hover:text-primary mr-1 cursor-pointer" onclick={(e) => {
+                            e.stopPropagation()
                             editMode = !editMode
                         }}>
                             <PencilIcon size={18}/>
@@ -298,7 +299,8 @@
                                 if(e.key === 'Enter'){
                                     e.currentTarget.click()
                                 }
-                            }} class="text-textcolor2 hover:text-primary mr-1 cursor-pointer" onclick={() => {
+                            }} class="text-textcolor2 hover:text-primary mr-1 cursor-pointer" onclick={(e) => {
+                                e.stopPropagation()
                                 editMode = !editMode
                             }}>
                                 <PencilIcon size={18}/>
@@ -390,7 +392,8 @@
                         if(e.key === 'Enter'){
                             e.currentTarget.click()
                         }
-                    }} class="text-textcolor2 hover:text-primary mr-1 cursor-pointer" onclick={() => {
+                    }} class="text-textcolor2 hover:text-primary mr-1 cursor-pointer" onclick={(e) => {
+                        e.stopPropagation()
                         editMode = !editMode
                     }}>
                         <PencilIcon size={18}/>

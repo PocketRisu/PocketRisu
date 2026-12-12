@@ -1,7 +1,7 @@
 {
   "id": "deepseek:v41-flash-thinking",
-  "version": 1,
-  "updatedAt": 1790150564289,
+  "version": 2,
+  "updatedAt": 1797075345920,
   "displayName": "DeepSeek V4.1 Flash (Thinking)",
   "displayNameI18n": {
     "ko": "DeepSeek V4.1 Flash (Thinking)"
@@ -328,6 +328,7 @@
   "capabilities": [
     "streaming",
     "reasoning",
+    "vision",
     "tools",
     "json"
   ],

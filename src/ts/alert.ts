@@ -28,7 +28,9 @@ export interface alertData{
     datalist?: [string, string][],
     stackTrace?: string;
     defaultValue?: string
+    files?: File[]
     hideText?: boolean
+    card?: { name: string, hasAssets: boolean }
     actions?: AlertAction[]
 }
 
@@ -173,7 +175,9 @@ export async function alertAddCharacter() {
     })
     await waitAlert()
 
-    return get(alertStoreImported).msg
+    const { msg: choice, files } = get(alertStoreImported)
+    if (files) alertStoreImported.set({ type: 'none', msg: '' })
+    return { choice, files }
 }
 
 export async function alertLogin(){
@@ -356,10 +360,11 @@ export async function alertPluginConfirm(msg:string){
     return get(alertStoreImported).msg === 'yes'
 }
 
-export async function alertCardExport(type:string = ''){
+export async function alertCardExport(type:string = '', card?: alertData['card']){
 
     alertStoreImported.set({
         'type': 'cardexport',
+        card,
         'msg': '',
         'submsg': type
     })

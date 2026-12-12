@@ -1,0 +1,138 @@
+{
+  "id": "nanogpt:gpt-63-astra",
+  "version": 1,
+  "updatedAt": 1797075345920,
+  "displayName": "GPT-6.3 Astra",
+  "displayNameI18n": {
+    "ko": "GPT-6.3 Astra"
+  },
+  "providerBaseId": "nanogpt",
+  "description": "GPT-6.3 Astra via NanoGPT (openai/gpt-6.3-astra).",
+  "descriptionI18n": {
+    "ko": "GPT-6.3 Astra (NanoGPT, openai/gpt-6.3-astra)."
+  },
+  "tags": [
+    "nanogpt",
+    "openai",
+    "gpt",
+    "reasoning"
+  ],
+  "sortOrder": 554,
+  "modelId": "openai/gpt-6.3-astra",
+  "endpoint": {
+    "kind": "static",
+    "url": "https://nano-gpt.com/api/v1/chat/completions"
+  },
+  "auth": {
+    "kind": "bearer",
+    "fields": [
+      "apiKey"
+    ]
+  },
+  "defaults": {},
+  "schema": [
+    {
+      "key": "reasoning_effort",
+      "type": "string",
+      "label": "Reasoning Effort",
+      "enum": [
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "medium",
+          "label": "Medium"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        },
+        {
+          "value": "xhigh",
+          "label": "Extra High"
+        },
+        {
+          "value": "max",
+          "label": "Max"
+        }
+      ],
+      "mapsTo": {
+        "target": "body",
+        "path": "reasoning_effort"
+      }
+    }
+  ],
+  "uiSchema": {
+    "groups": [],
+    "fields": [
+      {
+        "key": "temperature",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 1
+      },
+      {
+        "key": "top_p",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 3
+      },
+      {
+        "key": "frequency_penalty",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 4
+      },
+      {
+        "key": "presence_penalty",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 5
+      },
+      {
+        "key": "stop",
+        "widget": "string-array",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 6
+      },
+      {
+        "key": "seed",
+        "widget": "number-input",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 7
+      }
+    ]
+  },
+  "capabilities": [
+    "streaming",
+    "reasoning",
+    "vision",
+    "tools",
+    "json"
+  ],
+  "sourceUrls": [
+    "https://nano-gpt.com/api/v1/models?detailed=true",
+    "https://nano-gpt.com/docs"
+  ],
+  "limits": {
+    "known": true,
+    "contextWindowTokens": 922000,
+    "maxOutputTokens": 128000,
+    "sourceUrls": [
+      "https://nano-gpt.com/api/v1/models?detailed=true"
+    ],
+    "notes": "NanoGPT reports the input limit of 922,000 tokens for the 1,050,000-token window.",
+    "notesI18n": {
+      "ko": "전체 컨텍스트는 1,050,000토큰이며 NanoGPT가 표시하는 입력 한도는 922,000토큰입니다."
+    }
+  },
+  "recommendedTokenizer": "tik",
+  "profileStatus": "current"
+}

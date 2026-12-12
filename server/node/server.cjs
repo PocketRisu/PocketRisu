@@ -33,7 +33,7 @@ const {
 } = require('./logs.cjs');
 const { createRequestLogs } = require('./request-logs.cjs');
 const { applyPatch } = require('fast-json-patch');
-const { decodeRisuSave, encodeRisuSaveLegacy, calculateHash, normalizeJSON, normalizeForwardHeaders, hasRemoteBlocks } = require('./utils.cjs');
+const { decodeRisuSave, encodeRisuSaveLegacy, calculateHash, normalizeJSON, normalizeForwardHeaders, hasRemoteBlocks, hasSplitChatBlocks } = require('./utils.cjs');
 const { createPatchHashCache, decodePointerSegment } = require('./patch-hash-cache.cjs');
 const { clonePatchSnapshot } = require('./patch-selective-clone.cjs');
 const pluginStorage = require('./plugin-storage-store.cjs');
@@ -1669,6 +1669,7 @@ function stopTunnel() {
 // ── Update check ─────────────────────────────────────────────────────────────
 const UPDATE_CHECK_DISABLED = process.env.RISU_UPDATE_CHECK === 'false';
 const UPDATE_CHECK_URL = process.env.RISU_UPDATE_URL || 'https://risu-update-worker.nodridan.workers.dev/check';
+const PUBLIC_STATS_DISABLED = process.env.RISU_PUBLIC_STATS_CHECK === 'false';
 const PUBLIC_STATS_URL = (process.env.RISU_UPDATE_URL || 'https://risu-update-worker.nodridan.workers.dev/check').replace(/\/check$/, '/api/public-stats');
 
 // Re-read on each call so non-portable updates (docker/git pull) without a
@@ -3626,6 +3627,11 @@ const reverseProxyFunc = async (req, res, next) => {
         res.header(headObj);
         // send response status to client
         res.status(originalResponse.status);
+        // fetch gives a null body for 204, 205 and 304; there is nothing to pipe
+        if (!originalResponse.body) {
+            res.end();
+            return;
+        }
         // send response body to client
         await pipeline(originalResponse.body, idle.transform(), res);
 
@@ -3728,6 +3734,11 @@ const reverseProxyFunc_get = async (req, res, next) => {
         res.header(headObj);
         // send response status to client
         res.status(originalResponse.status);
+        // fetch gives a null body for 204, 205 and 304; there is nothing to pipe
+        if (!originalResponse.body) {
+            res.end();
+            return;
+        }
         // send response body to client
         await pipeline(originalResponse.body, idle.transform(), res);
     }
@@ -5574,7 +5585,9 @@ async function buildFullExportDbValue() {
     // (which importers would silently drop).
     const hasArchive = kvList(ARCHIVE_META_PREFIX).length > 0 || kvList(ARCHIVE_PREFIX).length > 0
         || (dbCache[DB_HEX_KEY] ? archivedStubsOf(dbCache[DB_HEX_KEY]).length > 0 : false);
-    if (!hasPluginRows && !hasArchive) return raw;
+    // A copied upstream folder can still hold split chats before the first
+    // PocketRisu save. Older readers need ordinary inline chats in the export.
+    if (!hasPluginRows && !hasArchive && !hasSplitChatBlocks(raw)) return raw;
     const dbObj = await decodeRisuSave(raw);
     if (hasPluginRows) {
         const fromDb = dbObj.pluginCustomStorage;
@@ -8946,6 +8959,7 @@ app.post('/api/inlays/compress', sessionAuthMiddleware, async (req, res) => {
 
 // ── Public stats proxy ───────────────────────────────────────────────────────
 app.get('/api/public-stats', async (req, res) => {
+    if (PUBLIC_STATS_DISABLED) return res.json({ disabled: true });
     try {
         const r = await fetch(PUBLIC_STATS_URL);
         if (!r.ok) { res.status(r.status).json({ error: 'upstream error' }); return; }

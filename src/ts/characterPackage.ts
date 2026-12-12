@@ -4,7 +4,7 @@ import { alertConfirm, alertError, alertStore, alertWait, notifySuccess } from '
 import { exportCharacterCard, importCharacterProcess } from './characterCards'
 import { LocalWriter, readImage, VirtualWriter } from './globalApi.svelte'
 import { language } from 'src/lang'
-import { type character, getDatabase, setDatabase, saveImage, normalizeChat } from './storage/database.svelte'
+import { type character, getCharacterByIndex, getDatabase, setDatabase, saveImage, normalizeChat } from './storage/database.svelte'
 import type { Chat } from './storage/database.svelte'
 import { fetchChatFromServer } from './storage/chatStorage'
 import { selectSingleFile } from './util'
@@ -399,8 +399,7 @@ export async function exportCharacterPackage(
     }
 ): Promise<void> {
     try {
-        const db = getDatabase({ snapshot: true })
-        const char = safeStructuredClone(db.characters[charIndex]) as character
+        const char = getCharacterByIndex(charIndex, { snapshot: true })
         if (!char) {
             alertError('Character not found')
             return
@@ -477,15 +476,7 @@ export async function exportCharacterPackage(
         if (options.includeCharacter) {
             progress(language.characterPackageProgressCharacter)
             const virtualWriter = new VirtualWriter()
-            const charClone = safeStructuredClone(char) as character
-            charClone.image = charClone.image || ''
-            if (!charClone.image) {
-                const res = await fetch('/none.webp')
-                const data = new Uint8Array(await res.arrayBuffer())
-                const { saveAsset } = await import('./globalApi.svelte')
-                charClone.image = await saveAsset(data)
-            }
-            await exportCharacterCard(charClone, 'charx', {
+            await exportCharacterCard(char, 'charx', {
                 writer: virtualWriter,
                 spec: 'v3',
                 onProgress: (msg, pct) => {
@@ -613,9 +604,11 @@ export async function exportCharacterPackage(
 
 // ── Import (new character) ──
 
-export async function importCharacterPackage(): Promise<void> {
+export async function importCharacterPackage(picked?: File): Promise<void> {
     try {
-        const file = await selectSingleFile(['zip'])
+        const file = picked
+            ? { name: picked.name, data: new Uint8Array(await picked.arrayBuffer()) }
+            : await selectSingleFile(['zip'])
         if (!file) return
 
         const parsed = await parseAndValidatePackage(file)

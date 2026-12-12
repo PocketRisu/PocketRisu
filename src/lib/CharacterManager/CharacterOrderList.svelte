@@ -131,7 +131,7 @@
                 <div class="flex items-center gap-2 px-2 py-2 text-textcolor cursor-pointer select-none"
                     role="button" tabindex="0"
                     onclick={() => toggleCollapsed(entry.id)}
-                    onkeydown={(e) => { if (e.key === 'Enter') toggleCollapsed(entry.id) }}>
+                    onkeydown={(e) => { if (e.target === e.currentTarget && e.key === 'Enter') toggleCollapsed(entry.id) }}>
                     {#if isCollapsed}<ChevronRightIcon size={16} class="shrink-0 text-textcolor2"/>{:else}<ChevronDownIcon size={16} class="shrink-0 text-textcolor2"/>{/if}
                     <span class="shrink-0 h-4 w-4 rounded-sm border border-darkborderc {FOLDER_COLOR_CLASS[entry.color] ?? 'bg-bgcolor'}" title={entry.color || language.defaultLabel}></span>
                     <FolderGlyph size={16} class="shrink-0 text-textcolor2"/>

@@ -1,7 +1,7 @@
 {
   "id": "openrouter:glm-53",
-  "version": 1,
-  "updatedAt": 1790150564289,
+  "version": 2,
+  "updatedAt": 1797075345920,
   "displayName": "GLM 5.3",
   "displayNameI18n": {
     "ko": "GLM 5.3"
@@ -45,7 +45,7 @@
   ],
   "limits": {
     "known": true,
-    "contextWindowTokens": 1310720,
+    "contextWindowTokens": 1048576,
     "sourceUrls": [
       "https://openrouter.ai/api/v1/models"
     ],

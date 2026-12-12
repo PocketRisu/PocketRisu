@@ -1,0 +1,141 @@
+{
+  "id": "openrouter:solar-mini-45",
+  "version": 1,
+  "updatedAt": 1797075345920,
+  "displayName": "Solar Mini 4.5",
+  "displayNameI18n": {
+    "ko": "Solar Mini 4.5"
+  },
+  "providerBaseId": "openrouter",
+  "description": "Solar Mini 4.5 via OpenRouter (upstage/solar-mini-4-5).",
+  "descriptionI18n": {
+    "ko": "Solar Mini 4.5 (OpenRouter, upstage/solar-mini-4-5)."
+  },
+  "tags": [
+    "openrouter",
+    "upstage",
+    "solar"
+  ],
+  "sortOrder": 564,
+  "modelId": "upstage/solar-mini-4-5",
+  "endpoint": {
+    "kind": "static",
+    "url": "https://openrouter.ai/api/v1/chat/completions"
+  },
+  "auth": {
+    "kind": "bearer",
+    "fields": [
+      "apiKey"
+    ]
+  },
+  "defaults": {},
+  "schema": [
+    {
+      "key": "reasoning_effort",
+      "type": "string",
+      "label": "Reasoning Effort",
+      "enum": [
+        {
+          "value": "none",
+          "label": "None"
+        },
+        {
+          "value": "minimal",
+          "label": "Minimal"
+        },
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "medium",
+          "label": "Medium"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        },
+        {
+          "value": "xhigh",
+          "label": "Extra High"
+        },
+        {
+          "value": "max",
+          "label": "Max"
+        }
+      ],
+      "mapsTo": {
+        "target": "body",
+        "path": "reasoning.effort"
+      }
+    }
+  ],
+  "uiSchema": {
+    "groups": [],
+    "fields": [
+      {
+        "key": "top_k",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 4
+      },
+      {
+        "key": "min_p",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 5
+      },
+      {
+        "key": "top_a",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 6
+      },
+      {
+        "key": "repetition_penalty",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 9
+      },
+      {
+        "key": "stop",
+        "widget": "string-array",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 10
+      },
+      {
+        "key": "seed",
+        "widget": "number-input",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 11
+      }
+    ]
+  },
+  "capabilities": [
+    "streaming",
+    "reasoning",
+    "tools",
+    "json"
+  ],
+  "sourceUrls": [
+    "https://openrouter.ai/api/v1/models",
+    "https://openrouter.ai/docs",
+    "https://openrouter.ai/upstage/solar-mini-4-5"
+  ],
+  "limits": {
+    "known": true,
+    "contextWindowTokens": 524288,
+    "maxOutputTokens": 131072,
+    "sourceUrls": [
+      "https://openrouter.ai/api/v1/models"
+    ]
+  },
+  "recommendedTokenizer": "tik",
+  "profileStatus": "current"
+}

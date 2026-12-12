@@ -29,3 +29,13 @@ export function groupByFolder(
         { folder: null, indexes: uncategorized },
     ]
 }
+
+/** Filter the display only. Menu moves and drag ordering use the full groups. */
+export function filterFolderGroups(groups: FolderGroup[], texts: string[], search: string): FolderGroup[] {
+    const query = search.trim().toLocaleLowerCase()
+    if (!query) return groups
+    return groups.map(({ folder, indexes }) => ({
+        folder,
+        indexes: indexes.filter(i => (texts[i] ?? '').toLocaleLowerCase().includes(query)),
+    })).filter(group => group.indexes.length > 0)
+}

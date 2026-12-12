@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test, vi } from 'vitest'
+import { runInNewContext } from 'node:vm'
 import { SandboxHost } from './factory'
 
 // collectTransferables() checks `instanceof ImageBitmap`, which happy-dom lacks.
@@ -21,6 +22,56 @@ const onUnhandled = (reason: unknown) => { unhandled.push(reason) }
 afterEach(() => {
     process.off('unhandledRejection', onUnhandled)
     unhandled.length = 0
+})
+
+test('a guest can detect optional root methods without breaking available methods', async () => {
+    const methods = {
+        _getPropertiesForInitialization: () => ({ list: ['version'], version: '3' }),
+        _getAliases: () => ({}),
+        available: () => 'called',
+    }
+    const iframe = document.createElement('iframe')
+    const host = new SandboxHost(methods)
+    const unload = host.run(iframe, `
+        window.result = {
+            available: typeof window.risuai.available,
+            optional: typeof window.risuai.optional,
+            inherited: typeof window.risuai.toString,
+            value: await window.risuai.available(),
+            version: window.risuai.version,
+        };
+        window.finish();
+    `)
+    try {
+        const script = iframe.srcdoc.match(/<script[^>]*>([\s\S]*?)<\/script>/)?.[1]
+        expect(script).toBeTruthy()
+        const callbacks: ((event: unknown) => Promise<void>)[] = []
+        const parent = {
+            postMessage(request: { reqId: string, method: keyof typeof methods }) {
+                const data = { type: 'RESPONSE', reqId: request.reqId, result: methods[request.method]() }
+                for (const callback of callbacks) void callback({ source: parent, data, ports: [] })
+            },
+        }
+        const guest = {
+            parent,
+            addEventListener: (_type: string, callback: (event: unknown) => Promise<void>) => callbacks.push(callback),
+            postMessage: () => {},
+            result: undefined,
+            finish: () => {},
+        }
+        const finished = new Promise<void>(resolve => { guest.finish = resolve })
+        runInNewContext(script!, {
+            window: guest, document: { querySelector: () => null },
+            console: { log: () => {}, error: () => {} },
+            MessagePort, ImageBitmap, AbortSignal,
+        })
+        await finished
+        expect(guest.result).toEqual({
+            available: 'function', optional: 'undefined', inherited: 'undefined', value: 'called', version: '3',
+        })
+    } finally {
+        unload()
+    }
 })
 
 describe('SandboxHost.terminate', () => {
@@ -53,4 +104,92 @@ describe('SandboxHost.terminate', () => {
 
         expect(unhandled).toEqual([])
     })
+})
+
+describe('abort during a V3 stream', () => {
+    test.each(['stream', 'plain', 'cancel', 'error'] as const)('host controller lifetime: %s', async mode => {
+        let signal: AbortSignal
+        const host = new SandboxHost({
+            nativeFetch: ({ signal: received }) => {
+                signal = received
+                if (mode === 'plain') return true
+                if (mode === 'stream') return new Response(new ReadableStream())
+                return new ReadableStream({ start(c) { if (mode === 'error') c.error(new Error('failed')) } })
+            },
+        })
+        const iframe = document.createElement('iframe')
+        const postMessage = vi.fn()
+        Object.defineProperty(iframe, 'contentWindow', { value: { postMessage } })
+        const stop = host.run(iframe, '')
+        const send = (data: unknown) => (host as any).messageHandlerRef({ source: iframe.contentWindow, data })
+        try {
+            await send({ type: 'CALL_ROOT', method: 'nativeFetch', reqId: 'fetch',
+                args: [{ signal: { __type: 'ABORT_SIGNAL_REF', abortId: 'a' } }] })
+            const [response, , ports] = postMessage.mock.calls[0]
+            expect(response.error).toBeUndefined()
+            if (mode === 'error' || mode === 'cancel') {
+                ports[0].postMessage(mode === 'error' ? { pull: true } : { cancel: true })
+                await vi.waitFor(() => expect((host as any).abortControllers.size).toBe(0))
+            }
+            await send({ type: 'ABORT_SIGNAL', abortId: 'a' })
+            expect(signal.aborted).toBe(mode === 'stream')
+            expect((host as any).abortControllers.size).toBe(0)
+        } finally { stop() }
+    })
+
+    test('guest provider keeps its signal after returning a stream', async () => {
+        const iframe = document.createElement('iframe')
+        const host = new SandboxHost({ _getPropertiesForInitialization() {}, _getAliases() {}, addProvider() {} })
+        const stop = host.run(iframe, `
+            await window.risuai.addProvider(signal => {
+                window.signal = signal;
+                return { success: true, content: new ReadableStream() };
+            });
+        `)
+        try {
+            let dispatch: (data: any) => Promise<void>
+            let registered: (id: string) => void
+            const registration = new Promise<string>(resolve => { registered = resolve })
+            let port: MessagePort
+            const parent = {
+                postMessage(data: any, _origin: string, ports: MessagePort[]) {
+                    if (data.type === 'CALLBACK_RETURN') { port = ports[0]; return }
+                    if (data.method === 'addProvider') registered(data.args[0].id)
+                    void dispatch({ type: 'RESPONSE', reqId: data.reqId, result: { list: [] } })
+                },
+            }
+            const guest = {
+                parent, signal: null as AbortSignal | null,
+                addEventListener(_type: string, cb: Function) {
+                    dispatch = data => cb({ data, source: parent, ports: [] })
+                },
+            }
+            runInNewContext(iframe.srcdoc.match(/<script[^>]*>([\s\S]*?)<\/script>/)![1], {
+                window: guest, document: { querySelector: () => null },
+                console, MessagePort, MessageChannel, ImageBitmap, ReadableStream, AbortController, AbortSignal,
+            })
+            const id = await registration
+            await dispatch({ type: 'INVOKE_CALLBACK', id, reqId: 'cb', args: [{ __type: 'ABORT_SIGNAL_REF', abortId: 's' }] })
+            await dispatch({ type: 'ABORT_SIGNAL', abortId: 's' })
+            port.postMessage({ cancel: true })
+            expect(guest.signal?.aborted).toBe(true)
+        } finally { stop() }
+    })
+})
+
+test('releases a call once after the last stream closes', async () => {
+    const host = new SandboxHost({})
+    const release = vi.fn()
+    const ended = () => new ReadableStream({ start(controller) { controller.close() } })
+    const { ports, cleanups } = (host as any).replaceStreamsWithPorts({ a: ended(), b: ended() }, release)
+    try {
+        for (const [i, port] of ports.entries()) {
+            const done = new Promise(resolve => { port.onmessage = resolve })
+            port.postMessage({ pull: true })
+            await done
+            expect(release).toHaveBeenCalledTimes(i)
+        }
+        for (const cleanup of cleanups) cleanup()
+        expect(release).toHaveBeenCalledTimes(1)
+    } finally { host.terminate() }
 })

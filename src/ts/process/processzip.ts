@@ -74,11 +74,15 @@ export class CharXWriter{
         const imgBlob = new Blob([asBuffer(img)], {type: 'image/jpeg'})
         const imgURL = URL.createObjectURL(imgBlob)
         const imgElement = document.createElement('img')
-        imgElement.src = imgURL
-        await imgElement.decode()
-        canvas.width = imgElement.width
-        canvas.height = imgElement.height
-        ctx.drawImage(imgElement, 0, 0)
+        try {
+            imgElement.src = imgURL
+            await imgElement.decode()
+            canvas.width = imgElement.width
+            canvas.height = imgElement.height
+            ctx.drawImage(imgElement, 0, 0)
+        } finally {
+            URL.revokeObjectURL(imgURL)
+        }
         const blob = await (new Promise((res:BlobCallback, rej) => {
             canvas.toBlob(res, 'image/jpeg')
         }))
