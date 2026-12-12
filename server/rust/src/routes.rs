@@ -4260,7 +4260,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
     let uncompressed = Router::new()
         .route("/proxy", routing::any(proxy))
         .route("/proxy2", routing::any(proxy))
-        .route("/hub-proxy/{rest}", routing::any(hub))
+        .route("/hub-proxy/{*rest}", routing::get(hub).post(hub))
         .route("/api/backup/export", routing::get(export_backup_route))
         .route("/api/backup/server/download/{filename}", routing::get(backup_server_download_route));
     uncompressed
