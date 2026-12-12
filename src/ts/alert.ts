@@ -30,6 +30,7 @@ export interface alertData{
     defaultValue?: string
     files?: File[]
     hideText?: boolean
+    card?: { name: string, hasAssets: boolean }
     actions?: AlertAction[]
 }
 
@@ -359,10 +360,11 @@ export async function alertPluginConfirm(msg:string){
     return get(alertStoreImported).msg === 'yes'
 }
 
-export async function alertCardExport(type:string = ''){
+export async function alertCardExport(type:string = '', card?: alertData['card']){
 
     alertStoreImported.set({
         'type': 'cardexport',
+        card,
         'msg': '',
         'submsg': type
     })

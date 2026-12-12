@@ -10,6 +10,7 @@ import {
     listInlayAssets,
     listInlayExplorerItems,
     postInlayAsset,
+    reencodeImage,
     removeInlayAsset,
     scanLocalInlayReferences,
     setInlayAsset,
@@ -654,6 +655,25 @@ describe('createInlayFromData', () => {
         vi.unstubAllGlobals()
         URL.createObjectURL = origCreateObjectURL
         URL.revokeObjectURL = origRevokeObjectURL
+    })
+
+    test('a broken attachment rejects and releases its URL instead of waiting forever', async () => {
+        vi.mocked(URL.createObjectURL).mockReturnValue('blob:bad-image')
+        await expect(postInlayAsset({ name: 'broken.png', data: new Uint8Array([1]) })).rejects.toThrow(/Failed to decode/)
+        expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:bad-image')
+        expect(nodeStorageMap.size).toBe(0)
+    }, 1000)
+
+    test('an attachment keeps its filename and releases its URL after encoding', async () => {
+        const id = await postInlayAsset({ name: 'photo.webp', data: new Uint8Array([1]) })
+        expect(await getInlayAssetBlob(id!)).toMatchObject({ name: 'photo.webp', type: 'image' })
+        expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:fake-url')
+    })
+
+    test('failed export image conversion also releases the blob', async () => {
+        vi.stubGlobal('Image', class { async decode() { throw new Error('bad bytes') } })
+        await expect(reencodeImage(new Uint8Array([1]))).rejects.toThrow('bad bytes')
+        expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:fake-url')
     })
 
     test('creates an image inlay from a data URI string', async () => {
