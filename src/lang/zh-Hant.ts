@@ -610,6 +610,7 @@ export const languageChineseTraditional = {
     "plugin": "外掛",
     "language": "語言",
     "UiLanguage": "UI 語言",
+    "newPersona": "新增使用者人設",
     "createfromScratch": "從空白建立",
     "importCharacter": "匯入角色",
     "translator": "翻譯器",

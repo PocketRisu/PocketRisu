@@ -19,9 +19,11 @@
 <!-- data-setting-id: anchor for settings search deep-links (searchIndex.ts) -->
 <div
     class="flex justify-between py-3 border-t border-darkborderc {wideControl ? 'flex-col gap-2 sm:flex-row sm:items-center sm:gap-3' : 'items-center gap-3'}"
+    class:flex-wrap={item.type === 'select'}
     data-setting-id={item.id}
 >
-    <div class="flex flex-col min-w-0">
+    <!-- Wrap only when a select would leave less than 4rem for the label. -->
+    <div class="flex flex-col min-w-0 {item.type === 'select' ? 'flex-[1_0_4rem]' : ''}">
         <SettingFieldLabel
             label={getLabel(item)}
             helpKey={item.helpKey}
@@ -29,5 +31,5 @@
             showExperimental={item.showExperimental}
         />
     </div>
-    <div class="shrink-0 {wideControl ? 'w-full sm:w-auto' : ''}">{@render control?.()}</div>
+    <div class="shrink-0 {item.type === 'select' ? 'w-48 max-w-full' : ''} {wideControl ? 'w-full sm:w-auto' : ''}">{@render control?.()}</div>
 </div>

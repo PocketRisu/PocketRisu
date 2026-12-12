@@ -699,6 +699,7 @@ export const languageKorean = {
   plugin: "플러그인",
   language: "언어",
   UiLanguage: "UI 언어",
+  newPersona: "새 페르소나",
   createfromScratch: "새 캐릭터 생성",
   importCharacter: "캐릭터 임포트",
   translator: "번역기",

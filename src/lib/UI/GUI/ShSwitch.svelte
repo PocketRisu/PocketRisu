@@ -76,7 +76,7 @@
             'pointer-events-none block ring-0 transition-transform ' +
             'rtl:data-[state=checked]:translate-x-[calc(-100%)] ' +
             'bg-white rounded-full ' +
-            'group-data-[size=default]/switch:size-4 group-data-[size=sm]/switch:size-3 ' +
+            'group-data-[size=default]/switch:size-[16px] group-data-[size=sm]/switch:size-[12px] ' +
             'group-data-[size=default]/switch:data-[state=checked]:translate-x-[calc(100%-2px)] ' +
             'group-data-[size=sm]/switch:data-[state=checked]:translate-x-[calc(100%-2px)] ' +
             'group-data-[size=default]/switch:data-[state=unchecked]:translate-x-0 ' +

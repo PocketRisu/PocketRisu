@@ -1,7 +1,8 @@
 <script lang="ts">
+    import ShPickerDialog from "src/lib/UI/GUI/ShPickerDialog.svelte";
     // Read-only model preset picker (chat/character model binding). Grouped by
     // folder; editing and folder management live in Settings → Model Presets.
-    import { SettingsIcon, XIcon } from "@lucide/svelte";
+    import { SettingsIcon } from "@lucide/svelte";
     import { language } from "../../lang";
     import { DBState, modelPresetSelectCallback } from 'src/ts/stores.svelte';
     import { get } from 'svelte/store';
@@ -35,16 +36,7 @@
     }
 </script>
 
-<div class="absolute w-full h-full z-40 bg-black/50 flex justify-center items-center">
-    <div class="bg-darkbg p-4 break-any rounded-md flex flex-col max-w-3xl w-124 max-h-full overflow-y-auto max-sm:w-full max-sm:h-full max-sm:max-w-none max-sm:rounded-none">
-        <div class="flex items-center text-textcolor mb-3">
-            <h2 class="mt-0 mb-0">{language.modelPresets}</h2>
-            <div class="grow flex justify-end">
-                <button aria-label={language.close} class="text-textcolor2 hover:text-primary rounded-md p-1 cursor-pointer" onclick={close}>
-                    <XIcon size={24}/>
-                </button>
-            </div>
-        </div>
+<ShPickerDialog title={language.modelPresets} {close}>
         <FolderPickerList
             folders={DBState.db.modelPresetFolders ?? []}
             itemFolderIds={DBState.db.modelPresets.map(p => p.folderId)}
@@ -66,12 +58,4 @@
             onclick={() => { close(); openSettings(SettingsRoute.ModelPreset) }}>
             <SettingsIcon size={16}/><span>{language.presetManage}</span>
         </button>
-    </div>
-</div>
-
-<style>
-    .break-any{
-        word-break: normal;
-        overflow-wrap: anywhere;
-    }
-</style>
+</ShPickerDialog>

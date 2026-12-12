@@ -129,7 +129,7 @@
         onDelete={deletePersona}
     >
         {#snippet actions()}
-            <ShButton size="sm" onclick={createPersona}><PlusIcon />{language.createfromScratch}</ShButton>
+            <ShButton size="sm" onclick={createPersona}><PlusIcon />{language.newPersona}</ShButton>
             <ShButton size="sm" variant="outline" onclick={importPersona}><HardDriveUploadIcon />{language.import}</ShButton>
         {/snippet}
         {#snippet itemContent(index)}

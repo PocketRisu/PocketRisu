@@ -551,6 +551,7 @@ export const languageSpanish = {
     "plugin": "Plugin",
     "language": "Idioma",
     "UiLanguage": "Idioma de la Interfaz",
+    "newPersona": "Nueva persona",
     "createfromScratch": "Crear desde Cero",
     "importCharacter": "Importar Personaje",
     "translator": "Traductor",

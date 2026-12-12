@@ -551,6 +551,7 @@ export const languageVietnamese = {
     "plugin": "Cắm vào",
     "language": "Ngôn ngữ",
     "UiLanguage": "Ngôn ngữ giao diện người dùng",
+    "newPersona": "Persona mới",
     "createfromScratch": "Tạo từ đầu",
     "importCharacter": "Nhập ký tự",
     "translator": "Người phiên dịch",

@@ -1,7 +1,8 @@
 <script lang="ts">
+    import ShPickerDialog from "src/lib/UI/GUI/ShPickerDialog.svelte";
     // Read-only persona picker (sidebar / chat). Grouped by folder; editing and
     // folder management live in Settings → Persona.
-    import { SettingsIcon, XIcon } from "@lucide/svelte";
+    import { SettingsIcon } from "@lucide/svelte";
     import { language } from "../../lang";
     import { DBState, selectedCharID } from 'src/ts/stores.svelte';
     import { changeUserPersona } from "src/ts/persona";
@@ -33,16 +34,7 @@
     }
 </script>
 
-<div class="absolute w-full h-full z-40 bg-black/50 flex justify-center items-center">
-    <div class="bg-darkbg p-4 break-any rounded-md flex flex-col max-w-3xl w-96 max-h-full overflow-y-auto max-sm:w-full max-sm:h-full max-sm:max-w-none max-sm:rounded-none">
-        <div class="flex items-center text-textcolor mb-3">
-            <h2 class="mt-0 mb-0 font-bold">{language.persona}</h2>
-            <div class="grow flex justify-end">
-                <button aria-label={language.close} class="text-textcolor2 hover:text-primary rounded-md p-1 cursor-pointer" onclick={close}>
-                    <XIcon size={24}/>
-                </button>
-            </div>
-        </div>
+<ShPickerDialog title={language.persona} {close} variant="narrow">
         {#if bindingMode}
             <button onclick={() => select(-1)}
                 class="flex items-center gap-2 text-textcolor border-t border-darkborderc p-2 mb-2 cursor-pointer hover:bg-selected/30"
@@ -81,12 +73,4 @@
             onclick={() => { close(); openSettings(SettingsRoute.Persona) }}>
             <SettingsIcon size={16}/><span>{language.personaManage}</span>
         </button>
-    </div>
-</div>
-
-<style>
-    .break-any{
-        word-break: normal;
-        overflow-wrap: anywhere;
-    }
-</style>
+</ShPickerDialog>

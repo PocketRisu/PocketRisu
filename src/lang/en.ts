@@ -623,6 +623,7 @@ export const languageEnglish = {
     plugin: "Plugin",
     language: "Language",
     UiLanguage: "UI Language",
+    newPersona: "New persona",
     createfromScratch: "Create from Scratch",
     importCharacter: "Import Character",
     translator: "Translator",
