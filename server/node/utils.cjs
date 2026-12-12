@@ -1,3 +1,4 @@
+const { attachSplitChats } = require('./splitChats.mjs');
 const { Packr, Unpackr, decode } = require('msgpackr');
 const fflate = require('fflate');
 const { randomUUID } = require('crypto');
@@ -238,6 +239,7 @@ class RisuSaveDecoder {
         // `onBlockError({ name, type, error })` is told about every block that
         // could not be read or applied and was skipped.
         const { resolveRemote = null, onBlockError = null } = options;
+        const chatRecords = [];
         let offset = magicRisuSaveHeader.length;
         let db = {};
 
@@ -296,6 +298,9 @@ class RisuSaveDecoder {
                         }
                         break;
                     }
+                    case RisuSaveType.CHAT:
+                        chatRecords.push(JSON.parse(this.blocks[key].content));
+                        break;
                     case RisuSaveType.CHARACTER_WITH_CHAT:
                     case RisuSaveType.CHARACTER_WITHOUT_CHAT: {
                         db.characters ??= [];
@@ -372,6 +377,7 @@ class RisuSaveDecoder {
         if(!Array.isArray(db.characters)){
             db.characters = [];
         }
+        attachSplitChats(db.characters, chatRecords);
         // Fix botpreset bugs
         if (!Array.isArray(db.botPresets) || db.botPresets.length === 0) {
             db.botPresets = [{ ...presetTemplate, id: randomUUID() }];
@@ -445,13 +451,14 @@ async function _decodeRisuSaveInternal(data, options = {}) {
 }
 
 /**
- * Cheap scan: does this buffer contain any REMOTE blocks?
+ * Cheap scan: does this buffer contain a block of the given type?
  * Walks block headers without parsing block content, so it's safe to call on
  * very large RisuSave buffers. Returns false for any non-"risusave" format.
  * @param {Uint8Array|Buffer} data
+ * @param {number} target
  * @returns {boolean}
  */
-function hasRemoteBlocks(data) {
+function hasBlock(data, target) {
     if (!data || data.length < magicRisuSaveHeader.length) return false;
     if (checkHeader(data) !== 'risusave') return false;
 
@@ -467,7 +474,7 @@ function hasRemoteBlocks(data) {
             (data[lengthOffset + 1] << 8) |
             (data[lengthOffset + 2] << 16) |
             (data[lengthOffset + 3] << 24);
-        if (type === RisuSaveType.REMOTE) return true;
+        if (type === target) return true;
         offset = lengthOffset + 4 + (blockLength >>> 0);
     }
     return false;
@@ -628,7 +635,8 @@ module.exports = {
     normalizeForwardHeaders,
     checkHeader,
     checkCompressionStreams,
-    hasRemoteBlocks,
+    hasRemoteBlocks: data => hasBlock(data, RisuSaveType.REMOTE),
+    hasSplitChatBlocks: data => hasBlock(data, RisuSaveType.CHAT) || hasBlock(data, RisuSaveType.CHARACTER_WITHOUT_CHAT),
 
     // Constants
     RisuSaveType,
