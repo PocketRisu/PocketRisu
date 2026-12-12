@@ -128,7 +128,7 @@ jobs:
           NODE_VERSION="24.14.1"
           mkdir -p portable/bin
           curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-win-x64.zip" -o node.zip
-          unzip -q node.zip
+          7z x -y node.zip "node-v${NODE_VERSION}-win-x64/node.exe"
           cp "node-v${NODE_VERSION}-win-x64/node.exe" portable/bin/node.exe
 
       - name: Download Node.js binary (Linux)
