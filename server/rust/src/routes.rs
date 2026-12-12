@@ -4173,7 +4173,7 @@ async fn body_limit_middleware(State(state): State<Arc<AppState>>, req: Request,
         if len > limit {
             // Drain frames without buffering (bounded) so fetch/undici gets 413 cleanly.
             drain_bounded(req.into_body(), 3 * httpx::JSON_LIMIT as u64).await;
-            return err_json(StatusCode::PAYLOAD_TOO_LARGE, "request entity too large");
+            return payload_too_large_response();
         }
         return next.run(req).await;
     }
@@ -4199,21 +4199,37 @@ async fn body_limit_middleware(State(state): State<Arc<AppState>>, req: Request,
     }
     if over_limit {
         drain_bounded(body, 3 * httpx::JSON_LIMIT as u64).await;
-        return err_json(StatusCode::PAYLOAD_TOO_LARGE, "request entity too large");
+        return payload_too_large_response();
     }
     next.run(axum::extract::Request::from_parts(parts, Body::from(buf))).await
 }
 
+fn payload_too_large_response() -> Response {
+    let mut res = err_json(StatusCode::PAYLOAD_TOO_LARGE, "request entity too large");
+    res.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
+    res
+}
+
 async fn drain_bounded(body: Body, ceiling: u64) {
     use http_body_util::BodyExt;
+    use std::time::{Duration, Instant};
+    const IDLE_TIMEOUT: Duration = Duration::from_millis(50);
+    const TOTAL_TIMEOUT: Duration = Duration::from_secs(2);
     let mut body = body;
     let mut drained = 0u64;
-    while let Some(Ok(frame)) = body.frame().await {
-        if let Some(data) = frame.data_ref() {
-            drained += data.len() as u64;
-            if drained > ceiling {
-                break;
+    let deadline = Instant::now() + TOTAL_TIMEOUT;
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        let wait = remaining.min(IDLE_TIMEOUT);
+        match tokio::time::timeout(wait, body.frame()).await {
+            Ok(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    drained += data.len() as u64;
+                    if drained > ceiling {
+                        break;
+                    }
+                }
             }
+            _ => break,
         }
     }
 }
