@@ -17,6 +17,7 @@ export const promptPresetBasicInfoItems: SettingItem[] = [
         id: 'promptPreset.basicInfo',
         type: 'custom',
         componentId: 'PromptPresetBasicInfo',
+        labelKey: 'basicInfo',
         keywords: ['preset', 'name', 'icon', 'copy', 'export', 'import'],
     },
 ];
@@ -26,7 +27,8 @@ export const promptPresetPromptItems: SettingItem[] = [
         id: 'promptPreset.editor',
         type: 'custom',
         componentId: 'PromptEditorSection',
-        keywords: ['mainPrompt', 'jailbreak', 'globalNote', 'formatingOrder', 'promptPreprocess', 'promptTemplate'],
+        labelKey: 'prompt',
+        keywords: ['mainPrompt', 'main prompt', 'jailbreak', 'globalNote', 'global note', 'formatingOrder', 'promptPreprocess', '메인 프롬프트', '탈옥', '글로벌 노트', '프롬프트 순서', '프롬프트 전처리'],
     },
 ];
 

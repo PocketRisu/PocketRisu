@@ -1449,6 +1449,8 @@ export const languageSpanish = {
     settingActionView: "Ver",
     settingActionExport: "Exportar",
     settingActionImport: "Importar",
+    pluginStorageSearchLoaded: "Buscar solo en valores cargados...",
+    searchNoResults: "No hay resultados.",
     settingActionClear: "Borrar",
     showStatistics: "Estadísticas de uso",
     showStatisticsDesc: "Muestra las estadísticas de uso acumuladas en una tabla.",

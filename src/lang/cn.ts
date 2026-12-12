@@ -1449,6 +1449,8 @@ export const languageChinese = {
     settingActionView: "查看",
     settingActionExport: "导出",
     settingActionImport: "导入",
+    pluginStorageSearchLoaded: "仅搜索已加载的值...",
+    searchNoResults: "没有匹配的项目。",
     settingActionClear: "清除",
     showStatistics: "使用统计",
     showStatisticsDesc: "以表格显示累计的使用统计。",

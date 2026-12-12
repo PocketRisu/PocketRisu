@@ -2563,6 +2563,8 @@ export const languageEnglish = {
     settingActionView: "View",
     settingActionExport: "Export",
     settingActionImport: "Import",
+    pluginStorageSearchLoaded: "Search loaded values only...",
+    searchNoResults: "No matching items.",
     settingActionClear: "Clear",
     showStatistics: "Usage Statistics",
     showStatisticsDesc: "Shows the accumulated usage statistics as a table.",

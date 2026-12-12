@@ -2809,6 +2809,8 @@ export const languageKorean = {
   settingActionView: "보기",
   settingActionExport: "내보내기",
   settingActionImport: "가져오기",
+  pluginStorageSearchLoaded: "불러온 값만 검색...",
+  searchNoResults: "검색 결과가 없습니다.",
   settingActionClear: "지우기",
   showStatistics: "사용 통계",
   showStatisticsDesc: "지금까지 누적된 사용 통계를 표로 보여줍니다.",

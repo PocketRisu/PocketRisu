@@ -19,7 +19,7 @@
     import FolderedList, { type FolderedItemPlacement } from "src/lib/UI/FolderedList.svelte";
     import { ArrowLeftIcon, HardDriveUploadIcon, PlusIcon, StarIcon } from "@lucide/svelte";
     import { alertConfirm, alertError, notifyError, notifySuccess } from "src/ts/alert";
-    import { DBState, selectedCharID } from 'src/ts/stores.svelte';
+    import { DBState, MemorySubmenuIndex, selectedCharID } from 'src/ts/stores.svelte';
     import { downloadFile, requestImmediateSave } from "src/ts/globalApi.svelte";
     import { selectSingleFile } from "src/ts/util";
     import { tokenizePreset } from "src/ts/process/prompt";
@@ -32,8 +32,6 @@
     // editor in place. Editing and "default" are separate: the default preset
     // is what chats on 'Default' run with, the edited one is just open.
     let editingId = $state<string | null>(null)
-    // 0 = presets, 1 = embedding (app-wide, shared by every preset)
-    let tab = $state(0)
 
     const presets = $derived(DBState.db.memoryPresets ?? [])
     const folders = $derived(DBState.db.memoryPresetFolders ?? [])
@@ -197,10 +195,10 @@
             { label: language.presets, value: 0 },
             { label: language.embedding, value: 1 },
         ]}
-        bind:selected={tab}
+        bind:selected={$MemorySubmenuIndex}
     />
 
-{#if tab === 1}
+{#if $MemorySubmenuIndex === 1}
     <div class="[&>*:first-child]:border-t-0">
     <SettingRowLayout item={field('embedding', language.embedding, 'embedding')}>
         {#snippet control()}

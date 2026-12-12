@@ -2553,6 +2553,8 @@ export const languageChineseTraditional = {
     "settingActionView": "檢視",
     "settingActionExport": "匯出",
     "settingActionImport": "匯入",
+    "pluginStorageSearchLoaded": "只搜尋已載入的值...",
+    "searchNoResults": "找不到符合的項目。",
     "settingActionClear": "清除",
     "showStatistics": "使用統計",
     "showStatisticsDesc": "以表格顯示累計的使用統計。",

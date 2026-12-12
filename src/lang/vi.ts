@@ -1449,6 +1449,8 @@ export const languageVietnamese = {
     settingActionView: "Xem",
     settingActionExport: "Xuất",
     settingActionImport: "Nhập",
+    pluginStorageSearchLoaded: "Chỉ tìm trong các giá trị đã tải...",
+    searchNoResults: "Không tìm thấy mục phù hợp.",
     settingActionClear: "Xóa",
     showStatistics: "Thống kê sử dụng",
     showStatisticsDesc: "Hiển thị thống kê sử dụng tích lũy dưới dạng bảng.",
