@@ -790,3 +790,343 @@ fn tunnel_stop_kills_cloudflared_child() {
     }
     assert!(!process_alive(pid), "tunnel/stop did not kill the cloudflared child process");
 }
+
+// ── Wave 2b: request-logs / patch timings / server backup / pending-send parity ──
+
+/// Raw response with the bytes intact (the String HttpResponse mangles binary
+/// and chunked bodies), plus chunked-transfer decoding.
+struct RawResponse {
+    status: u16,
+    content_type: String,
+    body: Vec<u8>,
+}
+
+impl RawResponse {
+    fn parse(raw: &[u8]) -> Self {
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("header terminator");
+        let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+        let status: u16 = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .expect("status code");
+        let content_type = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-type:"))
+            .map(|value| value.trim().to_string())
+            .unwrap_or_default();
+        let raw_body = &raw[split + 4..];
+        let body = if head.contains("transfer-encoding: chunked") {
+            let mut out = Vec::new();
+            let mut rest = raw_body;
+            while let Some(line_end) = rest.windows(2).position(|w| w == b"\r\n") {
+                let Ok(size) = usize::from_str_radix(String::from_utf8_lossy(&rest[..line_end]).trim(), 16) else { break };
+                if size == 0 {
+                    break;
+                }
+                let start = line_end + 2;
+                out.extend_from_slice(&rest[start..start + size]);
+                rest = &rest[(start + size + 2).min(rest.len())..];
+            }
+            out
+        } else {
+            raw_body.to_vec()
+        };
+        Self { status, content_type, body }
+    }
+}
+
+fn http_exchange(
+    addr: &SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> RawResponse {
+    let mut stream = TcpStream::connect_timeout(addr, Duration::from_secs(5)).expect("connect");
+    stream.set_read_timeout(Some(Duration::from_secs(20))).expect("read timeout");
+    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n", body.len());
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("Connection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).expect("write request");
+    stream.write_all(body).expect("write body");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("read response");
+    RawResponse::parse(&raw)
+}
+
+fn http_json(
+    addr: &SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> serde_json::Value {
+    let resp = http_exchange(addr, method, path, headers, body);
+    serde_json::from_slice(&resp.body)
+        .unwrap_or_else(|e| panic!("{method} {path} → {} ({}): {:?}", resp.status, e, String::from_utf8_lossy(&resp.body)))
+}
+
+/// A one-character database with one chat body — enough to prove that reads,
+/// patches and exports survive the lazy-chat reassembly paths.
+fn seed_database(save: &Path) {
+    let db = pocketrisu_server::db::open_db(save).expect("open seed db");
+    let doc = serde_json::json!({
+        "characters": [{ "chaId": "ch1", "name": "Seed", "chats": [{ "id": "c1", "name": "Chat", "lastDate": 1, "message": [{ "role": "character", "data": "hello world" }] }] }],
+        "botPresets": [],
+        "settings": { "model": "gpt" },
+    });
+    db.kv_set("database/database.bin", &pocketrisu_server::risu_save::encode_risu_save_legacy(&doc))
+        .expect("seed database.bin");
+    drop(db);
+}
+
+#[test]
+fn request_logs_routes_answer_with_the_node_shapes() {
+    let temp = TempDir::new("request-logs");
+    let save = temp.path().join("save");
+    fs::create_dir_all(&save).expect("create save");
+    let jwt = jwt_for(&save);
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+    let auth = [("risu-auth", jwt.as_str())];
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let entries = serde_json::json!([
+        { "timestamp": now - 5000, "category": "llm", "source": "main", "model": "alpha", "provider": "openai", "url": "https://api.test/v1/chat", "chatId": "c1", "success": true, "durationMs": 120, "inputTokens": 10, "outputTokens": 5, "requestBody": "hello", "responseBody": "world" },
+        { "timestamp": now - 4000, "category": "tts", "model": "vox", "url": "https://tts.test/say", "success": false, "durationMs": 80, "errorMessage": "boom", "requestBody": "x" },
+        { "timestamp": now - 3000, "category": "llm", "source": "sub", "model": "beta", "provider": "anthropic", "url": "https://api.test/v2/chat", "chatId": "c2", "success": true, "durationMs": 200, "inputTokens": 7, "outputTokens": 3 },
+    ]);
+    let posted = http_json(&server.addr, "POST", "/api/request-logs", &auth, serde_json::to_vec(&entries).unwrap().as_slice());
+    assert_eq!(posted["written"], 3, "post body: {posted}");
+
+    // stats: the flat keys the storage gauge reads (fixes "NaN GB / NaN GB").
+    let stats = http_json(&server.addr, "GET", "/api/request-logs/stats", &auth, b"");
+    assert_eq!(stats["success"], true);
+    assert_eq!(stats["requestCount"], 3);
+    assert!(stats["requestBytes"].as_i64().unwrap() > 0, "stats: {stats}");
+    assert_eq!(stats["usageCount"], 2, "only llm rows reach the usage table");
+    assert_eq!(stats["maxTotalBytes"], 268435456);
+    assert_eq!(stats["maxPluginBytes"], 33554432);
+
+    // usage: total/daily/byModel(+provider)/bySource/dimensions, not byDay.
+    let usage = http_json(&server.addr, "GET", "/api/request-logs/usage", &auth, b"");
+    assert_eq!(usage["success"], true);
+    assert_eq!(usage["total"]["requests"], 2, "tts stays out of the usage table: {usage}");
+    assert_eq!(usage["total"]["failed"], 0);
+    assert!(usage.get("byDay").is_none(), "usage must answer `daily`: {usage}");
+    let days: Vec<&str> = usage["daily"].as_array().expect("daily array").iter().map(|d| d["day"].as_str().expect("day")).collect();
+    let mut ascending = days.clone();
+    ascending.sort_unstable();
+    assert_eq!(days, ascending, "daily must be ordered ASC: {days:?}");
+    let by_model = usage["byModel"].as_array().unwrap();
+    assert!(!by_model.is_empty());
+    for item in by_model {
+        assert!(item.get("provider").is_some(), "byModel item missing provider: {item}");
+    }
+    // ORDER BY (SUM(input)+SUM(output)) DESC: alpha (15) leads beta (10).
+    assert_eq!(by_model[0]["model"], "alpha");
+    let sources: Vec<&str> = usage["bySource"].as_array().unwrap().iter().map(|s| s["source"].as_str().expect("source")).collect();
+    assert!(sources.contains(&"main") && sources.contains(&"sub"), "sources: {sources:?}");
+    assert_eq!(usage["dimensions"]["models"], serde_json::json!(["alpha", "beta"]));
+    assert_eq!(usage["dimensions"]["categories"], serde_json::json!(["llm"]));
+
+    // URL-form filtering: string params bound over HTTP exactly like Node.
+    let filtered = http_json(&server.addr, "GET", &format!("/api/request-logs/usage?success=1&categories=llm&since={}", now - 6000), &auth, b"");
+    assert_eq!(filtered["total"]["requests"], 2, "filtered usage: {filtered}");
+    assert_eq!(filtered["total"]["failed"], 0);
+    let failed_only = http_json(&server.addr, "GET", "/api/request-logs?failed=1", &auth, b"");
+    assert_eq!(failed_only["total"], 1);
+    let chat_only = http_json(&server.addr, "GET", "/api/request-logs?chat_id=c1&success=1", &auth, b"");
+    assert_eq!(chat_only["content"].as_array().unwrap().len(), 1);
+
+    // DELETE needs auth (rate-limiter path first), wipes bodies, keeps usage;
+    // ?usage=1 also clears the statistics.
+    let anon = http_exchange(&server.addr, "DELETE", "/api/request-logs", &[], b"");
+    assert_eq!(anon.status, 400);
+    let deleted = http_json(&server.addr, "DELETE", "/api/request-logs", &auth, b"");
+    assert_eq!(deleted["success"], true);
+    let after = http_json(&server.addr, "GET", "/api/request-logs/stats", &auth, b"");
+    assert_eq!(after["requestCount"], 0);
+    assert_eq!(after["usageCount"], 2, "usage must survive a plain clear: {after}");
+    let deleted_usage = http_json(&server.addr, "DELETE", "/api/request-logs?usage=1", &auth, b"");
+    assert_eq!(deleted_usage["success"], true);
+    let final_stats = http_json(&server.addr, "GET", "/api/request-logs/stats", &auth, b"");
+    assert_eq!(final_stats["usageCount"], 0);
+}
+
+#[test]
+fn cold_db_read_leaves_no_tmp_debug_files() {
+    let temp = TempDir::new("no-tmp-logs");
+    let save = temp.path().join("save");
+    fs::create_dir_all(&save).expect("create save");
+    seed_database(&save);
+    let jwt = jwt_for(&save);
+    for stray in ["/tmp/keys.log", "/tmp/readview.log"] {
+        let _ = fs::remove_file(stray);
+    }
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+    let resp = http_exchange(
+        &server.addr,
+        "GET",
+        "/api/read",
+        &[("risu-auth", jwt.as_str()), ("file-path", pocketrisu_server::httpx::DB_HEX_KEY)],
+        b"",
+    );
+    assert_eq!(resp.status, 200);
+    assert!(!resp.body.is_empty(), "cold read must return the database blob");
+    let decoded = pocketrisu_server::risu_save::decode_risu_save(&resp.body).expect("decode read view");
+    assert_eq!(decoded["characters"][0]["chaId"], "ch1");
+    for stray in ["/tmp/keys.log", "/tmp/readview.log"] {
+        assert!(!Path::new(stray).exists(), "{stray} must not be written by reads anymore");
+    }
+}
+
+#[test]
+fn patch_route_returns_numeric_timings_and_last_persist() {
+    let temp = TempDir::new("patch-timings");
+    let save = temp.path().join("save");
+    fs::create_dir_all(&save).expect("create save");
+    seed_database(&save);
+    let jwt = jwt_for(&save);
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+    let db_hex = pocketrisu_server::httpx::DB_HEX_KEY;
+
+    let server_hash = |server: &RunningServer, jwt: &str| -> String {
+        let resp = http_exchange(&server.addr, "GET", "/api/read", &[("risu-auth", jwt), ("file-path", db_hex)], b"");
+        assert_eq!(resp.status, 200);
+        let decoded = pocketrisu_server::risu_save::decode_risu_save(&resp.body).expect("decode db");
+        let normalized = pocketrisu_server::hash::normalize_json(&decoded);
+        format!("{:x}", pocketrisu_server::hash::calculate_hash(&normalized))
+    };
+
+    let patch = |server: &RunningServer, jwt: &str, patch: serde_json::Value, expected_hash: String| -> serde_json::Value {
+        let body = serde_json::to_vec(&serde_json::json!({ "patch": patch, "expectedHash": expected_hash })).unwrap();
+        http_json(
+            &server.addr,
+            "POST",
+            "/api/patch",
+            &[("risu-auth", jwt), ("file-path", db_hex), ("content-type", "application/json")],
+            &body,
+        )
+    };
+
+    // A real patch: every timing stage is a number (saveMetrics.ts contract).
+    let hash = server_hash(&server, &jwt);
+    let applied = patch(&server, &jwt, serde_json::json!([{ "op": "add", "path": "/timingsProbe", "value": 1 }]), hash);
+    assert_eq!(applied["success"], true, "patch body: {applied}");
+    let timings = &applied["timings"];
+    for key in ["queueMs", "hashMs", "applyMs", "etagMs", "totalMs"] {
+        assert!(timings[key].is_number(), "timings.{key} missing from {applied}");
+    }
+
+    // Empty patch (no-op success) carries timings too.
+    let hash2 = server_hash(&server, &jwt);
+    let noop = patch(&server, &jwt, serde_json::json!([]), hash2);
+    assert_eq!(noop["success"], true);
+    for key in ["queueMs", "hashMs", "etagMs", "totalMs"] {
+        assert!(noop["timings"][key].is_number(), "noop timings.{key} missing from {noop}");
+    }
+
+    // A flushed persist feeds the next response's lastPersistMs.
+    let flushed = http_json(&server.addr, "POST", "/api/db/flush", &[("risu-auth", &jwt)], b"");
+    assert_eq!(flushed["success"], true);
+    let hash3 = server_hash(&server, &jwt);
+    let persisted = patch(&server, &jwt, serde_json::json!([{ "op": "replace", "path": "/timingsProbe", "value": 2 }]), hash3);
+    assert_eq!(persisted["success"], true);
+    let last_persist = persisted["timings"]["lastPersistMs"].as_i64();
+    assert!(last_persist.is_some_and(|ms| ms >= 0), "lastPersistMs missing after flush: {persisted}");
+}
+
+#[test]
+fn backup_server_save_streams_ndjson_and_writes_a_restorable_backup() {
+    let temp = TempDir::new("server-backup");
+    let save = temp.path().join("save");
+    let backups = temp.path().join("backups");
+    fs::create_dir_all(&save).expect("create save");
+    fs::create_dir_all(&backups).expect("create backups");
+    {
+        let db = pocketrisu_server::db::open_db(&save).expect("open db");
+        db.kv_set("config/server-backup-path", backups.to_str().unwrap().as_bytes())
+            .expect("configure backups dir");
+        db.kv_set("assets/seed-asset.bin", b"asset-bytes!").expect("seed asset");
+    }
+    seed_database(&save);
+    let jwt = jwt_for(&save);
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+
+    let resp = http_exchange(&server.addr, "POST", "/api/backup/server/save", &[("risu-auth", jwt.as_str())], b"");
+    assert_eq!(resp.status, 200);
+    assert!(resp.content_type.contains("ndjson"), "content-type: {}", resp.content_type);
+    let frames: Vec<serde_json::Value> = String::from_utf8_lossy(&resp.body)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("ndjson frame"))
+        .collect();
+    let progress: Vec<&serde_json::Value> = frames.iter().filter(|frame| frame["type"] == "progress").collect();
+    assert!(!progress.is_empty(), "expected progress frames in {frames:?}");
+    let last_progress = progress.last().unwrap();
+    assert_eq!(last_progress["current"], last_progress["total"]);
+    assert!(last_progress["bytes"].as_i64().unwrap() > 0);
+    assert!(last_progress["totalBytes"].as_i64().unwrap() > 0);
+    let done = frames.iter().find(|frame| frame["type"] == "done").expect("done frame");
+    assert_eq!(done["ok"], true, "done frame: {done}");
+    assert_eq!(done["dir"], backups.to_str().unwrap());
+    let filename = done["filename"].as_str().expect("filename").to_string();
+    let size = done["size"].as_u64().expect("size");
+
+    let written = fs::read(backups.join(&filename)).expect("read saved backup");
+    assert_eq!(written.len() as u64, size, "done frame size must match the file");
+    assert!(!backups.join(format!("{filename}.tmp")).exists(), "tmp file must be renamed away");
+
+    // Decode the framed entries (decodeBackup layout) and prove the database
+    // entry is a reassembled save with chat bodies, not a stripped stub view.
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut offset = 0usize;
+    while offset + 4 <= written.len() {
+        let name_len = u32::from_le_bytes(written[offset..offset + 4].try_into().unwrap()) as usize;
+        offset += 4;
+        let name = String::from_utf8(written[offset..offset + name_len].to_vec()).unwrap();
+        offset += name_len;
+        let data_len = u32::from_le_bytes(written[offset..offset + 4].try_into().unwrap()) as usize;
+        offset += 4;
+        entries.push((name, written[offset..offset + data_len].to_vec()));
+        offset += data_len;
+    }
+    assert!(entries.iter().any(|(name, _)| name == "seed-asset.bin"), "asset entry missing: {:?}", entries.iter().map(|(n, _)| n).collect::<Vec<_>>());
+    let db_entry = entries.iter().find(|(name, _)| name == "database.risudat").expect("database.risudat entry");
+    let db = pocketrisu_server::risu_save::decode_risu_save(&db_entry.1).expect("decode database.risudat");
+    assert_eq!(db["characters"][0]["chats"][0]["message"][0]["data"], "hello world");
+}
+
+#[test]
+fn pending_sends_rate_limit_ignores_spoofed_forwarded_headers() {
+    let temp = TempDir::new("pending-sends");
+    let save = temp.path().join("save");
+    fs::create_dir_all(&save).expect("create save");
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+    // 31 unauthenticated POSTs, each claiming a different client IP: the
+    // bucket is the socket, so the 31st hits the 30/30s cap regardless.
+    let mut statuses = Vec::new();
+    for i in 0..32 {
+        let xff = format!("198.51.100.{i}");
+        let resp = http_exchange(
+            &server.addr,
+            "POST",
+            "/api/pending-sends",
+            &[("x-forwarded-for", xff.as_str()), ("x-real-ip", "203.0.113.9"), ("content-type", "application/json")],
+            b"{}",
+        );
+        statuses.push(resp.status);
+    }
+    assert!(statuses[..30].iter().all(|status| *status == 400), "expected auth-rejected 400s first: {statuses:?}");
+    assert_eq!(statuses[30], 429, "spoofed x-forwarded-for bought fresh buckets: {statuses:?}");
+    assert_eq!(statuses[31], 429);
+}

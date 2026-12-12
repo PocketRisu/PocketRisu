@@ -241,6 +241,17 @@ fn asset_name_trimming_and_distance_follow_the_node_scoring() {
 }
 
 #[test]
+fn cloudflared_tunnel_args_follow_the_node_https_mode_vocabulary() {
+    // server.cjs startTunnelProcess: the tunnel must point at the listener's
+    // own scheme; an HTTPS listener additionally needs --no-tls-verify for
+    // the self-signed loopback certificate.
+    let http = pocketrisu_server::routes::cloudflared_tunnel_args(6001, false);
+    assert_eq!(http, vec!["tunnel", "--url", "http://localhost:6001"]);
+    let https = pocketrisu_server::routes::cloudflared_tunnel_args(6001, true);
+    assert_eq!(https, vec!["tunnel", "--no-tls-verify", "--url", "https://localhost:6001"]);
+}
+
+#[test]
 fn risu_save_round_trip_keeps_the_document_byte_identical() {
     // The hash the client compares is taken over what it read back, so an
     // encode/decode step must not add, reorder or retype anything.

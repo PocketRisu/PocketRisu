@@ -99,6 +99,10 @@ fn day_key(timestamp: u64) -> String {
 pub struct NormalizedEntry {
     pub row: Vec<rusqlite::types::Value>,
     pub usage: Vec<rusqlite::types::Value>,
+    /// Statistics are token-shaped: request-logs.cjs only admits `llm` rows
+    /// into the never-rotated usage table ("TTS/image/polling traffic would
+    /// permanently inflate the request count with rows that have no tokens").
+    pub llm: bool,
 }
 
 /// JS truthiness: the client sends `success: 1` or `streaming: "true"` for these
@@ -206,7 +210,7 @@ fn normalize_entry(entry: &Value) -> NormalizedEntry {
         to_non_neg_int(entry.get("cachedTokens")).into(),
         to_non_neg_int(entry.get("reasoningTokens")).into(),
     ];
-    NormalizedEntry { row, usage }
+    NormalizedEntry { row, usage, llm: category == "llm" }
 }
 
 fn js_slice(value: &str, max_chars: usize) -> String {
@@ -307,6 +311,9 @@ impl RequestLogs {
                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)",
             )?
             .execute(rusqlite::params_from_iter(entry.row.iter().cloned()))?;
+            if !entry.llm {
+                continue;
+            }
             tx.prepare(
                 "INSERT INTO usage (
                     timestamp, day, category, source, model, provider, success, streaming, duration_ms,
@@ -354,43 +361,71 @@ impl RequestLogs {
         *self.inserted_since_rotate.lock().unwrap() = 0;
     }
 
+    /// URL query params arrive as strings (httpx::query_json) while unit tests
+    /// pass camelCase JSON; accept both spellings and string-encoded numbers,
+    /// like request-logs.cjs parseNum/parseCsv over express's query object.
+    fn param_str<'a>(query: &'a Value, names: &[&'a str]) -> Option<&'a str> {
+        names.iter().find_map(|name| query.get(*name)).and_then(|v| v.as_str())
+    }
+
+    fn param_num(query: &Value, names: &[&str]) -> Option<i64> {
+        let value = names.iter().find_map(|name| query.get(*name))?;
+        let number = match value {
+            Value::Number(_) => value.as_f64(),
+            Value::String(s) if !s.trim().is_empty() => s.trim().parse::<f64>().ok(),
+            _ => None,
+        }?;
+        // express hands the route `Number(v)`; a NaN bound never matches a row.
+        if number.is_finite() {
+            Some(number as i64)
+        } else {
+            None
+        }
+    }
+
+    fn param_flag(query: &Value, bool_name: &str, url_name: &str) -> bool {
+        query.get(bool_name).and_then(|v| v.as_bool()) == Some(true)
+            || matches!(
+                query.get(url_name),
+                Some(Value::String(s)) if s == "1"
+            )
+            || query.get(url_name).and_then(|v| v.as_bool()) == Some(true)
+    }
+
     fn request_where(query: &Value) -> (String, Vec<rusqlite::types::Value>) {
         let mut conditions = Vec::new();
         let mut params: Vec<rusqlite::types::Value> = Vec::new();
-        let csv = |field: &str| -> Option<Vec<String>> {
-            query.get(field)?.as_str().map(|s| s.split(',').filter(|p| !p.is_empty()).map(str::to_string).collect())
-        };
-        if let Some(categories) = csv("categories") {
+        if let Some(categories) = Self::param_str(query, &["categories"]).map(|s| s.split(',').filter(|p| !p.is_empty()).map(str::to_string).collect::<Vec<_>>()) {
             let placeholders = vec!["?"; categories.len()].join(",");
             conditions.push(format!("category IN ({placeholders})"));
             params.extend(categories.into_iter().map(Into::into));
         }
-        if let Some(sources) = csv("sources") {
+        if let Some(sources) = Self::param_str(query, &["sources"]).map(|s| s.split(',').filter(|p| !p.is_empty()).map(str::to_string).collect::<Vec<_>>()) {
             let placeholders = vec!["?"; sources.len()].join(",");
             conditions.push(format!("source IN ({placeholders})"));
             params.extend(sources.into_iter().map(Into::into));
         }
-        if let Some(chat_id) = query.get("chatId").and_then(|v| v.as_str()) {
+        if let Some(chat_id) = Self::param_str(query, &["chat_id", "chatId"]) {
             conditions.push("chat_id = ?".into());
             params.push(chat_id.to_string().into());
         }
-        if query.get("successOnly").and_then(|v| v.as_bool()) == Some(true) {
+        if Self::param_flag(query, "successOnly", "success") {
             conditions.push("success = 1".into());
         }
-        if query.get("failedOnly").and_then(|v| v.as_bool()) == Some(true) {
+        if Self::param_flag(query, "failedOnly", "failed") {
             conditions.push("success = 0".into());
         }
-        if let Some(since) = query.get("since").and_then(|v| v.as_f64()) {
+        if let Some(since) = Self::param_num(query, &["since"]) {
             conditions.push("timestamp >= ?".into());
-            params.push((since as i64).into());
+            params.push(since.into());
         }
-        if let Some(until) = query.get("until").and_then(|v| v.as_f64()) {
+        if let Some(until) = Self::param_num(query, &["until"]) {
             conditions.push("timestamp <= ?".into());
-            params.push((until as i64).into());
+            params.push(until.into());
         }
-        if let Some(before_id) = query.get("beforeId").and_then(|v| v.as_f64()) {
+        if let Some(before_id) = Self::param_num(query, &["before_id", "beforeId"]) {
             conditions.push("id < ?".into());
-            params.push((before_id as i64).into());
+            params.push(before_id.into());
         }
         let where_sql = if conditions.is_empty() { String::new() } else { format!("WHERE {}", conditions.join(" AND ")) };
         (where_sql, params)
@@ -398,7 +433,11 @@ impl RequestLogs {
 
     pub fn query(&self, query: &Value, with_bodies: bool) -> Value {
         let (where_sql, params) = Self::request_where(query);
-        let limit = query.get("limit").and_then(|v| v.as_f64()).map(|f| f as i64).unwrap_or(500).clamp(1, 5000);
+        // request-logs.cjs: Math.min(Math.max(Number(limit) || 50, 1), 500).
+        let limit = Self::param_num(query, &["limit"])
+            .filter(|n| *n != 0)
+            .unwrap_or(50)
+            .clamp(1, 500);
         let sql = if with_bodies {
             format!("SELECT * FROM requests {where_sql} ORDER BY id DESC LIMIT ?")
         } else {
@@ -442,9 +481,15 @@ impl RequestLogs {
     }
 
     pub fn clear(&self) -> rusqlite::Result<()> {
+        // request-logs.cjs clearRequestLogs: the statistics outlive the bodies,
+        // so this never touches the usage table — DELETE /api/request-logs
+        // clears usage only with ?usage=1 (clear_usage).
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM requests", [])?;
-        conn.execute("DELETE FROM usage", [])?;
+        *self.inserted_since_rotate.lock().unwrap() = 0;
+        // Without this the file keeps its old size and "clear all" reclaims
+        // nothing the user can see in the storage gauge (reclaimFreePages).
+        let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
         Ok(())
     }
 
@@ -457,39 +502,37 @@ impl RequestLogs {
     pub fn clear_usage(&self) -> rusqlite::Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM usage", [])?;
+        let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
         Ok(())
     }
 
     fn usage_where(query: &Value) -> (String, Vec<rusqlite::types::Value>) {
         let mut conditions = Vec::new();
         let mut params: Vec<rusqlite::types::Value> = Vec::new();
-        let csv = |field: &str| -> Option<Vec<String>> {
-            query.get(field)?.as_str().map(|s| s.split(',').filter(|p| !p.is_empty()).map(str::to_string).collect())
-        };
-        if let Some(categories) = csv("categories") {
+        if let Some(categories) = Self::param_str(query, &["categories"]).map(|s| s.split(',').filter(|p| !p.is_empty()).map(str::to_string).collect::<Vec<_>>()) {
             let placeholders = vec!["?"; categories.len()].join(",");
             conditions.push(format!("category IN ({placeholders})"));
             params.extend(categories.into_iter().map(Into::into));
         }
-        if let Some(sources) = csv("sources") {
+        if let Some(sources) = Self::param_str(query, &["sources"]).map(|s| s.split(',').filter(|p| !p.is_empty()).map(str::to_string).collect::<Vec<_>>()) {
             let placeholders = vec!["?"; sources.len()].join(",");
             conditions.push(format!("source IN ({placeholders})"));
             params.extend(sources.into_iter().map(Into::into));
         }
-        if let Some(models) = csv("models") {
+        if let Some(models) = Self::param_str(query, &["models"]).map(|s| s.split(',').filter(|p| !p.is_empty()).map(str::to_string).collect::<Vec<_>>()) {
             let placeholders = vec!["?"; models.len()].join(",");
             conditions.push(format!("model IN ({placeholders})"));
             params.extend(models.into_iter().map(Into::into));
         }
-        if let Some(since) = query.get("since").and_then(|v| v.as_f64()) {
+        if let Some(since) = Self::param_num(query, &["since"]) {
             conditions.push("timestamp >= ?".into());
-            params.push((since as i64).into());
+            params.push(since.into());
         }
-        if let Some(until) = query.get("until").and_then(|v| v.as_f64()) {
+        if let Some(until) = Self::param_num(query, &["until"]) {
             conditions.push("timestamp <= ?".into());
-            params.push((until as i64).into());
+            params.push(until.into());
         }
-        if query.get("successOnly").and_then(|v| v.as_bool()) == Some(true) {
+        if Self::param_flag(query, "successOnly", "success") {
             conditions.push("success = 1".into());
         }
         let where_sql = if conditions.is_empty() { String::new() } else { format!("WHERE {}", conditions.join(" AND ")) };
@@ -498,92 +541,68 @@ impl RequestLogs {
 
     pub fn usage(&self, query: &Value) -> Value {
         let (where_sql, params) = Self::usage_where(query);
+        // Same column order as request-logs.cjs SUMS (requests, failed,
+        // tokens, avg duration) — the field names the client reads are the
+        // camelCase keys zero_fill() produces there.
+        const SUMS: &str = "COUNT(*), SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END), SUM(input_tokens), SUM(output_tokens), SUM(cached_tokens), SUM(reasoning_tokens), AVG(duration_ms)";
         let conn = self.conn.lock().unwrap();
-        let sums = |sql: &str, params: Vec<rusqlite::types::Value>| -> Value {
-            conn.prepare(sql)
-                .and_then(|mut stmt| {
-                    let row = stmt.query_row(rusqlite::params_from_iter(params), |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, Option<i64>>(3)?, r.get::<_, Option<i64>>(4)?, r.get::<_, Option<i64>>(5)?, r.get::<_, Option<f64>>(6)?))
-                    })?;
-                    Ok(json!({
-                        "requests": row.0,
-                        "failed": row.1,
-                        "inputTokens": row.2.unwrap_or(0),
-                        "outputTokens": row.3.unwrap_or(0),
-                        "cachedTokens": row.4.unwrap_or(0),
-                        "reasoningTokens": row.5.unwrap_or(0),
-                        "avgDurationMs": row.6.map(|f| f.round() as i64),
-                    }))
-                })
-                .unwrap_or(json!({ "requests": 0 }))
+        let zero_fill = || json!({
+            "requests": 0, "failed": 0, "inputTokens": 0, "outputTokens": 0,
+            "cachedTokens": 0, "reasoningTokens": 0, "avgDurationMs": Value::Null,
+        });
+        let read_sums = |r: &rusqlite::Row, offset: usize| -> rusqlite::Result<Value> {
+            Ok(json!({
+                "requests": r.get::<_, i64>(offset)?,
+                "failed": r.get::<_, i64>(offset + 1)?,
+                "inputTokens": r.get::<_, Option<i64>>(offset + 2)?.unwrap_or(0),
+                "outputTokens": r.get::<_, Option<i64>>(offset + 3)?.unwrap_or(0),
+                "cachedTokens": r.get::<_, Option<i64>>(offset + 4)?.unwrap_or(0),
+                "reasoningTokens": r.get::<_, Option<i64>>(offset + 5)?.unwrap_or(0),
+                "avgDurationMs": r.get::<_, Option<f64>>(offset + 6)?.map(|f| f.round() as i64),
+            }))
         };
-        let totals = sums(
-            &format!("SELECT COUNT(*), SUM(CASE WHEN success=0 THEN 1 ELSE 0 END), SUM(input_tokens), SUM(output_tokens), SUM(cached_tokens), SUM(reasoning_tokens), AVG(duration_ms) FROM usage {where_sql}"),
-            params.clone(),
+        let total = conn
+            .query_row(
+                &format!("SELECT {SUMS} FROM usage {where_sql}"),
+                rusqlite::params_from_iter(params.clone()),
+                |r| read_sums(r, 0),
+            )
+            .unwrap_or_else(|_| zero_fill());
+        let grouped = |sql: String, keys: &[&str]| -> Vec<Value> {
+            conn.prepare(&sql)
+                .and_then(|mut stmt| {
+                    let rows = stmt.query_map(rusqlite::params_from_iter(params.clone()), |r| {
+                        let mut map = serde_json::Map::new();
+                        for (i, name) in keys.iter().enumerate() {
+                            // model/provider can be NULL; day/source are not but
+                            // Option<String> handles both and matches the Node
+                            // row-to-json shape (null becomes JSON null).
+                            let value = r.get::<_, Option<String>>(i)?;
+                            map.insert((*name).to_string(), value.map(Value::String).unwrap_or(Value::Null));
+                        }
+                        let sums = read_sums(r, keys.len())?;
+                        map.extend(sums.as_object().cloned().unwrap_or_default());
+                        Ok(Value::Object(map))
+                    })?;
+                    Ok(rows.filter_map(|r| r.ok()).collect::<Vec<Value>>())
+                })
+                .unwrap_or_default()
+        };
+        let daily = grouped(
+            format!("SELECT day, {SUMS} FROM usage {where_sql} GROUP BY day ORDER BY day ASC"),
+            &["day"],
         );
-        let by_day: Vec<Value> = conn
-            .prepare(&format!(
-                "SELECT day, COUNT(*), SUM(CASE WHEN success=0 THEN 1 ELSE 0 END), SUM(input_tokens), SUM(output_tokens), SUM(cached_tokens), SUM(reasoning_tokens), AVG(duration_ms) FROM usage {where_sql} GROUP BY day ORDER BY day DESC LIMIT 365"
-            ))
-            .and_then(|mut stmt| {
-                let rows = stmt.query_map(rusqlite::params_from_iter(params.clone()), |r| {
-                    Ok(json!({
-                        "day": r.get::<_, String>(0)?,
-                        "requests": r.get::<_, i64>(1)?,
-                        "failed": r.get::<_, i64>(2)?,
-                        "inputTokens": r.get::<_, Option<i64>>(3)?.unwrap_or(0),
-                        "outputTokens": r.get::<_, Option<i64>>(4)?.unwrap_or(0),
-                        "cachedTokens": r.get::<_, Option<i64>>(5)?.unwrap_or(0),
-                        "reasoningTokens": r.get::<_, Option<i64>>(6)?.unwrap_or(0),
-                        "avgDurationMs": r.get::<_, Option<f64>>(7)?.map(|f| f.round() as i64),
-                    }))
-                })?;
-                Ok(rows.filter_map(|r| r.ok()).collect())
-            })
-            .unwrap_or_default();
-        let by_model: Vec<Value> = conn
-            .prepare(&format!(
-                "SELECT model, COUNT(*), SUM(CASE WHEN success=0 THEN 1 ELSE 0 END), SUM(input_tokens), SUM(output_tokens), SUM(cached_tokens), SUM(reasoning_tokens), AVG(duration_ms) FROM usage {where_sql} GROUP BY model ORDER BY 2 DESC LIMIT 50"
-            ))
-            .and_then(|mut stmt| {
-                let rows = stmt.query_map(rusqlite::params_from_iter(params.clone()), |r| {
-                    Ok(json!({
-                        "model": r.get::<_, Option<String>>(0)?,
-                        "requests": r.get::<_, i64>(1)?,
-                        "failed": r.get::<_, i64>(2)?,
-                        "inputTokens": r.get::<_, Option<i64>>(3)?.unwrap_or(0),
-                        "outputTokens": r.get::<_, Option<i64>>(4)?.unwrap_or(0),
-                        "cachedTokens": r.get::<_, Option<i64>>(5)?.unwrap_or(0),
-                        "reasoningTokens": r.get::<_, Option<i64>>(6)?.unwrap_or(0),
-                        "avgDurationMs": r.get::<_, Option<f64>>(7)?.map(|f| f.round() as i64),
-                    }))
-                })?;
-                Ok(rows.filter_map(|r| r.ok()).collect())
-            })
-            .unwrap_or_default();
-        let by_source: Vec<Value> = conn
-            .prepare(&format!(
-                "SELECT source, COUNT(*), SUM(CASE WHEN success=0 THEN 1 ELSE 0 END), SUM(input_tokens), SUM(output_tokens), SUM(cached_tokens), SUM(reasoning_tokens), AVG(duration_ms) FROM usage {where_sql} GROUP BY source ORDER BY 2 DESC"
-            ))
-            .and_then(|mut stmt| {
-                let rows = stmt.query_map(rusqlite::params_from_iter(params.clone()), |r| {
-                    Ok(json!({
-                        "source": r.get::<_, String>(0)?,
-                        "requests": r.get::<_, i64>(1)?,
-                        "failed": r.get::<_, i64>(2)?,
-                        "inputTokens": r.get::<_, Option<i64>>(3)?.unwrap_or(0),
-                        "outputTokens": r.get::<_, Option<i64>>(4)?.unwrap_or(0),
-                        "cachedTokens": r.get::<_, Option<i64>>(5)?.unwrap_or(0),
-                        "reasoningTokens": r.get::<_, Option<i64>>(6)?.unwrap_or(0),
-                        "avgDurationMs": r.get::<_, Option<f64>>(7)?.map(|f| f.round() as i64),
-                    }))
-                })?;
-                Ok(rows.filter_map(|r| r.ok()).collect())
-            })
-            .unwrap_or_default();
+        let by_model = grouped(
+            format!("SELECT model, provider, {SUMS} FROM usage {where_sql} GROUP BY model, provider ORDER BY (SUM(input_tokens) + SUM(output_tokens)) DESC"),
+            &["model", "provider"],
+        );
+        let by_source = grouped(
+            format!("SELECT source, {SUMS} FROM usage {where_sql} GROUP BY source ORDER BY (SUM(input_tokens) + SUM(output_tokens)) DESC"),
+            &["source"],
+        );
         json!({
-            "total": totals,
-            "byDay": by_day,
+            "total": total,
+            "daily": daily,
             "byModel": by_model,
             "bySource": by_source,
         })
@@ -591,19 +610,39 @@ impl RequestLogs {
 
     pub fn storage_stats(&self) -> Value {
         let conn = self.conn.lock().unwrap();
-        let stats = |sql: &str| -> Value {
+        let (request_count, request_bytes) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM requests",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .unwrap_or((0, 0));
+        let usage_count = conn
+            .query_row("SELECT COUNT(*) FROM usage", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0);
+        json!({
+            "requestCount": request_count,
+            "requestBytes": request_bytes,
+            "usageCount": usage_count,
+            "maxTotalBytes": MAX_TOTAL_BYTES,
+            "maxPluginBytes": MAX_PLUGIN_BYTES,
+        })
+    }
+
+    /// Distinct values present in the usage table (request-logs.cjs
+    /// usageDimensions) — drives the filter chips without the client having
+    /// to page through every row first.
+    pub fn usage_dimensions(&self) -> Value {
+        let conn = self.conn.lock().unwrap();
+        let distinct = |sql: &str| -> Vec<String> {
             conn.prepare(sql)
-                .and_then(|mut stmt| {
-                    let row = stmt.query_row([], |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<i64>>(2)?))
-                    })?;
-                    Ok(json!({ "rows": row.0, "bytes": row.1.unwrap_or(0), "oldest": row.2 }))
-                })
-                .unwrap_or(json!({ "rows": 0 }))
+                .and_then(|mut stmt| Ok(stmt.query_map([], |r| r.get::<_, String>(0))?.filter_map(|r| r.ok()).collect()))
+                .unwrap_or_default()
         };
         json!({
-            "requests": stats("SELECT COUNT(*), SUM(size_bytes), MIN(timestamp) FROM requests"),
-            "usage": stats("SELECT COUNT(*), SUM(input_tokens + output_tokens), MIN(timestamp) FROM usage"),
+            "models": distinct("SELECT DISTINCT model FROM usage WHERE model IS NOT NULL ORDER BY model"),
+            "categories": distinct("SELECT DISTINCT category FROM usage ORDER BY category"),
+            "sources": distinct("SELECT DISTINCT source FROM usage ORDER BY source"),
         })
     }
 }
@@ -673,10 +712,6 @@ fn row_to_value(row: &rusqlite::Row, with_bodies: bool) -> Value {
     }
 }
 
-pub fn usage_dimensions() -> Value {
-    json!({ "categories": CATEGORIES, "sources": SOURCES, "routes": ROUTES })
-}
-
 pub fn use_params() {
     let _ = params![1i64];
 }
@@ -712,7 +747,114 @@ mod tests {
         assert_eq!(full["responseBody"], "hello");
         let usage = logs.usage(&json!({}));
         assert_eq!(usage["total"]["inputTokens"], 10);
+        // request-logs.cjs queryUsage answers with `daily` (ascending, no
+        // 365-day cut), not `byDay`.
+        assert!(usage.get("byDay").is_none(), "{usage}");
+        assert_eq!(usage["daily"].as_array().unwrap().len(), 1);
         assert_eq!(usage["byModel"][0]["requests"], 1);
+        // byModel groups (model, provider) and always carries the provider key.
+        assert!(usage["byModel"][0].get("provider").is_some(), "{}", usage["byModel"][0]);
+        assert_eq!(usage["bySource"][0]["source"], "main");
+    }
+
+    /// The storage gauge reads these flat keys; the old nested shape rendered
+    /// "NaN GB / NaN GB" in the live UI.
+    #[test]
+    fn storage_stats_matches_the_node_flat_shape() {
+        let dir = std::env::temp_dir().join(format!("prust-reqlogs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let logs = RequestLogs::open(&dir).unwrap();
+        let empty = logs.storage_stats();
+        assert_eq!(empty["requestCount"], 0);
+        assert_eq!(empty["requestBytes"], 0);
+        assert_eq!(empty["usageCount"], 0);
+        assert_eq!(empty["maxTotalBytes"], json!(MAX_TOTAL_BYTES));
+        assert_eq!(empty["maxPluginBytes"], json!(MAX_PLUGIN_BYTES));
+        logs.add_batch(&[json!({ "url": "https://x.test/a", "category": "llm", "success": true, "requestBody": "x", "responseBody": "y" })])
+            .unwrap();
+        let stats = logs.storage_stats();
+        assert_eq!(stats["requestCount"], 1);
+        assert!(stats["requestBytes"].as_i64().unwrap() > 0);
+        assert_eq!(stats["usageCount"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// usage_dimensions is a DISTINCT scan of the usage table (request-logs.cjs
+    /// usageDimensions), not a static vocabulary list.
+    #[test]
+    fn usage_dimensions_come_from_the_usage_table() {
+        let dir = std::env::temp_dir().join(format!("prust-reqlogs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let logs = RequestLogs::open(&dir).unwrap();
+        let blank = logs.usage_dimensions();
+        assert_eq!(blank["models"], json!([]));
+        assert_eq!(blank["categories"], json!([]));
+        assert_eq!(blank["sources"], json!([]));
+        logs.add_batch(&[
+            json!({ "url": "https://x.test/a", "category": "llm", "source": "main", "model": "zeta", "provider": "p1" }),
+            json!({ "url": "https://x.test/b", "category": "llm", "model": "alpha" }),
+            // TTS traffic never reaches the usage table (request-logs.cjs).
+            json!({ "url": "https://x.test/c", "category": "tts", "source": "other", "model": "vox" }),
+        ])
+            .unwrap();
+        let dims = logs.usage_dimensions();
+        assert_eq!(dims["models"], json!(["alpha", "zeta"]));
+        assert_eq!(dims["categories"], json!(["llm"]));
+        assert_eq!(dims["sources"], json!(["main", "other"]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// routes.rs hands httpx::query_json output (every URL param a string,
+    /// snake_case names) while the JSON tests use camelCase — both must bind.
+    #[test]
+    fn query_params_accept_url_strings_and_camel_case_json() {
+        let dir = std::env::temp_dir().join(format!("prust-reqlogs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let logs = RequestLogs::open(&dir).unwrap();
+        logs.add_batch(&[
+            json!({ "timestamp": 1000, "url": "https://x.test/a", "category": "llm", "chatId": "c1", "success": true }),
+            json!({ "timestamp": 2000, "url": "https://x.test/b", "category": "tts", "chatId": "c2", "success": false }),
+        ])
+            .unwrap();
+        // URL form: chat_id / success=1 / failed=1 / before_id / since / until / limit as strings.
+        assert_eq!(logs.query(&json!({ "chat_id": "c1" }), false).as_array().unwrap().len(), 1);
+        assert_eq!(logs.query(&json!({ "success": "1" }), false).as_array().unwrap().len(), 1);
+        assert_eq!(logs.query(&json!({ "failed": "1" }), false).as_array().unwrap().len(), 1);
+        assert_eq!(logs.query(&json!({ "since": "2000", "until": "2000" }), false).as_array().unwrap().len(), 1);
+        assert_eq!(logs.query(&json!({ "before_id": "2" }), false).as_array().unwrap().len(), 1);
+        assert_eq!(logs.query(&json!({ "limit": "1" }), false).as_array().unwrap().len(), 1);
+        // JSON form: camelCase with real numbers/bools.
+        assert_eq!(logs.query(&json!({ "chatId": "c2", "successOnly": false, "failedOnly": true }), false).as_array().unwrap().len(), 1);
+        assert_eq!(logs.query(&json!({ "beforeId": 2, "since": 1000, "until": 1000 }), false).as_array().unwrap().len(), 1);
+        assert_eq!(logs.count(&json!({ "success": "1" })), 1);
+        // usage_where binds the same vocabularies (categories/sources/models CSV).
+        let usage = logs.usage(&json!({ "categories": "llm", "success": "1", "since": "1", "until": "99999999999" }));
+        assert_eq!(usage["total"]["requests"], 1);
+        assert_eq!(usage["total"]["failed"], 0);
+        // Garbage numbers bind nothing instead of poisoning the WHERE list.
+        assert_eq!(logs.query(&json!({ "since": "garbage" }), false).as_array().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// clearRequestLogs keeps the statistics: bodies die, usage rows survive
+    /// until clear_usage (DELETE /api/request-logs?usage=1).
+    #[test]
+    fn clear_keeps_usage_until_clear_usage() {
+        let dir = std::env::temp_dir().join(format!("prust-reqlogs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let logs = RequestLogs::open(&dir).unwrap();
+        logs.add_batch(&[json!({ "url": "https://x.test/a", "category": "llm", "inputTokens": 5 })])
+            .unwrap();
+        logs.clear().unwrap();
+        assert_eq!(logs.query(&json!({}), false).as_array().unwrap().len(), 0);
+        assert_eq!(logs.usage(&json!({}))["total"]["requests"], 1);
+        logs.clear_usage().unwrap();
+        assert_eq!(logs.usage(&json!({}))["total"]["requests"], 0);
+        // A cleared store still zero-fills every sums field (no missing keys).
+        let usage = logs.usage(&json!({ "categories": "llm" }));
+        assert_eq!(usage["total"]["avgDurationMs"], Value::Null);
+        assert_eq!(usage["total"]["requests"], 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// How the columns behave for values the client did not send as booleans or

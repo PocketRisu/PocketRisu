@@ -266,6 +266,32 @@ pub fn request_body_text(kind: &BodyKind) -> String {
     kind.as_json().to_string()
 }
 
+/// Peer-address extractor that tolerates a missing `ConnectInfo` extension
+/// (e.g. tower `oneshot` tests, or the TLS path before tls.rs inserts it):
+/// axum's `Option<ConnectInfo<_>>` needs `OptionalFromRequestParts`, which
+/// `ConnectInfo` does not implement.
+#[derive(Debug, Clone, Copy)]
+pub struct MaybeConnectInfo(pub Option<std::net::SocketAddr>);
+
+impl<S> axum::extract::FromRequestParts<S> for MaybeConnectInfo
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                .map(|info| info.0),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
