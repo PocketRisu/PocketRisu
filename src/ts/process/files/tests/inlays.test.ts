@@ -4,6 +4,7 @@ import type { InlayAsset } from '../inlays'
 import {
     createInlayFromData,
     getInlayAsset,
+    getInlayAssetForPlugin,
     getInlayAssetBlob,
     getCharacterChatIndex,
     listInlayAssets,
@@ -138,6 +139,17 @@ beforeEach(() => {
     inlayMetaMap.clear()
     getDatabaseMock.mockReturnValue({ characters: [] })
     __resetInlayStorageForTest()
+})
+
+test('plugin reads expose the original time without inventing dates for older inlays', async () => {
+    const asset: InlayAsset = { data: '{}', ext: 'json', type: 'signature', name: 'signature' }
+    await setInlayAsset('stamp', asset)
+    const created = inlayMetaMap.get('stamp').createdAt
+    expect(created).toBeGreaterThan(0)
+    expect(await getInlayAssetForPlugin('stamp')).toMatchObject({ ...asset, created })
+    inlayMetaMap.delete('stamp')
+    expect(await getInlayAssetForPlugin('stamp')).not.toHaveProperty('created')
+    expect(await getInlayAssetForPlugin('missing')).toBeNull()
 })
 
 describe('setInlayAsset', () => {

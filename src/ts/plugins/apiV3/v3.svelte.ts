@@ -17,7 +17,7 @@ import { fetchLogUrlForPlugin } from "./fetchLogUrl";
 import { changeColorScheme, updateColorScheme, updateTextThemeAndCSS, type ColorScheme } from "src/ts/gui/colorscheme";
 import { get } from "svelte/store";
 import { registerMCPModule, unregisterMCPModule } from "src/ts/process/mcp/pluginmcp";
-import { getInlayAsset } from "src/ts/process/files/inlays";
+import { getInlayAssetForPlugin } from "src/ts/process/files/inlays";
 import { getLLMCache, searchLLMCache } from "src/ts/translator/translator";
 import { hasher, risuChatParser, type CbsConditions } from "src/ts/parser/parser.svelte";
 import { LLMFlags, LLMFormat, LLMProvider, LLMTokenizer, type LLMModel } from "src/ts/model/types";
@@ -882,7 +882,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             if(!conf){
                 return null;
             }
-            return await getInlayAsset(id);
+            return await getInlayAssetForPlugin(id);
         },
         saveAsset: oldApis.saveAsset,
         //Same functionality, but new implementation
