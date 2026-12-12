@@ -247,6 +247,9 @@ pub struct AppState {
     pub dist_dir: Option<PathBuf>,
     pub backups_dir: PathBuf,
     pub client_password: Mutex<Option<String>>,
+    /// One-time enrollment code printed at boot while no password exists
+    /// (server.cjs setupCode / setupCodeExpiresAt).
+    pub setup_code: Mutex<Option<(String, u64)>>,
     pub jwt_secret: Mutex<String>,
     pub instance_id: Mutex<String>,
     pub sessions: Arc<SessionStore>,
@@ -335,26 +338,54 @@ impl AppState {
         let _ = std::fs::create_dir_all(&logs_dir);
         let model_dir = save_dir.join("model-jobs");
         let _ = std::fs::create_dir_all(&model_dir);
+        // server.cjs 1706-1708: with no client password, mint a one-time setup
+        // code (32 random bytes hex) valid for 15 minutes and announce it.
+        let client_password = db
+            .kv_get("clientPassword")
+            .and_then(|v| String::from_utf8(v).ok())
+            .or_else(|| std::fs::read_to_string(save_dir.join("__password")).ok());
+        let setup_code = Mutex::new(if client_password.is_none() {
+            let code = random_hex(32);
+            eprintln!("[Setup] Initial setup code (valid for 15 minutes): {code}");
+            Some((code, now_ms() + 15 * 60 * 1000))
+        } else {
+            None
+        });
+        // server.cjs 1716-1735: jwt secret and instance id live in save_dir
+        // files first (0o600), with the legacy KV keys as fallback/persist.
+        let jwt_secret = read_secret_file(&save_dir, "__jwt_secret")
+            .or_else(|| {
+                db.kv_get("jwtSecret")
+                    .and_then(|v| String::from_utf8(v).ok())
+                    .filter(|v| !v.trim().is_empty())
+                    .map(|v| v.trim().to_string())
+            })
+            .unwrap_or_else(|| {
+                let secret = random_hex(64);
+                let _ = write_private_file_new(&save_dir.join("__jwt_secret"), secret.as_bytes());
+                secret
+            });
+        let instance_id = read_secret_file(&save_dir, "__instance_id")
+            .or_else(|| {
+                db.kv_get("instanceId")
+                    .and_then(|v| String::from_utf8(v).ok())
+                    .filter(|v| !v.trim().is_empty())
+                    .map(|v| v.trim().to_string())
+            })
+            .unwrap_or_else(|| {
+                let id = uuid::Uuid::new_v4().to_string();
+                let _ = std::fs::write(save_dir.join("__instance_id"), &id);
+                id
+            });
         let state = Arc::new(AppState {
             db: db.clone(),
             save_dir: save_dir.clone(),
             dist_dir,
             backups_dir: backups_dir.clone(),
-            client_password: Mutex::new(
-                db.kv_get("clientPassword")
-                    .and_then(|v| String::from_utf8(v).ok())
-                    .or_else(|| std::fs::read_to_string(save_dir.join("__password")).ok()),
-            ),
-            jwt_secret: Mutex::new(
-                db.kv_get("jwtSecret")
-                    .and_then(|v| String::from_utf8(v).ok())
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string().replace('-', "")),
-            ),
-            instance_id: Mutex::new(
-                db.kv_get("instanceId")
-                    .and_then(|v| String::from_utf8(v).ok())
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-            ),
+            client_password: Mutex::new(client_password),
+            setup_code,
+            jwt_secret: Mutex::new(jwt_secret),
+            instance_id: Mutex::new(instance_id),
             sessions: SessionStore::open(save_dir.join("__sessions")),
             rate_limiters: RateLimiter::new(),
             chat_store: ChatStore::new(),
@@ -448,6 +479,35 @@ pub fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// Lowercase hex of `bytes` random bytes (crypto.randomBytes(n).toString('hex')).
+fn random_hex(bytes: usize) -> String {
+    use rand::RngCore;
+    let mut buf = vec![0u8; bytes];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Read a secret file (trimmed); None when missing or blank.
+fn read_secret_file(save_dir: &std::path::Path, name: &str) -> Option<String> {
+    std::fs::read_to_string(save_dir.join(name))
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Create a file exclusively with 0o600 on Unix (writeFileSync flag 'wx').
+pub fn write_private_file_new(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    std::io::Write::write_all(&mut file, bytes)
+}
+
 pub fn elapsed_ms(since: Instant) -> u64 {
     since.elapsed().as_millis() as u64
 }
@@ -469,11 +529,13 @@ pub fn write_log(
     message: &str,
 ) {
     let now = now_ms();
-    let day = day_key_ms(now);
-    let key = format!("logs/{day}/{level:02}-{now}");
-    let text = message.trim_matches('\n').to_string() + "\n";
-    let bytes = text.as_bytes().to_vec();
-    let _ = state.db.kv_set(&key, &bytes);
+    // Persist to logs.db (never risuai.db KV — that polluted every save).
+    let level_name = match level {
+        4 => "error",
+        3 => "warning",
+        _ => "info",
+    };
+    state.log_store.add_server_log(level_name, message.trim_matches('\n'));
     let mut lines = state.logs.lines.lock().unwrap();
     lines.push_back((now, format!("{:02}", level), message.to_string()));
     while lines.len() > 4000 {

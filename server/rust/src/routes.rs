@@ -699,30 +699,35 @@ async fn termux_notify(State(state): State<Arc<AppState>>, headers: HeaderMap, b
 }
 
 async fn test_auth(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let mut res = Response::new(Body::from(""));
-    res.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
     let password = password_of(&state);
     let body = if password.is_empty() {
-        json!({ "status": "unset" })
+        json!({ "status": "unset", "setupCodeRequired": true })
     } else if auth::check_auth(&state, &headers, true).is_ok() || session_cookie_ok(&state, &headers) {
         json!({ "status": "success", "token": auth::create_server_jwt(&state.jwt_secret.lock().unwrap()) })
     } else {
         json!({ "status": "incorrect" })
     };
     let mut out = Json(body).into_response();
-    *out.headers_mut() = res.headers().clone();
+    // server.cjs test_auth: only add cache-control — replacing the whole
+    // header map wiped the JSON content-type.
+    out.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
     out
 }
 
-async fn login(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Json<Value>) -> Response {
-    if let Some((_, limit)) = auth::rate_limit(&state, "login", &headers, 10, 30_000) {
-        let mut res = err_json_with(StatusCode::TOO_MANY_REQUESTS, "Too many attempts. Please wait and try again later.", json!({ "ratelimitLimit": limit }));
-        let _ = &mut res;
-        return res;
-    }
-    let mut res = Json(Value::Null).into_response();
+async fn login(State(state): State<Arc<AppState>>, headers: HeaderMap, raw: Body) -> Response {
+    let body = lenient_json(raw).await;
+    let mut res = login_inner(&state, &headers, body);
+    // server.cjs /api/login: res.setHeader('cache-control', 'no-store') — on
+    // every response the handler produces, errors included.
     res.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
-    let password = password_of(&state);
+    res
+}
+
+fn login_inner(state: &AppState, headers: &HeaderMap, body: Value) -> Response {
+    if let Some((_, limit)) = auth::rate_limit(state, "login", headers, 10, 30_000) {
+        return err_json_with(StatusCode::TOO_MANY_REQUESTS, "Too many attempts. Please wait and try again later.", json!({ "ratelimitLimit": limit }));
+    }
+    let password = password_of(state);
     if password.is_empty() {
         return err_json(StatusCode::BAD_REQUEST, "Password not set");
     }
@@ -737,16 +742,22 @@ async fn login(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Jso
 }
 
 async fn token_refresh(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let mut res = Json(Value::Null).into_response();
+    let mut res = token_refresh_inner(&state, &headers).await;
+    // server.cjs /api/token/refresh: cache-control: no-store on the response
+    // itself (both the error and the success paths).
     res.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
-    if let Some((_, _)) = auth::rate_limit(&state, "refresh", &headers, 30, 30_000) {
+    res
+}
+
+async fn token_refresh_inner(state: &AppState, headers: &HeaderMap) -> Response {
+    if let Some((_, _)) = auth::rate_limit(state, "refresh", headers, 30, 30_000) {
         return (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "Too many refresh attempts. Please try again later." }))).into_response();
     }
-    let session_ok = session_cookie_ok(&state, &headers);
+    let session_ok = session_cookie_ok(state, headers);
     let opts = CheckActiveSessionOpts {
         allow_expired: true,
         max_expired_age_ms: Some(if session_ok { 7 * 24 * 60 * 60 * 1000 } else { 15 * 60 * 1000 }), changes_data: true, allow_during_import: false, replaces_data: false, };
-    let _session_guard = match auth::check_active_session(&state, &headers, opts) {
+    let _session_guard = match auth::check_active_session(state, headers, opts) {
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
@@ -828,21 +839,49 @@ async fn session_post(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
     res
 }
 
-async fn set_password(State(state): State<Arc<AppState>>, body: Json<Value>) -> Response {
-    let password = password_of(&state);
-    if password.is_empty() {
-        let raw = body.get("password").and_then(|v| v.as_str()).unwrap_or("");
-        if raw.trim().is_empty() {
-            return err_json(StatusCode::BAD_REQUEST, "Invalid password");
-        }
-        let path = state.save_dir.join("__password");
-        if std::fs::write(&path, raw).is_ok() {
-            *state.client_password.lock().unwrap() = Some(raw.to_string());
-            return Json(json!({ "status": "success" })).into_response();
-        }
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error");
+async fn set_password(State(state): State<Arc<AppState>>, headers: HeaderMap, raw: Body) -> Response {
+    // server.cjs: set_password shares the loginRouteLimiter bucket ("login").
+    if let Some((_, limit)) = auth::rate_limit(&state, "login", &headers, 10, 30_000) {
+        return err_json_with(StatusCode::TOO_MANY_REQUESTS, "Too many attempts. Please wait and try again later.", json!({ "ratelimitLimit": limit }));
     }
-    err_json(StatusCode::BAD_REQUEST, "already set")
+    let body = lenient_json(raw).await;
+    let password = password_of(&state);
+    if !password.is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "already set");
+    }
+    // server.cjs 4617-4639: enrollment requires the boot-time one-time code.
+    let setup_ok = {
+        let guard = state.setup_code.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some((expected, expires_at)) => {
+                now_ms() < *expires_at
+                    && body
+                        .get("setupCode")
+                        .and_then(|v| v.as_str())
+                        .map(|given| auth::timing_safe_string_equal(given, expected))
+                        .unwrap_or(false)
+            }
+            None => false,
+        }
+    };
+    if !setup_ok {
+        return err_json(StatusCode::FORBIDDEN, "Invalid or expired setup code. Restart the server to generate a new code.");
+    }
+    let raw_pw = body.get("password").and_then(|v| v.as_str()).unwrap_or("");
+    if raw_pw.trim().is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "Invalid password");
+    }
+    let path = state.save_dir.join("__password");
+    match crate::state::write_private_file_new(&path, raw_pw.as_bytes()) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return err_json(StatusCode::CONFLICT, "Password already set");
+        }
+        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
+    }
+    *state.client_password.lock().unwrap_or_else(|e| e.into_inner()) = Some(raw_pw.to_string());
+    *state.setup_code.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    Json(json!({ "status": "success" })).into_response()
 }
 
 async fn crypto_route(State(_state): State<Arc<AppState>>, body: Json<Value>) -> Response {
@@ -955,8 +994,11 @@ fn resolve_asset_payload(_state: &AppState, key: &str, raw: &[u8]) -> (Vec<u8>, 
 }
 
 fn cached_headers(etag: &str) -> Response {
+    // server.cjs asset 304 fast path: NOT_MODIFIED with the immutable cache
+    // profile — never 200/no-store.
     let mut res = Response::new(Body::from(""));
-    res.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
+    *res.status_mut() = StatusCode::NOT_MODIFIED;
+    res.headers_mut().insert("cache-control", HeaderValue::from_static("private, max-age=31536000, immutable"));
     res.headers_mut().insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     if let Ok(v) = HeaderValue::from_str(&format!("\"{etag}\"")) {
         res.headers_mut().insert("etag", v);
@@ -985,14 +1027,17 @@ async fn asset_handler(State(state): State<Arc<AppState>>, headers: HeaderMap, P
     }
     let Some(key) = httpx::hex_to_string(&hex_key) else { return none_store() };
     if !ALLOWED_ASSET_KEY_PREFIXES.iter().any(|prefix| key.starts_with(prefix)) {
-        return err_json_with(StatusCode::FORBIDDEN, "Forbidden asset key", json!({}));
+        let mut res = err_json_with(StatusCode::FORBIDDEN, "Forbidden asset key", json!({}));
+        res.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
+        return res;
     }
     let if_none = headers.get("if-none-match").and_then(|v| v.to_str().ok()).map(str::to_string);
     if key.starts_with("inlay/") {
         let id = key.strip_prefix("inlay/").unwrap();
         let Some(file) = inlay::read_inlay_file(&state.save_dir, id) else { return none_store() };
         let etag = file.mtime_ms.to_string();
-        if if_none.as_deref() == Some(etag.as_str()) {
+        // Node compares the quoted ETag (server.cjs:4437-4438).
+        if if_none.as_deref() == Some(format!("\"{etag}\"").as_str()) {
             return cached_headers(&etag);
         }
         let mut res = Response::new(Body::from(file.buffer));
@@ -1459,6 +1504,10 @@ async fn patch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
 async fn db_flush_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if !session_cookie_ok(&state, &headers) && auth::check_auth(&state, &headers, false).is_err() {
         return err_json(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    // server.cjs 5142-5145: keepalive flush must not be forged cross-origin.
+    if !auth::is_same_host_browser_request(&headers, headers.get("host").and_then(|v| v.to_str().ok())) {
+        return err_json(StatusCode::FORBIDDEN, "Cross-origin request rejected");
     }
     if let Some(resp) = import_gate(&state) {
         return resp;
@@ -4085,41 +4134,80 @@ async fn risu_account_cancel_route(State(state): State<Arc<AppState>>, headers: 
 
 // ── Build app ────────────────────────────────────────────────────────────────
 
-/// Mirror express.json({ limit: '100mb' }) / express.text({ limit: '100mb' }):
-/// enforce the 100 MB body cap before route auth handlers run, draining the
-/// remaining request body so HTTP/1.1 clients read the 413 JSON cleanly
-/// instead of hitting write EPIPE.
-async fn body_limit_middleware(req: Request, next: axum::middleware::Next) -> Response {
+/// Mirror server.cjs authenticatedBody/public-parser split (1485-1595):
+/// JSON/text routes run with a 100 MB cap only when a valid `risu-auth` JWT
+/// is present; everything else (unauthenticated JSON, `/hub-proxy/*`) is
+/// capped at 1 MiB. Oversized requests are answered with 413 JSON after the
+/// remaining frames are drained (bounded), so HTTP/1.1 clients read the 413
+/// cleanly instead of hitting write EPIPE. Chunked bodies (no Content-Length)
+/// are enforced while streaming and only replayed to the router when within
+/// the cap.
+async fn body_limit_middleware(State(state): State<Arc<AppState>>, req: Request, next: axum::middleware::Next) -> Response {
+    use http_body_util::BodyExt;
+    const PUBLIC_LIMIT: u64 = 1024 * 1024;
     let path = req.uri().path();
-    let is_large_binary_route = httpx::wants_raw(path)
-        || path == "/api/backup/import"
-        || path == "/api/migrate/save-folder/upload";
-    if !is_large_binary_route {
-        let content_length: Option<u64> = req
-            .headers()
-            .get(header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse().ok());
-        if let Some(len) = content_length {
-            if len > httpx::JSON_LIMIT as u64 {
-                // Drain frames without buffering (bounded) so fetch/undici gets 413 cleanly.
-                use http_body_util::BodyExt;
-                let mut body = req.into_body();
-                let mut drained = 0u64;
-                let max_drain = (httpx::JSON_LIMIT as u64) * 3;
-                while let Some(Ok(frame)) = body.frame().await {
-                    if let Some(d) = frame.data_ref() {
-                        drained += d.len() as u64;
-                        if drained > max_drain {
-                            break;
-                        }
-                    }
-                }
-                return err_json(StatusCode::PAYLOAD_TOO_LARGE, "request entity too large");
+    let hub = path.starts_with("/hub-proxy/");
+    let large_binary = !hub
+        && (httpx::wants_raw(path)
+            || path == "/api/backup/import"
+            || path == "/api/migrate/save-folder/upload");
+    if large_binary {
+        return next.run(req).await;
+    }
+    let authenticated = !hub && auth::check_auth_quiet(&state, req.headers());
+    let limit = if authenticated { httpx::JSON_LIMIT as u64 } else { PUBLIC_LIMIT };
+    let content_length: Option<u64> = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse().ok());
+    if let Some(len) = content_length {
+        if len > limit {
+            // Drain frames without buffering (bounded) so fetch/undici gets 413 cleanly.
+            drain_bounded(req.into_body(), 3 * httpx::JSON_LIMIT as u64).await;
+            return err_json(StatusCode::PAYLOAD_TOO_LARGE, "request entity too large");
+        }
+        return next.run(req).await;
+    }
+    // Only POST/PUT/PATCH carry request bodies here; GETs (incl. WS upgrades)
+    // are never rebuilt from buffered frames.
+    if !matches!(*req.method(), axum::http::Method::POST | axum::http::Method::PUT | axum::http::Method::PATCH) {
+        return next.run(req).await;
+    }
+    // Chunked transfer: enforce the cap while buffering the frames.
+    let (parts, body) = req.into_parts();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut body = body;
+    let mut over_limit = false;
+    while let Some(frame) = body.frame().await {
+        let Ok(frame) = frame else { break };
+        if let Some(data) = frame.data_ref() {
+            if buf.len() as u64 + data.len() as u64 > limit {
+                over_limit = true;
+                break;
+            }
+            buf.extend_from_slice(data);
+        }
+    }
+    if over_limit {
+        drain_bounded(body, 3 * httpx::JSON_LIMIT as u64).await;
+        return err_json(StatusCode::PAYLOAD_TOO_LARGE, "request entity too large");
+    }
+    next.run(axum::extract::Request::from_parts(parts, Body::from(buf))).await
+}
+
+async fn drain_bounded(body: Body, ceiling: u64) {
+    use http_body_util::BodyExt;
+    let mut body = body;
+    let mut drained = 0u64;
+    while let Some(Ok(frame)) = body.frame().await {
+        if let Some(data) = frame.data_ref() {
+            drained += data.len() as u64;
+            if drained > ceiling {
+                break;
             }
         }
     }
-    next.run(req).await
 }
 
 /// Mirror server.cjs `shouldCompress`: skip already-compressed media and
@@ -4265,7 +4353,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/backup/server/download/{filename}", routing::get(backup_server_download_route));
     uncompressed
         .merge(compressed)
-        .layer(axum::middleware::from_fn(body_limit_middleware))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), body_limit_middleware))
         .layer(axum::extract::DefaultBodyLimit::disable())
         .with_state(state)
 }

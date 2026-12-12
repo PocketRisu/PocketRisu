@@ -164,6 +164,19 @@ impl LogStore {
         let _ = self.maybe_rotate();
     }
 
+    /// Server-side logger entry (state::write_log): masked + truncated via the
+    /// same prepare path as client batches, never fails or blocks callers.
+    pub fn add_server_log(&self, level: &str, message: &str) {
+        let entry = prepare_entry(&json!({
+            "timestamp": crate::state::now_ms(),
+            "level": level,
+            "origin": "server",
+            "message": message,
+            "source": "server",
+        }));
+        self.add_log(entry);
+    }
+
     pub fn add_log_batch(&self, entries: &[Value]) -> rusqlite::Result<usize> {
         if entries.is_empty() {
             return Ok(0);
@@ -409,6 +422,17 @@ mod tests {
         let masked = mask_sensitive("key=sk-ant-api03-abcdefghijklmnopqrstuvwxyz and Bearer abcdef1234567890");
         assert!(masked.contains("[REDACTED_API_KEY]"), "{masked}");
         assert!(masked.contains("Bearer [REDACTED_TOKEN]"), "{masked}");
+    }
+
+    #[test]
+    fn masks_query_param_secrets_and_goog_key() {
+        // securityHardening.test.ts:271-288 parity.
+        let url = mask_sensitive("https://api.example.com/v1?key=AIzaSecret123&token=tok_secret_456&safe=1");
+        assert!(!url.contains("AIzaSecret123"), "{url}");
+        assert!(!url.contains("tok_secret_456"), "{url}");
+        assert!(url.contains("safe=1"), "{url}");
+        let header = mask_sensitive("x-goog-api-key: AIzaGoogSecret999");
+        assert!(!header.contains("AIzaGoogSecret999"), "{header}");
     }
 
     #[test]

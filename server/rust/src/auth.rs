@@ -149,6 +149,24 @@ impl IntoResponse for AuthFail {
 /// checkAuth(req, res, returnOnlyStatus) core: verifies the risu-auth header
 /// and returns the payload plus session token.
 pub fn check_auth(state: &AppState, headers: &HeaderMap, allow_expired: bool) -> Result<AuthResult, AuthFail> {
+    check_auth_with(state, headers, allow_expired, None)
+}
+
+/// Body-limit middleware parity: checkAuth(req, null, true) — returnOnlyStatus
+/// never writes a response, allowExpired stays false (server.cjs auth gate).
+pub fn check_auth_quiet(state: &AppState, headers: &HeaderMap) -> bool {
+    check_auth_with(state, headers, false, None).is_ok()
+}
+
+/// checkAuth with the maxExpiredAgeSec grace window (server.cjs 3631-3706):
+/// when the token is past `exp`, allow it only if `allow_expired` and the
+/// age past expiry is within `max_expired_age_ms`.
+pub fn check_auth_with(
+    state: &AppState,
+    headers: &HeaderMap,
+    allow_expired: bool,
+    max_expired_age_ms: Option<u64>,
+) -> Result<AuthResult, AuthFail> {
     let header = auth_header(headers).ok_or_else(|| fail(StatusCode::BAD_REQUEST, serde_json::json!({ "error": "Missing Authorization Header" })))?;
     let secret = lock(&state.jwt_secret).clone();
     let segments: Vec<&str> = header.split('.').collect();
@@ -159,8 +177,15 @@ pub fn check_auth(state: &AppState, headers: &HeaderMap, allow_expired: bool) ->
         .ok_or_else(|| fail(StatusCode::BAD_REQUEST, serde_json::json!({ "error": "Invalid Authorization Signature" })))?;
     let expires_at = payload.get("exp").and_then(|e| e.as_u64()).unwrap_or(0) * 1000;
     let now = now_ms();
-    if expires_at < now && !allow_expired {
-        return Err(fail(StatusCode::UNAUTHORIZED, serde_json::json!({ "error": "Authorization Header Expired" })));
+    if expires_at < now {
+        if !allow_expired {
+            return Err(fail(StatusCode::UNAUTHORIZED, serde_json::json!({ "error": "Authorization Header Expired" })));
+        }
+        if let Some(max_age) = max_expired_age_ms {
+            if now.saturating_sub(expires_at) > max_age {
+                return Err(fail(StatusCode::UNAUTHORIZED, serde_json::json!({ "error": "Authorization Header Expired" })));
+            }
+        }
     }
     let token = payload.get("token").and_then(|t| t.as_str()).unwrap_or("").to_string();
     Ok(AuthResult { payload, token, end: None })
@@ -183,7 +208,7 @@ pub fn check_active_session(
     if blocking && !opts.allow_during_import {
         return Err(fail(StatusCode::LOCKED, json!({ "error": "A RisuAI account import is in progress", "code": "ACCOUNT_IMPORT_ACTIVE" })));
     }
-    let mut auth = check_auth(state, headers, opts.allow_expired)?;
+    let mut auth = check_auth_with(state, headers, opts.allow_expired, opts.max_expired_age_ms)?;
     let sid = headers.get("x-session-id").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let user_active = headers.get("x-user-active").and_then(|v| v.to_str().ok()) == Some("1");
     let check = state.session_lock.check_write(&sid, user_active);
@@ -224,32 +249,35 @@ pub fn is_loopback_remote(addr: Option<std::net::SocketAddr>) -> bool {
     addr.map(|a| a.ip().is_loopback()).unwrap_or(true)
 }
 
+/// server.cjs isSameHostBrowserRequest (167-186): an explicit cross-site
+/// fetch is rejected outright; a present Origin must match the request Host
+/// authority exactly (URL.host — default ports already omitted by `Url::port`);
+/// requests with no Origin (curl, server-to-server) are allowed through.
 pub fn is_same_host_browser_request(headers: &HeaderMap, host: Option<&str>) -> bool {
-    let Some(host) = host else { return false };
-    let host_only = host.split(':').next().unwrap_or(host);
-    let origin = headers
-        .get("origin")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| url::Url::parse(v).ok())
-        .and_then(|u| u.host_str().map(|h| h.to_string()));
-    let referer = headers
-        .get("referer")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| url::Url::parse(v).ok())
-        .and_then(|u| u.host_str().map(|h| h.to_string()));
-    let sec_fetch_site = headers
-        .get("sec-fetch-site")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-    if let Some(fetch) = &sec_fetch_site {
-        if fetch == "same-origin" {
-            return true;
-        }
-        if fetch == "same-site" {
-            return true;
+    if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        if site.eq_ignore_ascii_case("cross-site") {
+            return false;
         }
     }
-    origin.as_deref() == Some(host_only) || referer.as_deref() == Some(host_only)
+    if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
+        if !origin.trim().is_empty() {
+            let req_host = host.map(str::to_ascii_lowercase).unwrap_or_default();
+            if req_host.is_empty() {
+                return false;
+            }
+            let Ok(parsed) = url::Url::parse(origin) else { return false };
+            let origin_host = parsed.host_str().unwrap_or("");
+            let origin_authority = match parsed.port() {
+                Some(port) => format!("{origin_host}:{port}"),
+                None => origin_host.to_string(),
+            }
+            .to_ascii_lowercase();
+            if origin_authority != req_host {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 pub fn set_session_cookie(headers: &mut HeaderMap, token: &str, expires_at: u64, secure: bool) {
