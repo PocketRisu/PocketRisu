@@ -669,7 +669,7 @@ export const languageSpanish = {
     "fixedChatTextarea": "Fijación en la parte inferior de la ventana de chat",
     "clickToEdit": "Haz Clic en el Texto para Editar",
     "setNodePassword": "Establece tu contraseña para la seguridad",
-    "inputNodePassword": "Ingresa tu contraseña. si no la recuerdas, elimina save/__password.txt en tus archivos de servidor y reinicia el servidor.",
+    "inputNodePassword": "Ingresa tu contraseña. si no la recuerdas, elimina save/__password en tus archivos de servidor y reinicia el servidor.",
     "simple": "Simple",
     "advanced": "Avanzado",
     "askReRollAutoSuggestions": "Regenerar Auto Sugerencias",

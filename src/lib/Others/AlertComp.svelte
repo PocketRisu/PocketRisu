@@ -769,7 +769,7 @@
         }
     }}
 >
-    <span class="whitespace-pre-wrap text-textcolor">{$alertStore.msg}</span>
+    <span class="whitespace-pre-wrap text-textcolor">{$alertStore.type === 'ask' ? $alertStore.msg : ''}</span>
     {#snippet footer()}
         <ShButton variant="outline" onclick={() => alertStore.set({ type: 'none', msg: 'no' })}>{language.no}</ShButton>
         <ShButton onclick={() => alertStore.set({ type: 'none', msg: 'yes' })}>{language.yes}</ShButton>
@@ -853,7 +853,7 @@
     }}
 >
     {#snippet title()}
-        {$alertStore.msg}
+        {#if $alertStore.type === 'confirmMulti'}{$alertStore.msg}{/if}
     {/snippet}
     {#snippet description()}
         {#if $alertStore.submsg}
@@ -885,7 +885,7 @@
     closeOnOutsideClick={false}
 >
     <div class="flex flex-col gap-3">
-        {#if $alertStore.msg}
+        {#if $alertStore.type === 'input' && $alertStore.msg}
             <p class="text-textcolor whitespace-pre-wrap">{$alertStore.msg}</p>
         {/if}
         <TextInput
