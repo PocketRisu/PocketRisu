@@ -63,6 +63,14 @@ const assetReads = () => account.log.filter((entry) => entry.key.startsWith('ass
 const coldReads = () => account.log.filter((entry) => entry.path === '/hub/account/coldstorage').map((entry) => entry.key)
 
 describe('account key listing', () => {
+    it('enforces staging quota from files already present after a restart', async () => {
+        await fs.mkdir(path.join(stagingDir, 'assets'), { recursive: true })
+        const file = await fs.open(path.join(stagingDir, 'assets', 'saved.bin'), 'w')
+        await file.truncate(1024 * 1024 * 1024 - 10)
+        await file.close()
+        await expect(accountImport.assertStagingLimit(stagingDir, 10)).resolves.toBeUndefined()
+        await expect(accountImport.assertStagingLimit(stagingDir, 11)).rejects.toMatchObject({ code: 'ACCOUNT_STAGING_TOO_LARGE' })
+    })
     it('lists the referenced assets and cold items like upstream', () => {
         const db = {
             customBackground: 'assets/bg.png',

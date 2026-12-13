@@ -1,3 +1,4 @@
+import { boundedRegex } from './boundedRegex';
 import { get } from "svelte/store";
 import { CharEmotion, selectedCharID } from "../stores.svelte";
 import { type character, type customscript, getDatabase, getCurrentCharacter, getCurrentChat } from "../storage/database.svelte";
@@ -169,10 +170,10 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
         cacheScript(hash, data)
         return {data, emoChanged}
     }
-    function executeScript(pscript:pScript){
+    async function executeScript(pscript:pScript){
         const script = pscript.script
         
-        if(script.in === ''){
+        if(!script.in || script.in.length > 4096 || script.out.length > 16384 || data.length > 131072){
             return
         }
 
@@ -205,9 +206,8 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
                 input = risuChatParser(input, { chatID: chatID, cbsConditions })
             }
 
-            const reg = new RegExp(input, flag)
             if(outScript.startsWith('@@') || pscript.actions.length > 0){
-                if(reg.test(data)){
+                if(await boundedRegex<boolean>('test', input, flag, data)){
                     if(outScript.startsWith('@@emo ')){
                         const emoName = script.out.substring(6).trim()
                         let charemotions = get(CharEmotion)
@@ -232,21 +232,21 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
                         }
                     }
                     else if((outScript.startsWith('@@inject') || pscript.actions.includes('inject')) && chatID !== -1){
+                        const withoutMatch = await boundedRegex<string>('replace', input, flag, data)
                         const target = resolveSendTarget(sendContext)
                         const selchar = target?.char ?? db.characters[get(selectedCharID)]
                         const chat = target?.chat ?? selchar?.chats?.[selchar.chatPage]
                         if(chat?.message?.[chatID]){
                             chat.message[chatID].data = data
                         }
-                        data = data.replace(reg, "")
+                        data = withoutMatch
                     }
                     else if(
                         outScript.startsWith('@@move_top') || outScript.startsWith('@@move_bottom') ||
                         pscript.actions.includes('move_top') || pscript.actions.includes('move_bottom')
                     ){
-                        const isGlobal = flag.includes('g')
-                        const matchAll = isGlobal ? data.matchAll(reg) : [data.match(reg)]
-                        data = data.replace(reg, "")
+                        const matchAll = await boundedRegex<RegExpMatchArray[]>('matchAll', input, flag, data)
+                        let moved = await boundedRegex<string>('replace', input, flag, data)
                         for(const matched of matchAll){
                             if(matched){
                                 const inData = matched[0]
@@ -267,17 +267,19 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
                                         return v
                                     })
                                 if(outScript.startsWith('@@move_top') || pscript.actions.includes('move_top')){
-                                    data = out + '\n' +data
+                                    moved = out + '\n' + moved
                                 }
                                 else{
-                                    data = data + '\n' + out
+                                    moved = moved + '\n' + out
                                 }
+                                if (moved.length > 262144) throw new Error('Regex replacement exceeds the output limit')
                             }
                         }
-                        data = risuChatParser(data, { chatID: chatID, cbsConditions })
+                        data = withSendContext(sendContext, () => risuChatParser(moved, { chatID, cbsConditions }))
                     }
                     else{
-                        data = risuChatParser(data.replace(reg, outScript), { chatID: chatID, cbsConditions })
+                        const replaced = await boundedRegex<string>('replace', input, flag, data, outScript)
+                        data = withSendContext(sendContext, () => risuChatParser(replaced, { chatID, cbsConditions }))
                     }
                 }
                 else{
@@ -296,7 +298,8 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
                             pointer--
                         }
 
-                        const r = lastChat.match(reg)
+                        const r = await boundedRegex<RegExpMatchArray | null>('match', input, flag, lastChat)
+                        if (!r) return
                         if(!v){
                             data = data + r[0]
                         }
@@ -321,7 +324,8 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
                 }
             }
             else{
-                data = risuChatParser(data.replace(reg, outScript), { chatID: chatID, cbsConditions })
+                const replaced = await boundedRegex<string>('replace', input, flag, data, outScript)
+                data = withSendContext(sendContext, () => risuChatParser(replaced, { chatID, cbsConditions }))
             }
         }
     }
@@ -367,7 +371,7 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
     }
     for (const script of parsedScripts){
         try {
-            withSendContext(sendContext, () => executeScript(script))
+            await withSendContext(sendContext, () => executeScript(script))
         } catch (error) {
             console.error(error)
         }

@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 
 #[cfg(feature = "desktop-shell")]
 use crate::bridge::{start_bridge, AssetSource, BridgeHandle, BridgeOptions};
-#[cfg(feature = "desktop-shell")]
-use crate::config::{ENV_BACKEND_URL, ENV_BRIDGE_ADDR_FILE, ENV_BRIDGE_PORT, ENV_CONFIG_DIR};
 #[cfg(all(feature = "desktop-shell", desktop))]
 use crate::config::ENV_WEBVIEW_DATA_DIR;
+#[cfg(feature = "desktop-shell")]
+use crate::config::{ENV_BACKEND_URL, ENV_BRIDGE_ADDR_FILE, ENV_BRIDGE_PORT, ENV_CONFIG_DIR};
 #[cfg(feature = "desktop-shell")]
 use std::sync::Mutex;
 #[cfg(all(feature = "desktop-shell", desktop))]
@@ -178,10 +178,7 @@ pub(crate) fn sanitize_download_filename(desired_name: &str) -> String {
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         return "download.bin".to_string();
     }
-    let stem = trimmed
-        .split('.')
-        .next()
-        .unwrap_or(trimmed);
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
     if is_windows_reserved_stem(stem) {
         return format!("_{trimmed}");
     }
@@ -250,6 +247,11 @@ pub fn run() {
         .map_err(std::io::Error::other)?;
 
         let base_url = bridge_handle.active_base_url();
+        let control_origin_json = serde_json::to_string(&bridge_handle.control_base_url())?;
+        let desktop_token_json = serde_json::to_string(&bridge_handle.desktop_token)?;
+        let setup_bootstrap = format!(
+            "if (window.top === window && location.origin === {control_origin_json} && location.pathname === '/__desktop/setup') {{ Object.defineProperty(globalThis, '__POCKETRISU_SETUP_TOKEN__', {{ value: {desktop_token_json}, writable: false, configurable: false }}); }}"
+        );
         let initial_url = Url::parse(&format!("{base_url}/"))
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
 
@@ -265,7 +267,8 @@ pub fn run() {
 
         #[allow(unused_mut)]
         let mut window_builder =
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(initial_url));
+            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(initial_url))
+                .initialization_script(&setup_bootstrap);
 
         #[cfg(desktop)]
         {

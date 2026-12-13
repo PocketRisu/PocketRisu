@@ -1,8 +1,11 @@
 name: PR Check
 
 on:
+  push:
+    branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
+  workflow_dispatch:
 
 concurrency:
   group: pr-check-${{ github.ref }}
@@ -14,37 +17,26 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pull-requests: write
 
     steps:
-      - uses: actions/checkout@v4
-
-      - name: setup node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
+      - uses: actions/checkout@v6
 
       - name: install pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 10.34.1
+        uses: pnpm/action-setup@v6
 
-      - name: Get pnpm store directory
-        id: pnpm-cache
-        shell: bash
-        run: |
-          echo "STORE_PATH=$(pnpm store path)" >> $GITHUB_OUTPUT
-
-      - uses: actions/cache@v4
-        name: Setup pnpm cache
+      - name: setup node
+        uses: actions/setup-node@v6
         with:
-          path: ${{ steps.pnpm-cache.outputs.STORE_PATH }}
-          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
-          restore-keys: |
-            ${{ runner.os }}-pnpm-store-
+          node-version: 24
+          cache: pnpm
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust server dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server/rust -> target
 
       - name: Build Rust backup CLI for compat interop
         run: cargo build --locked --manifest-path server/rust/Cargo.toml -p pocketrisu-backup
@@ -78,31 +70,16 @@ jobs:
       contents: read
 
     steps:
-      - uses: actions/checkout@v4
-
-      - name: setup node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
+      - uses: actions/checkout@v6
 
       - name: install pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 10.34.1
+        uses: pnpm/action-setup@v6
 
-      - name: Get pnpm store directory
-        id: pnpm-cache
-        shell: bash
-        run: |
-          echo "STORE_PATH=$(pnpm store path)" >> $GITHUB_OUTPUT
-
-      - uses: actions/cache@v4
-        name: Setup pnpm cache
+      - name: setup node
+        uses: actions/setup-node@v6
         with:
-          path: ${{ steps.pnpm-cache.outputs.STORE_PATH }}
-          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
-          restore-keys: |
-            ${{ runner.os }}-pnpm-store-
+          node-version: 24
+          cache: pnpm
 
       - name: install pnpm dependencies
         run: pnpm install --frozen-lockfile
@@ -111,6 +88,13 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            server/rust -> target
+            src-tauri -> target
 
       - name: install linux desktop system libraries
         run: |
@@ -130,11 +114,18 @@ jobs:
       - name: Clippy Rust server workspace
         run: cargo clippy --locked --manifest-path server/rust/Cargo.toml --workspace --all-targets -- -D warnings
 
-      - name: Build pocketrisu-backup and run Node <-> Rust parity gate
+      - name: Build Rust server workspace and run Rust compat suite
+        env:
+          POCKETRISU_RUST_SERVER: '1'
+          POCKETRISU_RUST_BACKUP_BIN: ${{ github.workspace }}/server/rust/target/debug/pocketrisu-backup
         run: |
-          cargo build --locked --manifest-path server/rust/Cargo.toml -p pocketrisu-backup
-          POCKETRISU_RUST_BACKUP_BIN="$PWD/server/rust/target/debug/pocketrisu-backup" \
-            pnpm exec vitest run --config vitest.config.compat.ts test/compat/rust-backup-interop.test.ts
+          cargo build --locked --manifest-path server/rust/Cargo.toml --workspace
+          pnpm test:compat
+
+      - name: Run Node <-> Rust backup interop gate
+        env:
+          POCKETRISU_RUST_BACKUP_BIN: ${{ github.workspace }}/server/rust/target/debug/pocketrisu-backup
+        run: pnpm exec vitest run --config vitest.config.compat.ts test/compat/rust-backup-interop.test.ts
 
       - name: Test Tauri desktop crate (headless and desktop)
         run: |

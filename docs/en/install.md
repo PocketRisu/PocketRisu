@@ -67,6 +67,8 @@ cd PocketRisu-vX.X.X-linux-*
 
 Open `http://localhost:6001` in your browser.
 
+On a fresh Node server, enter the initial setup code from the server console before creating your password. The code expires after 15 minutes. Restart the server to get a new code if it expires.
+
 ### Headless Server (One-line Download)
 
 For Linux/macOS servers without a GUI, fetch and run the latest version in one command.
@@ -96,12 +98,9 @@ cd PocketRisu-${VERSION}-macos-arm64
 
 ### Update
 
-Click "Update now" in the update popup on the web UI home screen, or run the update script in the installation folder.
+Stop the server, back up the `save/` folder, and install a release you have verified. Restore the `save/` folder before starting the new installation.
 
-- **Windows**: Double-click `update.bat`
-- **macOS / Linux**: `./update.sh`
-
-Data in the `save/` folder is preserved.
+Quick Tunnel requires a local installation of Cloudflare's verified `cloudflared` binary.
 
 
 ---

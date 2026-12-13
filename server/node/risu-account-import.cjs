@@ -48,6 +48,7 @@ const TOKEN_PATTERN = /^[\x21-\x7e]{8,4096}$/;
 // Upstream keeps only characters in remote items (encodeBlock remote:'prefer').
 const REMOTE_CHARACTER_TYPES = new Set([2, 7]); // CHARACTER_WITH_CHAT, CHARACTER_WITHOUT_CHAT
 const MAX_COLD_ITEM_BYTES = 512 * 1024 * 1024;
+const MAX_STAGED_BYTES = 1024 * 1024 * 1024;
 // Free space left for the live database while downloading.
 const DISK_RESERVE_BYTES = 256 * 1024 * 1024;
 
@@ -59,6 +60,28 @@ class AccountImportError extends Error {
         this.code = code;
         this.status = status;
     }
+}
+
+async function assertStagingLimit(root, additionalBytes = 0) {
+    let total = additionalBytes;
+    async function count(entry) {
+        let stat;
+        try { stat = await fs.lstat(entry); } catch (error) {
+            if (error.code === 'ENOENT') return;
+            throw error;
+        }
+        if (stat.isDirectory()) {
+            for (const name of await fs.readdir(entry)) await count(path.join(entry, name));
+        } else if (stat.isFile()) {
+            total += stat.size;
+        } else {
+            throw new AccountImportError('Invalid staged file', 'ACCOUNT_STAGING_INVALID', 400);
+        }
+        if (total > MAX_STAGED_BYTES) {
+            throw new AccountImportError('Account staging exceeds size limit', 'ACCOUNT_STAGING_TOO_LARGE', 413);
+        }
+    }
+    await count(root);
 }
 
 // Same fields as upstream getUncleanablesSync(db, 'pure'): everything a full
@@ -208,6 +231,7 @@ function createRisuAccountImport({
     let lastError = null;
     let lastResult = null;
     let nextRequestAt = 0;
+    let downloadedBytes = 0;
     // { accountId, startedAt, summary, files } from the confirmation until the
     // import is applied or cancelled. files: how many files the import has.
     let started = null;
@@ -261,7 +285,25 @@ function createRisuAccountImport({
                 redirect: 'manual',
                 signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]) : AbortSignal.timeout(REQUEST_TIMEOUT_MS),
             });
-            const body = Buffer.from(await response.arrayBuffer());
+            const maxBytes = 100 * 1024 * 1024;
+            const declared = Number(response.headers.get('content-length'));
+            if (Number.isFinite(declared) && declared > maxBytes) {
+                await response.body?.cancel();
+                throw new AccountImportError('Account response exceeds size limit', 'ACCOUNT_RESPONSE_TOO_LARGE', 413);
+            }
+            const chunks = [];
+            let total = 0;
+            if (response.body) {
+                for await (const chunk of response.body) {
+                    total += chunk.length;
+                    downloadedBytes += chunk.length;
+                    if (total > maxBytes || downloadedBytes > 1024 * 1024 * 1024) {
+                        throw new AccountImportError('Account response exceeds size limit', 'ACCOUNT_RESPONSE_TOO_LARGE', 413);
+                    }
+                    chunks.push(chunk);
+                }
+            }
+            const body = Buffer.concat(chunks, total);
             return { status: response.status, headers: response.headers, body };
         } finally {
             nextRequestAt = Date.now() + requestGapMs;
@@ -294,6 +336,7 @@ function createRisuAccountImport({
     }
 
     async function ensureDiskSpace(bytes) {
+        await assertStagingLimit(stagingDir, bytes);
         if (!checkDiskSpace) return;
         const disk = await checkDiskSpace(bytes + DISK_RESERVE_BYTES);
         if (!disk.ok) {
@@ -363,6 +406,7 @@ function createRisuAccountImport({
 
     async function writeFileAtomic(filePath, data) {
         const temp = `${filePath}.${process.pid}.tmp`;
+        await assertStagingLimit(stagingDir, Buffer.byteLength(data));
         await fs.writeFile(temp, data);
         await fs.rename(temp, filePath);
     }
@@ -459,6 +503,7 @@ function createRisuAccountImport({
         };
         // Any earlier plan is replaced; its staged files stay for reuse.
         job = null;
+        downloadedBytes = 0;
         state = 'preparing';
         lastError = null;
         lastResult = null;
@@ -480,6 +525,7 @@ function createRisuAccountImport({
 
     async function runPrepare(id, current) {
         const { signal } = current.abort;
+        if (started) await assertStagingLimit(stagingDir);
         const databaseResponse = await withRetry('database', () => readKey(DATABASE_KEY, signal), signal);
         if (databaseResponse.status === 403) {
             throw new AccountImportError('The RisuAI account rejected the login.', 'ACCOUNT_LOGIN_FAILED');
@@ -932,6 +978,7 @@ function createRisuAccountImport({
 
 module.exports = {
     createRisuAccountImport,
+    assertStagingLimit,
     AccountImportError,
     listAccountAssetKeys,
     listAccountColdKeys,

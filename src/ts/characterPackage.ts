@@ -7,9 +7,9 @@ import { language } from 'src/lang'
 import { type character, getDatabase, setDatabase, saveImage, normalizeChat } from './storage/database.svelte'
 import type { Chat } from './storage/database.svelte'
 import { fetchChatFromServer } from './storage/chatStorage'
-import { selectSingleFile } from './util'
+import { selectFileByDom } from './util'
 import { createBlankChar } from './characters'
-import { CharXWriter } from './process/processzip'
+import { CharXWriter, MAX_ARCHIVE_INPUT_BYTES, unzipImportArchive } from './process/processzip'
 import { checkCharOrder } from './globalApi.svelte'
 import { getInlayAsset, setInlayAsset, getInlayInfosBatch, type InlayAsset } from './process/files/inlays'
 import { getInlayMeta, setInlayMeta, type InlayAssetMeta } from './process/files/inlayMeta'
@@ -138,15 +138,20 @@ function base64ToUint8Array(base64: string): Uint8Array {
 
 // ── Shared import logic ──
 
+async function selectPackageFile(): Promise<{ name: string, data: Uint8Array } | null> {
+    const files = await selectFileByDom(['zip'], 'single')
+    const file = files?.[0]
+    if (!file) return null
+    if (file.size > MAX_ARCHIVE_INPUT_BYTES) throw new Error('Archive exceeds the input size limit')
+    const data = new Uint8Array(await file.arrayBuffer())
+    if (data.byteLength > MAX_ARCHIVE_INPUT_BYTES) throw new Error('Archive exceeds the input size limit')
+    return { name: file.name, data }
+}
+
 async function parseAndValidatePackage(file: { name: string, data: Uint8Array }): Promise<{ unzipped: fflate.Unzipped, manifest: PackageManifest } | null> {
     alertWait(language.characterPackageProgressReading)
 
-    const unzipped = await new Promise<fflate.Unzipped>((resolve, reject) => {
-        fflate.unzip(file.data, (err, data) => {
-            if (err) reject(err)
-            else resolve(data)
-        })
-    })
+    const unzipped = await unzipImportArchive(file.data)
 
     const manifestBytes = unzipped['manifest.json']
     if (!manifestBytes) {
@@ -615,7 +620,7 @@ export async function exportCharacterPackage(
 
 export async function importCharacterPackage(): Promise<void> {
     try {
-        const file = await selectSingleFile(['zip'])
+        const file = await selectPackageFile()
         if (!file) return
 
         const parsed = await parseAndValidatePackage(file)
@@ -710,7 +715,7 @@ export async function importCharacterPackage(): Promise<void> {
 
 export async function importPackageToCharacter(charIndex: number): Promise<void> {
     try {
-        const file = await selectSingleFile(['zip'])
+        const file = await selectPackageFile()
         if (!file) return
 
         const parsed = await parseAndValidatePackage(file)

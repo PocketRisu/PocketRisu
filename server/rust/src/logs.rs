@@ -1,0 +1,431 @@
+//! Client/server log persistence (logs.cjs): SQLite `logs` table with masking,
+//! batching and rotation, plus the server-side logger facade.
+
+use regex::Regex;
+use rusqlite::params;
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+const MAX_ROWS: i64 = 5000;
+const MAX_DESCRIPTION_BYTES: usize = 10 * 1024;
+const MAX_BATCH_SIZE: usize = 1000;
+const ROTATE_EVERY_N_ROWS: i64 = 100;
+const BACKGROUND_SOURCES: [&str; 4] = ["console", "uncaught", "promise", "express"];
+
+pub struct LogStore {
+    conn: Mutex<rusqlite::Connection>,
+    inserted_since_rotate: Mutex<i64>,
+}
+
+struct Pattern {
+    re: Regex,
+    replacement: &'static str,
+}
+
+fn patterns() -> &'static Vec<Pattern> {
+    static PATTERNS: OnceLock<Vec<Pattern>> = OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        vec![
+            Pattern { re: Regex::new(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+").unwrap(), replacement: "[REDACTED_JWT]" },
+            Pattern { re: Regex::new(r#"(?i)\"((?:x-)?api[-_]?key)\"\s*:\s*\"[^\"]*\""#).unwrap(), replacement: "\"$1\":\"[REDACTED_API_KEY]\"" },
+            Pattern { re: Regex::new(r#"(?i)\"authorization\"\s*:\s*\"[^\"]*\""#).unwrap(), replacement: "\"authorization\":\"[REDACTED_TOKEN]\"" },
+            Pattern { re: Regex::new(r"(?i)Bearer\s+[A-Za-z0-9_.\-+/=]{10,}").unwrap(), replacement: "Bearer [REDACTED_TOKEN]" },
+            Pattern { re: Regex::new(r#"(?i)([?&](?:api[-_]?key|key|token|access[-_]?token|auth(?:[-_]?key)?|sig|signature)=)[^&#\s\"'<>]+"#).unwrap(), replacement: "$1[REDACTED_API_KEY]" },
+            Pattern { re: Regex::new(r"(?i)(Authorization\s*[:=]\s*)[^\s,;)}{&#]+").unwrap(), replacement: "$1[REDACTED_TOKEN]" },
+            Pattern { re: Regex::new(r#"(?i)((?:x-goog-|x-)?api[-_]?key\s*[:=]\s*)['\"]?[^'\"\s,;)}{&#]+"#).unwrap(), replacement: "$1[REDACTED_API_KEY]" },
+            Pattern { re: Regex::new(r#"(?i)\"(x-goog-api-key|x-goog-iam-authorization-token)\"\s*:\s*\"[^\"]*\""#).unwrap(), replacement: "\"$1\":\"[REDACTED_API_KEY]\"" },
+            Pattern { re: Regex::new(r#"(?i)\"(x-amz-security-token|x-amz-credential|x-amz-signature)\"\s*:\s*\"[^\"]*\""#).unwrap(), replacement: "\"$1\":\"[REDACTED_TOKEN]\"" },
+            Pattern { re: Regex::new(r#"(?i)\"(cookie|set-cookie)\"\s*:\s*\"[^\"]*\""#).unwrap(), replacement: "\"$1\":\"[REDACTED_COOKIE]\"" },
+            Pattern { re: Regex::new(r#"(?i)\"([a-z0-9_-]*(?:secret|password|passwd|private[-_]?key|access[-_]?token|refresh[-_]?token|auth[-_]?key|session[-_]?key))\"\s*:\s*\"[^\"]*\""#).unwrap(), replacement: "\"$1\":\"[REDACTED]\"" },
+            Pattern { re: Regex::new(r"ya29\.[A-Za-z0-9_\-]{20,}").unwrap(), replacement: "[REDACTED_TOKEN]" },
+            Pattern { re: Regex::new(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----").unwrap(), replacement: "[REDACTED_PRIVATE_KEY]" },
+            Pattern { re: Regex::new(r"sk-ant-[A-Za-z0-9_\-]{20,}").unwrap(), replacement: "[REDACTED_API_KEY]" },
+            Pattern { re: Regex::new(r"AIza[0-9A-Za-z_\-]{35}").unwrap(), replacement: "[REDACTED_API_KEY]" },
+            Pattern { re: Regex::new(r"sk-[A-Za-z0-9_\-]{20,}").unwrap(), replacement: "[REDACTED_API_KEY]" },
+            Pattern { re: Regex::new(r#"(?i)([?&](?:api[-_]?key|key|token|access_token|auth)=)[^&\s\"'<>]+"#).unwrap(), replacement: "$1[REDACTED_API_KEY]" },
+        ]
+    })
+}
+
+pub fn mask_sensitive(value: &str) -> String {
+    let mut out = value.to_string();
+    for pattern in patterns() {
+        out = pattern.re.replace_all(&out, pattern.replacement).into_owned();
+    }
+    out
+}
+
+fn truncate(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_string();
+    }
+    // Cut at a char boundary, then append the marker.
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...[truncated]", &value[..end])
+}
+
+fn js_string_slice(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars {
+        s.to_string()
+    } else {
+        chars[..max_chars].iter().collect()
+    }
+}
+
+pub struct LogEntry {
+    pub timestamp: u64,
+    pub level: String,
+    pub origin: String,
+    pub message: String,
+    pub description: Option<String>,
+    pub source: Option<String>,
+    pub count: i64,
+    pub platform: Option<String>,
+    pub client_id: Option<String>,
+    pub user_agent: Option<String>,
+}
+
+impl LogStore {
+    pub fn open(save_dir: &std::path::Path) -> rusqlite::Result<Self> {
+        let _ = std::fs::create_dir_all(save_dir);
+        let conn = rusqlite::Connection::open(save_dir.join("logs.db"))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp INTEGER NOT NULL,
+                level TEXT NOT NULL,
+                origin TEXT NOT NULL,
+                message TEXT NOT NULL,
+                description TEXT,
+                source TEXT,
+                count INTEGER NOT NULL DEFAULT 1,
+                platform TEXT,
+                client_id TEXT,
+                user_agent TEXT
+            )",
+            [],
+        )?;
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON logs(timestamp DESC)", [])?;
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level)", [])?;
+        Ok(Self { conn: Mutex::new(conn), inserted_since_rotate: Mutex::new(0) })
+    }
+
+    fn insert_entry(&self, entry: &LogEntry) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO logs (timestamp, level, origin, message, description, source, count, platform, client_id, user_agent)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                entry.timestamp as i64,
+                entry.level,
+                entry.origin,
+                entry.message,
+                entry.description,
+                entry.source,
+                entry.count,
+                entry.platform,
+                entry.client_id,
+                entry.user_agent,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn maybe_rotate(&self) -> rusqlite::Result<()> {
+        let mut since = self.inserted_since_rotate.lock().unwrap();
+        if *since < ROTATE_EVERY_N_ROWS {
+            return Ok(());
+        }
+        *since = 0;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT ?)",
+            params![MAX_ROWS],
+        )?;
+        Ok(())
+    }
+
+    pub fn add_log(&self, entry: LogEntry) {
+        let _ = self.insert_entry(&entry);
+        {
+            let mut since = self.inserted_since_rotate.lock().unwrap();
+            *since += 1;
+        }
+        let _ = self.maybe_rotate();
+    }
+
+    pub fn add_log_batch(&self, entries: &[Value]) -> rusqlite::Result<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let capped = if entries.len() > MAX_BATCH_SIZE { &entries[entries.len() - MAX_BATCH_SIZE..] } else { entries };
+        let prepared: Vec<LogEntry> = capped.iter().map(prepare_entry).collect();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for entry in &prepared {
+            tx.execute(
+                "INSERT INTO logs (timestamp, level, origin, message, description, source, count, platform, client_id, user_agent)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    entry.timestamp as i64,
+                    entry.level,
+                    entry.origin,
+                    entry.message,
+                    entry.description,
+                    entry.source,
+                    entry.count,
+                    entry.platform,
+                    entry.client_id,
+                    entry.user_agent,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        let mut since = self.inserted_since_rotate.lock().unwrap();
+        *since += prepared.len() as i64;
+        let n = prepared.len();
+        drop(since);
+        let _ = self.maybe_rotate();
+        Ok(n)
+    }
+
+    pub fn clear(&self) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM logs", [])?;
+        *self.inserted_since_rotate.lock().unwrap() = 0;
+        Ok(())
+    }
+}
+
+fn prepare_entry(entry: &Value) -> LogEntry {
+    let timestamp = entry
+        .get("timestamp")
+        .and_then(|v| v.as_f64())
+        .filter(|f| f.is_finite())
+        .map(|f| f as u64)
+        .unwrap_or_else(crate::state::now_ms);
+    let level_raw = entry.get("level").and_then(|v| v.as_str()).unwrap_or("info");
+    let level = if matches!(level_raw, "error" | "warning" | "info") { level_raw.to_string() } else { "info".to_string() };
+    let origin = if entry.get("origin").and_then(|v| v.as_str()) == Some("server") { "server" } else { "client" };
+    let message_raw = entry
+        .get("message")
+        .map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))
+        .unwrap_or_default();
+    let message = mask_sensitive(&js_string_slice(&message_raw, 4000));
+    let message = js_string_slice(&message, 1000);
+    let description = entry.get("description").and_then(|v| v.as_str()).map(|d| {
+        let d = js_string_slice(&mask_sensitive(&js_string_slice(d, MAX_DESCRIPTION_BYTES * 2)), MAX_DESCRIPTION_BYTES * 2);
+        truncate(&d, MAX_DESCRIPTION_BYTES)
+    });
+    let source = entry.get("source").and_then(|v| v.as_str()).map(|s| js_string_slice(s, 64));
+    let count = entry
+        .get("count")
+        .and_then(|v| v.as_i64())
+        .filter(|c| *c > 0)
+        .unwrap_or(1);
+    let platform = entry.get("platform").and_then(|v| v.as_str()).map(|s| js_string_slice(s, 128));
+    let client_id = entry.get("clientId").and_then(|v| v.as_str()).map(|s| js_string_slice(s, 64));
+    let user_agent = entry.get("userAgent").and_then(|v| v.as_str()).map(|s| js_string_slice(s, 512));
+    LogEntry {
+        timestamp,
+        level,
+        origin: origin.to_string(),
+        message,
+        description,
+        source,
+        count,
+        platform,
+        client_id,
+        user_agent,
+    }
+}
+
+pub struct LogFilter {
+    pub level: Option<String>,
+    pub origin: Option<String>,
+    pub since: Option<u64>,
+    pub exclude_levels: Vec<String>,
+    pub exclude_origins: Vec<String>,
+    pub exclude_background: bool,
+    pub before_id: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+fn build_filter_where(filter: &LogFilter) -> (Vec<String>, Vec<rusqlite::types::Value>) {
+    let mut conditions: Vec<String> = Vec::new();
+    let mut params: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some(level) = &filter.level {
+        conditions.push("level = ?".into());
+        params.push(level.clone().into());
+    }
+    if let Some(origin) = &filter.origin {
+        conditions.push("origin = ?".into());
+        params.push(origin.clone().into());
+    }
+    if let Some(since) = filter.since {
+        conditions.push("timestamp >= ?".into());
+        params.push((since as i64).into());
+    }
+    if !filter.exclude_levels.is_empty() {
+        let placeholders = vec!["?"; filter.exclude_levels.len()].join(",");
+        conditions.push(format!("level NOT IN ({placeholders})"));
+        params.extend(filter.exclude_levels.iter().map(|l| l.clone().into()));
+    }
+    if !filter.exclude_origins.is_empty() {
+        let placeholders = vec!["?"; filter.exclude_origins.len()].join(",");
+        conditions.push(format!("origin NOT IN ({placeholders})"));
+        params.extend(filter.exclude_origins.iter().map(|l| l.clone().into()));
+    }
+    if filter.exclude_background {
+        let placeholders = vec!["?"; BACKGROUND_SOURCES.len()].join(",");
+        conditions.push(format!("(source IS NULL OR source NOT IN ({placeholders}))"));
+        params.extend(BACKGROUND_SOURCES.iter().map(|s| s.to_string().into()));
+    }
+    if let Some(before_id) = filter.before_id {
+        conditions.push("id < ?".into());
+        params.push(before_id.into());
+    }
+    (conditions, params)
+}
+
+pub fn query_logs(store: &LogStore, filter: &LogFilter) -> Value {
+    let (conditions, params) = build_filter_where(filter);
+    let where_sql = if conditions.is_empty() { String::new() } else { format!("WHERE {}", conditions.join(" AND ")) };
+    let lim = filter.limit.unwrap_or(500).clamp(1, 5000);
+    let sql = format!("SELECT * FROM logs {where_sql} ORDER BY id DESC LIMIT ?");
+    let conn = store.conn.lock().unwrap();
+    let mut stmt = match conn.prepare(&sql) {
+        Ok(stmt) => stmt,
+        Err(_) => return json!([]),
+    };
+    let mut rows = stmt
+        .query(rusqlite::params_from_iter(params.iter().cloned().chain(std::iter::once(lim.into()))))
+        .unwrap();
+    let mut out = Vec::new();
+    while let Ok(Some(row)) = rows.next() {
+        out.push(json!({
+            "id": row.get::<_, i64>(0).ok(),
+            "timestamp": row.get::<_, i64>(1).ok(),
+            "level": row.get::<_, String>(2).ok(),
+            "origin": row.get::<_, String>(3).ok(),
+            "message": row.get::<_, String>(4).ok(),
+            "description": row.get::<_, Option<String>>(5).ok().flatten(),
+            "source": row.get::<_, Option<String>>(6).ok().flatten(),
+            "count": row.get::<_, i64>(7).ok(),
+            "platform": row.get::<_, Option<String>>(8).ok().flatten(),
+            "clientId": row.get::<_, Option<String>>(9).ok().flatten(),
+            "userAgent": row.get::<_, Option<String>>(10).ok().flatten(),
+        }));
+    }
+    json!(out)
+}
+
+pub fn count_logs(store: &LogStore, filter: &LogFilter) -> i64 {
+    let (conditions, params) = build_filter_where(filter);
+    let where_sql = if conditions.is_empty() { String::new() } else { format!("WHERE {}", conditions.join(" AND ")) };
+    let conn = store.conn.lock().unwrap();
+    let sql = format!("SELECT COUNT(*) FROM logs {where_sql}");
+    conn.query_row(&sql, rusqlite::params_from_iter(params), |r| r.get(0)).unwrap_or(0)
+}
+
+pub fn server_platform_label() -> String {
+    let os = std::env::var("POCKETRISU_PLATFORM").unwrap_or_else(|_| {
+        if cfg!(target_os = "macos") {
+            "macOS".into()
+        } else if cfg!(target_os = "linux") {
+            "Linux".into()
+        } else if cfg!(target_os = "windows") {
+            "Windows".into()
+        } else if cfg!(target_os = "android") {
+            "Android".into()
+        } else {
+            "unknown".into()
+        }
+    });
+    format!("Rust · {os}")
+}
+
+/// The server logger: persists + echoes masked output.
+pub struct ServerLogger {
+    store: Arc<LogStore>,
+    platform: String,
+}
+
+impl ServerLogger {
+    pub fn new(store: Arc<LogStore>) -> Self {
+        Self { store, platform: server_platform_label() }
+    }
+
+    pub fn log(&self, level: &str, message: &str, description: Option<&str>) {
+        self.store.add_log(LogEntry {
+            timestamp: crate::state::now_ms(),
+            level: level.into(),
+            origin: "server".into(),
+            message: mask_sensitive(message),
+            description: description.map(mask_sensitive),
+            source: Some("server".into()),
+            count: 1,
+            platform: Some(self.platform.clone()),
+            client_id: None,
+            user_agent: None,
+        });
+        println!("[{level}] {message}");
+        if let Some(description) = description {
+            println!("{description}");
+        }
+    }
+
+    pub fn error(&self, message: &str) {
+        self.log("error", message, None);
+    }
+    pub fn warning(&self, message: &str) {
+        self.log("warning", message, None);
+    }
+    pub fn info(&self, message: &str) {
+        self.log("info", message, None);
+    }
+}
+
+pub fn use_duration() {
+    let _ = Duration::from_secs(1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masks_secrets() {
+        let masked = mask_sensitive("key=sk-ant-api03-abcdefghijklmnopqrstuvwxyz and Bearer abcdef1234567890");
+        assert!(masked.contains("[REDACTED_API_KEY]"), "{masked}");
+        assert!(masked.contains("Bearer [REDACTED_TOKEN]"), "{masked}");
+    }
+
+    #[test]
+    fn batch_and_query() {
+        let dir = std::env::temp_dir().join(format!("prust-logs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = LogStore::open(&dir).unwrap();
+        let entries = vec![
+            json!({ "message": "hello", "level": "error" }),
+            json!({ "message": "world", "level": "info", "origin": "server" }),
+        ];
+        assert_eq!(store.add_log_batch(&entries).unwrap(), 2);
+        let filter = LogFilter { level: None, origin: Some("server".into()), since: None, exclude_levels: vec![], exclude_origins: vec![], exclude_background: false, before_id: None, limit: None };
+        assert_eq!(count_logs(&store, &filter), 1);
+        let rows = query_logs(&store, &filter);
+        assert_eq!(rows[0]["message"], "world");
+        store.clear().unwrap();
+        assert_eq!(count_logs(&store, &filter), 0);
+    }
+}

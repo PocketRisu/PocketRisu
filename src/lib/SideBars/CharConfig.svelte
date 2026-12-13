@@ -817,8 +817,10 @@ import ShButton from "../UI/GUI/ShButton.svelte";
                 DBState.db.characters[$selectedCharID].customscript = await importRegex(DBState.db.characters[$selectedCharID].customscript)
             }}><HardDriveUploadIcon /></button>
             <button class="font-medium cursor-pointer hover:text-primary disabled:opacity-40 disabled:cursor-default disabled:hover:text-textcolor2" title={language.regexDeleteAll} aria-label={language.regexDeleteAll} disabled={!DBState.db.characters[$selectedCharID].customscript?.length} onclick={async () => {
-                if(await confirmDeleteAllRegex(DBState.db.characters[$selectedCharID].customscript)){
-                    DBState.db.characters[$selectedCharID].customscript = []
+                const target = DBState.db.characters[$selectedCharID]
+                const scripts = target.customscript
+                if(await confirmDeleteAllRegex(scripts) && DBState.db.characters.includes(target) && target.customscript === scripts){
+                    target.customscript = []
                 }
             }}><Trash2Icon /></button>
         </div>

@@ -133,9 +133,16 @@ export async function runScripted(code:string, arg:{
             if(ScriptingEngineState.type === 'lua'){
                 console.log('Creating new Lua engine for mode:', mode)
                 ScriptingEngineState.engine?.global.close()
-                ScriptingEngineState.code = code
-                ScriptingEngineState.engine = await luaFactory.createEngine({injectObjects: true, enableProxy: false})
+                ScriptingEngineState.code = undefined
+                ScriptingEngineState.engine = await luaFactory.createEngine({
+                    injectObjects: true,
+                    enableProxy: false,
+                    functionTimeout: mode === 'editDisplay' ? 2000 : undefined,
+                    traceAllocations: true,
+                })
                 const luaEngine = ScriptingEngineState.engine
+                luaEngine.global.setMemoryMax(64 * 1024 * 1024)
+                luaEngine.doStringSync('debug = nil; package.loaded.debug = nil')
                 const editListeners = new Set<string>()
                 ScriptingEngineState.editListeners = editListeners
                 luaEngine.global.set('__registerEditListener', (eventType: string) => {
@@ -1185,9 +1192,16 @@ export async function runScripted(code:string, arg:{
                 return ''
             })
 
-            console.log('Running Lua code:', code)
             if(ScriptingEngineState.type === 'lua'){
-                await ScriptingEngineState.engine?.doString(luaCodeWrapper(code))
+                const global = ScriptingEngineState.engine.global
+                const thread = global.newThread()
+                const index = global.getTop()
+                try {
+                    thread.loadString(luaCodeWrapper(code))
+                    await thread.run(0, { timeout: 2000 })
+                } finally {
+                    global.remove(index)
+                }
             }
             if(ScriptingEngineState.type === 'py'){
                 await ScriptingEngineState.pyodide?.init(code)
@@ -1314,6 +1328,7 @@ export async function runScripted(code:string, arg:{
             }
         }
         ScriptingSafeIds.delete(accessKey)
+        ScriptingEditDisplayIds.delete(accessKey)
         ScriptingLowLevelIds.delete(accessKey)
         chat = ScriptingEngineState.chat
 
@@ -1610,10 +1625,12 @@ export async function runLuaEditTrigger<T extends string|OpenAIChat[]>(char:char
     try {
         let data = content
 
-        const triggers = char.triggerscript.map((v) => {
-            v.lowLevelAccess = false
-            return v
-        }).concat(withSendContext(sendContext, () => getModuleTriggers()))
+        const display = mode === 'editDisplay'
+        const characterApproved = char.type !== 'simple' && char.lowLevelAccess === true
+        const characterTriggers = display && !characterApproved ? [] : char.triggerscript
+        const moduleTriggers = withSendContext(sendContext, () => getModuleTriggers())
+        // Display scripts receive chat content and can emit media that the browser loads.
+        const triggers = characterTriggers.concat(display ? moduleTriggers.filter((trigger) => trigger.lowLevelAccess === true) : moduleTriggers)
     
         for(let trigger of triggers){
             if(trigger?.effect?.[0]?.type === 'triggerlua'){

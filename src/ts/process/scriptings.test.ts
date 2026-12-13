@@ -54,6 +54,7 @@ vi.mock('./request/request', () => ({ requestChatData: vi.fn(async () => ({ type
 vi.mock('./stableDiff', () => ({ generateAIImage: vi.fn() }))
 
 let runScripted: typeof import('./scriptings').runScripted
+let runLuaEditTrigger: typeof import('./scriptings').runLuaEditTrigger
 let runLuaInteractionTrigger: typeof import('./scriptings').runLuaInteractionTrigger
 
 beforeAll(async () => {
@@ -61,6 +62,7 @@ beforeAll(async () => {
   vi.stubGlobal('fetch', vi.fn(async () => new Response(jsonLua, { status: 200 })))
   const scriptings = await import('./scriptings')
   runScripted = scriptings.runScripted
+  runLuaEditTrigger = scriptings.runLuaEditTrigger
   runLuaInteractionTrigger = scriptings.runLuaInteractionTrigger
 })
 
@@ -165,6 +167,24 @@ test('runs editDisplay without JSON-encoding its value or result', async () => {
   )
 
   expect(result.res).toBe(`${data} edited`)
+})
+
+test('automatic display scripts require character permission', async () => {
+  const card = {
+    type: 'character',
+    chaId: 'display-permissions-fixture',
+    lowLevelAccess: false,
+    triggerscript: [{
+      effect: [{
+        type: 'triggerlua',
+        code: "listenEdit('editDisplay', function(id, value) return value .. ' edited' end)",
+      }],
+    }],
+  }
+  const chat = { message: [] } as never
+  await expect(runLuaEditTrigger(card as never, 'editdisplay', 'original', {}, chat)).resolves.toBe('original')
+  card.lowLevelAccess = true
+  await expect(runLuaEditTrigger(card as never, 'editdisplay', 'original', {}, chat)).resolves.toBe('original edited')
 })
 
 test('clears listener registration when script replacement recreates the engine', async () => {

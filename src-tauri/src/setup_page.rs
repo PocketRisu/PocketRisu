@@ -4,10 +4,9 @@ use crate::config::DEFAULT_BACKEND_URL;
 ///
 /// The page has zero external network dependencies so it always loads cleanly even when
 /// offline or when the configured PocketRisu backend is unreachable.
-pub fn render_setup_page(desktop_token: &str, app_version: &str, csp_nonce: &str) -> String {
-    let token_json = serde_json::to_string(desktop_token).unwrap_or_else(|_| "\"\"".to_string());
-    let default_url_json =
-        serde_json::to_string(DEFAULT_BACKEND_URL).unwrap_or_else(|_| "\"http://127.0.0.1:6001\"".to_string());
+pub fn render_setup_page(app_version: &str, csp_nonce: &str) -> String {
+    let default_url_json = serde_json::to_string(DEFAULT_BACKEND_URL)
+        .unwrap_or_else(|_| "\"http://127.0.0.1:6001\"".to_string());
     let version_escaped = escape_html(app_version);
     let nonce_escaped = escape_html(csp_nonce);
 
@@ -131,7 +130,7 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str, csp_nonce: &str
       font-weight: 600;
       margin-bottom: 8px;
     }}
-    input[type="url"] {{
+    input[type="url"], input[type="password"] {{
       width: 100%;
       padding: 11px 13px;
       border-radius: 8px;
@@ -141,7 +140,7 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str, csp_nonce: &str
       font-size: 16px;
       outline: none;
     }}
-    input[type="url"]:focus {{
+    input[type="url"]:focus, input[type="password"]:focus {{
       border-color: var(--accent);
       box-shadow: 0 0 0 2px rgba(91, 141, 239, 0.25);
     }}
@@ -257,6 +256,11 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str, csp_nonce: &str
         required
       />
       <p class="hint" id="config-source-hint"></p>
+      <div id="headless-auth" hidden>
+        <label for="headless-token">Desktop control token</label>
+        <input id="headless-token" type="password" autocomplete="off" />
+        <p class="hint">Enter the control token supplied by the local bridge host.</p>
+      </div>
 
       <div class="actions">
         <button type="submit" id="btn-save" class="primary">Save &amp; Open PocketRisu</button>
@@ -291,7 +295,6 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str, csp_nonce: &str
   </main>
 
   <script nonce="{nonce_escaped}">
-    const DESKTOP_TOKEN = {token_json};
     const DEFAULT_BACKEND_URL = {default_url_json};
 
     const statusBox = document.getElementById('status-box');
@@ -301,6 +304,8 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str, csp_nonce: &str
     const envWarning = document.getElementById('env-warning');
     const envWarningDetail = document.getElementById('env-warning-detail');
     const input = document.getElementById('backend-url');
+    const tokenInput = document.getElementById('headless-token');
+    document.getElementById('headless-auth').hidden = Boolean(globalThis.__POCKETRISU_SETUP_TOKEN__);
     const sourceHint = document.getElementById('config-source-hint');
     const form = document.getElementById('backend-form');
     const btnSave = document.getElementById('btn-save');
@@ -405,7 +410,7 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str, csp_nonce: &str
         method: 'POST',
         headers: {{
           'content-type': 'application/json',
-          'x-desktop-token': DESKTOP_TOKEN,
+          'x-desktop-token': globalThis.__POCKETRISU_SETUP_TOKEN__ || tokenInput.value,
         }},
         body: JSON.stringify(payload || {{}}),
       }});

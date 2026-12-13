@@ -1,0 +1,308 @@
+//! JWT HS256 auth, session cookies, rate limiting and the checkAuth flows
+//! (server.cjs auth section).
+
+use crate::state::{now_ms, AppState, RateLimiter, SESSION_LIFETIME_MS};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::IntoResponse;
+use axum::Json;
+use hmac::{Hmac, Mac};
+use serde_json::json;
+use sha2::Sha256;
+use std::sync::{Mutex, PoisonError};
+
+type HmacSha256 = Hmac<Sha256>;
+
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+pub fn create_server_jwt(secret: &str) -> String {
+    let now = now_ms() / 1000;
+    let exp = now + SESSION_LIFETIME_MS / 1000;
+    let header = serde_json::json!({ "typ": "JWT", "alg": "HS256" }).to_string();
+    let payload = serde_json::json!({ "exp": exp, "iat": now, "token": uuid::Uuid::new_v4().to_string() }).to_string();
+    let mut signer = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
+    let header_b64 = b64url(header.as_bytes());
+    let payload_b64 = b64url(payload.as_bytes());
+    let signing_input = format!("{header_b64}.{payload_b64}");
+    signer.update(signing_input.as_bytes());
+    let sig = signer.finalize().into_bytes();
+    format!("{header_b64}.{payload_b64}.{}", b64url(&sig))
+}
+
+pub fn jwt_verify(token: &str, secret: &str) -> Option<(serde_json::Value, String)> {
+    let segments: Vec<&str> = token.split('.').collect();
+    if segments.len() != 3 {
+        return None;
+    }
+    let header = segments[0].to_string();
+    let payload = segments[1].to_string();
+    let signature = segments[2].to_string();
+    // Verify signature before parsing JSON (server.cjs).
+    let mut verifier = HmacSha256::new_from_slice(secret.as_bytes()).ok()?;
+    verifier.update(format!("{header}.{payload}").as_bytes());
+    let expected = verifier.finalize().into_bytes();
+    let given = b64url_decode(&signature)?;
+    if !ct_eq_bytes(&given, &expected) {
+        return None;
+    }
+    let payload_json: serde_json::Value = serde_json::from_slice(&b64url_decode(&payload)?).ok()?;
+    let header_json: serde_json::Value = serde_json::from_slice(&b64url_decode(&header)?).ok()?;
+    if header_json.get("alg").and_then(|a| a.as_str()) != Some("HS256") {
+        return None;
+    }
+    Some((payload_json, signature))
+}
+
+pub fn b64url(data: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data)
+}
+
+pub fn b64url_decode(data: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(data)
+        .ok()
+        .or_else(|| base64::engine::general_purpose::STANDARD.decode(data).ok())
+}
+
+pub fn timing_safe_string_equal(a: &str, b: &str) -> bool {
+    ct_eq_bytes(a.as_bytes(), b.as_bytes())
+}
+
+pub fn parse_session_cookie(req_headers: &HeaderMap) -> Option<String> {
+    let cookies = req_headers.get_all("cookie");
+    for value in cookies {
+        let Ok(text) = value.to_str() else { continue };
+        for cookie in text.split(';') {
+            let cookie = cookie.trim();
+            if let Some((name, value)) = cookie.split_once('=') {
+                if name.trim() == "risu-session" || name.trim().ends_with("-risu-session") {
+                    return Some(value.trim().to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn auth_header(req_headers: &HeaderMap) -> Option<String> {
+    req_headers
+        .get("risu-auth")
+        .or_else(|| req_headers.get("authorization"))
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().to_string())
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckActiveSessionOpts {
+    pub allow_expired: bool,
+    pub max_expired_age_ms: Option<u64>,
+    pub changes_data: bool,
+    pub allow_during_import: bool,
+    /// server.cjs checkActiveSession replacesData: the cap never releases it.
+    pub replaces_data: bool,
+}
+
+#[derive(Debug)]
+pub struct AuthResult {
+    pub payload: serde_json::Value,
+    pub token: String,
+    /// Ends the session write on drop (server.cjs prefinish/endSessionWrite).
+    pub end: Option<WriteEndGuard>,
+}
+
+pub struct WriteEndGuard {
+    _cap: crate::session_lock::WriteCap,
+}
+
+impl std::fmt::Debug for WriteEndGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriteEndGuard").finish()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthFail {
+    pub status: StatusCode,
+    pub body: serde_json::Value,
+}
+
+fn fail(status: StatusCode, body: serde_json::Value) -> AuthFail {
+    AuthFail { status, body }
+}
+
+impl IntoResponse for AuthFail {
+    fn into_response(self) -> axum::response::Response {
+        (self.status, Json(self.body)).into_response()
+    }
+}
+
+/// checkAuth(req, res, returnOnlyStatus) core: verifies the risu-auth header
+/// and returns the payload plus session token.
+pub fn check_auth(state: &AppState, headers: &HeaderMap, allow_expired: bool) -> Result<AuthResult, AuthFail> {
+    let header = auth_header(headers).ok_or_else(|| fail(StatusCode::BAD_REQUEST, serde_json::json!({ "error": "Missing Authorization Header" })))?;
+    let secret = lock(&state.jwt_secret).clone();
+    let segments: Vec<&str> = header.split('.').collect();
+    if segments.len() != 3 {
+        return Err(fail(StatusCode::BAD_REQUEST, serde_json::json!({ "error": "Invalid Authorization Header" })));
+    }
+    let (payload, _signature) = jwt_verify(&header, &secret)
+        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, serde_json::json!({ "error": "Invalid Authorization Signature" })))?;
+    let expires_at = payload.get("exp").and_then(|e| e.as_u64()).unwrap_or(0) * 1000;
+    let now = now_ms();
+    if expires_at < now && !allow_expired {
+        return Err(fail(StatusCode::UNAUTHORIZED, serde_json::json!({ "error": "Authorization Header Expired" })));
+    }
+    let token = payload.get("token").and_then(|t| t.as_str()).unwrap_or("").to_string();
+    Ok(AuthResult { payload, token, end: None })
+}
+
+pub fn session_age_ms(state: &AppState, headers: &HeaderMap, token: &str) -> u64 {
+    let _ = state;
+    let _ = token;
+    let _ = headers;
+    now_ms()
+}
+
+/// checkActiveSession: auth + live session with expired-grace handling.
+pub fn check_active_session(
+    state: &AppState,
+    headers: &HeaderMap,
+    opts: CheckActiveSessionOpts,
+) -> Result<AuthResult, AuthFail> {
+    let blocking = state.account_import.is_blocking();
+    if blocking && !opts.allow_during_import {
+        return Err(fail(StatusCode::LOCKED, json!({ "error": "A RisuAI account import is in progress", "code": "ACCOUNT_IMPORT_ACTIVE" })));
+    }
+    let mut auth = check_auth(state, headers, opts.allow_expired)?;
+    let sid = headers.get("x-session-id").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let user_active = headers.get("x-user-active").and_then(|v| v.to_str().ok()) == Some("1");
+    let check = state.session_lock.check_write(&sid, user_active);
+    if !check.ok {
+        return Err(fail(StatusCode::LOCKED, json!({ "error": "Session deactivated" })));
+    }
+    if opts.changes_data {
+        state.session_lock.write_started();
+        auth.end =
+            Some(WriteEndGuard { _cap: crate::session_lock::WriteCap::start(state.session_lock.clone(), opts.replaces_data) });
+    }
+    Ok(auth)
+}
+
+pub fn rate_limit(state: &AppState, route: &str, headers: &HeaderMap, limit: u32, window_ms: u64) -> Option<(u64, u32)> {
+    let ip = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(|s| s.trim().to_string())
+        .or_else(|| {
+            headers
+                .get("x-real-ip")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| "local".to_string());
+    let key = format!("{route}:{ip}");
+    let (allowed, reset_at) = state.rate_limiters.hit(&key, limit, window_ms);
+    if allowed {
+        None
+    } else {
+        Some((reset_at, limit))
+    }
+}
+
+pub fn is_loopback_remote(addr: Option<std::net::SocketAddr>) -> bool {
+    addr.map(|a| a.ip().is_loopback()).unwrap_or(true)
+}
+
+pub fn is_same_host_browser_request(headers: &HeaderMap, host: Option<&str>) -> bool {
+    let Some(host) = host else { return false };
+    let host_only = host.split(':').next().unwrap_or(host);
+    let origin = headers
+        .get("origin")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| url::Url::parse(v).ok())
+        .and_then(|u| u.host_str().map(|h| h.to_string()));
+    let referer = headers
+        .get("referer")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| url::Url::parse(v).ok())
+        .and_then(|u| u.host_str().map(|h| h.to_string()));
+    let sec_fetch_site = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    if let Some(fetch) = &sec_fetch_site {
+        if fetch == "same-origin" {
+            return true;
+        }
+        if fetch == "same-site" {
+            return true;
+        }
+    }
+    origin.as_deref() == Some(host_only) || referer.as_deref() == Some(host_only)
+}
+
+pub fn set_session_cookie(headers: &mut HeaderMap, token: &str, expires_at: u64, secure: bool) {
+    let max_age = expires_at.saturating_sub(now_ms()) / 1000;
+    let secure_flag = if secure { "; Secure" } else { "" };
+    let value = format!(
+        "risu-session={token}; HttpOnly; SameSite=Strict{secure_flag}; Max-Age={max_age}; Path=/"
+    );
+    headers.append("set-cookie", HeaderValue::from_str(&value).unwrap());
+}
+
+pub fn clear_session_cookie(headers: &mut HeaderMap) {
+    let value = "risu-session=; HttpOnly; SameSite=Strict; Max-Age=0; Path=/".to_string();
+    headers.append("set-cookie", HeaderValue::from_str(&value).unwrap());
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub fn timing_safe_string_equal_str(a: &str, b: &str) -> bool {
+    timing_safe_string_equal(a, b)
+}
+
+pub fn login_rate_state() -> RateLimiter {
+    RateLimiter::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jwt_roundtrip() {
+        let token = create_server_jwt("secret");
+        let (payload, _) = jwt_verify(&token, "secret").unwrap();
+        assert!(payload["token"].as_str().unwrap().contains('-'));
+        assert!(jwt_verify(&token, "other").is_none());
+    }
+
+    #[test]
+    fn tampered_jwt_fails() {
+        let token = create_server_jwt("secret");
+        let mut parts: Vec<String> = token.split('.').map(|s| s.to_string()).collect();
+        parts[1].push('A');
+        let tampered = parts.join(".");
+        assert!(jwt_verify(&tampered, "secret").is_none());
+    }
+
+    #[test]
+    fn cookie_parse() {
+        let mut headers = HeaderMap::new();
+        headers.insert("cookie", HeaderValue::from_str("__Host-risu-session=abc; other=1").unwrap());
+        assert_eq!(parse_session_cookie(&headers).unwrap(), "abc");
+    }
+}

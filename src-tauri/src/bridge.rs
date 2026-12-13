@@ -54,7 +54,9 @@ fn setup_page_csp(nonce: &str) -> String {
 pub enum AssetSource {
     #[cfg(feature = "desktop-shell")]
     TauriBundled(tauri::AppHandle),
-    ViteDevProxy { dev_url: String },
+    ViteDevProxy {
+        dev_url: String,
+    },
     Directory(PathBuf),
 }
 
@@ -125,9 +127,6 @@ enum ListenerTarget {
         backend_url: String,
         cookie_prefix: String,
     },
-    /// Fixed-port override mode: listener routes to whichever backend is currently active,
-    /// still isolating cookies via the active backend's cookie namespace.
-    DynamicActive,
 }
 
 #[derive(Clone)]
@@ -260,13 +259,17 @@ fn build_ws_connector(ca_pem: Option<&[u8]>) -> Result<Option<WsConnector>, Stri
             };
             let end_idx = begin_idx + end_rel + end_marker.len();
             let cert = native_tls::Certificate::from_pem(pem_str[begin_idx..end_idx].as_bytes())
-                .map_err(|err| format!("Failed to parse custom CA certificate for WebSocket TLS: {err}"))?;
+                .map_err(|err| {
+                    format!("Failed to parse custom CA certificate for WebSocket TLS: {err}")
+                })?;
             builder.add_root_certificate(cert);
             parsed_count += 1;
             cursor = end_idx;
         }
         if parsed_count == 0 {
-            return Err("No PEM certificates found in custom CA bundle for WebSocket TLS".to_string());
+            return Err(
+                "No PEM certificates found in custom CA bundle for WebSocket TLS".to_string(),
+            );
         }
     }
     let tls = builder
@@ -301,7 +304,9 @@ fn build_ws_connector(ca_pem: Option<&[u8]>) -> Result<Option<WsConnector>, Stri
             parsed_count += 1;
         }
         if parsed_count == 0 {
-            return Err("No PEM certificates found in custom CA bundle for WebSocket TLS".to_string());
+            return Err(
+                "No PEM certificates found in custom CA bundle for WebSocket TLS".to_string(),
+            );
         }
     }
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -315,10 +320,7 @@ fn build_ws_connector(ca_pem: Option<&[u8]>) -> Result<Option<WsConnector>, Stri
 }
 
 pub async fn start_bridge(options: BridgeOptions) -> Result<BridgeHandle, String> {
-    let resolved = resolve_backend_config(
-        &options.config_dir,
-        options.env_backend_url.as_deref(),
-    );
+    let resolved = resolve_backend_config(&options.config_dir, options.env_backend_url.as_deref());
 
     if let Some(ref err) = resolved.env_override_error {
         eprintln!("[PocketRisu Desktop] {err}");
@@ -484,12 +486,6 @@ async fn bind_stable_loopback_port(
     fixed_port: Option<u16>,
     control_port: u16,
 ) -> Result<TcpListener, String> {
-    if let Some(port) = fixed_port {
-        return TcpListener::bind(("127.0.0.1", port)).await.map_err(|err| {
-            format!("Failed to bind local desktop bridge on 127.0.0.1:{port}: {err}")
-        });
-    }
-
     let saved_ports = load_saved_config(config_dir)
         .map(|cfg| cfg.backend_ports)
         .unwrap_or_default();
@@ -497,7 +493,10 @@ async fn bind_stable_loopback_port(
     // If this backend already has a persisted origin port, bind that exact port.
     // Never silently replace an occupied persisted port, because switching origins would
     // silently orphan the backend's WebView localStorage/IndexedDB state.
-    if let Some(&persisted_port) = saved_ports.get(normalized_backend_url) {
+    if let Some(&persisted_port) = saved_ports
+        .get(normalized_backend_url)
+        .filter(|port| Some(**port) != fixed_port)
+    {
         return TcpListener::bind(("127.0.0.1", persisted_port))
             .await
             .map_err(|err| {
@@ -510,6 +509,9 @@ async fn bind_stable_loopback_port(
             });
     }
 
+    // Legacy fixed-port origins may already contain another backend's storage.
+    // Never assign them to a backend without an existing explicit reservation.
+
     // Reserve every port already owned by any other backend URL (plus the isolated control port)
     // so two backends that hash to the same preferred port can never share one WebView origin.
     let mut reserved_ports: HashSet<u16> = saved_ports
@@ -518,6 +520,9 @@ async fn bind_stable_loopback_port(
         .map(|(_, &port)| port)
         .collect();
     reserved_ports.insert(control_port);
+    if let Some(port) = fixed_port {
+        reserved_ports.insert(port);
+    }
 
     let base_port = deterministic_port_for_backend(normalized_backend_url);
     let mut bind_attempts = 0usize;
@@ -560,19 +565,11 @@ async fn switch_backend_listener(
 ) -> Result<(SocketAddr, String), SwitchError> {
     let normalized =
         validate_and_normalize_backend_url(backend_url).map_err(SwitchError::Conflict)?;
-    let listener_key = if core.fixed_port.is_some() {
-        "__fixed__".to_string()
-    } else {
-        normalized.clone()
-    };
+    let listener_key = normalized.clone();
 
     let mut listeners = core.listeners.lock().await;
     let (addr, origin) = if let Some(existing) = listeners.get(&listener_key) {
-        let port_for_cfg = if core.fixed_port.is_none() {
-            Some(existing.addr.port())
-        } else {
-            None
-        };
+        let port_for_cfg = Some(existing.addr.port());
         match persist {
             SwitchPersist::StartupPortOnly => {
                 if let Some(p) = port_for_cfg {
@@ -599,15 +596,11 @@ async fn switch_backend_listener(
         )
         .await
         .map_err(SwitchError::Conflict)?;
-        let addr = tcp
-            .local_addr()
-            .map_err(|err| SwitchError::Conflict(format!("Failed to inspect local bridge address: {err}")))?;
+        let addr = tcp.local_addr().map_err(|err| {
+            SwitchError::Conflict(format!("Failed to inspect local bridge address: {err}"))
+        })?;
         let origin = format!("http://127.0.0.1:{}", addr.port());
-        let port_for_cfg = if core.fixed_port.is_none() {
-            Some(addr.port())
-        } else {
-            None
-        };
+        let port_for_cfg = Some(addr.port());
 
         // Persist BEFORE spawning the new task or updating active state so disk errors abort cleanly.
         match persist {
@@ -627,13 +620,9 @@ async fn switch_backend_listener(
             }
         }
 
-        let target = if core.fixed_port.is_some() {
-            ListenerTarget::DynamicActive
-        } else {
-            ListenerTarget::Pinned {
-                backend_url: normalized.clone(),
-                cookie_prefix: backend_cookie_prefix(&normalized),
-            }
+        let target = ListenerTarget::Pinned {
+            backend_url: normalized.clone(),
+            cookie_prefix: backend_cookie_prefix(&normalized),
         };
 
         let state = ListenerState {
@@ -729,7 +718,11 @@ fn write_addr_file_atomic(addr_file: &Path, origin: &str) -> std::io::Result<()>
         .and_then(|n| n.to_str())
         .filter(|n| !n.is_empty())
         .unwrap_or("bridge-addr");
-    let tmp_name = format!("{file_name}.tmp.{}.{}", std::process::id(), Uuid::new_v4().simple());
+    let tmp_name = format!(
+        "{file_name}.tmp.{}.{}",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    );
     let tmp_path = match addr_file.parent().filter(|p| !p.as_os_str().is_empty()) {
         Some(parent) => parent.join(tmp_name),
         None => PathBuf::from(tmp_name),
@@ -765,16 +758,6 @@ impl ListenerState {
                 backend_url,
                 cookie_prefix,
             } => (backend_url.clone(), cookie_prefix.clone()),
-            ListenerTarget::DynamicActive => {
-                let url = self
-                    .core
-                    .active
-                    .read()
-                    .map(|a| a.backend_url.clone())
-                    .unwrap_or_default();
-                let prefix = backend_cookie_prefix(&url);
-                (url, prefix)
-            }
         }
     }
 }
@@ -1055,10 +1038,7 @@ fn verify_same_origin_headers(
         ));
     }
 
-    if let Some(site) = headers
-        .get("sec-fetch-site")
-        .and_then(|v| v.to_str().ok())
-    {
+    if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
         if site != "same-origin" {
             return Err(json_error(
                 StatusCode::FORBIDDEN,
@@ -1067,10 +1047,7 @@ fn verify_same_origin_headers(
         }
     }
 
-    if let Some(mode) = headers
-        .get("sec-fetch-mode")
-        .and_then(|v| v.to_str().ok())
-    {
+    if let Some(mode) = headers.get("sec-fetch-mode").and_then(|v| v.to_str().ok()) {
         if mode.eq_ignore_ascii_case("navigate") {
             return Err(json_error(
                 StatusCode::FORBIDDEN,
@@ -1198,10 +1175,8 @@ fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
 
 fn json_no_store<T: Serialize>(payload: T) -> Response {
     let mut res = Json(payload).into_response();
-    res.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res.headers_mut().insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -1209,10 +1184,7 @@ fn json_no_store<T: Serialize>(payload: T) -> Response {
     res
 }
 
-async fn handle_setup_page(
-    State(state): State<ControlState>,
-    headers: HeaderMap,
-) -> Response {
+async fn handle_setup_page(State(state): State<ControlState>, headers: HeaderMap) -> Response {
     if !is_loopback_host(&headers, state.listen_port) {
         return json_error(StatusCode::FORBIDDEN, "Invalid Host header");
     }
@@ -1221,7 +1193,7 @@ async fn handle_setup_page(
     }
 
     let csp_nonce = Uuid::new_v4().simple().to_string();
-    let html = render_setup_page(&state.core.desktop_token, &state.core.app_version, &csp_nonce);
+    let html = render_setup_page(&state.core.app_version, &csp_nonce);
     let csp_value = setup_page_csp(&csp_nonce);
     let mut res = Html(html).into_response();
     let res_headers = res.headers_mut();
@@ -1241,10 +1213,7 @@ async fn handle_setup_page(
     res
 }
 
-async fn handle_desktop_status(
-    State(state): State<ControlState>,
-    headers: HeaderMap,
-) -> Response {
+async fn handle_desktop_status(State(state): State<ControlState>, headers: HeaderMap) -> Response {
     if !is_loopback_host(&headers, state.listen_port) {
         return json_error(StatusCode::FORBIDDEN, "Invalid Host header");
     }
@@ -1336,10 +1305,7 @@ async fn handle_desktop_config(
     })
 }
 
-async fn handle_desktop_reset(
-    State(state): State<ControlState>,
-    headers: HeaderMap,
-) -> Response {
+async fn handle_desktop_reset(State(state): State<ControlState>, headers: HeaderMap) -> Response {
     if let Err(resp) = verify_desktop_mutation(&state, &headers) {
         return resp;
     }
@@ -1402,24 +1368,22 @@ fn percent_encode_rfc5987(input: &str) -> String {
         let is_attr_char = byte.is_ascii_alphanumeric()
             || matches!(
                 byte,
-                b'!' | b'#'
-                    | b'$'
-                    | b'&'
-                    | b'+'
-                    | b'-'
-                    | b'.'
-                    | b'^'
-                    | b'_'
-                    | b'`'
-                    | b'|'
-                    | b'~'
+                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
             );
         if is_attr_char {
             out.push(*byte as char);
         } else {
             out.push('%');
-            out.push(char::from_digit(u32::from(byte >> 4), 16).unwrap_or('0').to_ascii_uppercase());
-            out.push(char::from_digit(u32::from(byte & 0x0f), 16).unwrap_or('0').to_ascii_uppercase());
+            out.push(
+                char::from_digit(u32::from(byte >> 4), 16)
+                    .unwrap_or('0')
+                    .to_ascii_uppercase(),
+            );
+            out.push(
+                char::from_digit(u32::from(byte & 0x0f), 16)
+                    .unwrap_or('0')
+                    .to_ascii_uppercase(),
+            );
         }
     }
     out
@@ -1450,7 +1414,9 @@ fn purge_expired_staged_downloads(map: &mut HashMap<String, StagedDownload>) {
 }
 
 async fn handle_stage_client_download(state: ListenerState, req: Request) -> Response {
-    if let Err(resp) = verify_same_origin_headers(req.headers(), state.listen_port, "client download") {
+    if let Err(resp) =
+        verify_same_origin_headers(req.headers(), state.listen_port, "client download")
+    {
         return resp;
     }
 
@@ -1580,10 +1546,7 @@ fn handle_fetch_staged_download(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-async fn handle_fallback(
-    State(state): State<ListenerState>,
-    req: Request,
-) -> Response {
+async fn handle_fallback(State(state): State<ListenerState>, req: Request) -> Response {
     if !is_loopback_host(req.headers(), state.listen_port) {
         return json_error(StatusCode::FORBIDDEN, "Invalid Host header");
     }
@@ -1598,7 +1561,8 @@ async fn handle_fallback(
     }
     if let Some(id) = path.strip_prefix("/__client/download/") {
         if matches!(*req.method(), Method::GET | Method::HEAD) {
-            if let Err(resp) = verify_app_browser_isolation(req.headers(), state.listen_port, false) {
+            if let Err(resp) = verify_app_browser_isolation(req.headers(), state.listen_port, false)
+            {
                 return resp;
             }
             return handle_fetch_staged_download(
@@ -1827,8 +1791,8 @@ async fn handle_websocket_proxy(state: ListenerState, req: Request) -> Response 
     let (upstream_stream, upstream_resp) = match connect_res {
         Ok(Ok(pair)) => pair,
         Ok(Err(TungsteniteError::Http(resp))) => {
-            let status = StatusCode::from_u16(resp.status().as_u16())
-                .unwrap_or(StatusCode::BAD_GATEWAY);
+            let status =
+                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             return json_error(
                 status,
                 format!("Upstream WebSocket handshake rejected (HTTP {status})"),
@@ -1881,7 +1845,8 @@ where
             let mapped = match msg {
                 AxumWsMessage::Text(text) => {
                     let bytes: Bytes = text.into();
-                    let Ok(utf8) = tokio_tungstenite::tungstenite::Utf8Bytes::try_from(bytes) else {
+                    let Ok(utf8) = tokio_tungstenite::tungstenite::Utf8Bytes::try_from(bytes)
+                    else {
                         break;
                     };
                     TungsteniteMessage::Text(utf8)
@@ -1896,7 +1861,9 @@ where
                             reason: cf.reason.as_str().to_owned().into(),
                         })
                     });
-                    let _ = upstream_tx.send(TungsteniteMessage::Close(mapped_frame)).await;
+                    let _ = upstream_tx
+                        .send(TungsteniteMessage::Close(mapped_frame))
+                        .await;
                     break;
                 }
             };
@@ -2048,10 +2015,7 @@ fn build_scoped_target_url(
 }
 
 fn build_http_target_url(base_url: &str, uri: &Uri) -> Result<String, String> {
-    let path_and_query = uri
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or("/");
+    let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
     build_scoped_target_url(base_url, path_and_query, false)
 }
 
@@ -2213,8 +2177,8 @@ async fn proxy_http_request(
         }
     };
 
-    let status = StatusCode::from_u16(upstream_resp.status().as_u16())
-        .unwrap_or(StatusCode::BAD_GATEWAY);
+    let status =
+        StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut builder = Response::builder().status(status);
     let resp_conn_tokens = extract_connection_tokens(upstream_resp.headers());
 
@@ -2230,11 +2194,9 @@ async fn proxy_http_request(
             if name == header::SET_COOKIE {
                 if let Some(prefix) = backend_cookie_prefix {
                     if let Ok(raw_cookie) = value.to_str() {
-                        if let Some(rewritten) = rewrite_set_cookie_for_backend(
-                            raw_cookie,
-                            prefix,
-                            &backend_base_path,
-                        ) {
+                        if let Some(rewritten) =
+                            rewrite_set_cookie_for_backend(raw_cookie, prefix, &backend_base_path)
+                        {
                             if let Ok(hv) = HeaderValue::from_str(&rewritten) {
                                 headers_mut.append(header::SET_COOKIE, hv);
                             }
@@ -2272,11 +2234,7 @@ async fn proxy_http_request(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-async fn serve_frontend(
-    state: &ListenerState,
-    req: Request,
-    inject_globals: bool,
-) -> Response {
+async fn serve_frontend(state: &ListenerState, req: Request, inject_globals: bool) -> Response {
     let backend_insecure = if inject_globals {
         let (target_base, _) = state.resolve_target();
         is_remote_insecure_http(&target_base)
@@ -2393,8 +2351,7 @@ async fn serve_vite_injected_html(
         }
     };
 
-    let status =
-        StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let body_text = match resp.text().await {
         Ok(text) => text,
         Err(err) => {
@@ -2558,6 +2515,33 @@ fn build_static_asset_response(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn legacy_fixed_port_is_not_reused_for_new_backend_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixed = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let fixed_port = fixed.local_addr().unwrap().port();
+        drop(fixed);
+        let first =
+            bind_stable_loopback_port(dir.path(), "http://127.0.0.1:6001", Some(fixed_port), 0)
+                .await
+                .unwrap();
+        let first_port = first.local_addr().unwrap().port();
+        assert_ne!(first_port, fixed_port);
+        persist_backend_port(dir.path(), "http://127.0.0.1:6001", first_port).unwrap();
+        drop(first);
+        let second =
+            bind_stable_loopback_port(dir.path(), "http://127.0.0.1:6002", Some(fixed_port), 0)
+                .await
+                .unwrap();
+        assert_ne!(second.local_addr().unwrap().port(), first_port);
+        assert_ne!(second.local_addr().unwrap().port(), fixed_port);
+        let restored =
+            bind_stable_loopback_port(dir.path(), "http://127.0.0.1:6001", Some(fixed_port), 0)
+                .await
+                .unwrap();
+        assert_eq!(restored.local_addr().unwrap().port(), first_port);
+    }
+
     #[test]
     fn backend_path_matching_is_segment_aware() {
         assert!(is_backend_path("/api/test_auth"));
@@ -2576,7 +2560,8 @@ mod tests {
 
     #[test]
     fn injects_globals_inside_head() {
-        let input = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"></head><body></body></html>";
+        let input =
+            "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"></head><body></body></html>";
         let out = inject_client_globals(input, false, false);
         assert!(out.starts_with("<!DOCTYPE html><html><head><script>globalThis.__NODE__ = true; globalThis.__PATCH_SYNC__ = true; globalThis.__POCKETRISU_DESKTOP__ = true; globalThis.__POCKETRISU_DESKTOP_BACKEND_INSECURE__ = false;</script><meta"));
         let insecure_out = inject_client_globals(input, true, false);
@@ -2641,7 +2626,9 @@ mod tests {
         let rewritten_a = rewrite_set_cookie_for_backend(raw, &prefix_a, "").unwrap();
         assert_eq!(
             rewritten_a,
-            format!("{prefix_a}risu-session=abc123; HttpOnly; SameSite=Strict; Max-Age=604800; Path=/")
+            format!(
+                "{prefix_a}risu-session=abc123; HttpOnly; SameSite=Strict; Max-Age=604800; Path=/"
+            )
         );
 
         let subpath_raw =
@@ -2795,8 +2782,11 @@ mod tests {
             "https://risu.example.com/risu/api/test_auth"
         );
         assert_eq!(
-            build_http_target_url(base, &"/api/v1/../v2?next=../../other".parse::<Uri>().unwrap())
-                .unwrap(),
+            build_http_target_url(
+                base,
+                &"/api/v1/../v2?next=../../other".parse::<Uri>().unwrap()
+            )
+            .unwrap(),
             "https://risu.example.com/risu/api/v2?next=../../other"
         );
         assert_eq!(

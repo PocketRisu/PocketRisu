@@ -14,7 +14,7 @@ import { pluginCodeTranspiler } from "./apiV3/transpiler";
 import * as pluginStorageStore from "./pluginStorageStore";
 import { PLUGIN_CUSTOM_STORAGE_KEY, applyPluginDbKey, installApprovedPlugins, pluginCustomStorageProxy } from "./pluginDbProxy";
 import { hydratePluginCharacterSnapshotSync, restorePluginCharacterManifest, restorePluginDbKey } from './pluginCharacterSnapshot';
-import { assertPluginUrlAllowed } from "./pluginUrlGuard";
+import { assertPluginUrlAllowed, getPluginAllowedLocalOrigins } from "./pluginUrlGuard";
 
 export const customProviderStore = writable([] as string[])
 
@@ -588,13 +588,16 @@ export const allowedDbKeys = [
 ]
 
 export const getV2PluginAPIs = () => {
+    const getPluginUrlPolicy = () => ({
+        allowPrivateOrigins: getPluginAllowedLocalOrigins(getDatabase()),
+    })
     return {
         risuFetch: (url: string, options?: Parameters<typeof globalFetch>[1]) => {
-            assertPluginUrlAllowed(url)
+            assertPluginUrlAllowed(url, undefined, getPluginUrlPolicy())
             return globalFetch(url, withPluginFetchLog(options))
         },
         nativeFetch: (url: string, options: Parameters<typeof fetchNative>[1]) => {
-            assertPluginUrlAllowed(url)
+            assertPluginUrlAllowed(url, undefined, getPluginUrlPolicy())
             return fetchNative(url, withPluginFetchLog(options))
         },
         safeFetch: (input: string | URL | Request, init?: RequestInit) => {
@@ -604,10 +607,11 @@ export const getV2PluginAPIs = () => {
                     : input instanceof URL
                         ? input.href
                         : input?.url;
-            assertPluginUrlAllowed(targetUrl);
+            assertPluginUrlAllowed(targetUrl, undefined, getPluginUrlPolicy());
             return globalThis.fetch(input, {
                 ...(init ?? {}),
                 credentials: 'omit',
+                redirect: 'manual',
             });
         },
         getArg: (arg: string) => {

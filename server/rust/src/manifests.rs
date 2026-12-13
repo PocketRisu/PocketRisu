@@ -1,0 +1,1105 @@
+//! Asset manifests (assetManifestStore.cjs + assetManifestMigration.cjs):
+//! content-addressed immutable tuple arrays in SQLite, live owner pointers,
+//! migration state, LRU decode cache, strip/hydrate against the client view.
+
+use crate::db::{Db, SharedDb};
+use crate::risu_save::{manifest_decode_items, manifest_encode_items, sha256_hex};
+use rusqlite::params;
+use serde_json::Value;
+use std::collections::HashSet;
+use std::sync::{Mutex, PoisonError};
+
+pub const MANIFEST_FORMAT_VERSION: i64 = 1;
+const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const TRIMMED_EXTENSIONS: [&str; 14] = [
+    "webp", "png", "jpg", "jpeg", "gif", "mp4", "webm", "avi", "m4p", "m4v", "mp3", "wav", "ogg", "webm",
+];
+
+pub fn is_owner_kind(kind: &str) -> bool {
+    matches!(kind, "module" | "character" | "persona-module")
+}
+
+pub fn trim_asset_name(str: &str) -> String {
+    let mut out = str.to_string();
+    for ext in TRIMMED_EXTENSIONS {
+        if out.to_lowercase().ends_with(&format!(".{ext}")) {
+            out = out[..out.len() - ext.len() - 1].to_string();
+        }
+    }
+    out.trim()
+        .chars()
+        .filter(|c| !matches!(c, '_' | ' ' | '-' | '.'))
+        .collect()
+}
+
+pub fn string_distance(a: &str, b: &str) -> usize {
+    if a == b {
+        return 0;
+    }
+    let av: Vec<char> = a.chars().collect();
+    let bv: Vec<char> = b.chars().collect();
+    if av.is_empty() {
+        return bv.len();
+    }
+    if bv.is_empty() {
+        return av.len();
+    }
+    let mut previous: Vec<usize> = (0..=bv.len()).collect();
+    for i in 1..=av.len() {
+        let mut current = vec![i];
+        for j in 1..=bv.len() {
+            current.push(
+                (current[j - 1] + 1)
+                    .min(previous[j] + 1)
+                    .min(previous[j - 1] + if av[i - 1] == bv[j - 1] { 0 } else { 1 }),
+            );
+        }
+        previous = current;
+    }
+    previous[bv.len()]
+}
+
+pub fn manifest_id_for(kind: &str, owner_id: &str, content_hash: &str) -> String {
+    sha256_hex(format!("{kind}\0{owner_id}\0{content_hash}").as_bytes())
+}
+
+fn fallback_owner_id(prefix: &str, name: Option<&str>, index: usize) -> String {
+    let hash = sha256_hex(format!("{}\0{index}", name.unwrap_or("")).as_bytes());
+    format!("{prefix}-{}", &hash[..24])
+}
+
+pub fn module_owner_id(module: &Value, index: usize) -> String {
+    let id = module
+        .get("id")
+        .or_else(|| module.get("namespace"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    match id {
+        Some(id) => id,
+        None => fallback_owner_id("module", module.get("name").and_then(|v| v.as_str()), index),
+    }
+}
+
+pub fn character_owner_id(character: &Value, index: usize) -> String {
+    character
+        .get("chaId")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| fallback_owner_id("character", character.get("name").and_then(|v| v.as_str()), index))
+}
+
+pub fn persona_owner_id(persona: &Value, index: usize) -> String {
+    persona
+        .get("id")
+        .or_else(|| persona.get("personaId"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| fallback_owner_id("persona", persona.get("name").and_then(|v| v.as_str()), index))
+}
+
+#[derive(Clone)]
+pub struct Descriptor {
+    pub id: String,
+    pub version: i64,
+    pub count: i64,
+    pub sha256: String,
+    pub owner_kind: Option<String>,
+    pub owner_id: Option<String>,
+}
+
+impl Descriptor {
+    fn to_value(&self) -> Value {
+        serde_json::json!({
+            "id": self.id,
+            "version": self.version,
+            "count": self.count,
+            "sha256": self.sha256,
+            "ownerKind": self.owner_kind,
+            "ownerId": self.owner_id,
+        })
+    }
+}
+
+fn descriptor_from_row(row: &rusqlite::Row) -> rusqlite::Result<Descriptor> {
+    Ok(Descriptor {
+        id: row.get(0)?,
+        version: row.get(1)?,
+        count: row.get(2)?,
+        sha256: row.get(3)?,
+        owner_kind: row.get(4)?,
+        owner_id: row.get(5)?,
+    })
+}
+
+#[derive(Clone)]
+pub struct CachedItems {
+    items: Value,
+    raw_bytes: usize,
+}
+
+pub struct ManifestStore {
+    db: SharedDb,
+    cache: Mutex<Cache>,
+}
+
+struct Cache {
+    entries: indexmap::IndexMap<String, CachedItems>,
+    bytes: usize,
+    max_bytes: usize,
+}
+
+#[derive(Clone)]
+pub enum Activate {
+    Yes,
+    No,
+    Reconcile,
+}
+
+#[derive(Debug)]
+pub struct StoreError(pub String);
+
+impl From<String> for StoreError {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> Self { StoreError(e.to_string()) }
+}
+
+impl From<&str> for StoreError {
+    fn from(s: &str) -> Self {
+        Self(s.to_string())
+    }
+}
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+fn assert_items(items: &Value) -> Result<(), StoreError> {
+    let Some(arr) = items.as_array() else {
+        return Err("Asset manifest items must be an array".into());
+    };
+    for (i, item) in arr.iter().enumerate() {
+        let Some(item) = item.as_array() else {
+            return Err(format!("Invalid asset tuple at index {i}").into());
+        };
+        if item.len() < 2 || item.len() > 3 {
+            return Err(format!("Invalid asset tuple at index {i}").into());
+        }
+        if item[0].as_str().is_none() || item[1].as_str().is_none() {
+            return Err(format!("Invalid asset tuple strings at index {i}").into());
+        }
+        if item.len() == 3 && !item[2].is_null() && item[2].as_str().is_none() {
+            return Err(format!("Invalid asset tuple extension at index {i}").into());
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_and_validate_row(
+    manifest_id: &str,
+    format_version: i64,
+    owner_kind: &str,
+    owner_id: &str,
+    content_hash: &str,
+    raw_bytes: i64,
+    item_count: i64,
+    payload: &[u8],
+) -> Result<(Value, usize), StoreError> {
+    if format_version != MANIFEST_FORMAT_VERSION {
+        return Err(format!("Unsupported asset manifest version: {format_version}").into());
+    }
+    let expected_id = manifest_id_for(owner_kind, owner_id, content_hash);
+    if manifest_id != expected_id {
+        return Err(format!("Asset manifest identity mismatch: {manifest_id}").into());
+    }
+    let (items, decoded_bytes) = manifest_decode_items(payload, content_hash)?;
+    assert_items(&items)?;
+    if (items.as_array().unwrap().len() as i64) != item_count || decoded_bytes as i64 != raw_bytes {
+        return Err(format!("Asset manifest metadata mismatch: {manifest_id}").into());
+    }
+    Ok((items, decoded_bytes))
+}
+
+impl ManifestStore {
+    pub fn new(db: SharedDb) -> Self {
+        let store = Self {
+            db: db.clone(),
+            cache: Mutex::new(Cache { entries: indexmap::IndexMap::new(), bytes: 0, max_bytes: DEFAULT_CACHE_BYTES }),
+        };
+        let _ = store.db.with(|c| {
+            c.execute(
+                "CREATE TABLE IF NOT EXISTS asset_manifests (
+                    manifest_id   TEXT    PRIMARY KEY,
+                    owner_kind    TEXT    NOT NULL,
+                    owner_id      TEXT    NOT NULL,
+                    format_version INTEGER NOT NULL,
+                    item_count    INTEGER NOT NULL,
+                    content_hash  TEXT    NOT NULL,
+                    raw_bytes     INTEGER NOT NULL,
+                    payload       BLOB    NOT NULL,
+                    created_at    INTEGER NOT NULL
+                )",
+                [],
+            )?;
+            c.execute(
+                "CREATE INDEX IF NOT EXISTS idx_asset_manifests_owner
+                 ON asset_manifests(owner_kind, owner_id, created_at DESC)",
+                [],
+            )?;
+            c.execute(
+                "CREATE TABLE IF NOT EXISTS asset_manifest_live (
+                    owner_kind   TEXT NOT NULL,
+                    owner_id     TEXT NOT NULL,
+                    manifest_id  TEXT NOT NULL,
+                    updated_at   INTEGER NOT NULL,
+                    PRIMARY KEY(owner_kind, owner_id),
+                    FOREIGN KEY(manifest_id) REFERENCES asset_manifests(manifest_id)
+                )",
+                [],
+            )?;
+            c.execute(
+                "CREATE TABLE IF NOT EXISTS asset_manifest_migration (
+                    owner_kind   TEXT NOT NULL,
+                    owner_id     TEXT NOT NULL,
+                    manifest_id  TEXT,
+                    source_hash  TEXT,
+                    item_count   INTEGER NOT NULL DEFAULT 0,
+                    status       TEXT NOT NULL,
+                    error        TEXT,
+                    updated_at   INTEGER NOT NULL,
+                    PRIMARY KEY(owner_kind, owner_id)
+                )",
+                [],
+            )?;
+            Ok(())
+        });
+        store
+    }
+
+    fn load_items_shared(&self, manifest_id: &str) -> Option<Value> {
+        {
+            let mut cache = lock(&self.cache);
+            if let Some(entry) = cache.entries.shift_remove(manifest_id) {
+                cache.entries.insert(manifest_id.to_string(), entry.clone());
+                return Some(entry.items);
+            }
+        }
+        let row = self.db.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT manifest_id, format_version, owner_kind, owner_id, content_hash, raw_bytes, item_count, payload
+                 FROM asset_manifests WHERE manifest_id = ?",
+            )?;
+            let found = stmt.query_row(params![manifest_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, Vec<u8>>(7)?,
+                ))
+            })?;
+            Ok::<_, rusqlite::Error>(found)
+        }).ok()?;
+        let (mid, version, kind, owner, hash, raw_bytes, count, payload) = row;
+        let (items, decoded_bytes) = decode_and_validate_row(&mid, version, &kind, &owner, &hash, raw_bytes, count, &payload).ok()?;
+        let mut cache = lock(&self.cache);
+        if cache.max_bytes > 0 && decoded_bytes <= cache.max_bytes {
+            cache.entries.shift_remove(manifest_id);
+            cache.bytes += decoded_bytes;
+            cache.entries.insert(manifest_id.to_string(), CachedItems { items: items.clone(), raw_bytes: decoded_bytes });
+            while cache.bytes > cache.max_bytes && !cache.entries.is_empty() {
+                if let Some((oldest_id, oldest)) = cache.entries.shift_remove_index(0) {
+                    cache.bytes -= oldest.raw_bytes;
+                    let _ = oldest_id;
+                }
+            }
+        }
+        Some(items)
+    }
+
+    pub fn load_items(&self, manifest_id: &str) -> Option<Value> {
+        let items = self.load_items_shared(manifest_id)?;
+        // Structural copy: callers mutate asset arrays in place.
+        Some(Value::Array(items.as_array().unwrap().iter().map(|item| Value::Array(item.as_array().unwrap().to_vec())).collect::<Vec<Value>>()))
+    }
+
+    pub fn get_live_descriptor(&self, kind: &str, owner_id: &str) -> Option<Descriptor> {
+        if !is_owner_kind(kind) || owner_id.is_empty() {
+            return None;
+        }
+        let row = self.db.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT l.manifest_id, m.format_version, m.item_count, m.content_hash, l.owner_kind, l.owner_id
+                 FROM asset_manifest_live l
+                 JOIN asset_manifests m ON m.manifest_id = l.manifest_id
+                 WHERE l.owner_kind = ?1 AND l.owner_id = ?2",
+            )?;
+            let found = stmt.query_row(params![kind, owner_id], descriptor_from_row).ok();
+            Ok(found)
+        }).ok()??;
+        Some(row)
+    }
+
+    pub fn get_items_by_owner(&self, kind: &str, owner_id: &str) -> Option<Value> {
+        let descriptor = self.get_live_descriptor(kind, owner_id)?;
+        self.load_items(&descriptor.id)
+    }
+
+    pub fn put_manifest(
+        &self,
+        kind: &str,
+        owner_id: &str,
+        items: &Value,
+        activate: Activate,
+    ) -> Result<Descriptor, StoreError> {
+        if !is_owner_kind(kind) {
+            return Err(format!("Unsupported asset manifest owner kind: {kind}").into());
+        }
+        if owner_id.is_empty() {
+            return Err("Asset manifest owner id is required".into());
+        }
+        assert_items(items)?;
+        let count = items.as_array().unwrap().len() as i64;
+        let (raw, payload, hash) = manifest_encode_items(items)?;
+        let manifest_id = manifest_id_for(kind, owner_id, &hash);
+        let now = crate::state::now_ms() as i64;
+        let do_activate = matches!(activate, Activate::Yes)
+            || matches!(activate, Activate::Reconcile);
+        let _ = self.db.with(|c| {
+            c.execute(
+                "INSERT OR IGNORE INTO asset_manifests
+                 (manifest_id, owner_kind, owner_id, format_version, item_count, content_hash, raw_bytes, payload, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![manifest_id, kind, owner_id, MANIFEST_FORMAT_VERSION, count, hash, raw.len() as i64, payload, now],
+            )?;
+            Ok(())
+        });
+        // Integrity check of the stored row before it can go live.
+        let stored = self.db.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT manifest_id, format_version, owner_kind, owner_id, content_hash, raw_bytes, item_count, payload
+                 FROM asset_manifests WHERE manifest_id = ?",
+            )?;
+            let found = stmt.query_row(params![manifest_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5)?, r.get::<_, i64>(6)?, r.get::<_, Vec<u8>>(7)?))
+            })?;
+            Ok(found)
+        })?;
+        let (_, _, s_kind, s_owner, s_hash, raw_bytes, count, payload) = stored;
+        decode_and_validate_row(&manifest_id, MANIFEST_FORMAT_VERSION, &s_kind, &s_owner, &s_hash, raw_bytes, count, &payload)?;
+        if s_kind != kind || s_owner != owner_id || s_hash != hash {
+            return Err(format!("Asset manifest owner mismatch: {manifest_id}").into());
+        }
+        let mut descriptor = Descriptor {
+            id: manifest_id.clone(),
+            version: MANIFEST_FORMAT_VERSION,
+            count,
+            sha256: hash.clone(),
+            owner_kind: Some(kind.to_string()),
+            owner_id: Some(owner_id.to_string()),
+        };
+        if let Activate::Reconcile = activate {
+            let candidate = descriptor.clone();
+            let live = self.get_live_descriptor(kind, owner_id);
+            if live.as_ref().map(|l| l.id.as_str()) == Some(candidate.id.as_str()) {
+                return Ok(live.unwrap());
+            }
+            self.activate(kind, owner_id, &manifest_id, now).map_err(|e| StoreError(e.to_string()))?;
+        } else if do_activate {
+            self.activate(kind, owner_id, &manifest_id, now).map_err(|e| StoreError(e.to_string()))?;
+        }
+        // migration row
+        let _ = self.db.with(|c| {
+            c.execute(
+                "INSERT INTO asset_manifest_migration
+                 (owner_kind, owner_id, manifest_id, source_hash, item_count, status, error, updated_at)
+                 VALUES (?, ?, ?, ?, ?, 'verified', NULL, ?)
+                 ON CONFLICT(owner_kind, owner_id) DO UPDATE SET
+                   manifest_id = excluded.manifest_id, source_hash = excluded.source_hash,
+                   item_count = excluded.item_count, status = excluded.status,
+                   error = excluded.error, updated_at = excluded.updated_at",
+                params![kind, owner_id, manifest_id, hash, count, now],
+            )?;
+            Ok(())
+        });
+        if let Some(items) = items.as_array() {
+            descriptor.count = items.len() as i64;
+        }
+        Ok(descriptor)
+    }
+
+    fn activate(&self, kind: &str, owner_id: &str, manifest_id: &str, now: i64) -> rusqlite::Result<()> {
+        self.db.with(|c| {
+            c.execute(
+                "INSERT INTO asset_manifest_live(owner_kind, owner_id, manifest_id, updated_at)
+                 VALUES (?, ?, ?, ?)
+                 ON CONFLICT(owner_kind, owner_id) DO UPDATE SET
+                   manifest_id = excluded.manifest_id, updated_at = excluded.updated_at",
+                params![kind, owner_id, manifest_id, now],
+            )?;
+            // Drop superseded revisions.
+            let stale: Vec<String> = {
+                let mut stmt = c.prepare(
+                    "SELECT manifest_id FROM asset_manifests
+                     WHERE owner_kind = ?1 AND owner_id = ?2 AND manifest_id != ?3",
+                )?;
+                let rows = stmt.query_map(params![kind, owner_id, manifest_id], |r| r.get(0))?;
+                rows.filter_map(|r| r.ok()).collect()
+            };
+            for id in &stale {
+                lock(&self.cache).entries.shift_remove(id);
+            }
+            c.execute(
+                "DELETE FROM asset_manifests
+                 WHERE owner_kind = ?1 AND owner_id = ?2 AND manifest_id != ?3",
+                params![kind, owner_id, manifest_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn get_page(
+        &self,
+        manifest_id: &str,
+        offset: i64,
+        limit: i64,
+        search: &str,
+    ) -> Option<Value> {
+        let items = self.load_items_shared(manifest_id)?;
+        let items = items.as_array()?;
+        let safe_offset = offset.max(0) as usize;
+        let safe_limit = limit.clamp(1, 500) as usize;
+        let query = search.to_lowercase();
+        let filtered: Vec<&Value> = if query.is_empty() {
+            items.iter().collect()
+        } else {
+            items
+                .iter()
+                .filter(|item| item[0].as_str().unwrap_or("").to_lowercase().contains(&query))
+                .collect()
+        };
+        let total = filtered.len();
+        let page: Vec<Value> = filtered
+            .iter()
+            .skip(safe_offset)
+            .take(safe_limit)
+            .map(|item| item.as_array().unwrap().to_vec().into())
+            .collect();
+        Some(serde_json::json!({
+            "total": total,
+            "offset": safe_offset,
+            "limit": safe_limit,
+            "items": page,
+        }))
+    }
+
+    /// resolveNames: exact then trimmed fuzzy (Levenshtein ceiling).
+    pub fn resolve_names(
+        &self,
+        owners: &[Value],
+        names: &[String],
+        max_distance: u32,
+    ) -> (Value, Vec<String>) {
+        let wanted: Vec<String> = names.iter().map(|n| n.to_lowercase()).collect();
+        let mut resolved: Vec<(String, Value)> = Vec::new();
+        let mut fuzzy_names = Vec::new();
+        if wanted.is_empty() {
+            return (Value::Object(serde_json::Map::new()), fuzzy_names);
+        }
+        let mut loaded_owners: Vec<(Value, bool)> = Vec::new();
+        for owner in owners {
+            let descriptor = match owner.get("manifestId").and_then(|v| v.as_str()) {
+                Some(id) => Some(Descriptor { id: id.to_string(), version: 0, count: 0, sha256: String::new(), owner_kind: None, owner_id: None }),
+                None => match owner.get("kind").and_then(|v| v.as_str()).zip(owner.get("ownerId").and_then(|v| v.as_str())) {
+                    Some((kind, id)) => self.get_live_descriptor(kind, id),
+                    None => None,
+                },
+            };
+            let Some(descriptor) = descriptor else { continue };
+            let mut items = self.load_items_shared(&descriptor.id);
+            if items.is_none() {
+                if let Some((kind, id)) = owner.get("kind").and_then(|v| v.as_str()).zip(owner.get("ownerId").and_then(|v| v.as_str())) {
+                    if let Some(d) = self.get_live_descriptor(kind, id) {
+                        items = self.load_items_shared(&d.id);
+                    }
+                }
+            }
+            let Some(items) = items else { continue };
+            let fuzzy = owner.get("fuzzy").and_then(|v| v.as_bool()).unwrap_or(true);
+            for item in items.as_array().unwrap() {
+                let key = item[0].as_str().unwrap_or("").to_lowercase();
+                if wanted.contains(&key) && !resolved.iter().any(|(k, _)| *k == key) {
+                    resolved.push((key, item[1].clone()));
+                }
+            }
+            loaded_owners.push((items, fuzzy));
+            if resolved.len() >= wanted.len() {
+                break;
+            }
+        }
+        let ceiling = max_distance;
+        for name in &wanted {
+            if resolved.iter().any(|(k, _)| k == name) {
+                continue;
+            }
+            let trimmed_name = trim_asset_name(name);
+            let mut best_distance = usize::MAX;
+            let mut best_path = String::new();
+            for (items, fuzzy) in &loaded_owners {
+                if !fuzzy {
+                    continue;
+                }
+                for item in items.as_array().unwrap() {
+                    let candidate = trim_asset_name(&item[0].as_str().unwrap_or("").to_lowercase());
+                    if candidate.chars().count().abs_diff(trimmed_name.chars().count()) > ceiling as usize {
+                        continue;
+                    }
+                    let distance = string_distance(&trimmed_name, &candidate);
+                    if distance < best_distance {
+                        best_distance = distance;
+                        best_path = item[1].as_str().unwrap_or("").to_string();
+                    }
+                }
+            }
+            if !best_path.is_empty() && best_distance <= ceiling as usize {
+                resolved.push((name.clone(), Value::String(best_path.clone())));
+                fuzzy_names.push(name.clone());
+            }
+        }
+        let map: serde_json::Map<String, Value> = resolved.into_iter().collect();
+        (Value::Object(map), fuzzy_names)
+    }
+
+    pub fn apply_operations(
+        &self,
+        kind: &str,
+        owner_id: &str,
+        expected_manifest_id: Option<&str>,
+        operations: &Value,
+    ) -> Result<Descriptor, StoreError> {
+        if !is_owner_kind(kind) {
+            return Err(format!("Unsupported asset manifest owner kind: {kind}").into());
+        }
+        let Some(ops) = operations.as_array() else {
+            return Err("Asset manifest operations must contain 1-1000 entries".into());
+        };
+        if ops.is_empty() || ops.len() > 1000 {
+            return Err("Asset manifest operations must contain 1-1000 entries".into());
+        }
+        let current = self
+            .get_live_descriptor(kind, owner_id)
+            .ok_or_else(|| StoreError(format!("Asset manifest owner not found: {kind}/{owner_id}")))?;
+        if let Some(expected) = expected_manifest_id {
+            if expected != current.id {
+                return Err(format!("Asset manifest revision conflict: {}", current.id).into());
+            }
+        }
+        let source = self.load_items(&current.id).unwrap_or_else(|| Value::Array(Vec::new()));
+        let mut next = source.as_array().unwrap().to_vec();
+        for operation in ops {
+            let op_type = operation.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if op_type == "append" {
+                let item = operation.get("item").cloned().unwrap_or(Value::Array(Vec::new()));
+                assert_items(&serde_json::json!([item.clone()]))?;
+                next.push(item);
+                continue;
+            }
+            let index = operation
+                .get("index")
+                .and_then(|v| v.as_f64())
+                .map(|f| f.trunc() as i64)
+                .unwrap_or(i64::MIN);
+            let limit = if op_type == "insert" { next.len() as i64 + 1 } else { next.len() as i64 };
+            if index < 0 || index >= limit {
+                return Err(format!("Invalid asset manifest operation index: {}", operation.get("index").unwrap_or(&Value::Null)).into());
+            }
+            let index = index as usize;
+            if op_type == "insert" {
+                let item = operation.get("item").cloned().unwrap_or(Value::Array(Vec::new()));
+                assert_items(&serde_json::json!([item.clone()]))?;
+                next.insert(index, item);
+            } else if op_type == "remove" {
+                next.remove(index);
+            } else if op_type == "rename" {
+                let name = operation.get("name").and_then(|v| v.as_str()).ok_or_else(|| StoreError(format!("Invalid rename operation at index: {index}")))?;
+                if let Some(tuple) = next[index].as_array_mut() {
+                    if !tuple.is_empty() {
+                        tuple[0] = Value::String(name.to_string());
+                    }
+                }
+            } else if op_type == "replace" {
+                let item = operation.get("item").cloned().unwrap_or(Value::Array(Vec::new()));
+                assert_items(&serde_json::json!([item.clone()]))?;
+                next[index] = item;
+            } else {
+                return Err(format!("Unsupported asset manifest operation: {op_type}").into());
+            }
+        }
+        self.put_manifest(kind, owner_id, &Value::Array(next), Activate::Yes)
+    }
+
+    pub fn verify_manifest(&self, manifest_id: &str) -> Value {
+        let row = self.db.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT manifest_id, format_version, owner_kind, owner_id, content_hash, raw_bytes, item_count, payload
+                 FROM asset_manifests WHERE manifest_id = ?",
+            )?;
+            let found = stmt.query_row(params![manifest_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5)?, r.get::<_, i64>(6)?, r.get::<_, Vec<u8>>(7)?))
+            })?;
+            Ok(found)
+        }).ok();
+        let Some((mid, version, kind, owner, hash, raw_bytes, count, payload)) = row else {
+            return serde_json::json!({ "ok": false, "error": "not-found" });
+        };
+        match decode_and_validate_row(&mid, version, &kind, &owner, &hash, raw_bytes, count, &payload) {
+            Ok((items, decoded_bytes)) => serde_json::json!({
+                "ok": true,
+                "manifestId": mid,
+                "version": version,
+                "ownerKind": kind,
+                "ownerId": owner,
+                "count": items.as_array().unwrap().len(),
+                "sha256": hash,
+                "rawBytes": decoded_bytes,
+            }),
+            Err(e) => serde_json::json!({ "ok": false, "manifestId": mid, "error": e.to_string() }),
+        }
+    }
+
+    pub fn record_migration_failure(&self, kind: &str, owner_id: &str, error: &str) {
+        let now = crate::state::now_ms() as i64;
+        let _ = self.db.with(|c| {
+            c.execute(
+                "INSERT INTO asset_manifest_migration
+                 (owner_kind, owner_id, manifest_id, source_hash, item_count, status, error, updated_at)
+                 VALUES (?, ?, NULL, NULL, 0, 'failed', ?, ?)
+                 ON CONFLICT(owner_kind, owner_id) DO UPDATE SET
+                   manifest_id = excluded.manifest_id, source_hash = excluded.source_hash,
+                   item_count = excluded.item_count, status = excluded.status,
+                   error = excluded.error, updated_at = excluded.updated_at",
+                params![kind, owner_id, error, now],
+            )?;
+            Ok(())
+        });
+    }
+
+    pub fn list_migration_state(&self) -> Vec<Value> {
+        self.db
+            .with(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT owner_kind, owner_id, manifest_id, source_hash, item_count, status, error, updated_at
+                     FROM asset_manifest_migration ORDER BY owner_kind, owner_id",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok(serde_json::json!({
+                        "ownerKind": r.get::<_, String>(0)?,
+                        "ownerId": r.get::<_, String>(1)?,
+                        "manifestId": r.get::<_, Option<String>>(2)?,
+                        "sourceHash": r.get::<_, Option<String>>(3)?,
+                        "itemCount": r.get::<_, i64>(4)?,
+                        "status": r.get::<_, String>(5)?,
+                        "error": r.get::<_, Option<String>>(6)?,
+                        "updatedAt": r.get::<_, i64>(7)?,
+                    }))
+                })?;
+                Ok(rows.filter_map(|r| r.ok()).collect())
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn list_live_descriptors(&self) -> Vec<Descriptor> {
+        self.db
+            .with(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT l.manifest_id, m.format_version, m.item_count, m.content_hash, l.owner_kind, l.owner_id
+                     FROM asset_manifest_live l
+                     JOIN asset_manifests m ON m.manifest_id = l.manifest_id
+                     ORDER BY l.owner_kind, l.owner_id",
+                )?;
+                let rows = stmt.query_map([], descriptor_from_row)?;
+                Ok(rows.filter_map(|r| r.ok()).collect())
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn stats(&self) -> Value {
+        let cache = lock(&self.cache);
+        self.db
+            .with(|c| {
+                let (count, items, raw_bytes, stored_bytes): (i64, i64, i64, i64) = c.query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(item_count),0), COALESCE(SUM(raw_bytes),0), COALESCE(SUM(LENGTH(payload)),0) FROM asset_manifests",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?;
+                let live: i64 = c.query_row("SELECT COUNT(*) FROM asset_manifest_live", [], |r| r.get(0))?;
+                Ok(serde_json::json!({
+                    "manifests": count,
+                    "liveManifests": live,
+                    "items": items,
+                    "rawBytes": raw_bytes,
+                    "storedBytes": stored_bytes,
+                    "cacheEntries": cache.entries.len(),
+                    "cacheRawBytes": cache.bytes,
+                }))
+            })
+            .unwrap_or(Value::Null)
+    }
+}
+
+fn unique_owner_id(seen: &mut HashSet<String>, base_id: &str, index: usize) -> String {
+    let mut candidate = base_id.to_string();
+    if seen.contains(&candidate) {
+        candidate = format!("{base_id}#dup-{index}");
+        let mut n = 1;
+        while seen.contains(&candidate) {
+            candidate = format!("{base_id}#dup-{index}-{n}");
+            n += 1;
+        }
+    }
+    seen.insert(candidate.clone());
+    candidate
+}
+
+pub fn strip_asset_manifests(
+    _db: &Db,
+    store: &ManifestStore,
+    db_obj: &Value,
+    activate: Activate,
+) -> Result<(Value, Vec<Descriptor>), StoreError> {
+    let Some(map) = db_obj.as_object() else {
+        return Ok((db_obj.clone(), Vec::new()));
+    };
+    let mut out = map.clone();
+    let mut migrated: Vec<Descriptor> = Vec::new();
+
+    let put_canonical = |kind: &str, owner_id: &str, items: &Value| -> Result<Descriptor, StoreError> {
+        match activate {
+            Activate::Reconcile => {
+                let candidate = store.put_manifest(kind, owner_id, items, Activate::No)?;
+                if let Some(live) = store.get_live_descriptor(kind, owner_id) {
+                    if live.id == candidate.id {
+                        return Ok(live);
+                    }
+                }
+                store.put_manifest(kind, owner_id, items, Activate::Yes)
+            }
+            _ => store.put_manifest(kind, owner_id, items, activate.clone()),
+        }
+    };
+
+    if let Some(modules) = out.get("modules").and_then(|m| m.as_array()).cloned() {
+        let mut seen = HashSet::new();
+        let mut next_modules = Vec::new();
+        for (index, module) in modules.iter().enumerate() {
+            if module.get("assets").and_then(|a| a.as_array()).map(|a| a.is_empty()).unwrap_or(true) {
+                next_modules.push(module.clone());
+                continue;
+            }
+            let owner_id = unique_owner_id(&mut seen, &module_owner_id(module, index), index);
+            let descriptor = match put_canonical("module", &owner_id, &module["assets"]) {
+                Ok(d) => d,
+                Err(e) => {
+                    store.record_migration_failure("module", &owner_id, &e.to_string());
+                    return Err(e);
+                }
+            };
+            let mut next = module.as_object().unwrap().clone();
+            next.insert("assetManifest".into(), descriptor.to_value());
+            next.remove("assets");
+            migrated.push(descriptor);
+            next_modules.push(Value::Object(next));
+        }
+        out.insert("modules".into(), Value::Array(next_modules));
+    }
+
+    if let Some(characters) = out.get("characters").and_then(|m| m.as_array()).cloned() {
+        let mut seen = HashSet::new();
+        let mut next_characters = Vec::new();
+        for (index, character) in characters.iter().enumerate() {
+            if character.get("additionalAssets").and_then(|a| a.as_array()).map(|a| a.is_empty()).unwrap_or(true) {
+                next_characters.push(character.clone());
+                continue;
+            }
+            let owner_id = unique_owner_id(&mut seen, &character_owner_id(character, index), index);
+            let descriptor = match put_canonical("character", &owner_id, &character["additionalAssets"]) {
+                Ok(d) => d,
+                Err(e) => {
+                    store.record_migration_failure("character", &owner_id, &e.to_string());
+                    return Err(e);
+                }
+            };
+            let mut next = character.as_object().unwrap().clone();
+            next.insert("additionalAssetManifest".into(), descriptor.to_value());
+            next.remove("additionalAssets");
+            migrated.push(descriptor);
+            next_characters.push(Value::Object(next));
+        }
+        out.insert("characters".into(), Value::Array(next_characters));
+    }
+
+    if let Some(personas) = out.get("personas").and_then(|m| m.as_array()).cloned() {
+        let mut seen = HashSet::new();
+        let mut next_personas = Vec::new();
+        for (index, persona) in personas.iter().enumerate() {
+            let embedded = persona.get("embeddedModule");
+            if embedded.and_then(|e| e.get("assets").and_then(|a| a.as_array()).map(|a| a.is_empty())).unwrap_or(true) {
+                next_personas.push(persona.clone());
+                continue;
+            }
+            let owner_id = unique_owner_id(&mut seen, &persona_owner_id(persona, index), index);
+            let descriptor = match put_canonical("persona-module", &owner_id, &embedded.unwrap()["assets"]) {
+                Ok(d) => d,
+                Err(e) => {
+                    store.record_migration_failure("persona-module", &owner_id, &e.to_string());
+                    return Err(e);
+                }
+            };
+            let mut next_embedded = embedded.unwrap().as_object().unwrap().clone();
+            next_embedded.insert("assetManifest".into(), descriptor.to_value());
+            next_embedded.remove("assets");
+            let mut next = persona.as_object().unwrap().clone();
+            next.insert("embeddedModule".into(), Value::Object(next_embedded));
+            migrated.push(descriptor);
+            next_personas.push(Value::Object(next));
+        }
+        out.insert("personas".into(), Value::Array(next_personas));
+    }
+
+    Ok((Value::Object(out), migrated))
+}
+
+fn load_descriptor_items(store: &ManifestStore, descriptor: &Value) -> Result<Value, StoreError> {
+    let id = descriptor.get("id").and_then(|v| v.as_str()).ok_or("Asset manifest descriptor is missing an id")?;
+    let verified = store.verify_manifest(id);
+    if verified.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        return Err(format!("Asset manifest is unavailable or corrupt: {id}").into());
+    }
+    if let (Some(version), Some(verified_version)) = (
+        descriptor.get("version").and_then(|v| v.as_i64()),
+        verified.get("version").and_then(|v| v.as_i64()),
+    ) {
+        if version != verified_version {
+            return Err(format!("Asset manifest version mismatch: {id}").into());
+        }
+    }
+    if let (Some(count), Some(verified_count)) = (
+        descriptor.get("count").and_then(|v| v.as_i64()),
+        verified.get("count").and_then(|v| v.as_i64()),
+    ) {
+        if count != verified_count {
+            return Err(format!("Asset manifest count mismatch: {id}").into());
+        }
+    }
+    if let (Some(sha256), Some(verified_sha256)) = (
+        descriptor.get("sha256").and_then(|v| v.as_str()),
+        verified.get("sha256").and_then(|v| v.as_str()),
+    ) {
+        if sha256 != verified_sha256 {
+            return Err(format!("Asset manifest hash mismatch: {id}").into());
+        }
+    }
+    store.load_items(id).ok_or_else(|| StoreError(format!("Asset manifest is unavailable or corrupt: {id}")))
+}
+
+pub fn hydrate_asset_manifests(store: &ManifestStore, db_obj: &Value) -> Result<Value, StoreError> {
+    let Some(map) = db_obj.as_object() else { return Ok(db_obj.clone()) };
+    let mut out = map.clone();
+    if let Some(modules) = out.get("modules").and_then(|m| m.as_array()).cloned() {
+        let mut next_modules = Vec::new();
+        for module in modules {
+            if let Some(descriptor) = module.get("assetManifest") {
+                let mut next = module.as_object().unwrap().clone();
+                next.insert("assets".into(), load_descriptor_items(store, descriptor)?);
+                next.remove("assetManifest");
+                next_modules.push(Value::Object(next));
+            } else {
+                next_modules.push(module);
+            }
+        }
+        out.insert("modules".into(), Value::Array(next_modules));
+    }
+    if let Some(characters) = out.get("characters").and_then(|m| m.as_array()).cloned() {
+        let mut next_characters = Vec::new();
+        for character in characters {
+            if let Some(descriptor) = character.get("additionalAssetManifest") {
+                let mut next = character.as_object().unwrap().clone();
+                next.insert("additionalAssets".into(), load_descriptor_items(store, descriptor)?);
+                next.remove("additionalAssetManifest");
+                next_characters.push(Value::Object(next));
+            } else {
+                next_characters.push(character);
+            }
+        }
+        out.insert("characters".into(), Value::Array(next_characters));
+    }
+    if let Some(personas) = out.get("personas").and_then(|m| m.as_array()).cloned() {
+        let mut next_personas = Vec::new();
+        for persona in personas {
+            let has = persona.get("embeddedModule").and_then(|e| e.get("assetManifest")).is_some();
+            if has {
+                let embedded = persona.get("embeddedModule").unwrap();
+                let descriptor = embedded.get("assetManifest").unwrap();
+                let mut next_embedded = embedded.as_object().unwrap().clone();
+                next_embedded.insert("assets".into(), load_descriptor_items(store, descriptor)?);
+                next_embedded.remove("assetManifest");
+                let mut next = persona.as_object().unwrap().clone();
+                next.insert("embeddedModule".into(), Value::Object(next_embedded));
+                next_personas.push(Value::Object(next));
+            } else {
+                next_personas.push(persona);
+            }
+        }
+        out.insert("personas".into(), Value::Array(next_personas));
+    }
+    Ok(Value::Object(out))
+}
+
+pub fn asset_manifest_summary(db_obj: &Value) -> Value {
+    let mut descriptors = Vec::new();
+    let mut items = 0usize;
+    for module in db_obj.get("modules").and_then(|m| m.as_array()).unwrap_or(&Vec::new()) {
+        if let Some(descriptor) = module.get("assetManifest") {
+            items += descriptor.get("count").and_then(|c| c.as_i64()).unwrap_or(0).max(0) as usize;
+            descriptors.push(descriptor.clone());
+        }
+    }
+    for character in db_obj.get("characters").and_then(|m| m.as_array()).unwrap_or(&Vec::new()) {
+        if let Some(descriptor) = character.get("additionalAssetManifest") {
+            items += descriptor.get("count").and_then(|c| c.as_i64()).unwrap_or(0).max(0) as usize;
+            descriptors.push(descriptor.clone());
+        }
+    }
+    for persona in db_obj.get("personas").and_then(|m| m.as_array()).unwrap_or(&Vec::new()) {
+        if let Some(descriptor) = persona.get("embeddedModule").and_then(|e| e.get("assetManifest")) {
+            items += descriptor.get("count").and_then(|c| c.as_i64()).unwrap_or(0).max(0) as usize;
+            descriptors.push(descriptor.clone());
+        }
+    }
+    serde_json::json!({
+        "manifests": descriptors.len(),
+        "items": items,
+        "descriptors": descriptors,
+    })
+}
+
+pub struct LossOwner {
+    pub kind: &'static str,
+    pub owner_id: String,
+    pub index: usize,
+}
+
+pub fn find_asset_manifest_loss_owners(prev_db: &Value, next_db: &Value) -> Vec<LossOwner> {
+    let mut losses = Vec::new();
+    let check = |kind: &'static str,
+                 prev_list: Option<&Value>,
+                 next_list: Option<&Value>,
+                 owner_id_of: fn(&Value, usize) -> String,
+                 has_descriptor: fn(&Value) -> bool,
+                 has_inline: fn(&Value) -> bool,
+                 losses: &mut Vec<LossOwner>| {
+        let (Some(prev), Some(next)) = (prev_list, next_list) else { return };
+        let prev_ids: HashSet<String> = prev
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter(|(_, owner)| has_descriptor(owner))
+            .map(|(i, owner)| owner_id_of(owner, i))
+            .collect();
+        if prev_ids.is_empty() {
+            return;
+        }
+        for (i, owner) in next.as_array().unwrap().iter().enumerate() {
+            if owner.as_object().is_none() {
+                continue;
+            }
+            let id = owner_id_of(owner, i);
+            if prev_ids.contains(&id) && !has_descriptor(owner) && !has_inline(owner) {
+                losses.push(LossOwner { kind, owner_id: id, index: i });
+            }
+        }
+    };
+    check(
+        "module",
+        prev_db.get("modules"),
+        next_db.get("modules"),
+        module_owner_id,
+        |m| m.get("assetManifest").is_some(),
+        |m| m.get("assets").and_then(|a| a.as_array()).is_some(),
+        &mut losses,
+    );
+    check(
+        "character",
+        prev_db.get("characters"),
+        next_db.get("characters"),
+        character_owner_id,
+        |c| c.get("additionalAssetManifest").is_some(),
+        |c| c.get("additionalAssets").and_then(|a| a.as_array()).is_some(),
+        &mut losses,
+    );
+    check(
+        "persona",
+        prev_db.get("personas"),
+        next_db.get("personas"),
+        persona_owner_id,
+        |p| p.get("embeddedModule").and_then(|e| e.get("assetManifest")).is_some(),
+        |p| p.get("embeddedModule").and_then(|e| e.get("assets").and_then(|a| a.as_array())).is_some(),
+        &mut losses,
+    );
+    losses
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn trim_and_distance() {
+        assert_eq!(trim_asset_name("Cat - Girl.png"), "CatGirl");
+        assert_eq!(trim_asset_name("a.webp"), "a");
+        assert_eq!(string_distance("kitten", "sitting"), 3);
+    }
+
+    #[test]
+    fn put_get_resolve() {
+        let dir = std::env::temp_dir().join(format!("prust-manifests-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(crate::db::open_db(&dir).unwrap());
+        let store = ManifestStore::new(db.clone());
+        let items = serde_json::json!([["cat girl.png", "assets/cat.png", null], ["dog.webp", "assets/dog.webp"]]);
+        let descriptor = store.put_manifest("module", "mod1", &items, Activate::Yes).unwrap();
+        assert_eq!(descriptor.count, 2);
+        let loaded = store.load_items(&descriptor.id).unwrap();
+        assert_eq!(loaded, items);
+        let page = store.get_page(&descriptor.id, 0, 10, "dog").unwrap();
+        assert_eq!(page["total"], 1);
+        let owners = serde_json::json!([{ "manifestId": descriptor.id }]);
+        let (resolved, fuzzy) = store.resolve_names(owners.as_array().unwrap(), &["cat girl".to_string()], 4);
+        assert_eq!(resolved["cat girl"], "assets/cat.png");
+        assert_eq!(fuzzy, vec!["cat girl".to_string()]);
+        // strip + hydrate round trip
+        let db_obj = serde_json::json!({
+            "modules": [{ "id": "mod1", "assets": [["a", "b"]] }],
+            "characters": [],
+        });
+        let (stripped, migrated) = strip_asset_manifests(&db, &store, &db_obj, Activate::Yes).unwrap();
+        assert!(stripped["modules"][0]["assetManifest"]["id"].is_string());
+        assert_eq!(migrated.len(), 1);
+        let hydrated = hydrate_asset_manifests(&store, &stripped).unwrap();
+        assert_eq!(hydrated["modules"][0]["assets"], serde_json::json!([["a", "b"]]));
+    }
+}

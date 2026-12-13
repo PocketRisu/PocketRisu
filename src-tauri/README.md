@@ -85,5 +85,7 @@ Optional desktop environment variables:
 - `POCKETRISU_BACKEND_CA_CERT` — Path to a PEM-encoded CA certificate to trust for self-hosted/LAN HTTPS backends.
 - `POCKETRISU_DESKTOP_CONFIG_DIR` — Override where `backend.json` is stored.
 - `POCKETRISU_DESKTOP_WEBVIEW_DATA_DIR` — Override WebView profile storage directory.
-- `POCKETRISU_DESKTOP_BRIDGE_PORT` — Override the deterministic per-backend origin port (`31000..46999`).
+- `POCKETRISU_DESKTOP_BRIDGE_PORT` — Legacy fixed port. It is excluded from new backend origin assignments to prevent sharing previous WebView storage.
+
+The bridge isolates browser storage by backend. Data left on a legacy fixed port is not automatically transferred to the new per-backend origin. Cookie namespaces now use SHA-256, so existing backend sessions require signing in again. In a headless host, the setup page can accept the bridge handle's control token manually; the token is never returned in the HTML response.
 - `POCKETRISU_DESKTOP_BRIDGE_ADDR_FILE` — Write the active loopback bridge URL to a file once listening.

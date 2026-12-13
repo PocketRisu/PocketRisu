@@ -12,6 +12,8 @@ import path from 'node:path'
 
 const PROJECT_ROOT = path.resolve(import.meta.dirname, '..', '..', '..')
 const SERVER_SCRIPT = path.join(PROJECT_ROOT, 'server', 'node', 'server.cjs')
+const RUST_SERVER_BIN = process.env.POCKETRISU_RUST_BIN
+  || path.join(PROJECT_ROOT, 'server', 'rust', 'target', 'debug', 'pocketrisu-server')
 
 const TEST_PASSWORD = 'compat-test-pass'
 
@@ -46,6 +48,8 @@ async function getFreePort(): Promise<number> {
 export interface SpawnServerOptions {
   /** Extra env vars to pass to the spawned server process. */
   env?: Record<string, string>
+  /** Spawn the Rust port instead of server/node/server.cjs. */
+  rust?: boolean
   /**
    * Seed files into the temp `save/` directory BEFORE the server boots — e.g.
    * to plant an old hex-named save folder and exercise migrateFromSaveDir.
@@ -63,9 +67,12 @@ export async function spawnServer(opts: SpawnServerOptions = {}): Promise<Server
 
   const port = await getFreePort()
 
+  const useRust = opts.rust ?? process.env.POCKETRISU_RUST_SERVER === '1'
   const child: ChildProcess = spawn(
-    process.execPath,
-    [SERVER_SCRIPT],
+    useRust ? RUST_SERVER_BIN : process.execPath,
+    useRust
+      ? ['--port', String(port), '--save', path.join(tempDir, 'save')]
+      : [SERVER_SCRIPT],
     {
       cwd: tempDir,
       env: { ...process.env, PORT: String(port), NODE_ENV: 'test', ...opts.env },
@@ -84,7 +91,8 @@ export async function spawnServer(opts: SpawnServerOptions = {}): Promise<Server
     }, 10_000)
 
     child.stdout?.on('data', (chunk: Buffer) => {
-      if (chunk.toString().includes('[Server]') && chunk.toString().includes('server is running')) {
+      const text = chunk.toString()
+      if (useRust ? text.includes('listening on http://') : text.includes('[Server]') && text.includes('server is running')) {
         clearTimeout(timeout)
         resolve()
       }

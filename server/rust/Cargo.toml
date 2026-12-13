@@ -10,6 +10,33 @@ members = [".", "backup"]
 resolver = "2"
 
 [dependencies]
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
-tower-http = { version = "0.6", features = ["fs"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws", "json", "query", "matched-path", "original-uri"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time", "sync", "io-util", "process", "fs", "parking_lot"] }
+tokio-stream = "0.1"
+tokio-util = "0.7"
+tower-http = { version = "0.6", features = ["fs", "compression-gzip"] }
+futures = "0.3"
+futures-util = "0.3"
+bytes = "1"
+http-body-util = "0.1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order", "raw_value"] }
+indexmap = "2"
+sha2 = "0.10"
+hmac = "0.12"
+md-5 = "0.10"
+ring = "0.17"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend", "zlib"] }
+regex = "1"
+url = "2"
+percent-encoding = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "charset"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+image = { version = "0.25", default-features = false, features = ["webp", "png", "jpeg", "gif"] }
+fs4 = "1.1"
+if-addrs = "0.14"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+rand = "0.8"

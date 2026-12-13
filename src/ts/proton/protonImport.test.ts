@@ -207,12 +207,11 @@ describe('opened share', () => {
         blocks = [new Uint8Array([1, 2, 3]), new Uint8Array([4, 5, 6])]
     })
 
-    it('writes blocks straight into a buffer of the claimed size', async () => {
-        // A generous claim shows it: the result is a trimmed view of that buffer.
+    it('returns an exact-sized buffer when the claim is larger than the data', async () => {
         claimedSize = 8
         const data = await (await open()).download(file)
         expect([...data]).toEqual(expected)
-        expect(data.buffer.byteLength).toBe(8)
+        expect(data.buffer.byteLength).toBe(6)
     })
 
     it('still returns the whole file when the claimed size is wrong or missing', async () => {

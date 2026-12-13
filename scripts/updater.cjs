@@ -288,6 +288,7 @@ function areDirectoriesEquivalent(a, b) {
 }
 
 async function main() {
+    error('Automatic update is unavailable until release authenticity verification is supported. Install the latest release manually.');
     const current = getCurrentVersion();
     log(`Current version: ${current}`);
     log('Checking for updates...');

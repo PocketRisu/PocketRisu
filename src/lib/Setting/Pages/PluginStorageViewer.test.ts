@@ -62,6 +62,8 @@ async function openLocalEntry(value: unknown) {
 beforeEach(() => { values.clear(); savedValues.clear(); setItem.mockClear(); getSaveItem.mockClear() })
 afterEach(async () => {
     if (component) await unmount(component)
+    // The dialog releases its body scroll lock asynchronously after unmount.
+    await vi.waitFor(() => expect(document.body.style.overflow).not.toBe('hidden'))
     component = undefined
     document.body.replaceChildren()
 })

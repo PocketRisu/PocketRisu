@@ -49,6 +49,18 @@ describe('NodeStorage writer lock claim', () => {
         expect(storage.getSessionId()).toBe(current)
     })
 
+    test('refreshes the cookie without registering the existing writer again', async () => {
+        const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(new Response('{}', { status: 200 })))
+        vi.stubGlobal('fetch', fetchMock)
+        const storage = setUpStorage()
+
+        await storage['_doInitSession']()
+        await storage['_doInitSession']()
+
+        expect(fetchMock.mock.calls[0][1].headers['x-session-id']).toBe(storage.getSessionId())
+        expect(fetchMock.mock.calls[1][1].headers['x-session-id']).toBeUndefined()
+    })
+
     // A page booted from this tab's storage before the server answered (a
     // duplicated tab) must not come up with the id about to become the writer.
     test('stores the new id only once the server took the claim', async () => {

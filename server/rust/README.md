@@ -1,38 +1,55 @@
-# PocketRisu Rust backend prototype
+# PocketRisu Rust backend
 
-This branch keeps the Svelte frontend and existing Node backend unchanged. The Rust HTTP server is not a drop-in replacement: it does not open a SQLite database, implement PocketRisu application routes, or enable Node-mode frontend behavior. The offline backup CLI is a separate binary.
+`pocketrisu-server` is the Rust port of `server/node/server.cjs` and its helpers, keeping wire-level compatibility with the Svelte frontend and the compatibility test suite (`test/compat/*.test.ts`). The offline backup CLI (`pocketrisu-backup`) remains a separate workspace member in `backup/`.
 
-## Local smoke test
+## Running the server
 
 From the repository root, use a Rust toolchain with a working native linker:
 
 ```sh
-cargo run --locked --manifest-path server/rust/Cargo.toml
-```
-
-The server binds only `127.0.0.1:16177` by default. `GET /healthz` returns `{"status":"ok"}`. To use an OS-selected port and serve an explicit frontend build directory:
-
-```sh
 pnpm install --frozen-lockfile
 pnpm build
-cargo run --locked --manifest-path server/rust/Cargo.toml -- --port 0 --dist dist
+cargo run --locked --manifest-path server/rust/Cargo.toml -- --port 16177 --dist dist --save ./save
 ```
 
-Use the listening address printed at startup. Pass only a trusted frontend build directory. Static serving is only a smoke test and accepts canonical portable paths; it never serves `/api` or `/healthz` content from `dist`. Unported routes return `404`.
+CLI options:
+
+- `--dist <dir>` — serve the built frontend from `<dir>` (`index.html` with `globalThis.__NODE__ = true; globalThis.__PATCH_SYNC__ = true` injection and static assets). Without `--dist`, only API routes and `/healthz` are served.
+- `--port <port>` — listen port (default `16177`, env `PORT`).
+- `--host <ip>` / `--bind <ip:port>` — loopback bind address (non-loopback binds are rejected).
+- `--save <dir>` — save directory containing `risuai.db`, `inlays/`, `logs/`, `model-jobs/`, and `__password` (default `./save`).
+
+At startup the server prints `listening on http://127.0.0.1:<port>` on stdout. `SIGINT`, `SIGTERM`, and `SIGHUP` flush pending debounced database writes, drain buffered logs, and checkpoint the SQLite WAL before exiting cleanly.
+
+## Tests
+
+Rust unit and HTTP integration tests:
+
+```sh
+cargo test --locked --manifest-path server/rust/Cargo.toml --workspace
+```
+
+Compatibility suite against the Rust server (requires `cargo build --manifest-path server/rust/Cargo.toml` first):
+
+```sh
+POCKETRISU_RUST_SERVER=1 pnpm exec vitest run --config vitest.config.compat.ts
+```
+
+Env/fixture-gated compat tests skip unless their external prerequisites are provided: `POCKETRISU_RUST_BACKUP_BIN` (see below), `RISU_ACCOUNT_SESSION` (live `sv.risuai.xyz` contract test), and `test/fixtures/upstream/upstream-backup.bin` (untracked upstream fixture).
 
 ## Offline backup checks
 
 See [the backup CLI documentation](backup/README.md) for its supported unencrypted `.bin` format and limits. Use a backup **copy** and a new output path in a private directory. `inspect` validates the outer container only; `roundtrip` preserves the inner save bytes without decoding them or writing anything to an app database.
 
 ```sh
-cargo test --locked --manifest-path server/rust/Cargo.toml --workspace
 cargo build --locked --manifest-path server/rust/Cargo.toml -p pocketrisu-backup
 ```
 
-With Node.js 22.12+ (CI runs 24) and the pnpm dependencies installed, set `POCKETRISU_RUST_BACKUP_BIN` to the **absolute path** to `server/rust/target/debug/pocketrisu-backup` (append `.exe` on Windows). Then run:
+Set `POCKETRISU_RUST_BACKUP_BIN` to the **absolute path** to `server/rust/target/debug/pocketrisu-backup` (append `.exe` on Windows), then run:
 
 ```sh
-pnpm exec vitest run --config vitest.config.compat.ts test/compat/rust-backup-interop.test.ts
+POCKETRISU_RUST_SERVER=1 POCKETRISU_RUST_BACKUP_BIN="$PWD/server/rust/target/debug/pocketrisu-backup" \
+  pnpm exec vitest run --config vitest.config.compat.ts test/compat/rust-backup-interop.test.ts
 ```
 
-The test exports a synthetic backup from a temporary Node server, checks byte equality across the Rust CLI, then imports and re-exports it with a second temporary Node server. It compares chat transcripts, selected setting values, and asset digests. The gate skips when the variable is unset and fails if the configured executable does not work.
+The gate skips when `POCKETRISU_RUST_BACKUP_BIN` is unset and fails if the configured executable does not work.

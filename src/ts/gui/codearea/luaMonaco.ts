@@ -275,9 +275,9 @@ export function registerLuaMonaco() {
             );
             const linePrefix = model
                 .getLineContent(position.lineNumber)
-                .slice(0, position.column - 1);
+                .slice(Math.max(0, position.column - 257), position.column - 1);
             const memberMatch = linePrefix.match(
-                /([A-Za-z_][A-Za-z0-9_]*)[.:][A-Za-z0-9_]*$/,
+                /\b([A-Za-z_][A-Za-z0-9_]*)[.:][A-Za-z0-9_]*$/,
             );
             const definitions = memberMatch
                 ? (moduleCompletions[memberMatch[1]] ?? [])

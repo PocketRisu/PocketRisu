@@ -1,0 +1,1171 @@
+//! Backups (server.cjs backup sections): export (full / upstream / settings
+//! only), import (chunked frame stream with inlay staging, encryption marker
+//! guard and rollback), plus the boot-time migrations every cold decode runs
+//! (remote-block conversion, persistent chat ids, cold storage restore,
+//! plugin storage split).
+
+use futures::StreamExt;
+use http_body_util::BodyExt;
+use crate::archive::{
+    archived_stubs_of, inline_archived_characters,
+    restore_archived_chats_for_disk, write_archive_row,
+    ARCHIVE_META_PREFIX, ARCHIVE_PREFIX,
+};
+use crate::chat_store::ChatStore;
+use crate::cold_storage::{
+    encode_cold_storage_canonical_buffer, list_cold_storage_backup_entries,
+    restore_cold_storage_characters_in_db,
+};
+use crate::db::Db;
+use crate::hash::normalize_json;
+use crate::inlay;
+use crate::plugin_storage::PluginStorage;
+use crate::risu_save::{
+    decode_risu_save, decode_with_remotes, encode_risu_save_compressed, encode_risu_save_legacy,
+    has_remote_blocks, sha256_hex,
+};
+use crate::state::{now_ms, AppState};
+use axum::{
+    body::Body,
+    extract::State,
+    http::{HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+pub const BACKUP_ENTRY_NAME_MAX_BYTES: usize = 1024;
+pub const BACKUP_DISK_HEADROOM: u64 = 2;
+pub const REMOTE_MIGRATION_MARKER_KEY: &str = "migration/disable-remote-saving";
+
+pub fn backup_import_max_bytes() -> u64 {
+    std::env::var("RISU_BACKUP_IMPORT_MAX_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+// ── Entry framing ────────────────────────────────────────────────────────────
+
+pub fn encode_backup_entry(name: &str, data: &[u8]) -> Vec<u8> {
+    let encoded = name.as_bytes();
+    let mut out = Vec::with_capacity(8 + encoded.len() + data.len());
+    out.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+    out.extend_from_slice(encoded);
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+pub fn is_valid_backup_entry_name_length(name_len: u32, max_bytes: usize) -> bool {
+    name_len >= 1 && (name_len as usize) <= max_bytes
+}
+
+fn is_invalid_backup_path_segment(name: &str) -> bool {
+    name.is_empty()
+        || name.contains('\0')
+        || name.contains('\\')
+        || name.starts_with('/')
+        || name.contains("../")
+        || name.contains("/..")
+        || name == "."
+        || name == ".."
+}
+
+pub fn parse_inlay_backup_name(name: &str) -> Option<(String, Option<String>)> {
+    let suffix = name.strip_prefix("inlay/")?;
+    if suffix.is_empty() || suffix.contains('/') {
+        return None;
+    }
+    match suffix.rfind('.') {
+        Some(0) | None => Some((suffix.to_string(), None)),
+        Some(dot) => Some((suffix[..dot].to_string(), Some(suffix[dot + 1..].to_string()))),
+    }
+}
+
+pub fn parse_inlay_sidecar_backup_name(name: &str) -> Option<String> {
+    let id = name.strip_prefix("inlay_sidecar/")?;
+    inlay::is_safe_inlay_id(id).then(|| id.to_string())
+}
+
+pub fn resolve_backup_storage_key(name: &str) -> Result<String, String> {
+    if name.len() > BACKUP_ENTRY_NAME_MAX_BYTES {
+        return Err(format!("Backup entry name too long: {}", &name[..64.min(name.len())]));
+    }
+    if name == "database.risudat" {
+        return Ok("database/database.bin".into());
+    }
+    if name.starts_with("inlay_thumb/") || name.starts_with("inlay_meta/") || name.starts_with("inlay_info/") {
+        return Ok(name.to_string());
+    }
+    if name.starts_with("assets/") {
+        let basename = name.rsplit('/').next().unwrap();
+        if is_invalid_backup_path_segment(basename) || basename != name.split('/').next_back().unwrap() {
+            return Err(format!("Invalid asset backup entry name: {name}"));
+        }
+        return Ok(basename.to_string());
+    }
+    if name.starts_with("inlay/") {
+        let parsed = parse_inlay_backup_name(name).ok_or_else(|| format!("Invalid inlay backup entry name: {name}"))?;
+        if !inlay::is_safe_inlay_id(&parsed.0) {
+            return Err(format!("Invalid inlay backup entry name: {name}"));
+        }
+        return Ok(name.to_string());
+    }
+    if name.starts_with("inlay_sidecar/") {
+        parse_inlay_sidecar_backup_name(name).ok_or_else(|| format!("Invalid inlay sidecar backup entry name: {name}"))?;
+        return Ok(name.to_string());
+    }
+    if name.starts_with("coldstorage/") || name.starts_with("coldstorage_") {
+        return crate::cold_storage::normalize_cold_storage_storage_key(name);
+    }
+    if is_invalid_backup_path_segment(name) || Path::new(name).file_name().map(|f| f != name).unwrap_or(true) {
+        return Err(format!("Invalid asset backup entry name: {name}"));
+    }
+    Ok(format!("assets/{name}"))
+}
+
+type ParsedBackupChunk = (Vec<(String, Vec<u8>)>, Vec<u8>);
+
+/// parseBackupChunk: walk framed entries, returning consumed length and
+/// calling out per entry. Returns (entries, leftover).
+pub fn parse_backup_chunk(buffer: &[u8], on_entry: &mut impl FnMut(String, &[u8]) -> Result<(), String>) -> Result<ParsedBackupChunk, String> {
+    let mut offset = 0usize;
+    let mut entries = Vec::new();
+    while offset + 4 <= buffer.len() {
+        let name_length = u32::from_le_bytes([buffer[offset], buffer[offset + 1], buffer[offset + 2], buffer[offset + 3]]) as usize;
+        if !is_valid_backup_entry_name_length(name_length as u32, BACKUP_ENTRY_NAME_MAX_BYTES) {
+            return Err(format!("Invalid backup entry name length: {name_length}"));
+        }
+        if offset + 4 + name_length > buffer.len() {
+            break;
+        }
+        let name = String::from_utf8_lossy(&buffer[offset + 4..offset + 4 + name_length]).into_owned();
+        let name_end = offset + 4 + name_length;
+        if name_end + 4 > buffer.len() {
+            break;
+        }
+        let data_length = u32::from_le_bytes([buffer[name_end], buffer[name_end + 1], buffer[name_end + 2], buffer[name_end + 3]]) as usize;
+        let data_start = name_end + 4;
+        let data_end = data_start + data_length;
+        if data_end > buffer.len() {
+            break;
+        }
+        let data = buffer[data_start..data_end].to_vec();
+        on_entry(name.clone(), &data)?;
+        entries.push((name, data));
+        offset = data_end;
+    }
+    Ok((entries, buffer[offset..].to_vec()))
+}
+
+// ── Settings-only plan ───────────────────────────────────────────────────────
+
+pub fn strip_to_settings_only(db_obj: &Value) -> Value {
+    let mut out = db_obj.as_object().unwrap().clone();
+    out.insert("characters".into(), json!([]));
+    out.insert("characterOrder".into(), json!([]));
+    out.insert("nodeOnlyArchivedCharacters".into(), json!([]));
+    Value::Object(out)
+}
+
+pub struct SettingsOnlyPlan {
+    pub db_value: Vec<u8>,
+    pub keep_names: Vec<String>,
+    pub breakdown: Value,
+}
+
+pub fn build_settings_only_plan(state: &AppState, include_module_assets: bool) -> Option<SettingsOnlyPlan> {
+    let raw = state.db.kv_get("database/database.bin")?;
+    let trimmed = strip_to_settings_only(&normalize_json(&decode_risu_save(&raw).ok()?));
+    let db_value = encode_risu_save_compressed(&trimmed);
+    let with_modules = crate::archive::build_uncleanable_set(&trimmed, true);
+    let without_modules = crate::archive::build_uncleanable_set(&trimmed, false);
+    let keep_names = if include_module_assets { with_modules.clone() } else { without_modules.clone() };
+    let mut base_count = 0usize;
+    let mut base_bytes = 0usize;
+    let mut module_count = 0usize;
+    let mut module_bytes = 0usize;
+    for (key, size) in state.db.kv_list_with_sizes("assets/").unwrap_or_default() {
+        let name = key.rsplit('/').next().unwrap_or(&key).to_string();
+        if without_modules.contains(&name) {
+            base_count += 1;
+            base_bytes += size;
+        } else if with_modules.contains(&name) {
+            module_count += 1;
+            module_bytes += size;
+        }
+    }
+    let modules_with_assets = trimmed
+        .get("modules")
+        .and_then(|m| m.as_array())
+        .map(|mods| mods.iter().filter(|m| m.get("assets").and_then(|a| a.as_array()).map(|a| !a.is_empty()).unwrap_or(false)).count())
+        .unwrap_or(0);
+    let db_bytes = db_value.len();
+    Some(SettingsOnlyPlan {
+        db_value,
+        keep_names,
+        breakdown: json!({
+            "dbBytes": db_bytes,
+            "baseAssets": { "count": base_count, "bytes": base_bytes },
+            "moduleAssets": { "count": module_count, "bytes": module_bytes, "moduleCount": modules_with_assets },
+        }),
+    })
+}
+
+/// database.risudat bytes for a full export: plugin storage re-embedded and
+/// archived characters inlined.
+pub fn build_full_export_db_value(state: &AppState) -> Result<Option<Vec<u8>>, String> {
+    let Some(raw) = state.db.kv_get("database/database.bin") else { return Ok(None) };
+    let has_plugin_rows = !PluginStorage::list(&state.db).is_empty();
+    // Stubs count too: a database that still points at rows which are gone
+    // must fail the export below instead of shipping the raw stub list.
+    let has_archive = !state.db.kv_list(ARCHIVE_META_PREFIX).unwrap_or_default().is_empty()
+        || !state.db.kv_list(ARCHIVE_PREFIX).unwrap_or_default().is_empty()
+        || state
+            .db_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .db
+            .as_ref()
+            .map(|db| !archived_stubs_of(db).is_empty())
+            .unwrap_or(false);
+    if !has_plugin_rows && !has_archive {
+        return Ok(Some(raw));
+    }
+    let mut db_obj = normalize_json(&decode_risu_save(&raw)?);
+    if has_plugin_rows {
+        let mut merged = PluginStorage::read_all(&state.db);
+        if let Some(from_db) = db_obj.get("pluginCustomStorage").and_then(|s| s.as_object()).cloned() {
+            for (key, value) in from_db {
+                merged.as_object_mut().unwrap().insert(key, value);
+            }
+        }
+        db_obj.as_object_mut().unwrap().insert("pluginCustomStorage".into(), merged);
+    }
+    inline_archived_characters(state, &mut db_obj)?;
+    Ok(Some(encode_risu_save_legacy(&db_obj)))
+}
+
+pub fn check_disk_space(save_dir: &Path, required_bytes: u64) -> (bool, i64) {
+    let Ok(_dir) = std::fs::File::open(save_dir) else { return (true, -1) };
+    let Ok(space) = fs4::available_space(save_dir) else { return (true, -1) };
+    let available = space as i64;
+    (available as u64 >= required_bytes, available)
+}
+
+// ── Remote-block migration ───────────────────────────────────────────────────
+
+pub fn is_remote_migration_done(db: &Db) -> bool {
+    db.kv_get(REMOTE_MIGRATION_MARKER_KEY).map(|v| !v.is_empty()).unwrap_or(false)
+}
+
+pub fn migrate_remote_blocks_if_needed(state: &AppState) -> (bool, usize, Option<String>) {
+    if is_remote_migration_done(&state.db) {
+        return (false, 0, None);
+    }
+    let Some(raw) = state.db.kv_get("database/database.bin") else {
+        let _ = state.db.kv_set(REMOTE_MIGRATION_MARKER_KEY, b"done");
+        return (false, 0, None);
+    };
+    if !has_remote_blocks(&raw) {
+        let _ = state.db.kv_set(REMOTE_MIGRATION_MARKER_KEY, b"done");
+        return (false, 0, None);
+    }
+    let backup_key = format!("migration-backup/pre-remote-fix-{}.bin", now_ms());
+    let _ = state.db.kv_copy_value("database/database.bin", &backup_key);
+    let db_obj = match decode_with_remotes(&state.db, &raw) {
+        Ok(db_obj) => db_obj,
+        Err(_) => {
+            let _ = state.db.kv_set(REMOTE_MIGRATION_MARKER_KEY, b"done");
+            return (false, 0, None);
+        }
+    };
+    let db_obj = normalize_json(&db_obj);
+    let re_encoded = encode_risu_save_compressed(&db_obj);
+    let _ = state.db.kv_set("database/database.bin", &re_encoded);
+    let _ = state.db.kv_set(REMOTE_MIGRATION_MARKER_KEY, b"done");
+    invalidate_db_cache(state);
+    let character_count = db_obj.get("characters").and_then(|c| c.as_array()).map(|c| c.len()).unwrap_or(0);
+    (true, character_count, Some(backup_key))
+}
+
+pub fn invalidate_db_cache(state: &AppState) {
+    let mut cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
+    *cache = crate::state::DbCache::new();
+    state.chat_store.clear();
+}
+
+// ── Decode with persistent chat ids (boot + import) ─────────────────────────
+
+pub struct MigrationResult {
+    pub cold_storage_failed: usize,
+    pub plugin_storage_cold_failed: usize,
+}
+
+fn assign_missing_chat_ids(db_obj: &mut Value) -> bool {
+    let Some(characters) = db_obj.get_mut("characters").and_then(|c| c.as_array_mut()) else { return false };
+    let mut changed = false;
+    for char in characters.iter_mut() {
+        let Some(chats) = char.get_mut("chats").and_then(|c| c.as_array_mut()) else { continue };
+        for chat in chats.iter_mut() {
+            let keep = chat.get("_stub").and_then(|v| v.as_bool()) == Some(true) || chat.get("id").and_then(|v| v.as_str()).is_some();
+            if !keep {
+                chat.as_object_mut().unwrap().insert("id".into(), json!(uuid::Uuid::new_v4().to_string()));
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn dedupe_character_and_chat_ids(db_obj: &mut Value) -> Vec<String> {
+    let mut renamed = Vec::new();
+    let Some(characters) = db_obj.get_mut("characters").and_then(|c| c.as_array_mut()) else { return renamed };
+    let mut seen: HashSet<String> = HashSet::new();
+    for char in characters.iter_mut() {
+        let cha_id = char.get("chaId").and_then(|v| v.as_str()).map(str::to_string);
+        let new_id = match &cha_id {
+            Some(id) if seen.contains(id) => Some(id.clone()),
+            None => Some(String::new()),
+            _ => None,
+        };
+        let mut char_map = char.as_object().unwrap().clone();
+        let cha_id = match new_id {
+            Some(old) if old.is_empty() => {
+                let next = uuid::Uuid::new_v4().to_string();
+                char_map.insert("chaId".into(), json!(next));
+                next
+            }
+            Some(old) => {
+                let next = uuid::Uuid::new_v4().to_string();
+                char_map.insert("chaId".into(), json!(next));
+                renamed.push(format!("character {old} → {next}"));
+                next
+            }
+            None => cha_id.unwrap(),
+        };
+        seen.insert(cha_id.clone());
+        if let Some(chats) = char_map.get("chats").and_then(|c| c.as_array()).cloned() {
+            let mut next_chats = Vec::new();
+            for chat in chats {
+                let mut chat_map = chat.as_object().unwrap().clone();
+                let chat_id = chat_map.get("id").and_then(|v| v.as_str()).map(str::to_string);
+                let chat_id = match chat_id {
+                    Some(id) if seen.contains(&id) => {
+                        let next = uuid::Uuid::new_v4().to_string();
+                        chat_map.insert("id".into(), json!(next));
+                        renamed.push(format!("chat {cha_id}/{id} → {next}"));
+                        next
+                    }
+                    Some(id) => id,
+                    None => {
+                        let next = uuid::Uuid::new_v4().to_string();
+                        chat_map.insert("id".into(), json!(next));
+                        next
+                    }
+                };
+                seen.insert(chat_id);
+                next_chats.push(Value::Object(chat_map));
+            }
+            char_map.insert("chats".into(), Value::Array(next_chats));
+        }
+        *char.as_object_mut().unwrap() = char_map;
+    }
+    renamed
+}
+
+fn normalize_orphan_folder_ids(db_obj: &mut Value) -> bool {
+    let Some(characters) = db_obj.get_mut("characters").and_then(|c| c.as_array_mut()) else { return false };
+    let mut changed = false;
+    for char in characters.iter_mut() {
+        let valid: HashSet<String> = char
+            .get("chatFolders")
+            .and_then(|f| f.as_array())
+            .map(|folders| folders.iter().filter_map(|f| f.get("id").and_then(|v| v.as_str()).map(str::to_string)).collect())
+            .unwrap_or_default();
+        let Some(chats) = char.get_mut("chats").and_then(|c| c.as_array_mut()) else { continue };
+        for chat in chats.iter_mut() {
+            let orphan = chat.get("folderId").and_then(|v| v.as_str()).map(|f| !valid.contains(f)).unwrap_or(false);
+            if orphan {
+                chat.as_object_mut().unwrap().insert("folderId".into(), Value::Null);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+pub fn restore_cold_plugin_storage_in_db(db: &Db, db_obj: &mut Value) -> Option<crate::upstream_plugin_storage::ResolveResult> {
+    let storage = db_obj.get("pluginCustomStorage")?;
+    if !crate::upstream_plugin_storage::has_reserved_keys(storage) {
+        return None;
+    }
+    let mut read_cold = |cold_id: String| crate::cold_storage::read_cold_plugin_item(db, &cold_id);
+    let is_present = |key: &str| db_obj.get("pluginCustomStorage").and_then(|s| s.get(key)).is_some();
+    let resolved = crate::upstream_plugin_storage::resolve_upstream_plugin_storage(storage, &mut read_cold, &is_present, "database");
+    let map = db_obj.as_object_mut().unwrap();
+    let storage_map = map.get("pluginCustomStorage").and_then(|s| s.as_object()).cloned().unwrap_or_default();
+    let mut storage_map = storage_map;
+    for key in crate::upstream_plugin_storage::reserved_keys() {
+        storage_map.remove(key);
+    }
+    for (key, value) in resolved.assign.clone() {
+        storage_map.insert(key, value);
+    }
+    map.insert("pluginCustomStorage".into(), Value::Object(storage_map));
+    if let Some(record) = resolved.record.clone() {
+        crate::cold_storage::append_plugin_storage_recovery(db_obj, record);
+    }
+    Some(resolved)
+}
+
+pub fn recover_leaked_plugin_storage_keys(db: &Db, db_obj: &mut Value) -> Option<crate::upstream_plugin_storage::ResolveResult> {
+    let mut leaked = Map::new();
+    for key in crate::upstream_plugin_storage::reserved_keys() {
+        if let Some(value) = PluginStorage::get(db, key) {
+            leaked.insert(key.to_string(), value);
+        }
+    }
+    if leaked.is_empty() {
+        return None;
+    }
+    let _ = db.create_backup_and_rotate(false);
+    let present: HashSet<String> = PluginStorage::list(db).into_iter().map(|(k, _)| k).collect();
+    let is_present = |key: &str| present.contains(key);
+    let mut read_cold = |cold_id: String| crate::cold_storage::read_cold_plugin_item(db, &cold_id);
+    let resolved = crate::upstream_plugin_storage::resolve_upstream_plugin_storage(&Value::Object(leaked.clone()), &mut read_cold, &is_present, "leaked-kv");
+    for (key, value) in &resolved.assign {
+        let _ = PluginStorage::set(db, key, value);
+    }
+    for key in leaked.keys() {
+        let _ = PluginStorage::remove(db, key);
+    }
+    if let Some(record) = resolved.record.clone() {
+        crate::cold_storage::append_plugin_storage_recovery(db_obj, record);
+    }
+    Some(resolved)
+}
+
+/// decodeDatabaseWithPersistentChatIds.
+pub fn decode_database_with_persistent_chat_ids(state: &AppState, raw: &[u8]) -> Result<(Value, MigrationResult), String> {
+    let (ran, _, _) = migrate_remote_blocks_if_needed(state);
+    let raw = if ran { state.db.kv_get("database/database.bin").as_deref().map(|v| v.to_vec()).unwrap_or_else(|| raw.to_vec()) } else { raw.to_vec() };
+    let mut db_obj = normalize_json(&decode_risu_save(&raw)?);
+    let mut needs_persist = false;
+    if assign_missing_chat_ids(&mut db_obj) {
+        needs_persist = true;
+    }
+    if normalize_orphan_folder_ids(&mut db_obj) {
+        needs_persist = true;
+    }
+    let cold = restore_cold_storage_characters_in_db(&state.db, &mut db_obj);
+    if cold.restored > 0 || cold.failed > 0 {
+        needs_persist = true;
+    }
+    let renamed = dedupe_character_and_chat_ids(&mut db_obj);
+    if !renamed.is_empty() {
+        needs_persist = true;
+    }
+    let cold_plugin = restore_cold_plugin_storage_in_db(&state.db, &mut db_obj);
+    if cold_plugin.is_some() {
+        needs_persist = true;
+    }
+    let plugin_split = match PluginStorage::migrate_from_db(&state.db, &db_obj, true) {
+        Ok(report) if report.migrated => {
+            if let Some(map) = db_obj.as_object_mut() {
+                map.insert("pluginCustomStorage".into(), json!({}));
+            }
+            true
+        }
+        _ => false,
+    };
+    let leaked = recover_leaked_plugin_storage_keys(&state.db, &mut db_obj);
+    if leaked.is_some() {
+        needs_persist = true;
+    }
+    if needs_persist {
+        let encoded = encode_risu_save_legacy(&db_obj);
+        if state.db.kv_set("database/database.bin", &encoded).is_err() && !plugin_split {
+            return Err("persist failed".into());
+        }
+        if !plugin_split {
+            let _ = state.db.create_backup_and_rotate(false);
+        }
+    }
+    Ok((
+        db_obj,
+        MigrationResult {
+            cold_storage_failed: cold.failed,
+            plugin_storage_cold_failed: cold_plugin.as_ref().map(|r| r.failed).unwrap_or(0) + leaked.as_ref().map(|r| r.failed).unwrap_or(0),
+        },
+    ))
+}
+
+/// initChatStoreFromDisk: restore bodiless archived chats, rebuild the store.
+pub fn init_chat_store_from_disk(state: &AppState, db_obj: &Value) -> Value {
+    let mut db = if !crate::archive::find_unmerged_archived_chats(state, db_obj).is_empty() {
+        restore_archived_chats_for_disk(state, db_obj)
+    } else {
+        db_obj.clone()
+    };
+    state.chat_store.init_from_disk(&mut db);
+    db
+}
+
+pub fn ensure_chat_store(state: &AppState) {
+    if !state.chat_store.is_empty() {
+        return;
+    }
+    let (ran, _, _) = migrate_remote_blocks_if_needed(state);
+    if !ran && !state.chat_store.is_empty() {
+        return;
+    }
+    let Some(raw) = state.db.kv_get("database/database.bin") else { return };
+    if let Ok((db_obj, _)) = decode_database_with_persistent_chat_ids(state, &raw) {
+        init_chat_store_from_disk(state, &db_obj);
+    }
+}
+
+// ── Export ───────────────────────────────────────────────────────────────────
+
+#[derive(Clone)]
+pub struct ExportEntry {
+    pub kind: EntryKind,
+    pub backup_name: String,
+    pub sort_key: String,
+    pub size: usize,
+}
+
+#[derive(Clone)]
+pub enum EntryKind {
+    Kv(String),
+    Buffer(Vec<u8>),
+    File(PathBuf),
+}
+
+pub fn collect_export_entries(
+    state: &AppState,
+    settings_only: bool,
+    target_upstream: bool,
+    include_module_assets: bool,
+) -> Result<(Vec<ExportEntry>, Option<Vec<u8>>), String> {
+    let mut entries: Vec<ExportEntry> = Vec::new();
+    let keep_names: Option<Vec<String>> = if settings_only {
+        Some(
+            build_settings_only_plan(state, include_module_assets)
+                .ok_or("database.bin missing")?
+                .keep_names,
+        )
+    } else {
+        None
+    };
+    // server.cjs: only a settings-only export needs the database up front. A
+    // full export with no database.bin simply ships without a database entry.
+    let db_value: Option<Vec<u8>> = if settings_only {
+        Some(
+            build_settings_only_plan(state, include_module_assets)
+                .ok_or("database.bin missing")?
+                .db_value,
+        )
+    } else {
+        build_full_export_db_value(state)?
+    };
+    for (key, size) in state.db.kv_list_with_sizes("assets/").unwrap_or_default() {
+        let basename = key.rsplit('/').next().unwrap().to_string();
+        if let Some(keep) = &keep_names {
+            if !keep.contains(&basename) {
+                continue;
+            }
+        }
+        entries.push(ExportEntry { kind: EntryKind::Kv(key.clone()), backup_name: basename, sort_key: key, size });
+    }    if !settings_only {
+        for entry in list_cold_storage_backup_entries(&state.db)? {
+            let backup_name = entry.get("backupName").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            // entry["buffer"] is the plain JSON payload as a byte array.
+            let buffer = entry.get("buffer").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|n| n.as_u64()).map(|b| b as u8).collect::<Vec<u8>>()).unwrap_or_default();
+            entries.push(ExportEntry { kind: EntryKind::Buffer(buffer), backup_name: backup_name.clone(), sort_key: backup_name.clone(), size: entry.get("size").and_then(|v| v.as_u64()).unwrap_or(0) as usize });
+        }
+    }
+    let skip_inlay = settings_only || target_upstream;
+    if !skip_inlay {
+        for entry in inlay::list_inlay_files(&state.save_dir) {
+            let size = std::fs::metadata(&entry.file_path).map(|m| m.len() as usize).unwrap_or(0);
+            let backup_name = format!("inlay/{}.{}", entry.id, entry.ext);
+            entries.push(ExportEntry { kind: EntryKind::File(entry.file_path), backup_name: backup_name.clone(), sort_key: format!("inlay/{}", entry.id), size });
+            if let Some(sidecar) = inlay::inlay_sidecar_path(&state.save_dir, &entry.id) {
+                if let Ok(stat) = std::fs::metadata(&sidecar) {
+                    entries.push(ExportEntry { kind: EntryKind::File(sidecar), backup_name: format!("inlay_sidecar/{}", entry.id), sort_key: format!("inlay_sidecar/{}", entry.id), size: stat.len() as usize });
+                }
+            }
+        }
+    }
+    if !skip_inlay {
+        for (key, size) in state.db.kv_list_with_sizes("inlay_meta/").unwrap_or_default() {
+            entries.push(ExportEntry { kind: EntryKind::Kv(key.clone()), backup_name: key.clone(), sort_key: key.clone(), size });
+        }
+    }
+    entries.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
+    Ok((entries, db_value))
+}
+
+pub async fn export_backup_route(State(state): State<Arc<AppState>>, headers: HeaderMap, query: axum::extract::RawQuery) -> Response {
+    let ok = crate::auth::check_auth(&state, &headers, false);
+    let cookie_ok = crate::auth::parse_session_cookie(&headers)
+        .map(|token| {
+            let now = now_ms();
+            state.sessions.blocking_entries().into_iter().any(|s| s.token == token && s.expires_at > now)
+        })
+        .unwrap_or(false);
+    if let Err(err) = ok {
+        if !cookie_ok {
+            return err.into_response();
+        }
+    }
+    // Flush pending patches so the export carries the latest database.
+    let _ = crate::routes::flush_pending_db_pub(&state);
+    let q = crate::httpx::query_json(&query);
+    let target_upstream = q.get("target").and_then(|t| t.as_str()) == Some("upstream");
+    let settings_only = q.get("mode").and_then(|t| t.as_str()) == Some("settings");
+    let include_module_assets = q.get("moduleAssets").and_then(|t| t.as_str()) != Some("0");
+    let (entries, db_value) = match collect_export_entries(&state, settings_only, target_upstream, include_module_assets) {
+        Ok(pair) => pair,
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": err }))).into_response(),
+    };
+    let db_bytes = db_value.as_ref().map(|v| v.len()).unwrap_or(0);
+    let total_bytes: usize =
+        entries.iter().map(|e| 8 + e.backup_name.len() + e.size).sum::<usize>() + if db_bytes > 0 { 8 + "database.risudat".len() + db_bytes } else { 0 };
+    let asset_count = entries.len();
+    let filename_base = if settings_only { "risu-settings" } else { "risu-backup" };
+    let filename_suffix = if settings_only { "" } else if target_upstream { "-upstream" } else { "" };
+    let filename = format!("{filename_base}-{}{filename_suffix}.bin", now_ms());
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(32);
+    let entries2 = entries.clone();
+    tokio::spawn(async move {
+        for entry in entries2 {
+            let value = match &entry.kind {
+                EntryKind::Kv(key) => state.db.kv_get(key.as_str()),
+                EntryKind::Buffer(buffer) => Some(buffer.clone()),
+                EntryKind::File(path) => std::fs::read(path).ok(),
+            };
+            let Some(value) = value else { continue };
+            let chunk = encode_backup_entry(&entry.backup_name, &value);
+            if tx.send(Ok(bytes::Bytes::from(chunk))).await.is_err() {
+                return;
+            }
+        }
+        if let Some(db_value) = db_value {
+            let chunk = encode_backup_entry("database.risudat", &db_value);
+            let _ = tx.send(Ok(bytes::Bytes::from(chunk))).await;
+        }
+    });
+    let mut res = Response::new(Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)));
+    res.headers_mut().insert("content-type", HeaderValue::from_static("application/octet-stream"));
+    res.headers_mut().insert(
+        "content-disposition",
+        HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")).unwrap(),
+    );
+    res.headers_mut().insert("content-length", HeaderValue::from_str(&total_bytes.to_string()).unwrap());
+    res.headers_mut().insert("x-risu-backup-assets", HeaderValue::from_str(&asset_count.to_string()).unwrap());
+    res
+}
+
+pub async fn settings_estimate_route(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    query: axum::extract::RawQuery,
+) -> Response {
+    if let Err(fail) = crate::auth::check_auth(&state, &headers, false) {
+        return fail.into_response();
+    }
+    let q = crate::httpx::query_json(&query);
+    let include_module_assets = q.get("moduleAssets").and_then(|t| t.as_str()) != Some("0");
+    match build_settings_only_plan(&state, include_module_assets) {
+        Some(plan) => Json(plan.breakdown).into_response(),
+        None => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "database.bin missing" }))).into_response(),
+    }
+}
+
+// ── Import ───────────────────────────────────────────────────────────────────
+
+pub struct ImportSummary {
+    pub assets_restored: usize,
+    pub bytes_received: u64,
+    pub cold_storage_failed: usize,
+    pub plugin_storage_cold_failed: usize,
+}
+
+pub struct ImportError {
+    pub status: StatusCode,
+    pub message: String,
+    pub code: String,
+}
+
+impl From<ImportError> for Response {
+    fn from(err: ImportError) -> Self {
+        (err.status, Json(json!({ "error": err.message, "code": err.code }))).into_response()
+    }
+}
+
+const BACKUP_ENCRYPTED_MESSAGE: &str = "This backup was exported from the RisuAI web version (risuai.xyz), so its database is encrypted and can only be opened on risuai.xyz. Turn on \"Save Data in Account\" in RisuAI, then use \"Import from RisuAI account\" in Data Migration. Your existing database was not replaced.";
+
+const REPLACED_PREFIXES: &[&str] = &["assets/", "inlay/", "inlay_thumb/", "inlay_meta/", "inlay_info/", "coldstorage/", "drafts/", "remotes/"];
+
+fn assert_backup_database_decodable(raw: &[u8]) -> Result<(), ImportError> {
+    let bad = |message: String| ImportError { status: StatusCode::BAD_REQUEST, message, code: "BACKUP_DATABASE_UNREADABLE".into() };
+    match decode_risu_save(raw) {
+        Ok(decoded) if decoded.is_object() => Ok(()),
+        Ok(_) => Err(bad("Backup database is not a RisuAI database. The file may be corrupted or encrypted. Your existing database was not replaced.".into())),
+        Err(err) => Err(bad(format!("Backup database could not be decoded ({err}). The file may be corrupted or encrypted. Your existing database was not replaced."))),
+    }
+}
+
+fn upload_stall_ms() -> u64 {
+    std::env::var("POCKETRISU_BACKUP_UPLOAD_STALL_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(2 * 60 * 1000)
+}
+
+// upload-stall.cjs: a client that vanished without closing the connection
+// would leave the import waiting for ever, and as a write the cap never
+// releases it would hold every page boot back. Bytes that keep arriving reset
+// the timer; a silent upload is cut off.
+async fn read_upload(mut body: Body, max_bytes: u64) -> Result<bytes::Bytes, ImportError> {
+    let stall_ms = upload_stall_ms();
+    let mut chunks: Vec<bytes::Bytes> = Vec::new();
+    let mut total = 0u64;
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_millis(stall_ms), body.frame()).await {
+            Ok(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref().cloned() {
+                    total += data.len() as u64;
+                    if max_bytes > 0 && total > max_bytes {
+                        return Err(ImportError {
+                            status: StatusCode::PAYLOAD_TOO_LARGE,
+                            message: format!("Backup exceeds max allowed size ({max_bytes} bytes)"),
+                            code: "BACKUP_MAX".into(),
+                        });
+                    }
+                    chunks.push(data);
+                }
+            }
+            Ok(Some(Err(err))) => {
+                return Err(ImportError {
+                    status: StatusCode::BAD_REQUEST,
+                    message: format!("Backup upload failed: {err}"),
+                    code: "UPLOAD_ABORTED".into(),
+                });
+            }
+            Ok(None) => break,
+            Err(_) => {
+                return Err(ImportError {
+                    status: StatusCode::BAD_GATEWAY,
+                    message: "Backup upload stalled".into(),
+                    code: "UPLOAD_STALLED".into(),
+                });
+            }
+        }
+    }
+    Ok(bytes::Bytes::from(chunks.concat()))
+}
+
+pub async fn import_backup_from_source(
+    state: &AppState,
+    body: Body,
+    max_bytes: u64,
+) -> Result<ImportSummary, ImportError> {
+    let _import_lock = state.patch_lock.lock().await;
+    // Kept until the import is done: the plugin-storage split near its end
+    // forces another snapshot, and a small limit could trim this one away.
+    let pre_import_snapshot = state.db.create_backup_and_rotate(true).ok().flatten();
+    state.db.set_pre_import_snapshot(pre_import_snapshot.clone());
+    let inlay_dir = inlay::inlay_dir(&state.save_dir);
+    let _ = std::fs::create_dir_all(&inlay_dir);
+    let old_inlay_ids: Vec<String> = inlay::list_inlay_files(&state.save_dir).into_iter().map(|f| f.id).collect();
+
+    let whole = read_upload(body, max_bytes).await?;
+    let bytes_received = whole.len() as u64;
+    if max_bytes > 0 && bytes_received > max_bytes {
+        return Err(ImportError { status: StatusCode::PAYLOAD_TOO_LARGE, message: format!("Backup exceeds max allowed size ({max_bytes} bytes)"), code: "BACKUP_MAX".into() });
+    }
+    let mut encrypted_marker = false;
+    let mut assets_restored: usize = 0;
+    let mut imported_keys: HashSet<String> = HashSet::new();
+    let mut created_keys: Vec<String> = Vec::new();
+    let mut imported_inlay_ids: HashSet<String> = HashSet::new();
+    let mut imported_sidecar_ids: HashSet<String> = HashSet::new();
+    let mut explicit_sidecars: HashMap<String, Value> = HashMap::new();
+    let mut legacy_inlay_info: HashMap<String, Value> = HashMap::new();
+    let mut pending_database: Option<Vec<u8>> = None;
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let fail = |status: StatusCode, message: String, code: &str| ImportError { status, message, code: code.into() };
+
+    let parse_result = parse_backup_chunk(&whole, &mut |name, data| {
+        if encrypted_marker {
+            return Ok(());
+        }
+        if !seen_names.insert(name.to_string()) {
+            return Err(fail(StatusCode::BAD_REQUEST, format!("Duplicate backup entry: {name}"), "BACKUP_DUPLICATE").message);
+        }
+        if let Some(parsed) = parse_inlay_backup_name(&name) {
+            if !inlay::is_safe_inlay_id(&parsed.0) {
+                return Err(fail(StatusCode::BAD_REQUEST, format!("Invalid inlay backup entry name: {name}"), "BACKUP_BAD_NAME").message);
+            }
+            imported_inlay_ids.insert(parsed.0.clone());
+            let id = parsed.0;
+            let write = |ext: &str, buffer: &[u8], info: Value| {
+                let _ = inlay::write_inlay_file(&state.save_dir, &id, ext, buffer, Some(&info));
+            };
+            if let Some(ext) = parsed.1 {
+                let info = legacy_inlay_info.get(&id).cloned().unwrap_or_else(|| json!({ "ext": ext, "name": id, "type": "image" }));
+                write(&ext, data, info);
+            } else if !data.is_empty() && data[0] == 0x7b {
+                let meta: Value = serde_json::from_slice(data).unwrap_or(json!({}));
+                let info_type = meta.get("type").and_then(|v| v.as_str()).unwrap_or("image").to_string();
+                let ext = inlay::normalize_inlay_ext(meta.get("ext").and_then(|v| v.as_str()).unwrap_or("bin"));
+                let buffer = if info_type == "signature" {
+                    meta.get("data").and_then(|v| v.as_str()).unwrap_or("").as_bytes().to_vec()
+                } else {
+                    inlay::decode_data_uri(meta.get("data").and_then(|v| v.as_str()).unwrap_or("")).map(|(b, _)| b).unwrap_or_default()
+                };
+                let info = legacy_inlay_info.get(&id).cloned().unwrap_or_else(|| json!({
+                    "ext": ext, "name": meta.get("name").and_then(|v| v.as_str()).unwrap_or(&id.to_string()), "type": info_type,
+                    "height": meta.get("height"), "width": meta.get("width"),
+                }));
+                write(&ext, &buffer, info);
+            } else {
+                let info = legacy_inlay_info.get(&id).cloned().unwrap_or_else(|| json!({ "ext": "bin", "name": id, "type": "image" }));
+                write("bin", data, info);
+            }
+            if let Some(sidecar) = explicit_sidecars.get(&id) {
+                let _ = inlay::write_inlay_sidecar(&state.save_dir, &id, sidecar);
+            } else if !imported_sidecar_ids.contains(&id) {
+                if let Some(info) = legacy_inlay_info.get(&id) {
+                    let _ = inlay::write_inlay_sidecar(&state.save_dir, &id, info);
+                }
+            }
+            assets_restored += 1;
+            return Ok(());
+        }
+        if let Some(id) = parse_inlay_sidecar_backup_name(&name) {
+            let parsed: Value = serde_json::from_slice(data).unwrap_or(json!({}));
+            explicit_sidecars.insert(id.clone(), parsed.clone());
+            let _ = inlay::write_inlay_sidecar(&state.save_dir, &id, &parsed);
+            imported_sidecar_ids.insert(id);
+            return Ok(());
+        }
+        if let Some(id) = name.strip_prefix("inlay_info/") {
+            if !inlay::is_safe_inlay_id(id) {
+                return Err(fail(StatusCode::BAD_REQUEST, format!("Invalid legacy inlay info entry name: {name}"), "BACKUP_BAD_NAME").message);
+            }
+            let parsed: Value = serde_json::from_slice(data).unwrap_or(json!({}));
+            legacy_inlay_info.insert(id.to_string(), parsed.clone());
+            if imported_inlay_ids.contains(id) && !imported_sidecar_ids.contains(id) {
+                let _ = inlay::write_inlay_sidecar(&state.save_dir, id, &parsed);
+            }
+            return Ok(());
+        }
+        if name.starts_with("inlay_thumb/") {
+            return Ok(());
+        }
+        if name == "encryption.risudat" {
+            let meta: Value = serde_json::from_slice(data).unwrap_or(json!({}));
+            if meta.get("type").and_then(|v| v.as_str()) == Some("account") {
+                encrypted_marker = true;
+            }
+            return Ok(());
+        }
+        let storage_key = match resolve_backup_storage_key(&name) {
+            Ok(key) => key,
+            Err(err) => return Err(fail(StatusCode::BAD_REQUEST, err, "BACKUP_BAD_NAME").message),
+        };
+        if storage_key == "database/database.bin" {
+            pending_database = Some(data.to_vec());
+            return Ok(());
+        }
+        let value = if storage_key.starts_with("coldstorage/") {
+            let cold_data = crate::cold_storage::parse_cold_storage_json_buffer(data, true).map(|p| p.cold_data).unwrap_or(Value::Null);
+            encode_cold_storage_canonical_buffer(&cold_data)
+        } else {
+            data.to_vec()
+        };
+        imported_keys.insert(storage_key.clone());
+        if state.db.kv_get_updated_at(&storage_key).is_none() {
+            created_keys.push(storage_key.clone());
+        }
+        let _ = state.db.kv_set(&storage_key, &value);
+        assets_restored += 1;
+        Ok(())
+    });
+
+    let result: Result<(), ImportError> = async {
+        parse_result.map_err(|e| fail(StatusCode::BAD_REQUEST, e, "BACKUP_PARSE"))?;
+        if encrypted_marker {
+            return Err(fail(StatusCode::BAD_REQUEST, BACKUP_ENCRYPTED_MESSAGE.to_string(), "BACKUP_ENCRYPTED"));
+        }
+        let Some(database) = pending_database else {
+            return Err(fail(StatusCode::BAD_REQUEST, "Backup does not contain database.risudat".into(), "BACKUP_NO_DATABASE"));
+        };
+        assert_backup_database_decodable(&database)?;
+        // Final transaction: database, plugin-storage wipe, replaced prefixes.
+        let _ = PluginStorage::remove_all(&state.db);
+        let _ = state.db.kv_set("database/database.bin", &database);
+        for prefix in REPLACED_PREFIXES {
+            for key in state.db.kv_list(prefix).unwrap_or_default() {
+                if !imported_keys.contains(&key) {
+                    let _ = state.db.kv_del(&key);
+                }
+            }
+        }
+        let _ = state.db.kv_del(REMOTE_MIGRATION_MARKER_KEY);
+        let _ = state.db.clear_entities(&[]);
+        // The new database is committed: drop what describes the old one now,
+        // before the inlay swap that can still fail.
+        invalidate_db_cache(state);
+        state.session_lock.revoke_all();
+        // Drop inlay files the backup did not bring.
+        for id in &old_inlay_ids {
+            if !imported_inlay_ids.contains(id) {
+                inlay::delete_inlay_file(&state.save_dir, id);
+            }
+        }
+        // fail-import-swap-preload.cjs: the swap after the commit can fail.
+        if crate::db::test_flag("fail-import-swap") {
+            return Err(ImportError { status: StatusCode::INTERNAL_SERVER_ERROR, message: "injected inlay swap failure".into(), code: "IMPORT_SWAP".into() });
+        }
+        let _ = std::fs::write(inlay_dir.join(".migrated_to_fs"), format!("{}", now_ms()).as_bytes());
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = result {
+        for key in created_keys {
+            let _ = state.db.kv_del(&key);
+        }
+        return Err(err);
+    }
+
+    invalidate_db_cache(state);
+    let db_value = state.db.kv_get("database/database.bin").unwrap_or(database_after(state, &whole).unwrap_or_default());
+    let (db_obj, migration) = decode_database_with_persistent_chat_ids(state, &db_value).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e, "BACKUP_DB"))?;
+    init_chat_store_from_disk(state, &db_obj);
+    let _ = state.db.checkpoint_wal();
+    Ok(ImportSummary {
+        assets_restored,
+        bytes_received,
+        cold_storage_failed: migration.cold_storage_failed,
+        plugin_storage_cold_failed: migration.plugin_storage_cold_failed,
+    })
+}
+
+fn database_after(_state: &AppState, _whole: &[u8]) -> Option<Vec<u8>> {
+    None
+}
+
+// ── Routes ───────────────────────────────────────────────────────────────────
+
+pub async fn prepare_import_route(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Json<Value>) -> Response {
+    if let Err(fail) = crate::auth::check_auth(&state, &headers, false) {
+        return fail.into_response();
+    }
+    let size = body.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+    let max_bytes = backup_import_max_bytes();
+    if max_bytes > 0 && size > max_bytes {
+        return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": format!("Backup exceeds max allowed size ({max_bytes} bytes)") }))).into_response();
+    }
+    if size > 0 {
+        let (ok, available) = check_disk_space(&state.save_dir, size * BACKUP_DISK_HEADROOM);
+        if !ok {
+            return (StatusCode::INSUFFICIENT_STORAGE, Json(json!({ "error": "Insufficient disk space", "available": available, "required": size * BACKUP_DISK_HEADROOM }))).into_response();
+        }
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
+struct ImportFlag(Arc<AppState>);
+impl Drop for ImportFlag {
+    fn drop(&mut self) {
+        self.0.import_in_progress.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub async fn import_route(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Body) -> Response {
+    if let Err(fail) = crate::auth::check_auth(&state, &headers, false) {
+        return fail.into_response();
+    }
+    // server.cjs: a backup import is a counted write that the session cap
+    // never releases, and only one may run at a time.
+    let _auth = match crate::auth::check_active_session(&state, &headers, crate::auth::CheckActiveSessionOpts {
+        allow_expired: false,
+        max_expired_age_ms: None,
+        changes_data: true,
+        allow_during_import: false,
+        replaces_data: true,
+    }) {
+        Ok(auth) => auth,
+        Err(fail) => return fail.into_response(),
+    };
+    if state.import_in_progress.load(std::sync::atomic::Ordering::Relaxed) {
+        return (StatusCode::CONFLICT, Json(json!({ "error": "Another import is already in progress" }))).into_response();
+    }
+    state.import_in_progress.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _import_flag = ImportFlag(state.clone());
+    let content_type = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    if !content_type.is_empty() && !content_type.contains("application/x-risu-backup") && !content_type.contains("application/octet-stream") {
+        return (StatusCode::UNSUPPORTED_MEDIA_TYPE, Json(json!({ "error": "Unsupported backup content-type" }))).into_response();
+    }
+    let content_length: u64 = headers.get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let max_bytes = backup_import_max_bytes();
+    if max_bytes > 0 && content_length > max_bytes {
+        return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": format!("Backup exceeds max allowed size ({max_bytes} bytes)") }))).into_response();
+    }
+    let accept = headers.get("accept").and_then(|v| v.to_str().ok()).unwrap_or("");
+    if accept.contains("application/x-ndjson") {
+        // server.cjs ndjson import: progress lines while reading, heartbeats
+        // while processing, one done (or error) line at the end.
+        let hb_ms = std::env::var("BACKUP_NDJSON_HEARTBEAT_MS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|v| *v >= 100).unwrap_or(5000);
+        let total_bytes = content_length;
+        let mut chunks: Vec<bytes::Bytes> = Vec::new();
+        let mut total = 0u64;
+        let (ptx, prx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let mut aborted = false;
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hb = done.clone();
+        let ptx_h = ptx.clone();
+        let ticker = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(hb_ms)).await;
+                if hb.load(std::sync::atomic::Ordering::Relaxed) { break; }
+                let _ = ptx_h.send("{\"type\":\"heartbeat\"}\n".to_string());
+            }
+        });
+        let stall_ms = upload_stall_ms();
+        let mut stalled = false;
+        let mut body = body;
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_millis(stall_ms), body.frame()).await {
+                Ok(Some(Ok(frame))) => {
+                    if let Some(data) = frame.data_ref().cloned() {
+                        total += data.len() as u64;
+                        chunks.push(data);
+                        let _ = ptx.send(format!("{{\"type\":\"progress\",\"bytes\":{total},\"totalBytes\":{total_bytes}}}\n"));
+                    }
+                }
+                Ok(Some(Err(_))) => { aborted = true; break; }
+                Ok(None) => break,
+                Err(_) => { stalled = true; break; }
+            }
+        }
+        let whole = bytes::Bytes::from(chunks.concat());
+        if stalled || aborted || (total_bytes > 0 && whole.len() as u64 != total_bytes) {
+            // server.cjs: a stalled or truncated upload is a rejected import, not a partial one.
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            let line = if stalled {
+                "{\"type\":\"error\",\"message\":\"Backup upload stalled\",\"code\":\"UPLOAD_STALLED\"}\n".to_string()
+            } else {
+                "{\"type\":\"error\",\"message\":\"Backup upload interrupted\",\"code\":\"UPLOAD_ABORTED\"}\n".to_string()
+            };
+            let _ = ptx.send(line);
+            drop(ptx);
+            let _ = ticker.await;
+            let mut res = Response::new(axum::body::Body::from_stream(
+                tokio_stream::wrappers::UnboundedReceiverStream::new(prx).map(|line| line.into_bytes()).map(Ok::<_, std::io::Error>),
+            ));
+            res.headers_mut().insert("content-type", HeaderValue::from_static("application/x-ndjson; charset=utf-8"));
+            if stalled {
+                res.headers_mut().insert(axum::http::header::CONNECTION, HeaderValue::from_static("close"));
+            }
+            return res.into_response();
+        }
+        let summary = import_backup_from_source(&state, axum::body::Body::from(whole), max_bytes).await;
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let line = match summary {
+            Ok(summary) => format!("{{\"type\":\"done\",\"ok\":true,\"assetsRestored\":{},\"coldStorageFailed\":{},\"pluginStorageColdFailed\":{}}}\n", summary.assets_restored, summary.cold_storage_failed, summary.plugin_storage_cold_failed),
+            Err(err) => format!("{{\"type\":\"error\",\"message\":{},\"code\":{}}}\n", serde_json::to_string(&err.message).unwrap_or_else(|_| "\"\"".into()), serde_json::to_string(&err.code).unwrap_or_else(|_| "\"\"".into())),
+        };
+        let _ = ptx.send(line);
+        drop(ptx);
+        let _ = ticker.await;
+        let mut res = Response::new(axum::body::Body::from_stream(
+            tokio_stream::wrappers::UnboundedReceiverStream::new(prx).map(|line| line.into_bytes()).map(Ok::<_, std::io::Error>),
+        ));
+        res.headers_mut().insert("content-type", HeaderValue::from_static("application/x-ndjson; charset=utf-8"));
+        return res.into_response();
+    }
+    // Non-ndjson path: enforce stall cutoff and truncated-upload guard.
+    let whole2 = match read_upload(body, max_bytes).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let mut res: Response = err.into();
+            res.headers_mut().insert(axum::http::header::CONNECTION, HeaderValue::from_static("close"));
+            return res;
+        }
+    };
+    if content_length > 0 && whole2.len() as u64 != content_length {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Backup upload interrupted", "code": "UPLOAD_ABORTED" }))).into_response();
+    }
+    let summary = match import_backup_from_source(&state, axum::body::Body::from(whole2), max_bytes).await {
+        Ok(summary) => summary,
+        Err(err) => return err.into(),
+    };
+    Json(json!({
+        "ok": true,
+        "assetsRestored": summary.assets_restored,
+        "coldStorageFailed": summary.cold_storage_failed,
+        "pluginStorageColdFailed": summary.plugin_storage_cold_failed,
+    }))
+    .into_response()
+}
+
+// ── Archive write row helper used by routes ─────────────────────────────────
+
+pub fn archive_row_for_character(state: &AppState, db: &Value, cha_id: &str, accept_lost_chats: bool) -> Result<Value, ImportError> {
+    match write_archive_row(state, db, cha_id, accept_lost_chats) {
+        Ok(stub) => Ok(stub),
+        Err(err) => Err(ImportError { status: StatusCode::from_u16(err.status).unwrap(), message: err.error, code: err.code.to_string() }),
+    }
+}
+
+pub fn use_gz() {
+    let _ = GzEncoder::<Vec<u8>>::new(Vec::new(), Compression::default());
+    let _ = GzDecoder::<&[u8]>::new(&[]);
+    let _ = sha256_hex(b"x");
+    let _ = ChatStore::new();
+    let _: Mutex<()> = Mutex::new(());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_roundtrip() {
+        let frame = encode_backup_entry("assets/a.png", b"data");
+        let mut entries = Vec::new();
+        let (parsed, leftover) = parse_backup_chunk(&frame, &mut |name, data| {
+            entries.push((name.to_string(), data.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "assets/a.png");
+        assert_eq!(entries[0].1, b"data");
+        assert!(leftover.is_empty());
+        assert!(parsed.len() == 1);
+    }
+
+    #[test]
+    fn storage_keys() {
+        assert_eq!(resolve_backup_storage_key("database.risudat").unwrap(), "database/database.bin");
+        assert_eq!(resolve_backup_storage_key("a.png").unwrap(), "assets/a.png");
+        assert_eq!(resolve_backup_storage_key("inlay/abc.png").unwrap(), "inlay/abc.png");
+        assert_eq!(resolve_backup_storage_key("inlay_sidecar/abc").unwrap(), "inlay_sidecar/abc");
+        assert!(resolve_backup_storage_key("../evil").is_err());
+        assert!(resolve_backup_storage_key("inlay/a/b").is_err());
+    }
+}

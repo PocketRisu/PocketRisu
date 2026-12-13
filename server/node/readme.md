@@ -1,5 +1,5 @@
-# Risuai Node Server
+# PocketRisu Node Server
 
-> Warning: Node server may be deprecated in future versions, replaced with [Hono](https://hono.dev/) based server which could run in multiple environments including nodejs, deno, and serverless platforms such as Cloudflare Workers, Vercel Edge Functions, etc.
+This directory contains the reference Node.js server (`server.cjs` and its helpers) for self-hosting PocketRisu.
 
-This is the Node.js server for Risuai, for self-hosting purposes, who want to run Risuai on their own server remotely, without using official server for privacy or other reasons.
+A wire-compatible Rust port (`pocketrisu-server`) lives in [`../rust/`](../rust/README.md) and passes the shared compatibility test suite (`POCKETRISU_RUST_SERVER=1 pnpm exec vitest run --config vitest.config.compat.ts`).

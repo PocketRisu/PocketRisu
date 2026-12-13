@@ -1,6 +1,11 @@
 const { Packr, Unpackr, decode } = require('msgpackr');
 const fflate = require('fflate');
 const { randomUUID, createHash, timingSafeEqual } = require('crypto');
+const dns = require('dns');
+const http = require('http');
+const https = require('https');
+const net = require('net');
+const os = require('os');
 const { logger } = require('./logs.cjs');
 
 // Magic headers for different save formats
@@ -157,15 +162,20 @@ async function checkCompressionStreams() {
  * @returns {Promise<Uint8Array>}
  */
 async function gunzipStream(data) {
-    await checkCompressionStreams();
-    const cs = new DecompressionStream('gzip');
-    const writer = cs.writable.getWriter();
-    const [buf] = await Promise.all([
-        new Response(cs.readable).arrayBuffer(),
-        writer.write(data),
-        writer.close(),
-    ]);
-    return new Uint8Array(buf);
+    const gunzip = require('node:util').promisify(require('node:zlib').gunzip);
+    return new Uint8Array(await gunzip(data, { maxOutputLength: 256 * 1024 * 1024 }));
+}
+
+async function boundedDecompress(data) {
+    const zlib = require('node:zlib');
+    const { promisify } = require('node:util');
+    const options = { maxOutputLength: 256 * 1024 * 1024 };
+    try {
+        return await promisify(zlib.unzip)(data, options);
+    } catch (error) {
+        if (error.code === 'ERR_BUFFER_TOO_LARGE') throw error;
+        return promisify(zlib.inflateRaw)(data, options);
+    }
 }
 
 /**
@@ -238,6 +248,7 @@ class RisuSaveDecoder {
         // `onBlockError({ name, type, error })` is told about every block that
         // could not be read or applied and was skipped.
         const { resolveRemote = null, onBlockError = null } = options;
+        let decodedBytes = 0;
         let offset = magicRisuSaveHeader.length;
         let db = {};
 
@@ -278,6 +289,12 @@ class RisuSaveDecoder {
                 if (compression) {
                     blockData = await gunzipStream(blockData);
                 }
+                decodedBytes += blockData.length;
+                if (decodedBytes > 256 * 1024 * 1024) {
+                    const error = new Error('Decoded database exceeds size limit');
+                    error.code = 'ERR_BUFFER_TOO_LARGE';
+                    throw error;
+                }
 
                 this.blocks.push({
                     name,
@@ -286,6 +303,7 @@ class RisuSaveDecoder {
                     content: new TextDecoder().decode(blockData)
                 });
             } catch (error) {
+                if (error.code === 'ERR_BUFFER_TOO_LARGE') throw error;
                 onBlockError?.({ name, type, error });
                 continue;
             }
@@ -435,7 +453,7 @@ async function _decodeRisuSaveInternal(data, options = {}) {
         switch (header) {
             case "compressed":
                 data = data.slice(magicCompressedHeader.length);
-                return decode(fflate.decompressSync(data));
+                return decode(await boundedDecompress(data));
             case "raw":
                 data = data.slice(magicHeader.length);
                 return unpackr.decode(data);
@@ -450,6 +468,7 @@ async function _decodeRisuSaveInternal(data, options = {}) {
         }
         return unpackr.decode(data);
     } catch (error) {
+        if (error.code === 'ERR_BUFFER_TOO_LARGE') throw error;
         logger.error('Error decoding RisuSave data:', error);
         try {
             const risuSaveHeader = new Uint8Array(Buffer.from("\u0000\u0000RISU", 'utf-8'));
@@ -457,7 +476,7 @@ async function _decodeRisuSaveInternal(data, options = {}) {
             const dec = unpackr.decode(realData);
             return dec;
         } catch (error) {
-            const buf = Buffer.from(fflate.decompressSync(Buffer.from(data)));
+            const buf = await boundedDecompress(Buffer.from(data));
             try {
                 return JSON.parse(buf.toString('utf-8'));
             } catch (error) {
@@ -623,6 +642,7 @@ function normalizeJSON(value) {
 const FORWARD_HEADER_STRIP_LIST = new Set([
     'risu-auth',
     'risu-timeout-ms',
+    'risu-redirect',
     'risu-url',
     'risu-header',
     'risu-location',
@@ -638,6 +658,13 @@ const FORWARD_HEADER_STRIP_LIST = new Set([
     'upgrade',
     'proxy-authenticate',
     'proxy-authorization',
+]);
+
+// Only representation and negotiation headers carry over to a different origin.
+// Providers can name their credential headers arbitrarily.
+const CROSS_ORIGIN_FORWARD_HEADERS = new Set([
+    'accept', 'accept-encoding', 'accept-language', 'user-agent', 'range',
+    'content-type', 'content-encoding', 'content-language',
 ]);
 
 const FALLBACK_REQ_HEADER_STRIP_LIST = new Set([
@@ -657,14 +684,15 @@ function hasHeaderCaseInsensitive(headers, targetLower) {
     }
     return false;
 }
-function normalizeForwardHeaders(input) {
+function normalizeForwardHeaders(input, { crossOrigin = false } = {}) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
         return {};
     }
     const normalized = {};
     for (const [key, value] of Object.entries(input)) {
         if (typeof key !== 'string' || typeof value !== 'string') continue;
-        if (FORWARD_HEADER_STRIP_LIST.has(key.toLowerCase())) continue;
+        const lower = key.toLowerCase();
+        if (FORWARD_HEADER_STRIP_LIST.has(lower) || (crossOrigin && !CROSS_ORIGIN_FORWARD_HEADERS.has(lower))) continue;
         normalized[key] = value;
     }
     return normalized;
@@ -747,6 +775,707 @@ function validateBackupEntryNameLength(nameLen, maxBytes = 1024) {
     return Number.isInteger(nameLen) && nameLen >= 1 && nameLen <= maxBytes;
 }
 
+// --- Outbound SSRF protection & safe HTTP/HTTPS request helpers ---
+// Shared across server.cjs (/proxy, /proxy2, /proxy-stream-jobs) and
+// model-jobs.cjs. Policy is default-deny for loopback/private/local targets:
+//   - Cloud metadata hosts/IPs and link-local ranges are ALWAYS blocked
+//     (literal, DNS-resolved, and on every redirect hop).
+//   - Loopback/private/local targets are blocked by default and only permitted
+//     when a trusted server caller passes an allowPrivateOrigins Set derived
+//     from the user's persisted Local Network Mode configuration.
+//   - HTTP redirects are NOT followed by default (maxRedirects = 0). When a
+//     caller opts into bounded redirects, every hop's Location target is
+//     re-validated with the exact same SSRF policy and pinned to its validated IP.
+
+const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+const BODY_RELATED_HEADERS = new Set([
+    'content-length',
+    'content-type',
+    'content-encoding',
+    'content-language',
+    'content-location',
+]);
+
+function normalizeHostForSecurity(hostname) {
+    if (typeof hostname !== 'string') return '';
+    return hostname
+        .trim()
+        .toLowerCase()
+        .replace(/^\[|\]$/g, '')
+        .split('%')[0]
+        .replace(/\.+$/, '');
+}
+
+function canonicalOriginFromUrl(rawOrParsed, { allowTrailingDot = false } = {}) {
+    let parsed;
+    try {
+        parsed = rawOrParsed instanceof URL ? rawOrParsed : new URL(String(rawOrParsed || '').trim());
+    } catch {
+        return null;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return null;
+    }
+    const rawNoBrackets = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (!allowTrailingDot && rawNoBrackets.endsWith('.')) {
+        return null;
+    }
+    const host = normalizeHostForSecurity(parsed.hostname);
+    if (!host) return null;
+    const port = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+    const hostPart = host.includes(':') ? `[${host}]` : host;
+    return `${parsed.protocol}//${hostPart}:${port}`;
+}
+
+function parseIpv4Octets(ip) {
+    if (typeof ip !== 'string' || net.isIP(ip) !== 4) return null;
+    const parts = ip.split('.');
+    if (parts.length !== 4) return null;
+    const octets = parts.map((p) => Number.parseInt(p, 10));
+    if (octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) return null;
+    return octets;
+}
+
+function parseIpv6Groups(ip) {
+    if (typeof ip !== 'string') return null;
+    const clean = ip.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
+    if (net.isIP(clean) !== 6) return null;
+
+    let work = clean;
+    const lastColon = work.lastIndexOf(':');
+    if (lastColon !== -1 && work.slice(lastColon + 1).includes('.')) {
+        const ipv4 = parseIpv4Octets(work.slice(lastColon + 1));
+        if (!ipv4) return null;
+        const hi = ((ipv4[0] << 8) | ipv4[1]).toString(16);
+        const lo = ((ipv4[2] << 8) | ipv4[3]).toString(16);
+        work = `${work.slice(0, lastColon)}:${hi}:${lo}`;
+    }
+
+    const halves = work.split('::');
+    if (halves.length > 2) return null;
+    const left = halves[0] ? halves[0].split(':') : [];
+    const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+
+    let groups;
+    if (halves.length === 2) {
+        const missing = 8 - (left.length + right.length);
+        if (missing < 1) return null;
+        groups = [...left, ...new Array(missing).fill('0'), ...right];
+    } else {
+        if (left.length !== 8) return null;
+        groups = left;
+    }
+
+    const parsed = groups.map((g) => Number.parseInt(g, 16));
+    if (parsed.length !== 8 || parsed.some((v) => !Number.isInteger(v) || v < 0 || v > 0xffff)) {
+        return null;
+    }
+    return parsed;
+}
+
+function extractEmbeddedIpv4FromIpv6(groups) {
+    if (!groups || groups.length !== 8) return null;
+    const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
+    const tail = [(g6 >> 8) & 0xff, g6 & 0xff, (g7 >> 8) & 0xff, g7 & 0xff];
+
+    // ::ffff:0:0/96 (IPv4-mapped)
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
+        return tail;
+    }
+    // ::ffff:0:0:0/96 (IPv4-translated)
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) {
+        return tail;
+    }
+    // ::/96 (IPv4-compatible, excluding :: and ::1)
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && !(g6 === 0 && (g7 === 0 || g7 === 1))) {
+        return tail;
+    }
+    // 64:ff9b::/96 (RFC 6052 NAT64 well-known prefix)
+    if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+        return tail;
+    }
+    // 64:ff9b:1::/48 (RFC 8215 local-use NAT64)
+    if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0x0001) {
+        return tail;
+    }
+    // 2002::/16 (6to4)
+    if (g0 === 0x2002) {
+        return [(g1 >> 8) & 0xff, g1 & 0xff, (g2 >> 8) & 0xff, g2 & 0xff];
+    }
+    return null;
+}
+
+function isAlwaysBlockedIpv4Octets(octets) {
+    if (!octets) return false;
+    const [a, b, c, d] = octets;
+    // 169.254.0.0/16 (link-local & AWS/GCP/Azure/Oracle IMDS 169.254.169.254, ECS 169.254.170.2)
+    if (a === 169 && b === 254) return true;
+    // 100.100.100.200 (Alibaba Cloud IMDS)
+    if (a === 100 && b === 100 && c === 100 && d === 200) return true;
+    return false;
+}
+
+function isAlwaysBlockedMetadataOrLinkLocalIp(ip) {
+    const clean = normalizeHostForSecurity(ip);
+    const v4 = parseIpv4Octets(clean);
+    if (v4) return isAlwaysBlockedIpv4Octets(v4);
+
+    const v6 = parseIpv6Groups(clean);
+    if (!v6) return false;
+    const [g0, g1] = v6;
+    // fe80::/10 (IPv6 link-local)
+    if ((g0 & 0xffc0) === 0xfe80) return true;
+    // fd00:ec2::/32 (AWS EC2 IPv6 IMDS fd00:ec2::254 & EC2 internal services)
+    if (g0 === 0xfd00 && g1 === 0x0ec2) return true;
+    const embedded = extractEmbeddedIpv4FromIpv6(v6);
+    return embedded ? isAlwaysBlockedIpv4Octets(embedded) : false;
+}
+
+function isAlwaysBlockedMetadataOrLinkLocalHost(hostname) {
+    const h = normalizeHostForSecurity(hostname);
+    if (!h) return true;
+    if (
+        h === 'metadata.google.internal'
+        || h.endsWith('.metadata.google.internal')
+        || h === 'metadata.goog'
+        || h.endsWith('.metadata.goog')
+        || h === 'instance-data'
+        || h === 'instance-data.ec2.internal'
+        || h.endsWith('.instance-data.ec2.internal')
+    ) {
+        return true;
+    }
+    if (net.isIP(h)) {
+        return isAlwaysBlockedMetadataOrLinkLocalIp(h);
+    }
+    return false;
+}
+
+function isPrivateOrLoopbackIpv4Octets(octets) {
+    if (!octets) return false;
+    const [a, b, c] = octets;
+    if (a === 0) return true;                          // 0.0.0.0/8
+    if (a === 10) return true;                         // 10.0.0.0/8
+    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
+    if (a === 127) return true;                        // 127.0.0.0/8 (loopback)
+    if (a === 169 && b === 254) return true;           // 169.254.0.0/16 (link-local)
+    if (a === 172 && b >= 16 && b <= 31) return true;  // 172.16.0.0/12
+    if (a === 192 && b === 0 && c === 0) return true;  // 192.0.0.0/24
+    if (a === 192 && b === 168) return true;           // 192.168.0.0/16
+    if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
+    if (a >= 224) return true;                         // multicast & reserved
+    return false;
+}
+
+function isPrivateOrLoopbackIp(ip) {
+    const clean = normalizeHostForSecurity(ip);
+    const v4 = parseIpv4Octets(clean);
+    if (v4) return isPrivateOrLoopbackIpv4Octets(v4);
+
+    const v6 = parseIpv6Groups(clean);
+    if (!v6) return false;
+    const [g0, g1, g2, g3, g4, g5, g6, g7] = v6;
+    // :: (unspecified) and ::1 (loopback)
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && (g7 === 0 || g7 === 1)) {
+        return true;
+    }
+    // fc00::/7 (ULA)
+    if ((g0 & 0xfe00) === 0xfc00) return true;
+    // fe80::/10 (link-local)
+    if ((g0 & 0xffc0) === 0xfe80) return true;
+    // fec0::/10 (deprecated site-local)
+    if ((g0 & 0xffc0) === 0xfec0) return true;
+    // ff00::/8 (multicast)
+    if ((g0 & 0xff00) === 0xff00) return true;
+    const embedded = extractEmbeddedIpv4FromIpv6(v6);
+    return embedded ? isPrivateOrLoopbackIpv4Octets(embedded) : false;
+}
+
+function isLoopbackIp(ip) {
+    const clean = normalizeHostForSecurity(ip);
+    const v4 = parseIpv4Octets(clean);
+    if (v4) return v4[0] === 127 || (v4[0] === 0 && v4[1] === 0 && v4[2] === 0 && v4[3] === 0);
+
+    const v6 = parseIpv6Groups(clean);
+    if (!v6) return false;
+    const [g0, g1, g2, g3, g4, g5, g6, g7] = v6;
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && (g7 === 0 || g7 === 1)) {
+        return true;
+    }
+    const embedded = extractEmbeddedIpv4FromIpv6(v6);
+    return embedded ? (embedded[0] === 127 || (embedded[0] === 0 && embedded[1] === 0 && embedded[2] === 0 && embedded[3] === 0)) : false;
+}
+
+function isLoopbackHostname(hostname) {
+    const h = normalizeHostForSecurity(hostname);
+    return h === 'localhost' || h.endsWith('.localhost');
+}
+
+function isLocalHostname(hostname) {
+    const h = normalizeHostForSecurity(hostname);
+    if (!h) return true;
+    return h === 'localhost'
+        || h.endsWith('.localhost')
+        || h === 'local'
+        || h.endsWith('.local')
+        || !h.includes('.');
+}
+
+function extractConfiguredLocalOrigins(db, { excludeLoopbackPorts } = {}) {
+    const origins = new Set();
+    if (!db || typeof db !== 'object' || db.localNetworkMode !== true) {
+        return origins;
+    }
+
+    const candidates = [];
+    const pushIfString = (val) => {
+        if (typeof val === 'string' && val.trim()) {
+            candidates.push(val.trim());
+        }
+    };
+
+    pushIfString(db.forceReplaceUrl);
+    pushIfString(db.forceReplaceUrl2);
+    pushIfString(db.ollamaURL);
+    pushIfString(db.koboldURL);
+    pushIfString(db.textgenWebUIBlockingURL);
+    pushIfString(db.webUiUrl);
+    pushIfString(db.comfyUiUrl);
+    pushIfString(db.voicevoxUrl);
+    pushIfString(db.hypaCustomSettings?.url);
+    pushIfString(db.openaiCompatImage?.url);
+    pushIfString(db.deeplXOptions?.url);
+    pushIfString(db.oaiTTSConfig?.baseURL);
+
+    if (Array.isArray(db.customModels)) {
+        for (const model of db.customModels) {
+            pushIfString(model?.url);
+        }
+    }
+    if (Array.isArray(db.modelPresets)) {
+        for (const preset of db.modelPresets) {
+            pushIfString(preset?.profileSnapshot?.endpoint?.url);
+            pushIfString(preset?.userValues?.endpointUrl);
+            const schema = preset?.profileSnapshot?.schema;
+            if (Array.isArray(schema) && preset?.userValues && typeof preset.userValues === 'object') {
+                for (const field of schema) {
+                    if (field?.mapsTo?.target === 'custom' && field?.mapsTo?.path === 'endpointUrl' && typeof field.key === 'string') {
+                        pushIfString(preset.userValues[field.key]);
+                    }
+                }
+            }
+        }
+    }
+    if (Array.isArray(db.botPresets)) {
+        for (const preset of db.botPresets) {
+            pushIfString(preset?.forceReplaceUrl);
+            pushIfString(preset?.forceReplaceUrl2);
+            pushIfString(preset?.koboldURL);
+            pushIfString(preset?.textgenWebUIBlockingURL);
+        }
+    }
+
+    for (const candidate of candidates) {
+        let parsed;
+        try {
+            parsed = new URL(candidate);
+        } catch {
+            continue;
+        }
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+        if (isAlwaysBlockedMetadataOrLinkLocalHost(parsed.hostname)) continue;
+        const origin = canonicalOriginFromUrl(parsed, { allowTrailingDot: false });
+        if (!origin) continue;
+        if (excludeLoopbackPorts && excludeLoopbackPorts.size > 0) {
+            const portNum = Number(parsed.port || (parsed.protocol === 'https:' ? '443' : '80'));
+            const normHost = normalizeHostForSecurity(parsed.hostname);
+            if (excludeLoopbackPorts.has(portNum) && (isLoopbackHostname(normHost) || isLoopbackIp(normHost))) {
+                continue;
+            }
+        }
+        origins.add(origin);
+    }
+
+    return origins;
+}
+
+function makeSsrfError(message, statusCode = 400, code = 'SSRF_BLOCKED') {
+    const err = new Error(message);
+    err.statusCode = statusCode;
+    err.code = code;
+    return err;
+}
+
+async function defaultLookupAll(hostname) {
+    return await dns.promises.lookup(hostname, { all: true, verbatim: true });
+}
+
+function canonicalizeValidatedIp(ip) {
+    const clean = normalizeHostForSecurity(ip);
+    const v4 = parseIpv4Octets(clean);
+    if (v4) {
+        return { address: `${v4[0]}.${v4[1]}.${v4[2]}.${v4[3]}`, family: 4 };
+    }
+    const v6 = parseIpv6Groups(clean);
+    if (v6) {
+        return { address: v6.map((g) => g.toString(16)).join(':'), family: 6 };
+    }
+    return null;
+}
+
+function localAddressKey(ip) {
+    const canonical = canonicalizeValidatedIp(ip);
+    if (!canonical) return null;
+    if (canonical.family === 6) {
+        const groups = parseIpv6Groups(canonical.address);
+        if (groups.slice(0, 5).every((group) => group === 0) && groups[5] === 0xffff) {
+            return `${groups[6] >> 8}.${groups[6] & 255}.${groups[7] >> 8}.${groups[7] & 255}`;
+        }
+    }
+    return canonical.address;
+}
+
+async function validateOutboundTargetUrl(rawUrl, options = {}) {
+    const {
+        allowPrivateOrigins = null,
+        excludeLoopbackPorts = null,
+        lookup = defaultLookupAll,
+        networkInterfaces = os.networkInterfaces,
+        statusCode = 400,
+        errorMessage = 'Disallowed target URL',
+    } = options;
+
+    if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+        throw makeSsrfError('Invalid target URL', statusCode);
+    }
+
+    let parsed;
+    try {
+        parsed = new URL(rawUrl.trim());
+    } catch {
+        throw makeSsrfError('Invalid target URL', statusCode);
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw makeSsrfError('Invalid target URL', statusCode);
+    }
+
+    const normalizedHost = normalizeHostForSecurity(parsed.hostname);
+    if (!normalizedHost) {
+        throw makeSsrfError('Invalid target URL', statusCode);
+    }
+
+    // Cloud metadata hosts/IPs and link-local addresses are ALWAYS blocked,
+    // regardless of Local Network Mode or allowPrivateOrigins.
+    if (isAlwaysBlockedMetadataOrLinkLocalHost(parsed.hostname)) {
+        throw makeSsrfError(errorMessage, statusCode);
+    }
+
+    const origin = canonicalOriginFromUrl(parsed, { allowTrailingDot: false });
+    const allowPrivate = Boolean(origin && allowPrivateOrigins && allowPrivateOrigins.has(origin));
+    const portNum = Number.parseInt(parsed.port || (parsed.protocol === 'https:' ? '443' : '80'), 10);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        throw makeSsrfError('Invalid target URL', statusCode);
+    }
+
+    let localAddresses;
+    const isSelfAddress = (address) => {
+        if (!excludeLoopbackPorts?.has(portNum)) return false;
+        if (isLoopbackIp(address)) return true;
+        if (!localAddresses) {
+            localAddresses = new Set();
+            for (const entries of Object.values(networkInterfaces())) {
+                if (!Array.isArray(entries)) continue;
+                for (const entry of entries) {
+                    const key = localAddressKey(entry.address);
+                    if (key) localAddresses.add(key);
+                }
+            }
+        }
+        return localAddresses.has(localAddressKey(address));
+    };
+
+    const requestPath = `${parsed.pathname || '/'}${parsed.search || ''}`;
+    const literalCanonical = canonicalizeValidatedIp(normalizedHost);
+    if (literalCanonical) {
+        if (isAlwaysBlockedMetadataOrLinkLocalIp(literalCanonical.address)) {
+            throw makeSsrfError(errorMessage, statusCode);
+        }
+        if (isSelfAddress(literalCanonical.address)) {
+            throw makeSsrfError(errorMessage, statusCode);
+        }
+        if (!allowPrivate && isPrivateOrLoopbackIp(literalCanonical.address)) {
+            throw makeSsrfError(errorMessage, statusCode);
+        }
+        return {
+            url: parsed,
+            protocol: parsed.protocol,
+            port: portNum,
+            hostHeader: parsed.host,
+            servername: undefined,
+            requestPath,
+            addresses: [literalCanonical],
+        };
+    }
+
+    if (!allowPrivate && isLocalHostname(parsed.hostname)) {
+        throw makeSsrfError(errorMessage, statusCode);
+    }
+
+    let resolved;
+    try {
+        resolved = await lookup(normalizedHost);
+    } catch (err) {
+        if (err && err.code === 'SSRF_BLOCKED') throw err;
+        throw err;
+    }
+
+    const list = Array.isArray(resolved) ? resolved : [];
+    if (list.length === 0) {
+        throw makeSsrfError(errorMessage, statusCode);
+    }
+
+    const validatedAddresses = [];
+    for (const entry of list) {
+        const rawAddr = typeof entry === 'string' ? entry : entry?.address;
+        const canonical = canonicalizeValidatedIp(rawAddr);
+        if (!canonical) {
+            throw makeSsrfError(errorMessage, statusCode);
+        }
+        if (isAlwaysBlockedMetadataOrLinkLocalIp(canonical.address)) {
+            throw makeSsrfError(errorMessage, statusCode);
+        }
+        if (isSelfAddress(canonical.address)) {
+            throw makeSsrfError(errorMessage, statusCode);
+        }
+        if (!allowPrivate && isPrivateOrLoopbackIp(canonical.address)) {
+            throw makeSsrfError(errorMessage, statusCode);
+        }
+        validatedAddresses.push(canonical);
+    }
+
+    return {
+        url: parsed,
+        protocol: parsed.protocol,
+        port: portNum,
+        hostHeader: parsed.host,
+        servername: parsed.protocol === 'https:' ? normalizedHost : undefined,
+        requestPath,
+        addresses: validatedAddresses,
+    };
+}
+
+function deleteHeadersCaseInsensitive(headers, nameSet) {
+    for (const key of Object.keys(headers)) {
+        if (nameSet.has(key.toLowerCase())) {
+            delete headers[key];
+        }
+    }
+}
+
+function singleHttpRequestToAddress(validatedTarget, targetAddress, arg) {
+    return new Promise((resolve, reject) => {
+        const isHttps = validatedTarget.protocol === 'https:';
+        const client = isHttps ? https : http;
+        const headers = { ...(arg.headers || {}) };
+        deleteHeadersCaseInsensitive(headers, new Set(['host', 'content-length']));
+        headers['host'] = validatedTarget.hostHeader;
+        const bodyBuffer = Buffer.isBuffer(arg.bodyBuffer) ? arg.bodyBuffer : undefined;
+        if (bodyBuffer && arg.method !== 'GET' && arg.method !== 'HEAD') {
+            headers['content-length'] = String(bodyBuffer.byteLength);
+        }
+
+        let settled = false;
+        let upstreamRes = null;
+        let abortListener = null;
+
+        const detachAbort = () => {
+            if (arg.signal && abortListener) {
+                arg.signal.removeEventListener('abort', abortListener);
+                abortListener = null;
+            }
+        };
+
+        const finishReject = (error) => {
+            if (settled) return;
+            settled = true;
+            detachAbort();
+            reject(error);
+        };
+
+        const requestOptions = {
+            host: targetAddress.address,
+            port: validatedTarget.port,
+            family: targetAddress.family,
+            path: validatedTarget.requestPath,
+            method: arg.method,
+            headers,
+        };
+        if (isHttps && validatedTarget.servername) {
+            requestOptions.servername = validatedTarget.servername;
+        }
+
+        const req = client.request(requestOptions, (res) => {
+            if (settled) {
+                res.destroy();
+                return;
+            }
+            settled = true;
+            upstreamRes = res;
+            res.once('close', detachAbort);
+            res.once('end', detachAbort);
+            resolve({
+                status: res.statusCode || 502,
+                headers: res.headers,
+                body: res,
+            });
+        });
+
+        if (arg.disableKeepAlive) {
+            req.on('socket', (socket) => {
+                socket.setKeepAlive(false);
+            });
+        }
+
+        req.on('error', (error) => {
+            finishReject(error);
+        });
+
+        if (Number.isFinite(arg.timeoutMs) && arg.timeoutMs > 0) {
+            req.setTimeout(arg.timeoutMs, () => {
+                req.destroy(new Error(`Upstream request timed out after ${arg.timeoutMs}ms`));
+            });
+        }
+
+        if (arg.signal) {
+            abortListener = () => {
+                const abortError = new Error(arg.abortMessage || 'Upstream request aborted');
+                abortError.name = 'AbortError';
+                if (upstreamRes) upstreamRes.destroy(abortError);
+                req.destroy(abortError);
+                finishReject(abortError);
+            };
+            if (arg.signal.aborted) {
+                abortListener();
+                return;
+            }
+            arg.signal.addEventListener('abort', abortListener, { once: true });
+        }
+
+        if (bodyBuffer && arg.method !== 'GET' && arg.method !== 'HEAD') {
+            req.write(bodyBuffer);
+        }
+        req.end();
+    });
+}
+
+async function singleHttpRequest(validatedTarget, arg) {
+    let lastError;
+    for (let i = 0; i < validatedTarget.addresses.length; i++) {
+        try {
+            return await singleHttpRequestToAddress(validatedTarget, validatedTarget.addresses[i], arg);
+        } catch (err) {
+            lastError = err;
+            const retryableConnect = err && (
+                err.code === 'ECONNREFUSED'
+                || err.code === 'ENETUNREACH'
+                || err.code === 'EHOSTUNREACH'
+                || err.code === 'EADDRNOTAVAIL'
+            );
+            if (!retryableConnect || arg.signal?.aborted || i + 1 >= validatedTarget.addresses.length) {
+                throw err;
+            }
+        }
+    }
+    throw lastError;
+}
+
+async function requestSafeUpstreamStream(targetUrl, arg = {}) {
+    const maxRedirects = Number.isInteger(arg.maxRedirects) && arg.maxRedirects > 0
+        ? arg.maxRedirects
+        : 0;
+    const allowPrivateOrigins = arg.allowPrivateOrigins ?? null;
+    const excludeLoopbackPorts = arg.excludeLoopbackPorts ?? null;
+    const lookup = arg.lookup ?? defaultLookupAll;
+
+    let currentUrl = targetUrl;
+    let currentMethod = typeof arg.method === 'string' ? arg.method.toUpperCase() : 'GET';
+    let currentHeaders = { ...(arg.headers || {}) };
+    let currentBody = arg.bodyBuffer;
+
+    for (let hop = 0; ; hop++) {
+        if (arg.signal?.aborted) {
+            const abortError = new Error(arg.abortMessage || 'Upstream request aborted');
+            abortError.name = 'AbortError';
+            throw abortError;
+        }
+        const validated = (hop === 0 && arg.preValidatedTarget)
+            ? arg.preValidatedTarget
+            : await validateOutboundTargetUrl(currentUrl, {
+                allowPrivateOrigins,
+                excludeLoopbackPorts,
+                lookup,
+                statusCode: hop === 0 ? 400 : 502,
+                errorMessage: hop === 0 ? 'Disallowed target URL' : 'Disallowed redirect target',
+            });
+
+        const response = await singleHttpRequest(validated, {
+            method: currentMethod,
+            headers: currentHeaders,
+            bodyBuffer: currentBody,
+            timeoutMs: arg.timeoutMs,
+            signal: arg.signal,
+            disableKeepAlive: arg.disableKeepAlive,
+            abortMessage: arg.abortMessage,
+        });
+
+        if (arg.rejectRedirects && REDIRECT_STATUS_CODES.has(response.status)) {
+            response.body.destroy();
+            throw makeSsrfError('Upstream redirects are disabled for this request', 502, 'REDIRECT_DISALLOWED');
+        }
+
+        const locationHeader = response.headers?.location;
+        const location = Array.isArray(locationHeader) ? locationHeader[0] : locationHeader;
+        if (maxRedirects > 0 && REDIRECT_STATUS_CODES.has(response.status) && typeof location === 'string' && location.trim()) {
+            response.body.resume();
+            response.body.destroy();
+
+            if (hop >= maxRedirects) {
+                throw makeSsrfError(`Too many redirects (limit: ${maxRedirects})`, 502, 'TOO_MANY_REDIRECTS');
+            }
+
+            let nextUrl;
+            try {
+                nextUrl = new URL(location.trim(), validated.url);
+            } catch {
+                throw makeSsrfError('Invalid redirect location', 502, 'SSRF_BLOCKED');
+            }
+
+            if (nextUrl.origin !== validated.url.origin) {
+                currentHeaders = normalizeForwardHeaders(currentHeaders, { crossOrigin: true });
+            }
+            deleteHeadersCaseInsensitive(currentHeaders, new Set(['host']));
+
+            if (response.status === 303 && currentMethod !== 'GET' && currentMethod !== 'HEAD') {
+                currentMethod = 'GET';
+                currentBody = undefined;
+                deleteHeadersCaseInsensitive(currentHeaders, BODY_RELATED_HEADERS);
+            } else if ((response.status === 301 || response.status === 302) && currentMethod === 'POST') {
+                currentMethod = 'GET';
+                currentBody = undefined;
+                deleteHeadersCaseInsensitive(currentHeaders, BODY_RELATED_HEADERS);
+            }
+
+            currentUrl = nextUrl.toString();
+            continue;
+        }
+
+        return {
+            ...response,
+            finalUrl: validated.url.toString(),
+        };
+    }
+}
+
 module.exports = {
     // Classes
     RisuSaveDecoder,
@@ -761,6 +1490,17 @@ module.exports = {
     buildReverseProxyHeaders,
     serializeForwardBody,
     validateBackupEntryNameLength,
+    normalizeHostForSecurity,
+    canonicalOriginFromUrl,
+    isAlwaysBlockedMetadataOrLinkLocalIp,
+    isAlwaysBlockedMetadataOrLinkLocalHost,
+    isPrivateOrLoopbackIp,
+    isLoopbackIp,
+    isLoopbackHostname,
+    isLocalHostname,
+    extractConfiguredLocalOrigins,
+    validateOutboundTargetUrl,
+    requestSafeUpstreamStream,
     checkHeader,
     checkCompressionStreams,
     hasRemoteBlocks,

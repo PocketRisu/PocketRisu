@@ -31,6 +31,7 @@ if (typeof window !== 'undefined') {
 }
 
 const IMPORTABLE_EXTENSIONS = ['charx', 'png', 'jpg', 'jpeg', 'risum', 'risup', 'risupreset', 'js', 'ts']
+export const MAX_PROTON_IMPORT_BYTES = 100 * 1024 * 1024
 
 function extensionOf(name: string): string {
     const dot = name.lastIndexOf('.')
@@ -177,44 +178,61 @@ function wrapShare(client: PublicLinkClient, root: ProtonEntry): ProtonShare {
         },
         async download(entry, options = {}) {
             const { signal, onProgress } = options
-            const downloader = await client.getFileDownloader(entry.uid, signal)
+            if (entry.size != null && (!Number.isSafeInteger(entry.size) || entry.size < 0 || entry.size > MAX_PROTON_IMPORT_BYTES)) {
+                throw new Error('Proton import exceeds the size limit')
+            }
+            const limitController = new AbortController()
+            const downloadSignal = signal ? anySignal([signal, limitController.signal]) : limitController.signal
+            const downloader = await client.getFileDownloader(entry.uid, downloadSignal).catch((error) => {
+                limitController.abort()
+                throw error
+            })
             const total = downloader.getClaimedSizeInBytes()
-            // The importers get one contiguous buffer. Filling a buffer of the
-            // claimed size as blocks arrive keeps the file in memory only once;
-            // the size comes from the uploader, so collect chunks if it's wrong.
-            let buffer: Uint8Array | null = null
-            try {
-                if (total) buffer = new Uint8Array(total)
-            } catch { /* Implausible size; collect chunks instead. */ }
-            const chunks: Uint8Array[] = []
+            if (total != null && (!Number.isSafeInteger(total) || total < 0 || total > MAX_PROTON_IMPORT_BYTES)) {
+                limitController.abort()
+                throw new Error('Proton import exceeds the size limit')
+            }
+            let buffer = new Uint8Array(Math.min(total || 65536, 65536))
             let size = 0
+            let limitError: Error | undefined
             onProgress?.(0, total)
             // Progress comes from the SDK as blocks arrive; the stream only
             // receives them once they can be written in order.
             const controller = downloader.downloadToStream(new WritableStream<Uint8Array>({
                 write(chunk) {
                     signal?.throwIfAborted()
-                    if (buffer && size + chunk.byteLength <= buffer.byteLength) {
-                        buffer.set(chunk, size)
-                    } else {
-                        if (buffer) chunks.push(buffer.subarray(0, size))
-                        buffer = null
-                        chunks.push(chunk)
+                    const nextSize = size + chunk.byteLength
+                    if (nextSize > MAX_PROTON_IMPORT_BYTES) {
+                        limitError = new Error('Proton import exceeds the size limit')
+                        limitController.abort(limitError)
+                        throw limitError
                     }
-                    size += chunk.byteLength
+                    if (nextSize > buffer.byteLength) {
+                        const grown = new Uint8Array(Math.min(MAX_PROTON_IMPORT_BYTES, Math.max(nextSize, buffer.byteLength * 2)))
+                        grown.set(buffer.subarray(0, size))
+                        buffer = grown
+                    }
+                    buffer.set(chunk, size)
+                    size = nextSize
                 },
-            }), (downloaded) => onProgress?.(downloaded, total))
+            }), (downloaded) => {
+                if (downloaded > MAX_PROTON_IMPORT_BYTES) {
+                    limitError = new Error('Proton import exceeds the size limit')
+                    limitController.abort(limitError)
+                }
+                onProgress?.(downloaded, total)
+            })
             // Never hand unverified or incomplete data to the importers.
-            await controller.completion()
-            signal?.throwIfAborted()
-            if (buffer) return size === buffer.byteLength ? buffer : buffer.subarray(0, size)
-            const data = new Uint8Array(size)
-            let offset = 0
-            for (const chunk of chunks) {
-                data.set(chunk, offset)
-                offset += chunk.byteLength
+            try {
+                await controller.completion()
+                if (limitError) throw limitError
+                signal?.throwIfAborted()
+            } catch (error) {
+                throw limitError ?? error
+            } finally {
+                limitController.abort()
             }
-            return data
+            return size === buffer.byteLength ? buffer : buffer.slice(0, size)
         },
     }
 }

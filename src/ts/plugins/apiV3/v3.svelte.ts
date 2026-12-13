@@ -33,7 +33,7 @@ import type { OpenAIChat } from "src/ts/process/index.svelte";
 import { getModuleLorebooks } from "src/ts/process/modules";
 import { hydratePluginCharacterSnapshot, hydratePluginDatabaseSnapshot, restorePluginCharacterManifest } from "../pluginCharacterSnapshot";
 import { PLUGIN_CUSTOM_STORAGE_KEY, wantsFullPluginStorage } from "../pluginDbProxy";
-import { assertPluginUrlAllowed } from "../pluginUrlGuard";
+import { assertPluginUrlAllowed, getPluginAllowedLocalOrigins } from "../pluginUrlGuard";
 import { createInlayFromData } from "src/ts/process/files/inlays";
 import {
     registerTTSPreprocessor,
@@ -716,12 +716,15 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
         logPlugin: plugin.name,
         omitCredentials: true,
     })
+    const getPluginUrlPolicy = () => ({
+        allowPrivateOrigins: getPluginAllowedLocalOrigins(DBState.db),
+    })
     return {
 
         //Old APIs from v2.1
         risuFetch: (url, options) => {
             console.error(`[DEPRECATION WARNING] risuFetch is deprecated and will be removed in future versions. Please use nativeFetch instead.`)
-            assertPluginUrlAllowed(url);
+            assertPluginUrlAllowed(url, undefined, getPluginUrlPolicy());
 
             //scan headers
             const headers = options?.headers || {};
@@ -733,7 +736,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             return oldApis.risuFetch(url, withPluginName(options));
         },
         nativeFetch: (url, options) => {
-            assertPluginUrlAllowed(url);
+            assertPluginUrlAllowed(url, undefined, getPluginUrlPolicy());
 
             //scan headers
             const headers = options?.headers || {};

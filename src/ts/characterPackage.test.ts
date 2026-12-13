@@ -16,7 +16,7 @@ vi.mock('fflate', async (orig) => {
         },
     }
 })
-vi.mock('./util', () => ({ selectSingleFile: async () => ({ name: 'package.zip', data: packageZip }) }))
+vi.mock('./util', () => ({ selectFileByDom: async () => [{ name: 'package.zip', size: packageZip.length, arrayBuffer: async () => packageZip.slice().buffer }] }))
 vi.mock('./alert', () => ({
     alertConfirm: async () => true,
     alertError: (e: unknown) => alertError(e),
@@ -43,7 +43,11 @@ vi.mock('./storage/database.svelte', () => ({
 }))
 vi.mock('./storage/chatStorage', () => ({ fetchChatFromServer: vi.fn() }))
 vi.mock('./characters', () => ({ createBlankChar: () => ({ name: '', chaId: 'blank', chats: [] }) }))
-vi.mock('./process/processzip', () => ({ CharXWriter: class {} }))
+vi.mock('./process/processzip', () => ({
+    CharXWriter: class {},
+    MAX_ARCHIVE_INPUT_BYTES: 100 * 1024 * 1024,
+    unzipImportArchive: (data: Uint8Array) => fflate.unzipSync(data),
+}))
 vi.mock('./process/files/inlays', () => ({
     getInlayAsset: vi.fn(), setInlayAsset: vi.fn(), getInlayInfosBatch: vi.fn(), reencodeImage: vi.fn(),
 }))

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
@@ -60,8 +61,8 @@ pub fn validate_and_normalize_backend_url(raw: &str) -> Result<String, String> {
         return Err("Backend URL cannot be empty.".to_string());
     }
 
-    let parsed = Url::parse(trimmed)
-        .map_err(|err| format!("Invalid backend URL '{trimmed}': {err}"))?;
+    let parsed =
+        Url::parse(trimmed).map_err(|err| format!("Invalid backend URL '{trimmed}': {err}"))?;
 
     match parsed.scheme() {
         "http" | "https" => {}
@@ -92,7 +93,7 @@ pub fn validate_and_normalize_backend_url(raw: &str) -> Result<String, String> {
     Ok(normalized)
 }
 
-/// Stable 64-bit FNV-1a hash used to derive deterministic per-backend origin ports and cookie namespaces.
+/// Stable 64-bit FNV-1a hash used to derive deterministic per-backend origin ports.
 fn fnv1a_64(input: &str) -> u64 {
     const OFFSET_BASIS: u64 = 0xcbf29ce484222325;
     const PRIME: u64 = 0x100000001b3;
@@ -110,12 +111,14 @@ pub fn deterministic_port_for_backend(normalized_backend_url: &str) -> u16 {
     STABLE_ORIGIN_PORT_BASE + offset
 }
 
-/// Returns the deterministic per-backend cookie name prefix (`__pr_<16hex>_`).
+/// Returns the deterministic per-backend cookie name prefix (`__pr_<64hex>_`).
 ///
 /// RFC 6265 scopes browser cookies by host rather than port, so prefixing cookies per backend
 /// guarantees session cookies from one self-hosted server can never be forwarded to another.
 pub fn backend_cookie_prefix(normalized_backend_url: &str) -> String {
-    format!("__pr_{:016x}_", fnv1a_64(normalized_backend_url))
+    let digest = Sha256::digest(normalized_backend_url.as_bytes());
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("__pr_{hex}_")
 }
 
 pub fn config_file_path(config_dir: &Path) -> PathBuf {
@@ -291,11 +294,7 @@ pub fn clear_saved_config_and_persist_port(
 
 /// Persists a backend's stable loopback port without altering the saved active `backend_url`.
 /// Refuses to assign a port already persisted for a different backend URL.
-pub fn persist_backend_port(
-    config_dir: &Path,
-    backend_url: &str,
-    port: u16,
-) -> Result<(), String> {
+pub fn persist_backend_port(config_dir: &Path, backend_url: &str, port: u16) -> Result<(), String> {
     let normalized = validate_and_normalize_backend_url(backend_url)?;
     let mut cfg = load_saved_config(config_dir).unwrap_or_default();
 
@@ -347,7 +346,10 @@ pub fn resolve_backend_config(
     let (env_override, env_override_error) = match env_override_raw.map(str::trim) {
         Some(raw) if !raw.is_empty() => match validate_and_normalize_backend_url(raw) {
             Ok(url) => (Some(url), None),
-            Err(err) => (None, Some(format!("Ignored invalid {ENV_BACKEND_URL}: {err}"))),
+            Err(err) => (
+                None,
+                Some(format!("Ignored invalid {ENV_BACKEND_URL}: {err}")),
+            ),
         },
         _ => (None, None),
     };
@@ -427,6 +429,7 @@ mod tests {
         assert_eq!(prefix_a, backend_cookie_prefix(a));
         assert!(prefix_a.starts_with("__pr_"));
         assert!(prefix_a.ends_with('_'));
+        assert_eq!(prefix_a.len(), 70);
         assert_ne!(prefix_a, prefix_b);
     }
 
@@ -460,11 +463,17 @@ mod tests {
         assert_eq!(saved_res.source, ConfigSource::Saved);
         assert_eq!(saved_res.backend_url, "http://127.0.0.1:6124");
         assert_eq!(
-            saved_res.backend_ports.get("http://127.0.0.1:6123").copied(),
+            saved_res
+                .backend_ports
+                .get("http://127.0.0.1:6123")
+                .copied(),
             Some(35123)
         );
         assert_eq!(
-            saved_res.backend_ports.get("http://127.0.0.1:6124").copied(),
+            saved_res
+                .backend_ports
+                .get("http://127.0.0.1:6124")
+                .copied(),
             Some(35124)
         );
 
@@ -533,8 +542,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         save_config_and_port(dir.path(), "http://127.0.0.1:6001", Some(36001)).unwrap();
 
-        let err = save_config_and_port(dir.path(), "http://127.0.0.1:6002", Some(36001))
-            .unwrap_err();
+        let err =
+            save_config_and_port(dir.path(), "http://127.0.0.1:6002", Some(36001)).unwrap_err();
         assert!(err.contains("already reserved"));
 
         let saved = load_saved_config(dir.path()).unwrap();
@@ -564,11 +573,18 @@ mod tests {
             0o755
         );
         assert_eq!(
-            fs::metadata(config_file_path(dir.path())).unwrap().permissions().mode() & 0o777,
+            fs::metadata(config_file_path(dir.path()))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o600
         );
         let new_dir = dir.path().join("new");
         save_config(&new_dir, "http://127.0.0.1:6001").unwrap();
-        assert_eq!(fs::metadata(new_dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            fs::metadata(new_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 }

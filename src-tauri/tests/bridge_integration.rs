@@ -6,7 +6,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
-use pocketrisu_desktop_lib::bridge::{start_bridge, AssetSource, BridgeOptions, DESKTOP_TOKEN_HEADER};
+use pocketrisu_desktop_lib::bridge::{
+    start_bridge, AssetSource, BridgeOptions, DESKTOP_TOKEN_HEADER,
+};
 use pocketrisu_desktop_lib::config::{
     backend_cookie_prefix, deterministic_port_for_backend, load_saved_config, persist_backend_port,
     save_config,
@@ -154,7 +156,10 @@ fn build_mock_pocketrisu_backend(session_value: &str) -> Router {
 }
 
 fn build_mock_limited_rust_server() -> Router {
-    Router::new().route("/healthz", get(|| async { Json(json!({ "status": "ok" })) }))
+    Router::new().route(
+        "/healthz",
+        get(|| async { Json(json!({ "status": "ok" })) }),
+    )
 }
 
 fn create_temp_dist() -> tempfile::TempDir {
@@ -205,7 +210,11 @@ async fn detects_limited_rust_backend_and_redirects_to_setup() {
         .unwrap();
 
     // GET / must redirect to setup on the isolated control origin when pointed at limited Rust server
-    let root_resp = client.get(format!("{}/", bridge.base_url)).send().await.unwrap();
+    let root_resp = client
+        .get(format!("{}/", bridge.base_url))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(root_resp.status(), StatusCode::FOUND);
     assert_eq!(
         root_resp.headers().get(header::LOCATION).unwrap(),
@@ -241,7 +250,8 @@ async fn detects_limited_rust_backend_and_redirects_to_setup() {
 
 #[tokio::test]
 async fn switches_backend_via_protected_setup_api_and_proxies_auth_assets_sse_and_ws() {
-    let backend_addr = spawn_mock_server(build_mock_pocketrisu_backend("mock-session-cookie-value")).await;
+    let backend_addr =
+        spawn_mock_server(build_mock_pocketrisu_backend("mock-session-cookie-value")).await;
     let backend_url = format!("http://{backend_addr}");
     let config_dir = tempfile::tempdir().unwrap();
     let dist_dir = create_temp_dist();
@@ -268,14 +278,18 @@ async fn switches_backend_via_protected_setup_api_and_proxies_auth_assets_sse_an
         .unwrap();
 
     // 1. Unreachable backend redirects to control origin's /__desktop/setup
-    let root_resp = client.get(format!("{}/", bridge.base_url)).send().await.unwrap();
+    let root_resp = client
+        .get(format!("{}/", bridge.base_url))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(root_resp.status(), StatusCode::FOUND);
     assert_eq!(
         root_resp.headers().get(header::LOCATION).unwrap(),
         &format!("{}/__desktop/setup", bridge.control_base_url)
     );
 
-    // 2. Setup page renders on control origin with embedded token and security headers
+    // 2. Setup page renders on control origin without exposing the mutation token.
     let setup_resp = client
         .get(format!("{}/__desktop/setup", bridge.control_base_url))
         .send()
@@ -294,7 +308,7 @@ async fn switches_backend_via_protected_setup_api_and_proxies_auth_assets_sse_an
         .unwrap()
         .contains("default-src 'none'"));
     let setup_html = setup_resp.text().await.unwrap();
-    assert!(setup_html.contains(&bridge.desktop_token));
+    assert!(!setup_html.contains(&bridge.desktop_token));
 
     // 3. Desktop config mutation rejects missing token, missing Origin, and cross-origin requests
     let no_token = client
@@ -345,7 +359,11 @@ async fn switches_backend_via_protected_setup_api_and_proxies_auth_assets_sse_an
     assert_eq!(bridge.active_base_url(), target_origin);
 
     // 5. GET / on the new backend's stable origin serves packaged index.html with injected globals
-    let index_resp = client.get(format!("{target_origin}/")).send().await.unwrap();
+    let index_resp = client
+        .get(format!("{target_origin}/"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(index_resp.status(), StatusCode::OK);
     let index_html = index_resp.text().await.unwrap();
     assert!(index_html.contains("globalThis.__NODE__ = true"));
@@ -391,7 +409,9 @@ async fn switches_backend_via_protected_setup_api_and_proxies_auth_assets_sse_an
         .unwrap()
         .to_string();
     let expected_prefix = backend_cookie_prefix(&backend_url);
-    assert!(set_cookie.starts_with(&format!("{expected_prefix}risu-session=mock-session-cookie-value")));
+    assert!(set_cookie.starts_with(&format!(
+        "{expected_prefix}risu-session=mock-session-cookie-value"
+    )));
     assert!(set_cookie.contains("HttpOnly"));
     assert!(set_cookie.contains("SameSite=Strict"));
     assert!(!set_cookie.to_ascii_lowercase().contains("secure"));
@@ -407,8 +427,14 @@ async fn switches_backend_via_protected_setup_api_and_proxies_auth_assets_sse_an
         .await
         .unwrap();
     assert_eq!(asset_resp.status(), StatusCode::OK);
-    assert_eq!(asset_resp.headers().get(header::CONTENT_TYPE).unwrap(), "image/png");
-    assert_eq!(asset_resp.bytes().await.unwrap().as_ref(), &[0x89, 0x50, 0x4E, 0x47]);
+    assert_eq!(
+        asset_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/png"
+    );
+    assert_eq!(
+        asset_resp.bytes().await.unwrap().as_ref(),
+        &[0x89, 0x50, 0x4E, 0x47]
+    );
 
     // 8. Custom headers (file-path, x-db-etag) preserved on /api/read
     let read_resp = client
@@ -432,7 +458,10 @@ async fn switches_backend_via_protected_setup_api_and_proxies_auth_assets_sse_an
         .unwrap();
     assert_eq!(sse_resp.status(), StatusCode::OK);
     assert_eq!(
-        sse_resp.headers().get("x-model-job-upstream-status").unwrap(),
+        sse_resp
+            .headers()
+            .get("x-model-job-upstream-status")
+            .unwrap(),
         "200"
     );
     let sse_text = sse_resp.text().await.unwrap();
@@ -440,9 +469,7 @@ async fn switches_backend_via_protected_setup_api_and_proxies_auth_assets_sse_an
 
     // 10. WebSocket relay on /proxy-stream-jobs/:id/ws works bidirectionally
     let ws_port = url::Url::parse(&target_origin).unwrap().port().unwrap();
-    let ws_url = format!(
-        "ws://127.0.0.1:{ws_port}/proxy-stream-jobs/job-1/ws?risu-auth=valid-jwt"
-    );
+    let ws_url = format!("ws://127.0.0.1:{ws_port}/proxy-stream-jobs/job-1/ws?risu-auth=valid-jwt");
     let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
     let first = ws_stream.next().await.unwrap().unwrap();
     assert_eq!(first.to_text().unwrap(), "{\"type\":\"job_accepted\"}");
@@ -560,7 +587,10 @@ async fn preserves_stable_origin_across_relaunch_and_isolates_cookies_across_bac
         .json()
         .await
         .unwrap();
-    assert_eq!(leak_probe["cookie"], "", "Backend B must never receive Backend A or unprefixed cookies");
+    assert_eq!(
+        leak_probe["cookie"], "",
+        "Backend B must never receive Backend A or unprefixed cookies"
+    );
 
     let asset_b_unauth = client
         .get(format!("{origin_b}/api/asset/6173736574"))
@@ -656,8 +686,14 @@ async fn skips_ports_reserved_by_other_backends_on_preferred_port_collision() {
     );
 
     let saved = load_saved_config(config_dir.path()).unwrap();
-    assert_eq!(saved.backend_ports.get(&backend_a_url).copied(), Some(preferred_b));
-    assert_eq!(saved.backend_ports.get(&backend_b_url).copied(), Some(port_b));
+    assert_eq!(
+        saved.backend_ports.get(&backend_a_url).copied(),
+        Some(preferred_b)
+    );
+    assert_eq!(
+        saved.backend_ports.get(&backend_b_url).copied(),
+        Some(port_b)
+    );
 
     bridge_b.shutdown();
     drop(bridge_b);
@@ -716,11 +752,17 @@ async fn rejects_occupied_persisted_port_without_silently_replacing_saved_origin
     };
 
     assert!(err.contains("already in use"), "Unexpected error: {err}");
-    assert!(err.contains(&saved_port.to_string()), "Error should cite saved port: {err}");
+    assert!(
+        err.contains(&saved_port.to_string()),
+        "Error should cite saved port: {err}"
+    );
 
     // Verify saved port mapping was NOT silently replaced
     let saved = load_saved_config(config_dir.path()).unwrap();
-    assert_eq!(saved.backend_ports.get(&backend_a_url).copied(), Some(saved_port));
+    assert_eq!(
+        saved.backend_ports.get(&backend_a_url).copied(),
+        Some(saved_port)
+    );
 
     drop(blocker);
 }
@@ -787,7 +829,10 @@ async fn rewrites_subpath_cookies_and_downgrades_samesite_none() {
         .to_str()
         .unwrap()
         .to_string();
-    assert!(set_cookie.contains("Path=/"), "expected Path=/: {set_cookie}");
+    assert!(
+        set_cookie.contains("Path=/"),
+        "expected Path=/: {set_cookie}"
+    );
     assert!(!set_cookie.contains("Path=/risu"));
     assert!(
         set_cookie.contains("SameSite=Lax"),
@@ -885,7 +930,12 @@ async fn preserves_config_and_active_backend_when_switch_or_reset_conflicts() {
     // Also occupy the default reset target port and verify reset returns 409 without deleting backend_url.
     let default_blocker = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let blocked_default_port = default_blocker.local_addr().unwrap().port();
-    persist_backend_port(config_dir.path(), "http://127.0.0.1:6001", blocked_default_port).unwrap();
+    persist_backend_port(
+        config_dir.path(),
+        "http://127.0.0.1:6001",
+        blocked_default_port,
+    )
+    .unwrap();
 
     let reset_resp = client
         .post(format!("{}/__desktop/api/reset", bridge.control_base_url))
@@ -939,7 +989,10 @@ async fn preserves_websocket_close_code_and_reason() {
     .await
     .unwrap();
 
-    let ws_url = format!("ws://127.0.0.1:{}/proxy-stream-jobs/j1/ws", bridge.addr.port());
+    let ws_url = format!(
+        "ws://127.0.0.1:{}/proxy-stream-jobs/j1/ws",
+        bridge.addr.port()
+    );
     let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
     let msg = ws_stream.next().await.unwrap().unwrap();
     match msg {
@@ -1040,9 +1093,12 @@ async fn drops_malformed_set_cookie_and_rewrites_ws_origin_and_addr_file() {
 
     // WS loopback Origin rewritten to backend origin & x-session-id forwarded
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-    let mut ws_req = format!("ws://127.0.0.1:{}/proxy-stream-jobs/j2/ws", bridge.addr.port())
-        .into_client_request()
-        .unwrap();
+    let mut ws_req = format!(
+        "ws://127.0.0.1:{}/proxy-stream-jobs/j2/ws",
+        bridge.addr.port()
+    )
+    .into_client_request()
+    .unwrap();
     ws_req
         .headers_mut()
         .insert(header::ORIGIN, bridge.base_url.parse().unwrap());
@@ -1070,7 +1126,10 @@ async fn drops_malformed_set_cookie_and_rewrites_ws_origin_and_addr_file() {
         .as_str()
         .unwrap()
         .to_string();
-    assert_eq!(fs::read_to_string(&addr_file).unwrap().trim(), target_origin);
+    assert_eq!(
+        fs::read_to_string(&addr_file).unwrap().trim(),
+        target_origin
+    );
 }
 
 #[tokio::test]
@@ -1091,7 +1150,10 @@ async fn subpath_backend_rewrites_redirects_to_relative_bridge_path() {
                     let addr = addr_cell.get().unwrap();
                     Response::builder()
                         .status(StatusCode::FOUND)
-                        .header(header::LOCATION, format!("http://{addr}/subpath/api/done?ok=1"))
+                        .header(
+                            header::LOCATION,
+                            format!("http://{addr}/subpath/api/done?ok=1"),
+                        )
                         .body(Body::empty())
                         .unwrap()
                 }
@@ -1137,9 +1199,10 @@ async fn negotiates_only_upstream_selected_websocket_subprotocol() {
     let ws_router = Router::new().route(
         "/proxy-stream-jobs/{id}/ws",
         get(|ws: WebSocketUpgrade| async move {
-            ws.protocols(["proto-b"]).on_upgrade(|mut socket| async move {
-                let _ = socket.send(Message::Text("ok".into())).await;
-            })
+            ws.protocols(["proto-b"])
+                .on_upgrade(|mut socket| async move {
+                    let _ = socket.send(Message::Text("ok".into())).await;
+                })
         }),
     );
     let backend_addr = spawn_mock_server(ws_router).await;
@@ -1162,8 +1225,10 @@ async fn negotiates_only_upstream_selected_websocket_subprotocol() {
         bridge.addr.port()
     );
     let mut req = ws_url.into_client_request().unwrap();
-    req.headers_mut()
-        .insert("sec-websocket-protocol", "proto-a, proto-b".parse().unwrap());
+    req.headers_mut().insert(
+        "sec-websocket-protocol",
+        "proto-a, proto-b".parse().unwrap(),
+    );
 
     let (mut stream, resp) = tokio_tungstenite::connect_async(req).await.unwrap();
     assert_eq!(
@@ -1239,7 +1304,11 @@ async fn proxies_multiple_concurrent_sse_streams_and_isolates_abort() {
                 let abort_tx = Arc::clone(&abort_tx);
                 async move {
                     let drop_guard = if id == "s1" {
-                        abort_tx.lock().unwrap().take().map(|tx| DropNotifier(Some(tx)))
+                        abort_tx
+                            .lock()
+                            .unwrap()
+                            .take()
+                            .map(|tx| DropNotifier(Some(tx)))
                     } else {
                         None
                     };
@@ -1355,10 +1424,7 @@ async fn proxies_eight_concurrent_model_job_websockets_and_isolates_close() {
 
     let barrier = Arc::new(Barrier::new(8));
     let ws_router = Router::new()
-        .route(
-            "/api/patch",
-            post(|| async { Json(json!({ "ok": true })) }),
-        )
+        .route("/api/patch", post(|| async { Json(json!({ "ok": true })) }))
         .route(
             "/api/model-jobs/{id}/ws",
             get({
@@ -1591,7 +1657,10 @@ async fn stages_one_time_loopback_downloads_with_origin_and_filename_sanitizatio
         .post(format!("{}/__client/download", bridge.base_url))
         .header(header::ORIGIN, &bridge.base_url)
         .header("sec-fetch-site", "same-origin")
-        .header("x-download-filename", "../../%EC%BA%90%EB%A6%AD%ED%84%B0:card?.charx")
+        .header(
+            "x-download-filename",
+            "../../%EC%BA%90%EB%A6%AD%ED%84%B0:card?.charx",
+        )
         .body(payload.clone())
         .send()
         .await
@@ -1670,7 +1739,10 @@ async fn supports_android_two_phase_download_probe_then_consume() {
         .await
         .unwrap();
     assert_eq!(nav_probe_resp.status(), StatusCode::OK);
-    assert_eq!(nav_probe_resp.bytes().await.unwrap().as_ref(), payload.as_slice());
+    assert_eq!(
+        nav_probe_resp.bytes().await.unwrap().as_ref(),
+        payload.as_slice()
+    );
 
     // Phase 2: Native DownloadListener consumes the staged payload with X-PocketRisu-Consume: 1
     let consume_resp = client
@@ -1680,7 +1752,10 @@ async fn supports_android_two_phase_download_probe_then_consume() {
         .await
         .unwrap();
     assert_eq!(consume_resp.status(), StatusCode::OK);
-    assert_eq!(consume_resp.bytes().await.unwrap().as_ref(), payload.as_slice());
+    assert_eq!(
+        consume_resp.bytes().await.unwrap().as_ref(),
+        payload.as_slice()
+    );
 
     // Subsequent fetch is gone
     let gone_resp = client
@@ -1762,7 +1837,13 @@ async fn isolates_loopback_ports_and_emits_csp_nonce_and_asset_etag() {
         .await
         .unwrap();
     assert_eq!(asset_resp.status(), StatusCode::OK);
-    let etag = asset_resp.headers().get(header::ETAG).unwrap().to_str().unwrap().to_string();
+    let etag = asset_resp
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
     let cached_resp = client
         .get(format!("{}/assets/app.js", bridge.base_url))
         .header(header::IF_NONE_MATCH, &etag)
@@ -1866,7 +1947,8 @@ async fn rejects_http_and_ws_subpath_escape_requests_before_contacting_backend()
         "/api/%2e%2e/%2e%2e/secret",
         "/api/..%2f..%2fsecret",
     ] {
-        let raw_req = format!("GET {raw_path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        let raw_req =
+            format!("GET {raw_path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
         let mut sock = TcpStream::connect(bridge.addr).await.unwrap();
         sock.write_all(raw_req.as_bytes()).await.unwrap();
         let mut buf = Vec::new();

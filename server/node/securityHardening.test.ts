@@ -130,6 +130,17 @@ async function startServer(): Promise<StartedServer> {
 }
 
 describe('security and durability hardening regressions', () => {
+  it('enforces the public body limit before dispatching a JSON request', async () => {
+    const { baseUrl } = await startServer()
+    const response = await fetch(`${baseUrl}/api/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ password: 'fixture', padding: 'x'.repeat(1024 * 1024) }),
+    })
+    expect(response.status).toBe(413)
+    await response.text()
+  })
+
   it('returns 400 on non-string POST /api/login password without crashing', async () => {
     const srv = await startServer()
     const badRes = await fetch(`${srv.baseUrl}/api/login`, {
@@ -182,6 +193,32 @@ describe('security and durability hardening regressions', () => {
     await new Promise<void>((resolve) => echoSrv.listen(0, '127.0.0.1', resolve))
     cleanups.push(() => new Promise<void>((resolve) => echoSrv.close(() => resolve())))
     const echoAddr = echoSrv.address() as net.AddressInfo
+
+    const blockedLocal = await fetch(`${srv.baseUrl}/proxy2`, {
+      method: 'POST',
+      headers: {
+        'risu-auth': srv.jwt,
+        'risu-url': encodeURIComponent(`http://127.0.0.1:${echoAddr.port}/echo`),
+      },
+      body: 'ping',
+    })
+    expect(blockedLocal.status).toBe(400)
+
+    const enableLocalDb = await fetch(`${srv.baseUrl}/api/write`, {
+      method: 'POST',
+      headers: {
+        'risu-auth': srv.jwt,
+        'cookie': srv.sessionCookie,
+        'file-path': hex('database/database.bin'),
+        'content-type': 'application/octet-stream',
+      },
+      body: Buffer.from(utils.encodeRisuSaveLegacy({
+        characters: [],
+        localNetworkMode: true,
+        forceReplaceUrl: `http://127.0.0.1:${echoAddr.port}/echo`,
+      })),
+    })
+    expect(enableLocalDb.status).toBe(200)
 
     const proxied = await fetch(`${srv.baseUrl}/proxy2`, {
       method: 'POST',

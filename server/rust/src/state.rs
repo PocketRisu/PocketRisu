@@ -1,0 +1,524 @@
+//! Shared server state.
+
+use crate::chat_store::ChatStore;
+use crate::risu_account::RisuAccountImport;
+pub use crate::db::{Db, SharedDb};
+use crate::manifests::ManifestStore;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use serde_json::Value;
+use tokio::sync::{mpsc, Mutex as TokioMutex, Notify};
+
+#[derive(Clone)]
+pub struct SessionEntry {
+    pub token: String,
+    pub expires_at: u64,
+}
+
+pub struct SessionStore {
+    inner: std::sync::Mutex<Inner>,
+    path: PathBuf,
+}
+
+struct Inner {
+    sessions: Vec<SessionEntry>,
+    dirty: bool,
+}
+
+impl SessionStore {
+    pub fn open(path: PathBuf) -> Arc<Self> {
+        let sessions = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<(String, u64)>>(&s).ok())
+            .map(|list| {
+                Inner {
+                    sessions: list
+                        .into_iter()
+                        .map(|(token, expires_at)| SessionEntry { token, expires_at })
+                        .collect(),
+                    dirty: false,
+                }
+            })
+            .unwrap_or_else(|| Inner { sessions: Vec::new(), dirty: false });
+        Arc::new(Self { inner: std::sync::Mutex::new(sessions), path })
+    }
+
+    pub fn entries(&self) -> Vec<SessionEntry> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).sessions.clone()
+    }
+
+    pub fn blocking_entries(&self) -> Vec<SessionEntry> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).sessions.clone()
+    }
+
+    pub fn get(&self, token: &str) -> Option<SessionEntry> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).sessions.iter().find(|s| s.token == token).cloned()
+    }
+
+    pub async fn touch(&self, token: &str, now_ms: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(session) = inner.sessions.iter_mut().find(|s| s.token == token) {
+            session.expires_at = now_ms + SESSION_LIFETIME_MS;
+            inner.dirty = true;
+        }
+    }
+
+    pub async fn replace_all(&self, sessions: Vec<SessionEntry>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.sessions = sessions;
+        inner.dirty = true;
+        drop(inner);
+        self.persist();
+    }
+
+    pub async fn set(&self, token: String, expires_at: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(session) = inner.sessions.iter_mut().find(|s| s.token == token) {
+            session.expires_at = expires_at;
+        } else {
+            inner.sessions.push(SessionEntry { token, expires_at });
+        }
+        inner.dirty = true;
+        drop(inner);
+        self.persist();
+    }
+
+    pub async fn add(&self, token: String) {
+        let now = now_ms();
+        self.set(token, now + SESSION_LIFETIME_MS).await;
+    }
+
+    pub async fn prune(&self, now_ms: u64) -> usize {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let before = inner.sessions.len();
+        inner.sessions.retain(|s| s.expires_at > now_ms);
+        inner.dirty |= inner.sessions.len() != before;
+        let removed = before - inner.sessions.len();
+        drop(inner);
+        self.persist();
+        removed
+    }
+
+    pub fn persist(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !inner.dirty {
+            return;
+        }
+        inner.dirty = false;
+        let json = serde_json::to_string(
+            &inner.sessions.iter().map(|s| (s.token.clone(), s.expires_at)).collect::<Vec<_>>(),
+        )
+        .unwrap_or_else(|_| "[]".into());
+        let _ = std::fs::write(&self.path, json);
+    }
+
+    pub fn path(&self) -> &PathBuf {
+        &self.path
+    }
+}
+
+pub const SESSION_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Fixed-window rate limiter.
+pub struct RateLimiter {
+    buckets: Mutex<HashMap<String, (u32, u64)>>,
+}
+
+impl RateLimiter {
+    pub fn new() -> Self {
+        Self { buckets: Mutex::new(HashMap::new()) }
+    }
+
+    pub fn hit(&self, key: &str, limit: u32, window_ms: u64) -> (bool, u64) {
+        let now = now_ms();
+        let mut buckets = self.buckets.lock().unwrap();
+        let (count, window_start) = buckets.entry(key.to_string()).or_insert((0, now));
+        if now >= *window_start + window_ms {
+            *window_start = now;
+            *count = 0;
+        }
+        *count += 1;
+        let allowed = *count <= limit;
+        let reset_at = *window_start + window_ms;
+        (allowed, reset_at)
+    }
+
+    pub fn reset(&self, key: &str) {
+        self.buckets.lock().unwrap().remove(key);
+    }
+
+    pub fn refund(&self, key: &str) {
+        let mut buckets = self.buckets.lock().unwrap();
+        if let Some((count, _)) = buckets.get_mut(key) {
+            if *count > 0 {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+impl Default for RateLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct DbCache {
+    pub loaded: bool,
+    pub hash: u32,
+    pub db: Option<Value>,
+    pub updated_at: i64,
+    pub etag: String,
+    pub chunked: bool,
+    pub persist_queued: bool,
+    pub persisting: Option<tokio::task::JoinHandle<()>>,
+    pub flushing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub write_seq: u64,
+    /// Patch-cache identity: bumped whenever `db` is swapped for another
+    /// document (patch-hash-cache.cjs keys its state on the root object).
+    pub gen: u64,
+    pub reported_unlisted: std::collections::HashSet<(String, String)>,
+}
+
+impl DbCache {
+    /// Swap the document and retire the patch cache's per-key state.
+    pub fn set_db(&mut self, db: Value) {
+        self.db = Some(db);
+        self.gen = self.gen.wrapping_add(1);
+    }
+
+    pub fn new() -> Self {
+        Self {
+            loaded: false,
+            hash: 0,
+            db: None,
+            updated_at: -1,
+            etag: String::new(),
+            chunked: false,
+            persist_queued: false,
+            persisting: None,
+            flushing: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            write_seq: 0,
+            gen: 0,
+            reported_unlisted: Default::default(),
+        }
+    }
+}
+
+impl Default for DbCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub type DbCacheState = std::sync::Mutex<DbCache>;
+
+pub struct PendingSend {
+    pub count: u32,
+    pub started_at: u64,
+    pub timer: Option<tokio::task::JoinHandle<()>>,
+}
+
+pub struct ModelJobHandle {
+    pub status: AtomicU8,
+    pub size: AtomicU64,
+    pub abort: Mutex<Option<tokio::task::AbortHandle>>,
+    pub updated_at: AtomicU64,
+    pub notify: Arc<Notify>,
+}
+
+pub struct LogBuffer {
+    pub lines: Mutex<std::collections::VecDeque<(u64, String, String)>>,
+    pub notify: Arc<Notify>,
+}
+
+pub struct RequestLogStore {
+    pub db: SharedDb,
+    pub logger: Arc<LogBuffer>,
+    pub platform: String,
+}
+
+pub struct AppState {
+    pub db: SharedDb,
+    pub save_dir: PathBuf,
+    pub dist_dir: Option<PathBuf>,
+    pub backups_dir: PathBuf,
+    pub client_password: Mutex<Option<String>>,
+    pub jwt_secret: Mutex<String>,
+    pub instance_id: Mutex<String>,
+    pub sessions: Arc<SessionStore>,
+    pub rate_limiters: RateLimiter,
+    pub chat_store: ChatStore,
+    pub manifests: ManifestStore,
+    pub inlay_migrated: AtomicBool,
+    pub inlay_remote_migrated: AtomicBool,
+    pub db_cache: DbCacheState,
+    pub db_etag_counter: AtomicUsize,
+    pub pending_sends: TokioMutex<HashMap<String, PendingSend>>,
+    pub model_jobs: ModelJobStore,
+    pub proxy_jobs: ProxyJobStore,
+    pub account_import: Arc<RisuAccountImport>,
+    pub request_logs: RequestLogStore,
+    pub logs: LogBuffer,
+    pub log_level: AtomicU8,
+    pub started_at_ms: u64,
+    pub client: reqwest::Client,
+    pub tunnel_child: TokioMutex<Option<tokio::process::Child>>,
+    pub tunnel_url: TokioMutex<Option<String>>,
+    pub self_update: TokioMutex<Option<SelfUpdateState>>,
+    pub patch_lock: TokioMutex<()>,
+    pub snapshot_last_ms: AtomicU64,
+    pub port: std::sync::atomic::AtomicU16,
+    pub session_lock: Arc<crate::session_lock::SessionLock>,
+    pub backups_dir_config: TokioMutex<Option<String>>,
+    pub patch_cache: TokioMutex<crate::patch::PatchCache>,
+    pub db_etag: std::sync::Mutex<Option<String>>,
+    pub import_in_progress: AtomicBool,
+    pub inlay_compress: AtomicBool,
+    pub supporters_cache: TokioMutex<(u64, Option<Value>)>,
+    pub proxy_http: reqwest::Client,
+    pub log_store: Arc<crate::logs::LogStore>,
+    pub request_log_store: crate::request_logs::RequestLogs,
+    pub tunnel_status: AtomicU8,
+    pub tunnel_error: TokioMutex<Option<String>>,
+}
+
+pub struct SelfUpdateState {
+    pub stage: AtomicU8,
+    pub progress: AtomicU64,
+    pub total: AtomicU64,
+    pub message: Mutex<String>,
+    pub restart: Mutex<bool>,
+    pub started_at: u64,
+}
+
+pub struct ModelJobStore {
+    pub db: SharedDb,
+    pub map: Mutex<HashMap<String, Arc<ModelJobHandle>>>,
+    pub journal_dir: PathBuf,
+    pub cleanup: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+pub struct ProxyJobStore {
+    pub jobs: TokioMutex<Vec<Arc<ProxyJob>>>,
+    pub clients: TokioMutex<HashMap<String, Vec<mpsc::UnboundedSender<String>>>>,
+}
+
+pub struct ProxyJob {
+    pub id: String,
+    pub target: String,
+    pub kind: String,
+    pub created_at: u64,
+    pub state: AtomicU8,
+    pub bytes: AtomicU64,
+    pub notify: Arc<Notify>,
+    pub abort: TokioMutex<Option<tokio::task::AbortHandle>>,
+    pub events: TokioMutex<Vec<String>>,
+    pub done: Arc<Notify>,
+}
+
+impl AppState {
+    pub fn new(db: SharedDb, save_dir: PathBuf, dist_dir: Option<PathBuf>) -> Arc<Self> {
+        // server.cjs: default backups dir is <cwd>/backups, overridable by the
+        // kv config key written by /api/backup/server/path.
+        let backups_dir = db
+            .kv_get("config/server-backup-path")
+            .map(|v| String::from_utf8_lossy(&v).trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| save_dir.clone()).join("backups"));
+        let logs_dir = save_dir.join("logs");
+        let _ = std::fs::create_dir_all(&backups_dir);
+        let _ = std::fs::create_dir_all(&logs_dir);
+        let model_dir = save_dir.join("model-jobs");
+        let _ = std::fs::create_dir_all(&model_dir);
+        let state = Arc::new(AppState {
+            db: db.clone(),
+            save_dir: save_dir.clone(),
+            dist_dir,
+            backups_dir: backups_dir.clone(),
+            client_password: Mutex::new(
+                db.kv_get("clientPassword")
+                    .and_then(|v| String::from_utf8(v).ok())
+                    .or_else(|| std::fs::read_to_string(save_dir.join("__password")).ok()),
+            ),
+            jwt_secret: Mutex::new(
+                db.kv_get("jwtSecret")
+                    .and_then(|v| String::from_utf8(v).ok())
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string().replace('-', "")),
+            ),
+            instance_id: Mutex::new(
+                db.kv_get("instanceId")
+                    .and_then(|v| String::from_utf8(v).ok())
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+            ),
+            sessions: SessionStore::open(save_dir.join("__sessions")),
+            rate_limiters: RateLimiter::new(),
+            chat_store: ChatStore::new(),
+            manifests: ManifestStore::new(db.clone()),
+            inlay_migrated: AtomicBool::new(false),
+            inlay_remote_migrated: AtomicBool::new(false),
+            db_cache: std::sync::Mutex::new(DbCache::new()),
+            db_etag_counter: AtomicUsize::new(0),
+            pending_sends: TokioMutex::new(HashMap::new()),
+            model_jobs: ModelJobStore {
+                db: db.clone(),
+                map: Mutex::new(HashMap::new()),
+                journal_dir: model_dir,
+                cleanup: Mutex::new(None),
+            },
+            proxy_jobs: ProxyJobStore {
+                jobs: TokioMutex::new(Vec::new()),
+                clients: TokioMutex::new(HashMap::new()),
+            },
+            account_import: RisuAccountImport::new(&save_dir),
+            request_logs: RequestLogStore {
+                db: db.clone(),
+                logger: Arc::new(LogBuffer {
+                    lines: Mutex::new(std::collections::VecDeque::new()),
+                    notify: Arc::new(Notify::new()),
+                }),
+                platform: std::env::var("POCKETRISU_PLATFORM").unwrap_or_else(|_| "unknown".into()),
+            },
+            logs: LogBuffer {
+                lines: Mutex::new(std::collections::VecDeque::new()),
+                notify: Arc::new(Notify::new()),
+            },
+            log_level: AtomicU8::new(2),
+            started_at_ms: now_ms(),
+            client: reqwest::Client::new(),
+            tunnel_child: TokioMutex::new(None),
+            tunnel_url: TokioMutex::new(None),
+            self_update: TokioMutex::new(None),
+            patch_lock: TokioMutex::new(()),
+            snapshot_last_ms: AtomicU64::new(0),
+            port: std::sync::atomic::AtomicU16::new(0),
+            session_lock: crate::session_lock::SessionLock::new(db.clone()),
+            backups_dir_config: TokioMutex::new(None),
+            patch_cache: TokioMutex::new(crate::patch::PatchCache::new()),
+            db_etag: std::sync::Mutex::new(None),
+            import_in_progress: AtomicBool::new(false),
+            inlay_compress: AtomicBool::new(false),
+            supporters_cache: TokioMutex::new((0, None)),
+            proxy_http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+            log_store: Arc::new(
+                crate::logs::LogStore::open(&save_dir).unwrap_or_else(|_| {
+                    let dir = save_dir.join("logs");
+                    let _ = std::fs::create_dir_all(&dir);
+                    crate::logs::LogStore::open(&save_dir).unwrap()
+                }),
+            ),
+            request_log_store: crate::request_logs::RequestLogs::open(&save_dir).unwrap_or_else(|_| {
+                panic!("request-logs open failed")
+            }),
+            tunnel_status: AtomicU8::new(0),
+            tunnel_error: TokioMutex::new(None),
+        });
+        // Ensure persistent identifiers.
+        if db.kv_get("jwtSecret").is_none() {
+            let secret = state.jwt_secret.lock().unwrap().clone();
+            let _ = db.kv_set("jwtSecret", secret.as_bytes());
+        }
+        if db.kv_get("instanceId").is_none() {
+            let id = state.instance_id.lock().unwrap().clone();
+            let _ = db.kv_set("instanceId", id.as_bytes());
+        }
+        let _ = backups_dir;
+        let _ = logs_dir;
+        crate::model_jobs::init(&state);
+        state.account_import.set_state(state.clone());
+        state
+    }
+
+    pub fn next_etag(&self) -> String {
+        format!("v{}-{}", self.db_etag_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst), now_ms())
+    }
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+pub fn elapsed_ms(since: Instant) -> u64 {
+    since.elapsed().as_millis() as u64
+}
+
+pub fn day_key(now: SystemTime) -> String {
+    // Local-time YYYY-MM-DD like the Node backend's localDayKey.
+    let local = chrono::DateTime::<chrono::Local>::from(now);
+    local.format("%Y-%m-%d").to_string()
+}
+
+pub fn day_key_ms(ms: u64) -> String {
+    let when = UNIX_EPOCH + std::time::Duration::from_millis(ms);
+    day_key(when)
+}
+
+pub fn write_log(
+    state: &AppState,
+    level: u8,
+    message: &str,
+) {
+    let now = now_ms();
+    let day = day_key_ms(now);
+    let key = format!("logs/{day}/{level:02}-{now}");
+    let text = message.trim_matches('\n').to_string() + "\n";
+    let bytes = text.as_bytes().to_vec();
+    let _ = state.db.kv_set(&key, &bytes);
+    let mut lines = state.logs.lines.lock().unwrap();
+    lines.push_back((now, format!("{:02}", level), message.to_string()));
+    while lines.len() > 4000 {
+        lines.pop_front();
+    }
+    state.logs.notify.notify_one();
+    if state.log_level.load(std::sync::atomic::Ordering::SeqCst) >= level {
+        println!("[{} {}] {message}", format_level(level), message.lines().next().unwrap_or(""));
+    }
+}
+
+pub fn format_level(level: u8) -> &'static str {
+    match level {
+        0 => "TRACE",
+        1 => "DEBUG",
+        2 => "INFO",
+        3 => "WARN",
+        4 => "ERROR",
+        _ => "LOG",
+    }
+}
+
+pub type SharedState = Arc<AppState>;
+
+pub fn binary_or_json(v: Value) -> Vec<u8> {
+    if let Some(b) = crate::hash::as_bin(&v) {
+        b
+    } else {
+        serde_json::to_vec(&v).unwrap()
+    }
+}
+
+pub fn db_or_null(state: &AppState) -> Option<Value> {
+    state.db.kv_get(crate::db::DB_BLOB_KEY).and_then(|v| serde_json::from_slice(&v).ok())
+}
+
+pub fn write_db(state: &AppState, value: &Value) -> rusqlite::Result<()> {
+    state.db.kv_set(crate::db::DB_BLOB_KEY, &serde_json::to_vec(value).unwrap())
+}
+
+pub fn parse_bool(v: &Value) -> bool {
+    match v {
+        Value::Bool(b) => *b,
+        Value::String(s) => s == "true" || s == "1",
+        Value::Number(n) => n.as_f64().unwrap_or(0.0) != 0.0,
+        _ => false,
+    }
+}

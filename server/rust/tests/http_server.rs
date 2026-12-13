@@ -310,7 +310,7 @@ fn healthz_and_missing_routes_without_explicit_dist() {
 }
 
 #[test]
-fn serves_explicit_dist_without_node_injection_and_fails_honestly() {
+fn serves_explicit_dist_with_node_injection_and_fails_honestly() {
     let fixture_root = TempDir::new("explicit-dist");
     let dist = fixture_root.path().join("dist");
     let assets = dist.join("assets");
@@ -336,12 +336,13 @@ fn serves_explicit_dist_without_node_injection_and_fails_honestly() {
     let root = server.request("GET", "/");
     assert_eq!(root.status, 200);
     assert!(root.content_type.contains("text/html"));
-    assert_eq!(root.body, index_html);
-    assert!(!root.body.contains("__NODE__"));
-    assert!(!root.body.contains("__PATCH_SYNC__"));
+    assert!(root.body.contains("globalThis.__NODE__ = true"));
+    assert!(root.body.contains("globalThis.__PATCH_SYNC__ = true"));
+    assert!(root.body.contains("<title>Synthetic</title>"));
 
     let js = server.request("GET", "/assets/app.js");
     assert_eq!(js.status, 200);
+    assert!(js.content_type.contains("javascript"), "expected JS mime, got {:?}", js.content_type);
     assert_eq!(js.body, "console.log('synthetic');");
 
     for reserved_alias in [

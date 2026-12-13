@@ -370,6 +370,7 @@ export class NodeStorage{
     private cachedJwt: { token: string; expiresAt: number } | null = null
     private static readonly SESSION_REFRESH_TTL_MS = 6 * 24 * 60 * 60 * 1000
     private static sessionExpiresAt = 0
+    private static writerSessionRegistered = false
     private static sessionPending: Promise<void> | null = null
     private refreshPending: Promise<string> | null = null
 
@@ -414,10 +415,11 @@ export class NodeStorage{
                 method: 'POST',
                 headers: {
                     'risu-auth': await this.createAuth(),
-                    'x-session-id': NodeStorage.sessionId,
+                    ...(NodeStorage.writerSessionRegistered ? {} : { 'x-session-id': NodeStorage.sessionId }),
                 },
             }, async (res) => res.ok)
             if (ok) {
+                NodeStorage.writerSessionRegistered = true
                 NodeStorage.sessionInitialized = true
             }
             // Non-ok (400/401/500): will retry on next checkAuth() call.
@@ -829,11 +831,19 @@ export class NodeStorage{
             }
 
             if(data.status === 'unset'){
-                const input = await digestPassword(await alertInput(language.setNodePassword, undefined, undefined, { hideText: true }))
+                let setupCode: string | undefined
+                if (data.setupCodeRequired === true) {
+                    setupCode = (await alertInput('Enter the initial setup code shown in the server console.', undefined, undefined, { hideText: true }))?.trim()
+                    if (!setupCode) throw new Error('Initial setup code is required')
+                }
+                const password = await alertInput(language.setNodePassword, undefined, undefined, { hideText: true })
+                if (!password) throw new Error('A server password is required')
+                const input = await digestPassword(password)
                 const status = await authRequest('/api/set_password',{
                     method: "POST",
                     body:JSON.stringify({
-                        password: input 
+                        password: input,
+                        setupCode,
                     }),
                     headers: {
                         'content-type': 'application/json'

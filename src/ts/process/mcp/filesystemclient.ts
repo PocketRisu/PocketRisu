@@ -1,6 +1,22 @@
 import { MCPClientLike } from "./internalmcp";
 import type { MCPTool, RPCToolCallContent } from "./mcplib";
 
+const MAX_FILE_BYTES = 5 * 1024 * 1024;
+const MUTATING_TOOLS = new Set(["fs_write_file", "fs_delete_file", "fs_create_directory", "fs_move_file", "fs_copy_file"]);
+const confirmFileAccess = typeof window === "undefined" ? () => false : window.confirm.bind(window);
+
+function relativePath(value: unknown, allowRoot: boolean): string {
+    if (value === undefined && allowRoot) return "";
+    if (typeof value !== "string" || value.length > 1024 || /^\/|[\\:\p{Cc}\p{Cf}]/u.test(value)) {
+        throw new Error("Enter a relative path inside the selected directory.");
+    }
+    const segments = value.split("/").filter(Boolean);
+    if ((!allowRoot && !segments.length) || segments.some((part) => part === "." || part === "..")) {
+        throw new Error("Enter a relative path inside the selected directory.");
+    }
+    return segments.join("/");
+}
+
 export class FileSystemClient extends MCPClientLike {
     private directoryHandle: FileSystemDirectoryHandle | null = null;
     private initialized: boolean = false;
@@ -251,6 +267,22 @@ export class FileSystemClient extends MCPClientLike {
 
     async callTool(toolName: string, args: any): Promise<RPCToolCallContent[]> {
         try {
+            if (!this.directoryHandle) throw new Error("No directory selected.");
+            const rootAllowed = ["fs_list_directory", "fs_search_files", "fs_find_duplicates", "fs_tree_view"].includes(toolName);
+            const copyOrMove = toolName === "fs_copy_file" || toolName === "fs_move_file";
+            const target = copyOrMove ? relativePath(args?.source, false) : relativePath(args?.path, rootAllowed);
+            const destination = copyOrMove ? relativePath(args?.destination, false) : "";
+            const folder = JSON.stringify(this.directoryHandle.name);
+            const detail = destination
+                ? `${JSON.stringify(target)} → ${JSON.stringify(destination)}`
+                : JSON.stringify(target || ".");
+            const impact = MUTATING_TOOLS.has(toolName)
+                ? "This can change or replace files in the selected folder."
+                : "The result may be sent to your chat model or its provider.";
+            if (!confirmFileAccess(`Allow ${toolName} in ${folder}?\n${detail}\n\n${impact}`)) {
+                return [{ type: 'text', text: 'File access denied by the user.' }];
+            }
+            args = copyOrMove ? { ...args, source: target, destination } : { ...args, path: target };
             switch (toolName) {
                 case "fs_read_file":
                     return await this.readFile(args.path);
@@ -298,6 +330,9 @@ export class FileSystemClient extends MCPClientLike {
 
         const fileHandle = await this.getFileHandle(path);
         const file = await fileHandle.getFile();
+        if (file.size > MAX_FILE_BYTES) {
+            throw new Error("Files larger than 5 MiB cannot be sent to a model.");
+        }
         
         // Check file size
         if (file.size === 0) {
@@ -419,7 +454,11 @@ export class FileSystemClient extends MCPClientLike {
 
         // Convert to base64
         const uint8Array = new Uint8Array(arrayBuffer);
-        const base64 = btoa(String.fromCharCode(...uint8Array));
+        let binary = "";
+        for (let offset = 0; offset < uint8Array.length; offset += 8192) {
+            binary += String.fromCharCode(...uint8Array.subarray(offset, offset + 8192));
+        }
+        const base64 = btoa(binary);
         
         // Check if content was truncated
         const wasTruncated = (offset + arrayBuffer.byteLength) < file.size;
@@ -446,6 +485,10 @@ export class FileSystemClient extends MCPClientLike {
     }
 
     private async writeFile(path: string, content: string): Promise<RPCToolCallContent[]> {
+        if (typeof content !== "string" || content.length > MAX_FILE_BYTES ||
+            new TextEncoder().encode(content).length > MAX_FILE_BYTES) {
+            throw new Error("File content must be text up to 5 MiB.");
+        }
         if (!this.directoryHandle) {
             return [{
                 type: 'text',
@@ -607,6 +650,7 @@ export class FileSystemClient extends MCPClientLike {
                 if (!matches && content) {
                     try {
                         const file = await handle.getFile();
+                        if (file.size > MAX_FILE_BYTES) continue;
                         const text = await file.text();
                         const searchText = caseSensitive ? text : text.toLowerCase();
                         const searchContent = caseSensitive ? content : content.toLowerCase();
@@ -762,6 +806,7 @@ export class FileSystemClient extends MCPClientLike {
                 try {
                     const fileHandle = await this.getFileHandle(file.path);
                     const fileObj = await fileHandle.getFile();
+                    if (fileObj.size > MAX_FILE_BYTES) continue;
                     const arrayBuffer = await fileObj.arrayBuffer();
                     const hash = await this.generateHash(arrayBuffer);
                     

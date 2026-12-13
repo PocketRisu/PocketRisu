@@ -1,3 +1,4 @@
+import { boundedRegex } from './boundedRegex';
 import { get } from "svelte/store";
 import { getChatVar, setChatVar } from '../parser/chatVar.svelte';
 import {selectedCharID} from '../stores.svelte'
@@ -130,7 +131,7 @@ export async function loadLoreBookV3Prompt(sendContext?: ActiveSendContext){
         activated: string
     }[] = []
 
-    const searchMatch = (messages:Message[],arg:{
+    const searchMatch = async (messages:Message[],arg:{
         keys:string[],
         searchDepth:number,
         regex:boolean
@@ -176,27 +177,19 @@ export async function loadLoreBookV3Prompt(sendContext?: ActiveSendContext){
             }))    
 
         if(arg.regex){
-            const regexes: { regex: RegExp, source: string }[] = []
+            const regexes: { pattern: string, flags: string, source: string }[] = []
             for(const regexString of arg.keys){
                 const parsed = regexString.match(/^\/([\s\S]*)\/([dgimsuvy]*)$/)
                 if(!parsed){
                     return false
                 }
                 const [, pattern, flags] = parsed
-
-                try {
-                    regexes.push({
-                        regex: new RegExp(pattern, flags),
-                        source: regexString
-                    })
-                } catch (error) {
-                    return false
-                }
+                regexes.push({ pattern, flags, source: regexString })
             }
             for(const mText of mList){
-                for(const {regex, source} of regexes){
-                    regex.lastIndex = 0
-                    if(regex.test(mText.data)){
+                for(const {pattern, flags, source} of regexes){
+                    const matches = await boundedRegex<boolean>('test', pattern, flags, mText.data)
+                    if(matches){
                         matchLog.push({
                             prompt: mText.prompt,
                             source: mText.source,
@@ -570,14 +563,20 @@ export async function loadLoreBookV3Prompt(sendContext?: ActiveSendContext){
                 }
     
                 for(const query of searchQueries){
-                    const result = searchMatch(currentChat, {
-                        keys: query.keys,
-                        searchDepth: scanDepth,
-                        regex: fullLore[i].useRegex,
-                        fullWordMatching: fullWordMatching,
-                        all: query.all,
-                        dontSearchWhenRecursive: dontSearchWhenRecursive
-                    })
+                    let result: boolean
+                    try {
+                        result = await searchMatch(currentChat, {
+                            keys: query.keys,
+                            searchDepth: scanDepth,
+                            regex: fullLore[i].useRegex,
+                            fullWordMatching: fullWordMatching,
+                            all: query.all,
+                            dontSearchWhenRecursive: dontSearchWhenRecursive
+                        })
+                    } catch {
+                        activated = false
+                        break
+                    }
                     if(query.negative){
                         if(result){
                             activated = false

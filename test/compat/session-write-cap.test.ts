@@ -118,6 +118,7 @@ describe('long writes and the session lock', () => {
 
   test('a claim refused because earlier writes did not land gives the lock back', async () => {
     await boot('home-3')
+    await boot('bystander-3')
     expect((await write('home-3', true)).status).toBe(200)
 
     // A slow but live upload: bytes keep coming, so it is never cut off.
@@ -131,18 +132,22 @@ describe('long writes and the session lock', () => {
       controller.close()
     })
 
-    await sleep(300)
-    const claim = await client.fetch('/api/session/claim', { method: 'POST', headers: { 'x-session-id': 'phone-next-3' } })
-    expect(claim.status).toBe(503)
-    expect(await lockState('home-3')).toBe('active')
-    // While importInProgress is still true, checkActiveSession passes for home-3
-    // before /api/write returns 409 (a revoked session would get 423).
-    expect((await write('home-3')).status).toBe(409)
-
-    done = true
-    const res = await importing
-    expect(res.status).toBe(200)
-    await res.text()
+    try {
+      await sleep(300)
+      const claim = await client.fetch('/api/session/claim', { method: 'POST', headers: { 'x-session-id': 'phone-next-3' } })
+      expect(claim.status).toBe(503)
+      expect(await lockState('home-3')).toBe('active')
+      // While the import is still running, /api/write checks the session lock
+      // before the importInProgress mutex: home-3 passes the lock check and
+      // gets 409 (import in progress), whereas a stale session gets 423.
+      expect((await write('home-3')).status).toBe(409)
+      expect((await write('bystander-3')).status).toBe(423)
+    } finally {
+      done = true
+      const res = await importing
+      expect(res.status).toBe(200)
+      await res.text()
+    }
     expect(await lockState('home-3')).toBe('stale')
   })
 })
