@@ -4,7 +4,7 @@
     import { language } from "src/lang";
     import SettingPage from "src/lib/UI/GUI/SettingPage.svelte";
     import PromptDataItem from "src/lib/UI/PromptDataItem.svelte";
-    import { tokenizePreset, type PromptItem } from "src/ts/process/prompt";
+    import { tokenizePreset } from "src/ts/process/prompt";
     import { templateCheck } from "src/ts/process/templates/templateCheck";
     
     import { DBState } from 'src/ts/stores.svelte';
@@ -26,12 +26,12 @@
 
     let sorted = 0
     let warns: string[] = $state([])
-    let tokens = $state(0)
-    let extokens = $state(0)
+    let tokens = $state<number | null>(null)
+    let extokens = $state<number | null>(null)
     let draggedIndex = $state(-1)
     let dragOverIndex = $state(-1)
     let openedItemIndices = $state(new Set<number>())
-    executeTokenize(DBState.db.promptTemplate)
+
   interface Props {
     onGoBack?: () => void;
     mode?: 'independent'|'inline';
@@ -40,17 +40,33 @@
 
   let { onGoBack = () => {}, mode = 'independent', subMenu = $bindable(0) }: Props = $props();
 
-    async function executeTokenize(prest: PromptItem[]){
-        tokens = await tokenizePreset(prest, true)
-        extokens = await tokenizePreset(prest, false)
-    }
-
-    $effect.pre(() => {
-    warns = templateCheck(DBState.db)
-  });
   $effect.pre(() => {
-    executeTokenize(DBState.db.promptTemplate)
-  });
+    warns = subMenu === 0 ? templateCheck(DBState.db) : []
+  })
+
+  $effect(() => {
+    if (subMenu !== 0) return
+    // Read every prompt before the first await so editing later items also
+    // invalidates the count. Both numbers must refer to the same revision.
+    const prompts = DBState.db.promptTemplate.map(item => ({ ...item }))
+    let stale = false
+    async function count() {
+      try {
+        const approximate = await tokenizePreset(prompts, true)
+        if (stale) return
+        const exact = await tokenizePreset(prompts, false)
+        if (stale) return
+        tokens = approximate
+        extokens = exact
+      } catch (error) {
+        if (stale) return
+        tokens = extokens = null
+        console.warn('Prompt token count failed', error)
+      }
+    }
+    void count()
+    return () => { stale = true }
+  })
 
   function getDisplayTemplate() {
     return DBState.db.promptTemplate.map((item, i) => ({
@@ -260,8 +276,8 @@
         DBState.db.promptTemplate = value
     }}><PlusIcon /></ShButton>
 
-    <span class="text-textcolor2 text-sm mt-2">{tokens} {language.fixedTokens}</span>
-    <span class="text-textcolor2 mb-6 text-sm mt-2">{extokens} {language.exactTokens}</span>
+    <span class="text-textcolor2 text-sm mt-2">{tokens ?? '—'} {language.fixedTokens}</span>
+    <span class="text-textcolor2 mb-6 text-sm mt-2">{extokens ?? '—'} {language.exactTokens}</span>
 {:else}
 <div class="flex flex-col [&>*:first-child]:border-t-0">
     <SettingRowLayout item={field('postEndInnerFormat', language.postEndInnerFormat, 'postEndInnerFormat')} wideControl>

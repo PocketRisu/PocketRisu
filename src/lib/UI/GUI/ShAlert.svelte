@@ -45,10 +45,10 @@
 
     const variantClasses: Record<ShAlertVariant, string> = {
         default:     'bg-darkbg text-textcolor border-darkborderc',
-        destructive: 'bg-draculared/20 text-red-300 border-draculared/40 [&_[data-slot=alert-icon]_svg]:text-red-400',
-        warning:     'bg-yellow-900/30 text-yellow-300 border-yellow-700/40 [&_[data-slot=alert-icon]_svg]:text-yellow-400',
-        info:        'bg-blue-900/30 text-blue-300 border-blue-700/40 [&_[data-slot=alert-icon]_svg]:text-blue-400',
-        success:     'bg-success/15 text-success border-success/40 [&_[data-slot=alert-icon]_svg]:text-success',
+        destructive: 'bg-draculared/10 text-textcolor border-draculared/50',
+        warning:     'bg-warning/10 text-textcolor border-warning/60',
+        info:        'bg-primary/10 text-textcolor border-primary/40',
+        success:     'bg-success/10 text-textcolor border-success/40',
     };
 
     // action present → flex row (icon+text ←→ button); otherwise the vega grid.
@@ -72,7 +72,7 @@
                     <div class="font-medium leading-snug">{@render title()}</div>
                 {/if}
                 {#if children}
-                    <div class="leading-relaxed opacity-90">{@render children()}</div>
+                    <div class="leading-relaxed">{@render children()}</div>
                 {/if}
             </div>
         </div>
@@ -94,7 +94,7 @@
             </div>
         {/if}
         {#if children}
-            <div class="leading-relaxed opacity-90">
+            <div class="leading-relaxed">
                 {@render children()}
             </div>
         {/if}

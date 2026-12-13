@@ -1,0 +1,95 @@
+{
+  "id": "llmgateway:kimi-k31-pro",
+  "version": 1,
+  "updatedAt": 1797075345920,
+  "displayName": "Kimi K3.1 Pro",
+  "displayNameI18n": {
+    "ko": "Kimi K3.1 Pro"
+  },
+  "providerBaseId": "llmgateway",
+  "description": "Kimi K3.1 Pro via LLM Gateway (kimi-k3.1-pro).",
+  "descriptionI18n": {
+    "ko": "Kimi K3.1 Pro (LLM Gateway, kimi-k3.1-pro)."
+  },
+  "tags": [
+    "llmgateway",
+    "kimi"
+  ],
+  "sortOrder": 612,
+  "modelId": "kimi-k3.1-pro",
+  "endpoint": {
+    "kind": "static",
+    "url": "https://api.llmgateway.io/v1/chat/completions"
+  },
+  "auth": {
+    "kind": "bearer",
+    "fields": [
+      "apiKey"
+    ]
+  },
+  "defaults": {},
+  "schema": [
+    {
+      "key": "reasoning_effort",
+      "type": "string",
+      "label": "Reasoning Effort",
+      "mapsTo": {
+        "target": "body",
+        "path": "reasoning_effort"
+      },
+      "enum": [
+        {
+          "value": "none",
+          "label": "None"
+        },
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        },
+        {
+          "value": "max",
+          "label": "Max"
+        }
+      ]
+    }
+  ],
+  "uiSchema": {
+    "groups": [],
+    "fields": [
+      {
+        "key": "reasoning_effort",
+        "widget": "combobox",
+        "visibility": "basic",
+        "group": "generation",
+        "order": 8
+      }
+    ]
+  },
+  "capabilities": [
+    "streaming",
+    "reasoning",
+    "vision",
+    "tools",
+    "json"
+  ],
+  "sourceUrls": [
+    "https://docs.llmgateway.io/",
+    "https://api.llmgateway.io/v1/models",
+    "https://github.com/theopenco/llmgateway",
+    "https://docs.llmgateway.io/features/reasoning"
+  ],
+  "limits": {
+    "known": true,
+    "contextWindowTokens": 1048576,
+    "maxOutputTokens": 1048576,
+    "sourceUrls": [
+      "https://api.llmgateway.io/v1/models"
+    ]
+  },
+  "recommendedTokenizer": "tik",
+  "profileStatus": "current"
+}

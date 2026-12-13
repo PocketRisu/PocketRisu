@@ -41,16 +41,8 @@ export function checkNullish(data:any){
 
 export async function selectSingleFile(ext:string[]){
     const v = await selectFileByDom(ext, 'single')
-    // selectFileByDom resolves [] when the picked file is filtered out by
-    // extension — tell the user and return null so callers' cancel guards
-    // handle it. Dynamic import: alert.ts statically imports this module.
-    const file = v?.[0]
-    if(!file){
-        const { notifyError } = await import('./alert')
-        const { language } = await import('../lang')
-        notifyError(`${language.unsupportedFileType} (.${ext.join(', .')})`)
-        return null
-    }
+    const file = v[0]
+    if (!file) return null
     return {name: file.name,data:await readFileAsUint8Array(file)}
 }
 
@@ -137,69 +129,61 @@ export function getUserIconProtrait(targetChat?: Chat){
     }
 }
 
-export function selectFileByDom(allowedExtensions:string[], multiple:'multiple'|'single' = 'single') {
-    return new Promise<null|File[]>((resolve) => {
-        const fileInput = document.createElement('input');
-        fileInput.type = 'file';
-        fileInput.multiple = multiple === 'multiple';
-        fileInput.tabIndex = -1;
-        fileInput.setAttribute('aria-hidden', 'true');
-        fileInput.style.position = 'fixed';
-        fileInput.style.left = '-9999px';
-        fileInput.style.top = '0';
-        fileInput.style.width = '0';
-        fileInput.style.height = '0';
-        fileInput.style.opacity = '0';
-        fileInput.style.pointerEvents = 'none';
-        const acceptAll = (getDatabase().allowAllExtentionFiles || isIOS() || allowedExtensions[0] === '*')
-        if(!acceptAll){
-            if (allowedExtensions && allowedExtensions.length) {
-                fileInput.accept = allowedExtensions.map(ext => `.${ext}`).join(',');
-            }
-        }
-        else{
-            fileInput.accept = '*'
-        }
+export function selectFileByDom(allowedExtensions: string[], multiple: 'multiple' | 'single' = 'single'): Promise<File[]> {
+    return new Promise<File[]>((resolve) => {
+        const input = document.createElement('input')
+        input.type = 'file'
+        input.multiple = multiple === 'multiple'
+        input.tabIndex = -1
+        input.setAttribute('aria-hidden', 'true')
+        const extensions = allowedExtensions.map(ext => ext.replace(/^\./, '').toLowerCase())
+        const acceptAll = getDatabase().allowAllExtentionFiles || isIOS() || extensions[0] === '*'
+        input.accept = acceptAll ? '*' : extensions.map(ext => '.' + ext).join(',')
+        input.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none'
 
-        let settled = false;
+        let settled = false
         const finish = (files: File[]) => {
-            if (settled) return;
-            settled = true;
-            fileInput.removeEventListener('cancel', onCancel);
-            fileInput.removeEventListener('change', onChange);
-            fileInput.remove();
-            resolve(files);
-        };
-
-        const onCancel = () => {
-            finish([]);
-        };
-
-        const onChange = () => {
-            if (!fileInput.files || fileInput.files.length === 0) {
-                finish([]);
-                return;
+            if (settled) return
+            settled = true
+            input.removeEventListener('cancel', onCancel)
+            input.removeEventListener('change', onChange)
+            window.removeEventListener('focus', handleFocus)
+            input.remove()
+            resolve(files)
+        }
+        // Older browsers can return focus before delivering the change event.
+        const handleFocus = () => {
+            setTimeout(() => {
+                if (!settled && !input.files?.length) finish([])
+            }, 300)
+        }
+        const onCancel = () => finish([])
+        const onChange = async () => {
+            if (settled) return
+            const picked = Array.from(input.files ?? [])
+            const files = acceptAll ? picked : picked.filter(file => {
+                const dot = file.name.lastIndexOf('.')
+                return dot > 0 && extensions.includes(file.name.slice(dot + 1).toLowerCase())
+            })
+            finish(files)
+            if (picked.length && !files.length) {
+                const { notifyError } = await import('./alert')
+                const { language } = await import('../lang')
+                notifyError(language.unsupportedFileType + ' (.' + extensions.join(', .') + ')')
             }
-
-            const files = acceptAll ? Array.from(fileInput.files) : (Array.from(fileInput.files).filter(file => {
-                const fileExtension = file.name.split('.').pop().toLowerCase();
-                return !allowedExtensions || allowedExtensions.includes(fileExtension);
-            }));
-
-            finish(files);
-        };
-
-        fileInput.addEventListener('cancel', onCancel, { once: true });
-        fileInput.addEventListener('change', onChange, { once: true });
+        }
+        input.addEventListener('cancel', onCancel, { once: true })
+        input.addEventListener('change', onChange, { once: true })
 
         try {
-            document.body.appendChild(fileInput);
-            fileInput.click();
+            document.body.appendChild(input)
+            if (!('oncancel' in input)) window.addEventListener('focus', handleFocus, { once: true })
+            input.click()
         } catch (error) {
-            finish([]);
-            throw error;
+            finish([])
+            throw error
         }
-    });
+    })
 }
 
 function readFileAsUint8Array(file: File) {

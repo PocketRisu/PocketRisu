@@ -9,12 +9,13 @@
     // reports the full new item order + folder membership via `onItemsChange`
     // and the folder array via `onFoldersChange`.
     import type { Snippet } from "svelte";
-    import { ChevronDownIcon, ChevronRightIcon, EllipsisVerticalIcon, FolderIcon, FolderPlusIcon, SearchIcon } from "@lucide/svelte";
+    import { ChevronDownIcon, ChevronRightIcon, EllipsisVerticalIcon, FolderIcon, FolderPlusIcon } from "@lucide/svelte";
     import type { SortableEvent } from "sortablejs";
     import { v4 as uuidv4 } from "uuid";
     import { language } from "src/lang";
     import { alertConfirm, alertInput, alertSelect } from "src/ts/alert";
-    import { groupByFolder } from "src/ts/folders";
+    import ShSearchInput from "./GUI/ShSearchInput.svelte";
+    import { filterFolderGroups, groupByFolder } from "src/ts/folders";
     import type { PromptPresetFolder } from "src/ts/storage/database.svelte";
     import ShSortableList from "./GUI/ShSortableList.svelte";
     import ShButton from "./GUI/ShButton.svelte";
@@ -83,14 +84,12 @@
     let collapsed = $state<Set<string>>(loadCollapsed());
 
     const groups = $derived(groupByFolder(itemFolderIds, folders));
-    const query = $derived(searchQuery.trim().toLocaleLowerCase());
+    const query = $derived(searchQuery.trim());
     // Dragging while a search filter hides rows would reorder against an
     // incomplete DOM, so drag is disabled during search (menus still work).
     const dragDisabled = $derived(query.length > 0);
 
-    function matches(index: number) {
-        return !query || (itemSearchTexts[index] ?? '').toLocaleLowerCase().includes(query);
-    }
+    const visible = $derived(filterFolderGroups(groups, itemSearchTexts, query));
 
     function loadCollapsed(): Set<string> {
         if (!storageKey) return new Set();
@@ -103,6 +102,7 @@
     }
 
     function toggleCollapsed(folderId: string) {
+        if (dragDisabled) return;
         const next = new Set(collapsed);
         if (next.has(folderId)) next.delete(folderId);
         else next.add(folderId);
@@ -199,11 +199,10 @@
         <div class="grow"></div>
         <ShButton size="sm" variant="outline" onclick={createFolder}><FolderPlusIcon />{language.folderNew}</ShButton>
     </div>
-    <div class="risu-field-border flex items-center gap-2 rounded-md px-3">
-        <SearchIcon size={18} class="text-textcolor2 shrink-0"/>
-        <input bind:value={searchQuery} placeholder={searchPlaceholder}
-            class="w-full py-2 bg-transparent text-textcolor outline-none"/>
-    </div>
+    <ShSearchInput bind:value={searchQuery} placeholder={searchPlaceholder} />
+    {#if !visible.length}
+        <p role="status" class="text-center text-sm text-textcolor2 py-6">{language.searchNoResults}</p>
+    {/if}
 
     <ShSortableList
         className="flex flex-col gap-2"
@@ -213,16 +212,16 @@
         options={{ group: 'foldered-list-folders' }}
         onReorder={onFolderDrop}
     >
-        {#each groups as group (group.folder?.id ?? '')}
+        {#each visible as group (group.folder?.id ?? '')}
             {#if group.folder}
                 {@const folder = group.folder}
-                {@const isCollapsed = collapsed.has(folder.id)}
+                {@const isCollapsed = !dragDisabled && collapsed.has(folder.id)}
                 <div data-folder-key={folder.id} class="rounded-md border border-darkborderc bg-darkbg">
                     <div class="flex items-center gap-2 px-2 py-2 text-textcolor cursor-pointer select-none"
-                        role="button" tabindex="0"
+                        role="button" tabindex={dragDisabled ? -1 : 0} aria-expanded={!isCollapsed} aria-disabled={dragDisabled}
                         onclick={() => toggleCollapsed(folder.id)}
-                        onkeydown={(e) => { if (e.key === 'Enter') toggleCollapsed(folder.id) }}>
-                        {#if isCollapsed}<ChevronRightIcon size={16} class="shrink-0 text-textcolor2"/>{:else}<ChevronDownIcon size={16} class="shrink-0 text-textcolor2"/>{/if}
+                        onkeydown={(e) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); toggleCollapsed(folder.id) } }}>
+                        {#if dragDisabled}<span class="w-4"></span>{:else if isCollapsed}<ChevronRightIcon size={16} class="shrink-0 text-textcolor2"/>{:else}<ChevronDownIcon size={16} class="shrink-0 text-textcolor2"/>{/if}
                         <FolderIcon size={16} class="shrink-0 text-textcolor2"/>
                         <span class="truncate grow">{folder.name}</span>
                         <span class="text-xs text-textcolor2">{group.indexes.length}</span>
@@ -247,17 +246,17 @@
         {/each}
     </ShSortableList>
 
-    {#each groups as group (group.folder?.id ?? '')}
+    {#each visible as group (group.folder?.id ?? '')}
         {#if !group.folder}
-            {@const isCollapsed = collapsed.has('')}
+            {@const isCollapsed = !dragDisabled && collapsed.has('')}
             <div class="rounded-md border border-darkborderc bg-darkbg">
                 <!-- Always shown (even with no folders) so users discover that folders exist. -->
                     <!-- Same structure/sizing as a folder header (icon + menu-width spacer) so rows line up. -->
                     <div class="flex items-center gap-2 px-2 py-2 text-textcolor2 cursor-pointer select-none"
-                        role="button" tabindex="0"
+                        role="button" tabindex={dragDisabled ? -1 : 0} aria-expanded={!isCollapsed} aria-disabled={dragDisabled}
                         onclick={() => toggleCollapsed('')}
-                        onkeydown={(e) => { if (e.key === 'Enter') toggleCollapsed('') }}>
-                        {#if isCollapsed}<ChevronRightIcon size={16} class="shrink-0"/>{:else}<ChevronDownIcon size={16} class="shrink-0"/>{/if}
+                        onkeydown={(e) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); toggleCollapsed('') } }}>
+                        {#if dragDisabled}<span class="w-4"></span>{:else if isCollapsed}<ChevronRightIcon size={16} class="shrink-0"/>{:else}<ChevronDownIcon size={16} class="shrink-0"/>{/if}
                         <FolderIcon size={16} class="shrink-0"/>
                         <span class="truncate grow">{language.folderUncategorized}</span>
                         <span class="text-xs">{group.indexes.length}</span>
@@ -281,7 +280,7 @@
 </div>
 
 {#snippet row(index)}
-    <div data-sortable-key={String(index)} data-sortable-no-scale class:hidden={!matches(index)}>
+    <div data-sortable-key={String(index)} data-sortable-no-scale>
     <!-- Header line is the only click/hover target; an expanded panel below it is inert. -->
     <div
         class="flex items-center gap-2 rounded-md px-2 min-h-11 py-1 text-textcolor cursor-pointer {index === selectedIndex ? 'bg-selected' : 'risu-interactive-surface'}"

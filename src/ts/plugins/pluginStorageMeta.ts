@@ -108,7 +108,7 @@ export function clearOwners(backend: PluginStorageBackend): void | Promise<void>
 export async function getOwners(backend: PluginStorageBackend): Promise<Record<string, string>> {
     const out: Record<string, string> = {};
     if (backend === "save") {
-        const meta = getDatabase({ snapshot: true }).pluginStorageMeta ?? {};
+        const meta = getDatabase().pluginStorageMeta ?? {};
         for (const key of Object.keys(meta)) {
             if (meta[key]?.plugin) out[key] = meta[key].plugin;
         }

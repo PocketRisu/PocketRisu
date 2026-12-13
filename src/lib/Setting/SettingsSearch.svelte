@@ -1,7 +1,8 @@
 <script lang="ts">
-    import { SearchIcon } from '@lucide/svelte';
+    import { tick } from 'svelte';
     import { language } from 'src/lang';
     import ShDialog from 'src/lib/UI/GUI/ShDialog.svelte';
+    import ShSearchInput from 'src/lib/UI/GUI/ShSearchInput.svelte';
     import { DBState } from 'src/ts/stores.svelte';
     import { getModelInfo } from 'src/ts/model/modellist';
     import type { SettingContext } from 'src/ts/setting/types';
@@ -9,63 +10,76 @@
 
     interface Props {
         open?: boolean;
+        onNavigate?: (route: SettingSearchResult['route']) => void;
     }
 
-    let { open = $bindable(false) }: Props = $props();
-
+    let { open = $bindable(), onNavigate }: Props = $props();
+    const listId = $props.id();
     let query = $state('');
+    let active = $state(0);
+    let list = $state<HTMLDivElement>();
 
-    // Reset the query whenever the palette reopens.
     $effect(() => {
         if (open) query = '';
     });
 
-    // Same context shape SettingRenderer uses — conditions need live db +
-    // model info so model-gated items don't appear as dead search results.
     let ctx: SettingContext = $derived({
         db: DBState.db,
         modelInfo: getModelInfo(DBState.db.aiModel),
         subModelInfo: getModelInfo(DBState.db.subModel),
     });
 
-    let results: SettingSearchResult[] = $derived(searchSettings(query, ctx));
+    let results = $derived(open ? searchSettings(query, ctx) : []);
+
+    $effect(() => {
+        results;
+        active = 0;
+        if (list) list.scrollTop = 0;
+    });
 
     function select(result: SettingSearchResult) {
         open = false;
+        onNavigate?.(result.route);
         navigateToSearchResult(result);
     }
 
-    function onInputKeydown(e: KeyboardEvent) {
-        if (e.key === 'Enter' && results.length > 0) {
+    async function onInputKeydown(e: KeyboardEvent) {
+        if (e.isComposing || e.keyCode === 229 || !results.length) return;
+        if (e.key === 'Enter') {
             e.preventDefault();
-            select(results[0]);
+            select(results[active]);
+        } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            active = (active + (e.key === 'ArrowDown' ? 1 : -1) + results.length) % results.length;
+            await tick();
+            list?.children[active]?.scrollIntoView({ block: 'nearest' });
         }
     }
 </script>
 
-<ShDialog bind:open size="default" tier="alert" closeOnEscape={true} closable={false} ariaLabel={language.searchSettingsPlaceholder}>
-    <div class="flex items-center gap-2 border border-darkborderc focus-within:border-borderc rounded-md px-3 py-2 transition-colors">
-        <SearchIcon size={18} class="text-textcolor2 shrink-0" />
-        <!-- svelte-ignore a11y_autofocus — command palette: focus belongs in the query field -->
-        <input
-            class="bg-transparent text-textcolor outline-hidden min-w-0 grow"
-            placeholder={language.searchSettingsPlaceholder}
-            bind:value={query}
-            onkeydown={onInputKeydown}
-            autofocus
-        />
-    </div>
+<ShDialog bind:open tier="alert" closeOnEscape closable={false} ariaLabel={language.searchSettingsPlaceholder}>
+    <ShSearchInput
+        bind:value={query}
+        placeholder={language.searchSettingsPlaceholder}
+        role="combobox"
+        aria-autocomplete="list"
+        aria-expanded={results.length > 0}
+        aria-controls={listId}
+        aria-activedescendant={results.length ? `${listId}-${active}` : undefined}
+        onkeydown={onInputKeydown}
+        autofocus
+    />
 
-    <!-- Fixed-height results pane so the dialog doesn't resize while typing -->
-    <div class="flex flex-col overflow-y-auto h-[50vh] mt-2 pr-1">
-        {#if !query.trim()}
-            <span class="text-textcolor2 text-sm px-1 py-2">{language.searchSettingsHint}</span>
-        {:else if results.length === 0}
-            <span class="text-textcolor2 text-sm px-1 py-2">{language.searchSettingsNoResults}</span>
-        {:else}
-            {#each results as result (result.key)}
-                <button
-                    class="flex flex-col items-start text-left px-2 py-2 rounded-md hover:bg-selected shrink-0"
+    <div class="h-[min(50dvh,26rem)] mt-2">
+        {#if !query.trim() || results.length === 0}
+            <p role="status" class="text-textcolor2 text-sm px-1 py-2">{query.trim() ? language.searchSettingsNoResults : language.searchSettingsHint}</p>
+        {/if}
+        <div bind:this={list} id={listId} role="listbox" aria-label={language.searchSettingsPlaceholder}
+            class="flex flex-col max-h-full overflow-y-auto overscroll-contain pr-1">
+            {#each results as result, i (result.key)}
+                <button type="button" id={`${listId}-${i}`} role="option" tabindex="-1" aria-selected={active === i}
+                    class="flex flex-col items-start text-left px-2 py-2 rounded-md hover:bg-selected/30 shrink-0"
+                    class:bg-selected={active === i}
                     onclick={() => select(result)}
                 >
                     <span class="text-sm text-textcolor">{result.label}</span>
@@ -73,10 +87,10 @@
                         <span class="text-xs text-textcolor2">{result.location}</span>
                     {/if}
                     {#if result.help}
-                        <span class="text-xs text-textcolor2 opacity-70 line-clamp-2">{result.help}</span>
+                        <span class="text-xs text-textcolor2 line-clamp-2">{result.help}</span>
                     {/if}
                 </button>
             {/each}
-        {/if}
+        </div>
     </div>
 </ShDialog>

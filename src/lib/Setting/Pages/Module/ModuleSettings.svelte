@@ -56,8 +56,12 @@
         const rmodule = DBState.db.modules[index]
         if (!rmodule || rmodule.mcp) return
         const sel = parseInt(await alertSelect([`CharX (${language.recommended})`, `RisuM (Legacy)`]))
-        if (sel === 0) exportModule(rmodule)
-        else exportModuleLegacy(rmodule)
+        try {
+            if (sel === 0) await exportModule(rmodule)
+            else if (sel === 1) await exportModuleLegacy(rmodule)
+        } catch (error) {
+            alertError(error)
+        }
     }
 
     async function removeModule(index: number) {

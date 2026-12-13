@@ -30,6 +30,7 @@ import {
     PromptPresetSubmenuIndex,
     PromptPresetEditorOpen,
     OtherBotsSubmenuIndex,
+    MemorySubmenuIndex,
     InlayGallerySubmenuIndex,
     ModelPresetListTabIndex,
     SystemSubmenuIndex,
@@ -134,6 +135,7 @@ function routeLabel(route: SettingsRouteValue): string {
     switch (route) {
         case SettingsRoute.Migration: return language.migration;
         case SettingsRoute.ChatBot: return language.chatBot;
+        case SettingsRoute.LongTermMemory: return language.longTermMemory;
         case SettingsRoute.OtherBots: return language.otherBots;
         case SettingsRoute.Display: return language.display;
         case SettingsRoute.Plugin: return language.plugin;
@@ -177,6 +179,7 @@ function flattenItems(items: SettingItem[], ctx: SettingContext): SettingItem[] 
     for (const item of items) {
         if (!checkCondition(item, ctx)) continue;
         if (item.type === 'accordion') {
+            out.push(item);
             out.push(...flattenItems(item.options?.children ?? [], ctx));
             continue;
         }
@@ -277,6 +280,7 @@ const submenuStores: Partial<Record<SettingsRouteValue, Writable<number>>> = {
     [SettingsRoute.Display]: DisplaySubmenuIndex,
     [SettingsRoute.ChatBot]: BotSubmenuIndex,
     [SettingsRoute.PromptPreset]: PromptPresetSubmenuIndex,
+    [SettingsRoute.LongTermMemory]: MemorySubmenuIndex,
     [SettingsRoute.OtherBots]: OtherBotsSubmenuIndex,
     [SettingsRoute.InlayImageGallery]: InlayGallerySubmenuIndex,
     [SettingsRoute.ModelPreset]: ModelPresetListTabIndex,
@@ -292,13 +296,15 @@ const submenuStores: Partial<Record<SettingsRouteValue, Writable<number>>> = {
 export function navigateToSearchResult(result: SettingSearchResult) {
     openSettings(result.route);
     if (result.route === SettingsRoute.PromptPreset) {
-        PromptPresetEditorOpen.set(true);
+        PromptPresetEditorOpen.set(result.subTab !== undefined);
     }
     if (result.subTab !== undefined) {
         submenuStores[result.route]?.set(result.subTab);
     }
+    if (pendingScroll !== undefined) cancelAnimationFrame(pendingScroll);
     if (result.itemId) {
-        scrollToSettingAnchor(result.itemId);
+        const id = result.itemId;
+        pendingScroll = requestAnimationFrame(() => scrollToSettingAnchor(id));
     }
 }
 
@@ -307,10 +313,18 @@ export function navigateToSearchResult(result: SettingSearchResult) {
  * after the store updates, so poll a few frames before giving up. Falling
  * back silently is fine — page + tab navigation already happened.
  */
+let pendingScroll: number | undefined;
 function scrollToSettingAnchor(itemId: string, attempt = 0) {
     if (typeof document === 'undefined') return;
     const el = document.querySelector<HTMLElement>(`[data-setting-id="${CSS.escape(itemId)}"]`);
     if (el) {
+        // An advanced prompt section is itself the result when its child
+        // is an unlabeled editor. Reveal it before highlighting its heading.
+        for (let section = el.closest('[data-setting-accordion]'); section;
+            section = section.parentElement?.closest('[data-setting-accordion]')) {
+            const trigger = section.querySelector<HTMLButtonElement>('button[aria-expanded]');
+            if (trigger?.getAttribute('aria-expanded') === 'false') trigger.click();
+        }
         el.scrollIntoView({ block: 'center' });
         el.animate(
             [
@@ -322,6 +336,6 @@ function scrollToSettingAnchor(itemId: string, attempt = 0) {
         return;
     }
     if (attempt < 40) {
-        requestAnimationFrame(() => scrollToSettingAnchor(itemId, attempt + 1));
+        pendingScroll = requestAnimationFrame(() => scrollToSettingAnchor(itemId, attempt + 1));
     }
 }

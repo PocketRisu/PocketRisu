@@ -16,7 +16,7 @@
 {#if ctx.layout === 'row'}
     <!-- Row pages: a card disclosure (no row divider) whose children render in
          the same row layout. -->
-    <div class="py-1.5" data-setting-id={item.id}>
+    <div class="py-1.5" data-setting-id={item.id} data-setting-accordion>
         <ShAccordion name={getLabel(item)} variant="card" bodyClass="px-1">
             {#if item.options?.children}
                 <SettingRenderer items={item.options.children} modelInfo={ctx.modelInfo} subModelInfo={ctx.subModelInfo} layout="row" />

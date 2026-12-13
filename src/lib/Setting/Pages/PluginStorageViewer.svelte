@@ -11,7 +11,8 @@
     // meta store (pluginStorageMeta), but legacy/V2 keys have no record and show
     // as unknown. Edit/delete are allowed directly, guarded by confirm.
     import ShButton from 'src/lib/UI/GUI/ShButton.svelte'
-    import ShInput from 'src/lib/UI/GUI/ShInput.svelte'
+    import ShSearchInput from 'src/lib/UI/GUI/ShSearchInput.svelte'
+    import { onDestroy } from 'svelte'
     import ShDialog from 'src/lib/UI/GUI/ShDialog.svelte'
     import ShBadge from 'src/lib/UI/GUI/ShBadge.svelte'
     import ShToggle from 'src/lib/UI/GUI/ShToggle.svelte'
@@ -70,6 +71,15 @@
     let editing = $state(false)
     let editText = $state('')
     let saving = $state(false)
+    let removing = $state(false)
+    const busy = $derived(saving || removing)
+    let detailToken = 0
+    let disposed = false
+    onDestroy(() => {
+        disposed = true
+        loadToken++
+        detailToken++
+    })
 
     const filtered = $derived.by(() => {
         const k = searchKey.trim().toLowerCase()
@@ -126,22 +136,24 @@
         await idb.setItem(key, value)
     }
 
-    async function backendRemove(key: string): Promise<void> {
+    async function backendRemove(target: BackendId, key: string): Promise<void> {
         // Drop the value, then its origin record so the sidecar doesn't keep a
         // dangling entry. (The idb instance here has no owner, so its own
         // removeItem won't touch meta — we clean it explicitly.)
-        if (backend === 'save') {
+        if (target === 'save') {
             await pluginStorageStore.removeItem(key)
-        } else if (backend === 'local') {
+        } else if (target === 'local') {
             safeLocal.removeItem(key)
         } else {
             await idb.removeItem(key)
         }
-        await removeOwner(backend, key)
+        await removeOwner(target, key)
     }
 
     // ── actions ────────────────────────────────────────────────────────────
     async function load() {
+        if (disposed) return
+        detailToken++
         const token = ++loadToken
         loading = true
         loadError = null
@@ -185,6 +197,7 @@
                     continue
                 }
                 const raw = await read(key)
+                if (token !== loadToken) return
                 list.push({ key, raw, ...describePluginStorageValue(raw), owner: owners[key], loaded: true })
                 loadProgress = i + 1
                 // Periodically yield to keep the UI responsive and let the
@@ -215,15 +228,18 @@
     }
 
     async function openDetail(entry: Entry) {
+        if (busy) return
+        const token = ++detailToken
         try {
             await ensureLoaded(entry)
         } catch (e) {
+            if (token !== detailToken) return
             notifyError(e instanceof Error ? e.message : String(e))
             return
         }
+        if (token !== detailToken) return
         selected = entry
         editing = false
-        editText = prettyPrint(entry.str)
         detailOpen = true
     }
 
@@ -243,6 +259,7 @@
 
     async function saveEdit() {
         if (!selected || !selected.jsonEditable) return
+        if (busy) return
         saving = true
         try {
             let saveValue: unknown
@@ -260,8 +277,9 @@
                     saveValue = editText
                 }
             }
-            await backendSet(selected.key, saveValue)
             const savedKey = selected.key
+            await backendSet(savedKey, saveValue)
+            if (disposed) return
             await load()
             const saved = entries.find((e) => e.key === savedKey) ?? null
             if (saved) await ensureLoaded(saved)
@@ -277,43 +295,41 @@
     }
 
     async function removeEntry(entry: Entry) {
-        const ok = await alertConfirm(language.pluginStorageDeleteConfirm(entry.key))
-        if (!ok) return
-        try {
-            await backendRemove(entry.key)
-            if (selected?.key === entry.key) detailOpen = false
-            await load()
-            notifySuccess(language.pluginStorageDeleted)
-        } catch (e) {
-            notifyError(e instanceof Error ? e.message : String(e))
-        }
+        await removeKeys([entry], language.pluginStorageDeleteConfirm(entry.key), language.pluginStorageDeleted)
     }
 
-    // Bulk-delete every entry currently shown (i.e. matching the active search /
-    // owner filter). With no filter this is the whole backend, so one button
-    // serves both partial and full clears. The label reflects which it is.
     async function removeFiltered() {
-        // Snapshot before load() swaps `entries` out from under `filtered`.
         const targets = filtered.slice()
         if (targets.length === 0) return
+        const label = BACKENDS[backendIndex].label()
+        const message = targets.length === entries.length
+            ? language.pluginStorageBulkDeleteAllConfirm(label, targets.length)
+            : language.pluginStorageBulkDeleteConfirm(label, targets.length)
+        await removeKeys(targets, message, language.pluginStorageBulkDeleted(targets.length))
+    }
 
-        const isAll = targets.length === entries.length
-        const backendLabel = BACKENDS[backendIndex].label()
-        const msg = isAll
-            ? language.pluginStorageBulkDeleteAllConfirm(backendLabel, targets.length)
-            : language.pluginStorageBulkDeleteConfirm(backendLabel, targets.length)
-        const ok = await alertConfirm(msg)
-        if (!ok) return
-
+    async function removeKeys(targets: Entry[], message: string, success: string) {
+        if (busy) return
+        // Keep the entire confirmed batch and its owner metadata on the
+        // original backend, including across a slow response or unmount.
+        const target = backend
+        removing = true
+        detailToken++
         try {
-            for (const e of targets) await backendRemove(e.key)
-            detailOpen = false
-            await load()
-            notifySuccess(language.pluginStorageBulkDeleted(targets.length))
+            if (!await alertConfirm(message) || disposed) return
+            try {
+                for (const entry of targets) await backendRemove(target, entry.key)
+                notifySuccess(success)
+            } finally {
+                // A failed batch may have removed some keys already.
+                detailOpen = false
+                selected = null
+                await load()
+            }
         } catch (e) {
             notifyError(e instanceof Error ? e.message : String(e))
-            // Re-sync the UI to whatever actually got removed on partial failure.
-            await load()
+        } finally {
+            removing = false
         }
     }
 
@@ -323,6 +339,8 @@
         const idx = backendIndex
         if (idx === loadedIndex) return
         loadedIndex = idx
+        selected = null
+        detailOpen = false
         searchKey = ''
         searchVal = ''
         ownerFilter = ''
@@ -340,7 +358,7 @@
         <ShToggle
             size="sm"
             pressed={backendIndex === i}
-            disabled={backendIndex === i}
+            disabled={busy || backendIndex === i}
             onPressedChange={() => (backendIndex = i)}
             className="disabled:opacity-100"
         >
@@ -352,8 +370,8 @@
 
 <!-- Search -->
 <div class="flex flex-col sm:flex-row gap-2 mb-3">
-    <ShInput bind:value={searchKey} placeholder={language.pluginStorageSearchKey} />
-    <ShInput bind:value={searchVal} placeholder={language.pluginStorageSearchValue} />
+    <ShSearchInput className="flex-1" bind:value={searchKey} placeholder={language.pluginStorageSearchKey} />
+    <ShSearchInput className="flex-1" bind:value={searchVal} placeholder={backend === 'save' ? language.pluginStorageSearchLoaded : language.pluginStorageSearchValue} />
 </div>
 
 <!-- Origin filter: System-Logs-style toggle chips. No chip selected = all.
@@ -378,23 +396,23 @@
 {/if}
 
 <!-- Count + bulk delete + refresh -->
-<div class="flex items-center justify-between mb-2">
+<div class="flex flex-wrap items-center justify-between gap-2 mb-2">
     <span class="text-textcolor2 text-xs">
         <ShBadge variant="secondary">{filtered.length}</ShBadge> / {entries.length} keys
     </span>
-    <div class="flex items-center gap-1">
+    <div class="flex flex-wrap items-center gap-1">
         <ShButton
             variant="destructive"
             size="sm"
             onclick={removeFiltered}
-            disabled={loading || filtered.length === 0}
+            disabled={busy || loading || filtered.length === 0}
         >
             <Trash2Icon size={14} />
             {isFiltered
                 ? language.pluginStorageBulkDeleteShown(filtered.length)
                 : language.pluginStorageBulkDeleteAll(filtered.length)}
         </ShButton>
-        <ShButton variant="ghost" size="sm" onclick={load} disabled={loading}>
+        <ShButton variant="ghost" size="sm" onclick={load} disabled={busy || loading}>
             <RefreshCwIcon size={14} class={loading ? 'animate-spin' : ''} />
             {language.pluginStorageRefresh}
         </ShButton>
@@ -419,7 +437,7 @@
             <span class="text-xs opacity-60">{loadError}</span>
         </div>
     {:else if filtered.length === 0}
-        <div class="text-textcolor2 text-sm text-center py-12">{language.pluginStorageEmpty}</div>
+        <div role="status" class="text-textcolor2 text-sm text-center py-12">{isFiltered ? language.searchNoResults : language.pluginStorageEmpty}</div>
     {:else}
         {#each filtered as entry (entry.key)}
             <div
@@ -427,7 +445,7 @@
                 role="button"
                 tabindex="0"
                 onclick={() => openDetail(entry)}
-                onkeydown={(e) => { if (e.key === 'Enter') openDetail(entry) }}
+                onkeydown={(e) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); openDetail(entry) } }}
             >
                 <span class="font-mono text-sm text-textcolor truncate flex-1 min-w-0" title={entry.key}>{entry.key}</span>
                 {#if entry.owner}
@@ -439,8 +457,8 @@
                 {/if}
                 <span class="text-textcolor2 text-xs shrink-0 tabular-nums" title={`${entry.binarySize ? language.pluginStorageMetaBinarySize : language.pluginStorageMetaSize}: ${entry.size.toLocaleString()} B`}>{formatSize(entry.size)}</span>
                 <button
-                    class="shrink-0 text-textcolor2 hover:text-red-400 opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer p-1"
-                    aria-label={language.remove}
+                    class="shrink-0 text-textcolor2 hover:text-draculared hover:bg-selected/30 rounded-md cursor-pointer p-2"
+                    disabled={busy} aria-label={language.remove}
                     onclick={(e) => { e.stopPropagation(); removeEntry(entry) }}
                 >
                     <Trash2Icon size={15} />
@@ -483,7 +501,7 @@
         {/if}
     {/if}
     {#snippet footer()}
-        <div class="flex justify-end gap-2">
+        <div class="flex flex-wrap justify-end gap-2">
             {#if editing}
                 <ShButton variant="outline" onclick={formatJson} disabled={saving}>
                     <AlignLeftIcon size={14} />
@@ -497,14 +515,14 @@
                     {language.pluginStorageSave}
                 </ShButton>
             {:else}
-                <ShButton variant="destructive" onclick={() => selected && removeEntry(selected)}>
+                <ShButton variant="destructive" disabled={busy} onclick={() => selected && removeEntry(selected)}>
                     <Trash2Icon size={14} />
                     {language.remove}
                 </ShButton>
                 <ShButton variant="outline" onclick={() => (detailOpen = false)}>
                     {language.close}
                 </ShButton>
-                <ShButton variant="primary" onclick={startEdit} disabled={!selected?.jsonEditable}>
+                <ShButton variant="primary" onclick={startEdit} disabled={busy || !selected?.jsonEditable}>
                     <PencilIcon size={14} />
                     {language.edit}
                 </ShButton>

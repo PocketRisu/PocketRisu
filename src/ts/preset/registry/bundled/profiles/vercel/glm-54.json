@@ -1,0 +1,82 @@
+{
+  "id": "vercel:glm-54",
+  "version": 1,
+  "updatedAt": 1797075345920,
+  "displayName": "GLM 5.4",
+  "displayNameI18n": {
+    "ko": "GLM 5.4"
+  },
+  "providerBaseId": "vercel",
+  "description": "GLM 5.4 via Vercel AI Gateway (zai/glm-5.4).",
+  "descriptionI18n": {
+    "ko": "GLM 5.4 (Vercel AI Gateway, zai/glm-5.4)."
+  },
+  "tags": [
+    "vercel",
+    "glm"
+  ],
+  "sortOrder": 598,
+  "modelId": "zai/glm-5.4",
+  "endpoint": {
+    "kind": "static",
+    "url": "https://ai-gateway.vercel.sh/v1/chat/completions"
+  },
+  "auth": {
+    "kind": "bearer",
+    "fields": [
+      "apiKey"
+    ]
+  },
+  "defaults": {},
+  "schema": [
+    {
+      "key": "reasoning_effort",
+      "type": "string",
+      "label": "Reasoning Effort",
+      "enum": [
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        },
+        {
+          "value": "max",
+          "label": "Max"
+        }
+      ],
+      "mapsTo": {
+        "target": "body",
+        "path": "reasoning.effort"
+      }
+    }
+  ],
+  "uiSchema": {
+    "groups": [],
+    "fields": []
+  },
+  "capabilities": [
+    "streaming",
+    "reasoning",
+    "vision",
+    "tools",
+    "json"
+  ],
+  "sourceUrls": [
+    "https://ai-gateway.vercel.sh/v1/models",
+    "https://vercel.com/docs/ai-gateway",
+    "https://vercel.com/docs/ai-gateway/sdks-and-apis/openai-chat-completions/reasoning"
+  ],
+  "limits": {
+    "known": true,
+    "contextWindowTokens": 1048576,
+    "maxOutputTokens": 262144,
+    "sourceUrls": [
+      "https://ai-gateway.vercel.sh/v1/models"
+    ]
+  },
+  "recommendedTokenizer": "tik",
+  "profileStatus": "current"
+}

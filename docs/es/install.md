@@ -139,6 +139,8 @@ docker compose pull && docker compose up -d
 
 Todos los datos (chats, personajes, etc.) se almacenan en el volumen de Docker `risuai-save`. Los datos se conservan al actualizar.
 
+Para ocultar las estadísticas públicas de uso y dejar de consultarlas, configura la variable de entorno `RISU_PUBLIC_STATS_CHECK=false` y reinicia el servidor. La búsqueda de actualizaciones se controla por separado con `RISU_UPDATE_CHECK`.
+
 
 ---
 

@@ -1,22 +1,22 @@
 {
   "id": "nanogpt:deepseek-v4-pro",
-  "version": 1,
-  "updatedAt": 1781103554581,
+  "version": 2,
+  "updatedAt": 1797075345920,
   "displayName": "DeepSeek V4 Pro",
   "displayNameI18n": {
     "ko": "DeepSeek V4 Pro"
   },
   "providerBaseId": "nanogpt",
-  "description": "DeepSeek V4 Pro via NanoGPT (deepseek/deepseek-v4-pro).",
+  "description": "DeepSeek V4 Pro via NanoGPT (deepseek/deepseek-v4-pro-0813).",
   "descriptionI18n": {
-    "ko": "DeepSeek V4 Pro (NanoGPT, deepseek/deepseek-v4-pro)."
+    "ko": "DeepSeek V4 Pro (NanoGPT, deepseek/deepseek-v4-pro-0813)."
   },
   "tags": [
     "nanogpt",
     "deepseek"
   ],
   "sortOrder": 529,
-  "modelId": "deepseek/deepseek-v4-pro",
+  "modelId": "deepseek/deepseek-v4-pro-0813",
   "endpoint": {
     "kind": "static",
     "url": "https://nano-gpt.com/api/v1/chat/completions"
@@ -28,7 +28,55 @@
     ]
   },
   "defaults": {},
-  "schema": [],
+  "schema": [
+    {
+      "key": "modelId",
+      "type": "string",
+      "label": "Model ID",
+      "description": "If an existing preset still uses deepseek/deepseek-v4-pro, select deepseek/deepseek-v4-pro-0813.",
+      "required": true,
+      "mapsTo": {
+        "target": "body",
+        "path": "model"
+      },
+      "descriptionI18n": {
+        "ko": "기존 프리셋에 deepseek/deepseek-v4-pro 값이 남아 있으면 deepseek/deepseek-v4-pro-0813 값을 선택하세요."
+      },
+      "enum": [
+        {
+          "value": "deepseek/deepseek-v4-pro-0813",
+          "label": "deepseek/deepseek-v4-pro-0813"
+        }
+      ]
+    },
+    {
+      "key": "reasoning_effort",
+      "type": "string",
+      "label": "Reasoning Effort",
+      "enum": [
+        {
+          "value": "none",
+          "label": "None"
+        },
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        },
+        {
+          "value": "max",
+          "label": "Max"
+        }
+      ],
+      "mapsTo": {
+        "target": "body",
+        "path": "reasoning_effort"
+      }
+    }
+  ],
   "uiSchema": {
     "groups": [],
     "fields": []
@@ -40,20 +88,16 @@
     "json"
   ],
   "sourceUrls": [
-    "https://nano-gpt.com/api/v1/models",
+    "https://nano-gpt.com/api/v1/models?detailed=true",
     "https://nano-gpt.com/docs"
   ],
   "limits": {
     "known": true,
     "contextWindowTokens": 1048576,
-    "notes": "Native model spec; NanoGPT does not expose per-model limits via /api/v1/models.",
-    "notesI18n": {
-      "ko": "모델 자체 스펙 기준. NanoGPT는 /api/v1/models로 모델별 한도를 노출하지 않습니다."
-    },
+    "maxOutputTokens": 384000,
     "sourceUrls": [
-      "https://nano-gpt.com/api/v1/models"
-    ],
-    "maxOutputTokens": 384000
+      "https://nano-gpt.com/api/v1/models?detailed=true"
+    ]
   },
   "recommendedTokenizer": "deepseek",
   "profileStatus": "current"

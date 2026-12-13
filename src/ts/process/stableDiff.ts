@@ -8,6 +8,7 @@ import { CharEmotion } from "../stores.svelte"
 import type { OpenAIChat } from "./index.svelte"
 import { processZip } from "./processzip"
 import random from "lodash/random"
+import { buildNAICharacterPrompts, naiEmphasis, type NAIImageGenOptions } from "./naiCharacterPrompts"
 
 function describeFormData(formData: FormData): string {
     const parts: string[] = []
@@ -138,13 +139,9 @@ export async function generateAIImage(genPrompt:string, currentChar:character, n
     if(db.sdProvider === 'novelai'){
         const dimensions = applyImageOrientation(db.NAIImgConfig.width, db.NAIImgConfig.height, options?.orientation)
 
-        genPrompt = genPrompt
-            .replaceAll('\\(', "♧")
-            .replaceAll('\\)', "♤")
-            .replaceAll('(','{')
-            .replaceAll(')','}')
-            .replaceAll('♧','(')
-            .replaceAll('♤',')')
+        genPrompt = naiEmphasis(genPrompt)
+        const { useCoords, posCharCaptions, negCharCaptions, characterPrompts } =
+            buildNAICharacterPrompts(db.NAIImgModel.startsWith('nai-diffusion-4') ? options : undefined)
 
         let reqlist:any = {}
 
@@ -176,20 +173,21 @@ export async function generateAIImage(genPrompt:string, currentChar:character, n
                     "legacy": false,
                     //add v4
                     "autoSmea": false,
-                    "use_coords": false,
+                    "use_coords": useCoords,
+                    "characterPrompts": characterPrompts,
                     "legacy_uc": db.NAIImgConfig.legacy_uc,
                     "v4_prompt":{
                         caption:{
                             base_caption:genPrompt,
-                            char_captions: []
+                            char_captions: posCharCaptions
                         },
-                        use_coords: false,
+                        use_coords: useCoords,
                         use_order: true,
                     },
                     "v4_negative_prompt":{
                         caption:{
                             base_caption:neg,
-                            char_captions: []
+                            char_captions: negCharCaptions
                         },
                         legacy_uc: db.NAIImgConfig.legacy_uc,
                     },
@@ -983,7 +981,7 @@ export async function generateAIImage(genPrompt:string, currentChar:character, n
 
 export type ImageOrientation = 'landscape' | 'portrait'
 
-export interface ImageGenerationOptions {
+export interface ImageGenerationOptions extends NAIImageGenOptions {
     orientation?: ImageOrientation
 }
 

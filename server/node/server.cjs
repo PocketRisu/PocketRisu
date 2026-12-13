@@ -40,6 +40,7 @@ const {
     normalizeJSON,
     normalizeForwardHeaders,
     hasRemoteBlocks,
+    hasSplitChatBlocks,
     timingSafeStringEqual,
     buildReverseProxyHeaders,
     serializeForwardBody,
@@ -1846,6 +1847,7 @@ function stopTunnel() {
 // ── Update check ─────────────────────────────────────────────────────────────
 const UPDATE_CHECK_DISABLED = process.env.RISU_UPDATE_CHECK === 'false';
 const UPDATE_CHECK_URL = process.env.RISU_UPDATE_URL || 'https://risu-update-worker.nodridan.workers.dev/check';
+const PUBLIC_STATS_DISABLED = process.env.RISU_PUBLIC_STATS_CHECK === 'false';
 const PUBLIC_STATS_URL = (process.env.RISU_UPDATE_URL || 'https://risu-update-worker.nodridan.workers.dev/check').replace(/\/check$/, '/api/public-stats');
 
 // Re-read on each call so non-portable updates (docker/git pull) without a
@@ -3879,8 +3881,8 @@ const reverseProxyFunc = async (req, res, next) => {
             abortMessage: 'Proxy request aborted',
         });
         sendProxyResponseHeaders(originalResponse, res);
-        // Send response body to client (204/304/HEAD responses have null body).
-        if (originalResponse.status === 204 || originalResponse.status === 304 || req.method === 'HEAD' || !originalResponse.body) {
+        // Send response body to client (204/205/304/HEAD responses have null body).
+        if (originalResponse.status === 204 || originalResponse.status === 205 || originalResponse.status === 304 || req.method === 'HEAD' || !originalResponse.body) {
             originalResponse.body?.resume?.();
             res.end();
         } else {
@@ -5880,7 +5882,9 @@ async function buildFullExportDbValue() {
     // (which importers would silently drop).
     const hasArchive = kvList(ARCHIVE_META_PREFIX).length > 0 || kvList(ARCHIVE_PREFIX).length > 0
         || (dbCache[DB_HEX_KEY] ? archivedStubsOf(dbCache[DB_HEX_KEY]).length > 0 : false);
-    if (!hasPluginRows && !hasArchive) return raw;
+    // A copied upstream folder can still hold split chats before the first
+    // PocketRisu save. Older readers need ordinary inline chats in the export.
+    if (!hasPluginRows && !hasArchive && !hasSplitChatBlocks(raw)) return raw;
     const dbObj = await decodeRisuSave(raw);
     if (hasPluginRows) {
         const fromDb = dbObj.pluginCustomStorage;
@@ -9326,6 +9330,7 @@ app.post('/api/inlays/compress', sessionAuthMiddleware, async (req, res) => {
 
 // ── Public stats proxy ───────────────────────────────────────────────────────
 app.get('/api/public-stats', async (req, res) => {
+    if (PUBLIC_STATS_DISABLED) return res.json({ disabled: true });
     try {
         const r = await fetch(PUBLIC_STATS_URL);
         if (!r.ok) { res.status(r.status).json({ error: 'upstream error' }); return; }

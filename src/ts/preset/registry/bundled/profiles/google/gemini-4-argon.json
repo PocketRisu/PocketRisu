@@ -1,6 +1,6 @@
 {
   "id": "google:gemini-4-argon",
-  "version": 2,
+  "version": 3,
   "displayName": "Gemini 4 Argon",
   "displayNameI18n": {
     "ko": "Gemini 4 Argon"
@@ -18,7 +18,7 @@
   ],
   "sortOrder": 295,
   "modelId": "gemini-4-argon",
-  "updatedAt": 1795078641125,
+  "updatedAt": 1797075345920,
   "endpoint": {
     "kind": "static",
     "url": "https://generativelanguage.googleapis.com/v1beta/models"
@@ -328,5 +328,9 @@
     ]
   },
   "recommendedTokenizer": "gemma",
-  "profileStatus": "current"
+  "profileStatus": "deprecated",
+  "statusReason": "Google deprecated Gemini 4 Argon. From December 15, 2026, Gemini API requests automatically route to Gemini 4 Carbon.",
+  "statusSourceUrls": [
+    "https://aistudio.google.com/docs/deprecations#gemini-4-models"
+  ]
 }

@@ -56,9 +56,9 @@
         onclick={(e) => e.stopPropagation()}
     >
          <!-- Header Toolbar -->
-         <div class="flex items-center justify-between">
+         <div class="flex flex-wrap items-center justify-between gap-y-2">
             <h2 class="text-xl font-bold">Popup Editor</h2>
-            <div class="flex items-center gap-2">
+            <div class="ml-auto flex flex-wrap items-center gap-2">
                 {#if ['markdown', 'cbs'].includes(languageMode)}
                     {#if !previewing}
                         <select
@@ -70,7 +70,7 @@
                         </select>
                     {/if}
                     <button
-                        class="bg-primary text-white px-3 py-1 rounded hover:bg-primary/90 transition"
+                        class="whitespace-nowrap bg-primary text-white px-3 py-1 rounded hover:bg-primary/90 transition"
                         onclick={() => (previewing = !previewing)}
                     >
                         {previewing ? language.edit : language.preview}

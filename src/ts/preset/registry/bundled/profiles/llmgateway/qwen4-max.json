@@ -1,0 +1,91 @@
+{
+  "id": "llmgateway:qwen4-max",
+  "version": 1,
+  "updatedAt": 1797075345920,
+  "displayName": "Qwen4 Max",
+  "displayNameI18n": {
+    "ko": "Qwen4 Max"
+  },
+  "providerBaseId": "llmgateway",
+  "description": "Qwen4 Max via LLM Gateway (qwen4-max).",
+  "descriptionI18n": {
+    "ko": "Qwen4 Max (LLM Gateway, qwen4-max)."
+  },
+  "tags": [
+    "llmgateway",
+    "qwen"
+  ],
+  "sortOrder": 610,
+  "modelId": "qwen4-max",
+  "endpoint": {
+    "kind": "static",
+    "url": "https://api.llmgateway.io/v1/chat/completions"
+  },
+  "auth": {
+    "kind": "bearer",
+    "fields": [
+      "apiKey"
+    ]
+  },
+  "defaults": {},
+  "schema": [
+    {
+      "key": "reasoning_effort",
+      "type": "string",
+      "label": "Reasoning Effort",
+      "mapsTo": {
+        "target": "body",
+        "path": "reasoning_effort"
+      },
+      "enum": [
+        {
+          "value": "none",
+          "label": "None"
+        },
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        }
+      ]
+    }
+  ],
+  "uiSchema": {
+    "groups": [],
+    "fields": [
+      {
+        "key": "reasoning_effort",
+        "widget": "combobox",
+        "visibility": "basic",
+        "group": "generation",
+        "order": 8
+      }
+    ]
+  },
+  "capabilities": [
+    "streaming",
+    "reasoning",
+    "vision",
+    "tools",
+    "json"
+  ],
+  "sourceUrls": [
+    "https://docs.llmgateway.io/",
+    "https://api.llmgateway.io/v1/models",
+    "https://github.com/theopenco/llmgateway",
+    "https://docs.llmgateway.io/features/reasoning"
+  ],
+  "limits": {
+    "known": true,
+    "contextWindowTokens": 1000000,
+    "maxOutputTokens": 131072,
+    "sourceUrls": [
+      "https://api.llmgateway.io/v1/models"
+    ]
+  },
+  "recommendedTokenizer": "tik",
+  "profileStatus": "current"
+}

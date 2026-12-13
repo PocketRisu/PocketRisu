@@ -62,13 +62,6 @@ export const searchManifestEntries: ManualSearchEntry[] = [
     //    sub-tab granularity. When upstream adds a new provider, append its
     //    name to the keywords of the matching sub-tab.)
     {
-        id: 'manual.otherbots.longTermMemory',
-        label: () => language.longTermMemory,
-        keywords: ['memory', 'supamemory', 'hypamemory', 'hypa', 'embedding', '기억', '장기기억', '메모리'],
-        route: SettingsRoute.OtherBots,
-        subTab: 0,
-    },
-    {
         id: 'manual.otherbots.tts',
         label: () => 'TTS',
         keywords: ['tts', 'voice', 'speech', 'elevenlabs', 'novelai tts', '음성', '보이스', '낭독'],
@@ -94,8 +87,121 @@ export const searchManifestEntries: ManualSearchEntry[] = [
         subTab: 3,
     },
 
+    // Tab labels are otherwise only present in breadcrumbs.
+    {
+        id: 'manual.memory.presets',
+        label: () => language.longTermMemory,
+        keywords: ['long term memory', 'memory preset', 'hypamemory', 'hypa', '기억', '장기 기억', '장기기억', '메모리'],
+        route: SettingsRoute.LongTermMemory,
+        subTab: 0,
+    },
+    {
+        id: 'manual.memory.embedding',
+        label: () => language.embedding,
+        keywords: ['embedding', '임베딩', 'hypamodel', 'minilm', 'bge', 'nomic'],
+        route: SettingsRoute.LongTermMemory,
+        subTab: 1,
+    },
+    {
+        id: 'manual.modelPreset.keys',
+        label: () => language.apiKeyManagerMenu,
+        keywords: ['api key manager', 'manage api keys', 'api 키 관리', 'api키', '키 관리'],
+        route: SettingsRoute.ModelPreset,
+        subTab: 1,
+    },
+    {
+        id: 'manual.modelPreset.options',
+        label: () => language.modelPresetTabOptions,
+        keywords: ['model preset settings', 'model preset options', '모델 프리셋 설정'],
+        route: SettingsRoute.ModelPreset,
+        subTab: 2,
+    },
+    {
+        id: 'manual.inlay.settings',
+        label: () => language.settings,
+        keywords: ['inlay settings', '인레이 설정'],
+        route: SettingsRoute.InlayImageGallery,
+        subTab: 1,
+    },
+    {
+        id: 'manual.inlay.list',
+        label: () => language.playground.inlayImageList,
+        keywords: ['inlay list', '인레이 목록'],
+        route: SettingsRoute.InlayImageGallery,
+        subTab: 0,
+    },
+    {
+        id: 'manual.display.theme',
+        label: () => language.theme,
+        keywords: ['theme', '테마'],
+        route: SettingsRoute.Display,
+        subTab: 0,
+    },
+    {
+        id: 'manual.display.size',
+        label: () => language.sizeAndSpeed,
+        keywords: ['size and speed', '크기와 속도'],
+        route: SettingsRoute.Display,
+        subTab: 1,
+    },
+    {
+        id: 'manual.accessibility.editing',
+        label: () => language.accTabEditing,
+        keywords: ['editing', '편집'],
+        route: SettingsRoute.Accessibility,
+        subTab: 0,
+    },
+    {
+        id: 'manual.accessibility.scroll',
+        label: () => language.accTabScroll,
+        keywords: ['scroll', '스크롤'],
+        route: SettingsRoute.Accessibility,
+        subTab: 1,
+    },
+    {
+        id: 'manual.accessibility.sidebar',
+        label: () => language.accTabSidebar,
+        keywords: ['sidebar', '사이드바'],
+        route: SettingsRoute.Accessibility,
+        subTab: 2,
+    },
+    {
+        id: 'manual.advanced.prompt',
+        label: () => language.advTabPrompt,
+        keywords: ['prompt & generation', '프롬프트·생성', '프롬프트 생성'],
+        route: SettingsRoute.Advanced,
+        subTab: 0,
+    },
+    {
+        id: 'manual.advanced.request',
+        label: () => language.advTabRequest,
+        keywords: ['request & model', '요청·모델', '요청 모델'],
+        route: SettingsRoute.Advanced,
+        subTab: 1,
+    },
+    {
+        id: 'manual.advanced.assets',
+        label: () => language.advTabAssets,
+        keywords: ['display & assets', '화면·에셋', '화면 에셋'],
+        route: SettingsRoute.Advanced,
+        subTab: 2,
+    },
+    {
+        id: 'manual.advanced.dev',
+        label: () => language.advTabDev,
+        keywords: ['developer & experimental', '개발·실험', '개발 실험'],
+        route: SettingsRoute.Advanced,
+        subTab: 3,
+    },
+
     // ── Page-name entries: make every sidebar menu findable by its own
     //    name (declarative pages index their *items*, not the page itself)
+    {
+        id: 'manual.page.system',
+        label: () => language.system,
+        keywords: ['system', '시스템'],
+        route: SettingsRoute.System,
+    },
     {
         id: 'manual.page.chatBot',
         label: () => language.chatBot,
@@ -131,12 +237,6 @@ export const searchManifestEntries: ManualSearchEntry[] = [
         label: () => language.soundAndNotification,
         keywords: ['sound', 'notification', 'volume', 'alarm', '소리', '알림', '효과음', '볼륨'],
         route: SettingsRoute.SoundAndNotification,
-    },
-    {
-        id: 'manual.page.prompt',
-        label: () => language.promptTemplate,
-        keywords: ['prompt', 'main prompt', 'jailbreak', 'global note', '프롬프트'],
-        route: SettingsRoute.Prompt,
     },
     {
         id: 'manual.page.promptPreset',
@@ -199,6 +299,7 @@ export const searchManifestEntries: ManualSearchEntry[] = [
         label: () => language.modelPresetMenu,
         keywords: ['model preset', 'preset', '모델 프리셋', '프리셋'],
         route: SettingsRoute.ModelPreset,
+        subTab: 0,
     },
     {
         // Tab-name entry. The tab's settings are indexed declaratively
