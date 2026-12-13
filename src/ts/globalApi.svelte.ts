@@ -2455,7 +2455,15 @@ export async function getFetchLogs(limit = 20) {
  * @param {string} url - The URL to open.
  */
 export function openURL(url: string) {
-    window.open(url, "_blank")
+    try {
+        const parsed = new URL(url)
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:' && parsed.protocol !== 'mailto:') {
+            return
+        }
+        window.open(parsed.href, "_blank", "noopener,noreferrer")
+    } catch {
+        // Ignore malformed or relative URLs
+    }
 }
 
 /**

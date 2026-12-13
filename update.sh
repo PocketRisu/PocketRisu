@@ -9,6 +9,8 @@ info()  { printf '\033[1;34m[INFO]\033[0m  %s\n' "$*"; }
 warn()  { printf '\033[1;33m[WARN]\033[0m  %s\n' "$*"; }
 error() { printf '\033[1;31m[ERROR]\033[0m %s\n' "$*"; exit 1; }
 
+error "Automatic update is unavailable until release authenticity verification is supported. Install the latest release manually."
+
 # ── Check current version ─────────────────────────────────────────────────────
 
 CURRENT=""
