@@ -132,11 +132,9 @@ jobs:
             $(printf "${IMAGE}@sha256:%s " *)
 
       # Dual publish to legacy GHCR path for v1.5.x Docker users
-      # (ghcr.io/mrbart3885/risuai-nodeonly). PAT belongs to mrbart3885 account.
-      # Required: if the PAT is missing/rotated, this step fails loudly so we don't
-      # silently leave existing Docker users on a stale image. Verify GHCR_LEGACY_PAT
-      # is set before tagging a release.
+      # (ghcr.io/mrbart3885/risuai-nodeonly). Only runs on the upstream repo.
       - name: Log in to legacy GHCR
+        if: github.repository == 'PocketRisu/PocketRisu'
         uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
@@ -144,6 +142,7 @@ jobs:
           password: ${{ secrets.GHCR_LEGACY_PAT }}
 
       - name: Create legacy manifest list and push
+        if: github.repository == 'PocketRisu/PocketRisu'
         working-directory: /tmp/digests
         shell: bash
         run: |

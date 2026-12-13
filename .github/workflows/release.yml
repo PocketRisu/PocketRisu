@@ -367,8 +367,138 @@ jobs:
             RisuAI-NodeOnly-*
           retention-days: 1
 
+  rust-server:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: win
+            arch: x64
+          - os: ubuntu-latest
+            platform: linux
+            arch: x64
+          - os: ubuntu-24.04-arm
+            platform: linux
+            arch: arm64
+          - os: macos-latest
+            platform: macos
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server/rust -> target
+
+      - name: Build Rust server binaries
+        run: cargo build --release --locked --manifest-path server/rust/Cargo.toml --workspace
+
+      - name: Download build artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: app-build
+          path: app-build/
+
+      - name: Extract version
+        id: version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_NAME" == v* ]]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> $GITHUB_OUTPUT
+          else
+            echo "version=$(node -e "console.log(require('./app-build/package.json').version)")" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Assemble Rust portable package
+        shell: bash
+        run: |
+          mkdir -p rust-portable
+          cp -R app-build/dist rust-portable/dist
+          cp app-build/package.json rust-portable/package.json
+          if [ "${{ matrix.platform }}" = "win" ]; then
+            cp server/rust/target/release/pocketrisu-server.exe rust-portable/
+            cp server/rust/target/release/pocketrisu-backup.exe rust-portable/
+            printf '@echo off\r\ncd /d "%%~dp0"\r\nif "%%PORT%%"=="" set PORT=16177\r\n"%%~dp0pocketrisu-server.exe" --port "%%PORT%%" --dist "%%~dp0dist" --save "%%~dp0save"\r\n' > rust-portable/start.bat
+          else
+            cp server/rust/target/release/pocketrisu-server rust-portable/
+            cp server/rust/target/release/pocketrisu-backup rust-portable/
+            chmod +x rust-portable/pocketrisu-server rust-portable/pocketrisu-backup
+            cat > rust-portable/start.sh << 'EOF'
+          #!/bin/bash
+          SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+          cd "$SCRIPT_DIR"
+          PORT="${PORT:-16177}"
+          exec ./pocketrisu-server --port "$PORT" --dist ./dist --save ./save
+          EOF
+            chmod +x rust-portable/start.sh
+          fi
+          touch rust-portable/.portable
+
+      - name: Smoke test Rust server boot
+        shell: bash
+        run: |
+          cd rust-portable
+          if [ "${{ matrix.platform }}" = "win" ]; then BIN=./pocketrisu-server.exe; else BIN=./pocketrisu-server; fi
+          "$BIN" --port 6099 --dist ./dist --save ./save --no-tls > smoke.log 2>&1 &
+          SERVER_PID=$!
+          OK=0
+          for i in $(seq 1 30); do
+            if curl -fsS -o /dev/null http://127.0.0.1:6099/healthz 2>/dev/null; then OK=1; break; fi
+            sleep 1
+          done
+          kill $SERVER_PID 2>/dev/null || true
+          wait $SERVER_PID 2>/dev/null || true
+          if [ "$OK" != "1" ]; then
+            echo "Rust server failed to respond on port 6099. Boot log:"
+            cat smoke.log
+            exit 1
+          fi
+          echo "Rust server booted and served /healthz successfully."
+          for i in 1 2 3; do
+            rm -rf save backups smoke.log 2>/dev/null && break
+            sleep 2
+          done
+          if [ -e save ] || [ -e backups ] || [ -e smoke.log ]; then
+            echo "Failed to remove smoke test artifacts."
+            exit 1
+          fi
+
+      - name: Package Rust portable (Windows)
+        if: matrix.platform == 'win'
+        shell: bash
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          NAME="PocketRisu-Rust-v${VERSION}-win-x64"
+          cd rust-portable
+          7z a -tzip "../${NAME}.zip" .
+
+      - name: Package Rust portable (Unix)
+        if: matrix.platform != 'win'
+        shell: bash
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          NAME="PocketRisu-Rust-v${VERSION}-${{ matrix.platform }}-${{ matrix.arch }}"
+          mv rust-portable "$NAME"
+          tar -czf "${NAME}.tar.gz" "$NAME"
+          rm -rf "$NAME"
+
+      - name: Upload Rust portable artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-server-${{ matrix.platform }}-${{ matrix.arch }}
+          path: PocketRisu-Rust-*
+          retention-days: 1
+
   release:
-    needs: portable
+    needs: [portable, rust-server]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -380,6 +510,16 @@ jobs:
           pattern: portable-*
           merge-multiple: true
 
+      - name: Download all Rust portable artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: rust-server-*
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: LC_ALL=C sha256sum PocketRisu-* RisuAI-NodeOnly-* | sort -k2 > SHA256SUMS.txt
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
@@ -390,3 +530,4 @@ jobs:
           files: |
             PocketRisu-*
             RisuAI-NodeOnly-*
+            SHA256SUMS.txt

@@ -45,6 +45,25 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Verify client version alignment
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const tauri = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8")).version;
+            const cargo = (fs.readFileSync("src-tauri/Cargo.toml", "utf8").match(/^version\s*=\s*"([^"]+)"/m) || [])[1] || "";
+            if (pkg !== tauri || pkg !== cargo) {
+              console.error(`Version mismatch: package.json=${pkg}, tauri.conf.json=${tauri}, Cargo.toml=${cargo}`);
+              process.exit(1);
+            }
+            const ref = process.env.GITHUB_REF_NAME || "";
+            if (ref.startsWith("v") && ref.slice(1) !== pkg) {
+              console.error(`Tag ${ref} does not match manifest version ${pkg}`);
+              process.exit(1);
+            }
+          '
+
       - name: Build desktop client
         run: pnpm run tauri:build
 
@@ -57,6 +76,18 @@ jobs:
             ditto -c -k --sequesterRsrc --keepParent "$app" "dist-artifacts/PocketRisu-macos-app.zip"
           done
 
+      - name: Generate client checksums (${{ matrix.platform }})
+        shell: bash
+        run: |
+          mkdir -p dist-artifacts
+          if [ "${{ matrix.platform }}" = "macos" ]; then
+            cp src-tauri/target/release/bundle/dmg/*.dmg dist-artifacts/
+            (cd dist-artifacts && shasum -a 256 *.dmg *.zip > SHA256SUMS-macos.txt)
+          else
+            cp src-tauri/target/release/bundle/msi/*.msi src-tauri/target/release/bundle/nsis/*.exe dist-artifacts/
+            (cd dist-artifacts && sha256sum *.msi *.exe > SHA256SUMS-windows.txt)
+          fi
+
       - name: Upload macOS bundle
         if: matrix.platform == 'macos'
         uses: actions/upload-artifact@v7
@@ -64,8 +95,9 @@ jobs:
           name: pocketrisu-client-macos
           if-no-files-found: error
           path: |
-            src-tauri/target/release/bundle/dmg/*.dmg
+            dist-artifacts/*.dmg
             dist-artifacts/PocketRisu-macos-app.zip
+            dist-artifacts/SHA256SUMS-macos.txt
 
       - name: Upload Windows installers
         if: matrix.platform == 'windows'
@@ -74,8 +106,9 @@ jobs:
           name: pocketrisu-client-windows
           if-no-files-found: error
           path: |
-            src-tauri/target/release/bundle/msi/*.msi
-            src-tauri/target/release/bundle/nsis/*.exe
+            dist-artifacts/*.msi
+            dist-artifacts/*.exe
+            dist-artifacts/SHA256SUMS-windows.txt
 
   android-client:
     name: Android Client (APK)
@@ -145,9 +178,18 @@ jobs:
       - name: Build Android APK (aarch64)
         run: pnpm run tauri:android:build
 
+      - name: Generate Android checksums
+        shell: bash
+        run: |
+          mkdir -p dist-artifacts
+          find src-tauri/gen/android/app/build/outputs/apk -path '*/release/*.apk' -exec cp {} dist-artifacts/ \;
+          (cd dist-artifacts && sha256sum *.apk > SHA256SUMS-android.txt)
+
       - name: Upload Android APK
         uses: actions/upload-artifact@v7
         with:
           name: pocketrisu-client-android
           if-no-files-found: error
-          path: src-tauri/gen/android/app/build/outputs/apk/**/release/*.apk
+          path: |
+            dist-artifacts/*.apk
+            dist-artifacts/SHA256SUMS-android.txt
