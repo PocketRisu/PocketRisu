@@ -50,6 +50,7 @@ const MANAGED_ENV: &[&str] = &[
     "HOST",
     "PORT",
     "POCKETRISU_ALLOW_NON_LOOPBACK",
+    "POCKETRISU_APP_DIR",
     "POCKETRISU_DEPLOYMENT_TYPE",
     "RISU_PUBLIC_STATS_CHECK",
     "RISU_TUNNEL_DISABLED",
@@ -1146,6 +1147,7 @@ fn public_stats_honours_disable_flag_and_update_url_override() {
         while !t_stop.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     let mut reader = BufReader::new(&stream);
                     let mut req_line = String::new();
@@ -1194,6 +1196,182 @@ fn public_stats_honours_disable_flag_and_update_url_override() {
         assert_eq!(json, expected_body);
         assert_eq!(*hits.lock().unwrap(), expected_hits);
     }
+
+    stop.store(true, Ordering::SeqCst);
+    if let Ok(mut s) = TcpStream::connect(mock_addr) {
+        let _ = s.write_all(b"GET /shutdown HTTP/1.1\r\nHost: mock\r\n\r\n");
+    }
+    let _ = worker.join();
+}
+
+#[test]
+fn update_check_forwards_worker_params_detects_deployment_and_falls_back_on_http_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock update upstream");
+    let mock_addr = listener.local_addr().expect("mock update addr");
+    listener.set_nonblocking(true).expect("nonblocking mock");
+    let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let return_error = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t_paths = Arc::clone(&seen_paths);
+    let t_err = Arc::clone(&return_error);
+    let t_stop = Arc::clone(&stop);
+    let worker = thread::spawn(move || {
+        while !t_stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut reader = BufReader::new(&stream);
+                    let mut req_line = String::new();
+                    let _ = reader.read_line(&mut req_line);
+                    if let Some(path) = req_line.split_whitespace().nth(1) {
+                        if path == "/shutdown" {
+                            continue;
+                        }
+                        t_paths.lock().unwrap().push(path.to_string());
+                    }
+                    let (status_line, body) = if t_err.load(Ordering::SeqCst) {
+                        ("HTTP/1.1 500 Internal Server Error", r#"{"error":"upstream failed"}"#)
+                    } else {
+                        (
+                            "HTTP/1.1 200 OK",
+                            r#"{"currentVersion":"1.19.0","latestVersion":"2.0.0","hasUpdate":true,"severity":"optional","canSelfUpdate":true}"#,
+                        )
+                    };
+                    let resp = format!(
+                        "{status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
+                Err(_) => break,
+            }
+        }
+    });
+
+    let update_url = format!("http://{mock_addr}/check");
+
+    // Case 1: .portable + package.json + encoded/long lang parameter
+    let app_dir = TempDir::new("update-portable");
+    fs::write(app_dir.path().join("package.json"), r#"{"version":"1.19.0"}"#).unwrap();
+    fs::write(app_dir.path().join(".portable"), "").unwrap();
+    let save1 = TempDir::new("update-save1");
+    let server1 = RunningServer::spawn_with(
+        &["--port", "0", "--save", save1.path().to_str().unwrap()],
+        Some(app_dir.path()),
+        &[("RISU_UPDATE_URL", &update_url)],
+    );
+    let resp1 = server1.request("GET", "/api/update-check?lang=ko%26evil=1234567890123456");
+    assert_eq!(resp1.status, 200);
+    let json1: serde_json::Value = serde_json::from_str(&resp1.body).expect("json1");
+    assert_eq!(json1["hasUpdate"], true);
+    assert_eq!(json1["deploymentType"], "portable");
+    assert_eq!(json1["canSelfUpdate"], false);
+
+    let captured1 = seen_paths.lock().unwrap().pop().expect("upstream request 1");
+    let full_url = format!("http://127.0.0.1{captured1}");
+    let parsed = reqwest::Url::parse(&full_url).expect("parse upstream query");
+    let params: std::collections::HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+    assert_eq!(params.get("v").map(String::as_str), Some("1.19.0"));
+    assert_eq!(params.get("d").map(String::as_str), Some("portable"));
+    assert!(params.get("os").is_some_and(|s| s.contains('-')));
+    assert!(params.get("id").is_some_and(|s| !s.is_empty()));
+    assert_eq!(params.get("l").map(String::as_str), Some("ko&evil=12345678"));
+    assert!(!params.contains_key("evil"));
+
+    // Case 2: empty cwd (missing package.json -> 0.0.0) + HTTP 500 error JSON fallback
+    return_error.store(true, Ordering::SeqCst);
+    let empty_dir = TempDir::new("update-empty");
+    let save2 = TempDir::new("update-save2");
+    let server2 = RunningServer::spawn_with(
+        &["--port", "0", "--save", save2.path().to_str().unwrap()],
+        Some(empty_dir.path()),
+        &[("RISU_UPDATE_URL", &update_url)],
+    );
+    let resp2 = server2.request("GET", "/api/update-check");
+    assert_eq!(resp2.status, 200);
+    let json2: serde_json::Value = serde_json::from_str(&resp2.body).expect("json2");
+    assert_eq!(json2["currentVersion"], "0.0.0");
+    assert_eq!(json2["hasUpdate"], false);
+    assert_eq!(json2["severity"], "none");
+    assert_eq!(json2["canSelfUpdate"], false);
+
+    stop.store(true, Ordering::SeqCst);
+    if let Ok(mut s) = TcpStream::connect(mock_addr) {
+        let _ = s.write_all(b"GET /shutdown HTTP/1.1\r\nHost: mock\r\n\r\n");
+    }
+    let _ = worker.join();
+}
+
+#[test]
+fn supporters_route_caches_and_respects_disable_flag() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock supporters upstream");
+    let mock_addr = listener.local_addr().expect("mock supporters addr");
+    listener.set_nonblocking(true).expect("nonblocking mock");
+    let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t_hits = Arc::clone(&hits);
+    let t_stop = Arc::clone(&stop);
+    let worker = thread::spawn(move || {
+        let body = r#"{"enabled":true,"updatedAt":null,"tiers":[],"buckets":[],"supporters":[]}"#;
+        while !t_stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut reader = BufReader::new(&stream);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).is_ok() {
+                        if let Some(path) = req_line.split_whitespace().nth(1) {
+                            if path != "/shutdown" {
+                                t_hits.lock().unwrap().push(path.to_string());
+                            }
+                        }
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
+                Err(_) => break,
+            }
+        }
+    });
+
+    let update_url = format!("http://{mock_addr}/check");
+    let save_disabled = TempDir::new("supporters-off");
+    let off = RunningServer::spawn_with(
+        &["--port", "0", "--save", save_disabled.path().to_str().unwrap()],
+        None,
+        &[("RISU_UPDATE_URL", &update_url), ("RISU_UPDATE_CHECK", "false")],
+    );
+    let off_resp = off.request("GET", "/api/supporters");
+    assert_eq!(off_resp.status, 200);
+    let off_json: serde_json::Value = serde_json::from_str(&off_resp.body).unwrap();
+    assert_eq!(off_json["disabled"], true);
+    assert!(hits.lock().unwrap().is_empty());
+
+    let save_on = TempDir::new("supporters-on");
+    let on = RunningServer::spawn_with(
+        &["--port", "0", "--save", save_on.path().to_str().unwrap()],
+        None,
+        &[("RISU_UPDATE_URL", &update_url)],
+    );
+    let first = on.request("GET", "/api/supporters");
+    let second = on.request("GET", "/api/supporters");
+    assert_eq!(first.status, 200);
+    assert_eq!(second.status, 200);
+    let first_json: serde_json::Value = serde_json::from_str(&first.body).unwrap();
+    assert_eq!(first_json["enabled"], true);
+    assert_eq!(first_json["nameUrl"], format!("http://{mock_addr}/patreon/name"));
+    assert_eq!(*hits.lock().unwrap(), vec!["/supporters".to_string()]);
 
     stop.store(true, Ordering::SeqCst);
     if let Ok(mut s) = TcpStream::connect(mock_addr) {

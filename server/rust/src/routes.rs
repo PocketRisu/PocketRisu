@@ -532,13 +532,40 @@ fn password_of(state: &AppState) -> String {
     state.client_password.lock().unwrap().clone().unwrap_or_default()
 }
 
-fn current_version() -> String {
-    let path = std::env::var("POCKETRISU_APP_DIR").unwrap_or_else(|_| ".".into());
-    let text = std::fs::read_to_string(format!("{path}/package.json")).unwrap_or_default();
+fn app_root_dir(state: &AppState) -> PathBuf {
+    if let Some(dir) = std::env::var("POCKETRISU_APP_DIR").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if cwd.join("package.json").is_file() {
+            return cwd;
+        }
+        if let Some(parent) = state.dist_dir.as_ref().and_then(|d| d.parent()) {
+            if parent.join("package.json").is_file() {
+                return parent.to_path_buf();
+            }
+        }
+        return cwd;
+    }
+    state
+        .dist_dir
+        .as_ref()
+        .and_then(|d| d.parent())
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn current_version_from(root: &std::path::Path) -> String {
+    let text = std::fs::read_to_string(root.join("package.json")).unwrap_or_default();
     serde_json::from_str::<Value>(&text)
         .ok()
         .and_then(|v| v.get("version").and_then(|v| v.as_str()).map(str::to_string))
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "0.0.0".into())
+}
+
+fn current_version(state: &AppState) -> String {
+    current_version_from(&app_root_dir(state))
 }
 
 fn update_check_url() -> String {
@@ -564,9 +591,75 @@ fn tunnel_disabled() -> bool {
     std::env::var("RISU_TUNNEL_DISABLED").map(|v| v == "true").unwrap_or(false)
 }
 
-fn deployment_type() -> &'static str {
-    let v = std::env::var("POCKETRISU_DEPLOYMENT_TYPE").unwrap_or_else(|_| "portable".into());
-    if v.is_empty() { "portable" } else { v.leak() }
+fn deployment_type_from(root: &std::path::Path) -> String {
+    if let Some(explicit) = std::env::var("POCKETRISU_DEPLOYMENT_TYPE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return explicit;
+    }
+    if root.join(".portable").exists() {
+        return "portable".into();
+    }
+    if root.join(".git").exists() {
+        return "git".into();
+    }
+    if std::path::Path::new("/.dockerenv").exists() {
+        return "docker".into();
+    }
+    if std::fs::read_to_string("/proc/1/cgroup")
+        .ok()
+        .is_some_and(|c| c.contains("docker") || c.contains("containerd"))
+    {
+        return "docker".into();
+    }
+    if cfg!(target_os = "android") {
+        return "termux".into();
+    }
+    "unknown".into()
+}
+
+fn deployment_type(state: &AppState) -> String {
+    deployment_type_from(&app_root_dir(state))
+}
+
+fn node_platform_arch() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        "x86" => "ia32",
+        other => other,
+    };
+    format!("{os}-{arch}")
+}
+
+fn build_update_check_url(
+    base: &str,
+    version: &str,
+    deployment: &str,
+    os_arch: &str,
+    instance_id: &str,
+    lang: Option<&str>,
+) -> Option<String> {
+    let mut parsed = url::Url::parse(base).ok()?;
+    {
+        let mut pairs = parsed.query_pairs_mut();
+        pairs.append_pair("v", version);
+        pairs.append_pair("d", deployment);
+        pairs.append_pair("os", os_arch);
+        pairs.append_pair("id", instance_id);
+        if let Some(raw_lang) = lang.filter(|s| !s.is_empty()) {
+            let clipped: String = raw_lang.chars().take(16).collect();
+            pairs.append_pair("l", &clipped);
+        }
+    }
+    Some(parsed.into())
 }
 
 fn x_session_id_of(headers: &HeaderMap) -> Option<String> {
@@ -3881,7 +3974,12 @@ async fn public_stats_route(State(state): State<Arc<AppState>>) -> Response {
     if public_stats_disabled() {
         return Json(json!({ "disabled": true })).into_response();
     }
-    let resp = state.client.get(public_stats_url()).send().await;
+    let resp = state
+        .client
+        .get(public_stats_url())
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await;
     let Ok(resp) = resp else {
         return err_json(StatusCode::BAD_GATEWAY, "fetch failed");
     };
@@ -3907,14 +4005,20 @@ async fn supporters_route(State(state): State<Arc<AppState>>) -> Response {
     if update_check_disabled() {
         return Json(json!({ "disabled": true, "supporters": [], "tiers": [] })).into_response();
     }
-    let cached = state.supporters_cache.lock().await.1.clone();
-    let at = state.supporters_cache.lock().await.0;
-    if let Some(data) = cached {
-        if at > now_ms() {
-            return Json(data).into_response();
+    {
+        let cache = state.supporters_cache.lock().await;
+        if let Some(data) = cache.1.as_ref() {
+            if cache.0 > now_ms() {
+                return Json(data.clone()).into_response();
+            }
         }
     }
-    let resp = state.client.get(supporters_url()).send().await;
+    let resp = state
+        .client
+        .get(supporters_url())
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await;
     let Ok(resp) = resp else {
         return err_json(StatusCode::BAD_GATEWAY, "fetch failed");
     };
@@ -3933,22 +4037,40 @@ async fn supporters_route(State(state): State<Arc<AppState>>) -> Response {
 }
 
 async fn update_check_route(State(state): State<Arc<AppState>>, query: RawQuery) -> Response {
-    let version = current_version();
+    let version = current_version(&state);
+    let deployment = deployment_type(&state);
     if update_check_disabled() {
-        return Json(json!({ "currentVersion": version, "hasUpdate": false, "severity": "none", "disabled": true, "deploymentType": deployment_type(), "canSelfUpdate": false })).into_response();
+        return Json(json!({ "currentVersion": version, "hasUpdate": false, "severity": "none", "disabled": true, "deploymentType": deployment, "canSelfUpdate": false })).into_response();
     }
     let lang = httpx::query_param_of(&query, "lang");
-    let url = match &lang {
-        Some(lang) => format!("{}?lang={lang}", update_check_url()),
-        None => update_check_url().to_string(),
+    let instance_id = state.instance_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let url = build_update_check_url(
+        &update_check_url(),
+        &version,
+        &deployment,
+        &node_platform_arch(),
+        &instance_id,
+        lang.as_deref(),
+    );
+    let resp = match url {
+        Some(url) => state
+            .client
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(15))
+            .header("user-agent", format!("RisuAI-Server/{version}"))
+            .send()
+            .await
+            .ok(),
+        None => None,
     };
-    let resp = state.client.get(&url).header("user-agent", format!("RisuAI-Server/{version}")).send().await;
-    let mut response = match resp {
-        Ok(r) => r.json::<Value>().await.ok(),
-        Err(_) => None,
-    }.unwrap_or_else(|| json!({ "currentVersion": version, "hasUpdate": false, "severity": "none" }));
+    let upstream_ok = match resp {
+        Some(r) if r.status().is_success() => r.json::<Value>().await.ok().filter(Value::is_object),
+        _ => None,
+    };
+    let mut response = upstream_ok
+        .unwrap_or_else(|| json!({ "currentVersion": version, "hasUpdate": false, "severity": "none" }));
     if let Some(map) = response.as_object_mut() {
-        map.insert("deploymentType".into(), json!(deployment_type()));
+        map.insert("deploymentType".into(), json!(deployment));
         // Release authenticity is not verified, so self-update stays off even when
         // an update is available (server.cjs update-check, securityHardening.test.ts).
         map.insert("canSelfUpdate".into(), json!(false));
@@ -4032,7 +4154,8 @@ async fn tunnel_start_route(State(state): State<Arc<AppState>>, headers: HeaderM
         return err_json(StatusCode::CONFLICT, &format!("Tunnel is already {}", tunnel_status_label(current)));
     }
     let port = { let p = state.port.load(std::sync::atomic::Ordering::Relaxed); if p > 0 { p } else { DEFAULT_PORT } };
-    let candidate = state.save_dir.join("bin").join("cloudflared");
+    let bin_name = if cfg!(windows) { "cloudflared.exe" } else { "cloudflared" };
+    let candidate = state.save_dir.join("bin").join(bin_name);
     let cf = if candidate.exists() { Some(candidate) } else { which_cloudflared() };
     // An unverified cloudflared is never downloaded automatically (server.cjs:9844).
     let Some(cf) = cf else {
@@ -4107,9 +4230,10 @@ async fn tunnel_start_route(State(state): State<Arc<AppState>>, headers: HeaderM
 }
 
 fn which_cloudflared() -> Option<std::path::PathBuf> {
+    let bin_name = if cfg!(windows) { "cloudflared.exe" } else { "cloudflared" };
     let path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {
-        let candidate = dir.join("cloudflared");
+        let candidate = dir.join(bin_name);
         if candidate.exists() {
             return Some(candidate);
         }
@@ -4449,4 +4573,93 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .layer(axum::middleware::from_fn_with_state(state.clone(), body_limit_middleware))
         .layer(axum::extract::DefaultBodyLimit::disable())
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    static TEST_DIR_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempRoot(PathBuf);
+    impl TempRoot {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "pocketrisu-routes-unit-{label}-{}-{}",
+                std::process::id(),
+                TEST_DIR_COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn build_update_check_url_encodes_params_and_clips_lang() {
+        let built = build_update_check_url(
+            "https://worker.example/check",
+            "1.19.0",
+            "git",
+            "darwin-arm64",
+            "inst-123",
+            Some("ko&evil=1#frag 0123456789"),
+        )
+        .expect("url should build");
+        let parsed = url::Url::parse(&built).unwrap();
+        let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(params.get("v").map(String::as_str), Some("1.19.0"));
+        assert_eq!(params.get("d").map(String::as_str), Some("git"));
+        assert_eq!(params.get("os").map(String::as_str), Some("darwin-arm64"));
+        assert_eq!(params.get("id").map(String::as_str), Some("inst-123"));
+        assert_eq!(params.get("l").map(String::as_str), Some("ko&evil=1#frag 0"));
+        assert!(!params.contains_key("evil"));
+        assert!(parsed.fragment().is_none());
+
+        let no_lang = build_update_check_url(
+            "https://worker.example/check",
+            "0.0.0",
+            "unknown",
+            "linux-x64",
+            "id-1",
+            Some(""),
+        )
+        .unwrap();
+        assert!(!no_lang.contains("&l="));
+    }
+
+    #[test]
+    fn current_version_and_deployment_type_follow_node_rules() {
+        let root = TempRoot::new("markers");
+        assert_eq!(current_version_from(&root.0), "0.0.0");
+
+        std::fs::write(root.0.join("package.json"), r#"{"name":"pocketrisu","version":"1.19.0"}"#).unwrap();
+        assert_eq!(current_version_from(&root.0), "1.19.0");
+
+        if std::env::var_os("POCKETRISU_DEPLOYMENT_TYPE").is_none() {
+            assert_eq!(deployment_type_from(&root.0), if std::path::Path::new("/.dockerenv").exists() { "docker" } else { "unknown" });
+            std::fs::create_dir(root.0.join(".git")).unwrap();
+            assert_eq!(deployment_type_from(&root.0), "git");
+            std::fs::write(root.0.join(".portable"), "").unwrap();
+            assert_eq!(deployment_type_from(&root.0), "portable");
+        }
+    }
+
+    #[test]
+    fn replace_trailing_check_only_rewrites_terminal_check_segment() {
+        assert_eq!(
+            replace_trailing_check("https://risu-update-worker.nodridan.workers.dev/check", "/api/public-stats"),
+            "https://risu-update-worker.nodridan.workers.dev/api/public-stats"
+        );
+        assert_eq!(
+            replace_trailing_check("https://example.com/check/custom", "/api/public-stats"),
+            "https://example.com/check/custom"
+        );
+    }
 }

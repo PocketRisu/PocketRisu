@@ -271,7 +271,6 @@ pub struct AppState {
     pub client: reqwest::Client,
     pub tunnel_child: TokioMutex<Option<tokio::process::Child>>,
     pub tunnel_url: TokioMutex<Option<String>>,
-    pub self_update: TokioMutex<Option<SelfUpdateState>>,
     pub patch_lock: TokioMutex<()>,
     pub snapshot_last_ms: AtomicU64,
     pub port: std::sync::atomic::AtomicU16,
@@ -293,15 +292,6 @@ pub struct AppState {
     /// True when the listener serves HTTPS (tls.rs acceptor); the cloudflared
     /// tunnel must then use --no-tls-verify and an https:// URL (server.cjs activeHttpsMode).
     pub is_https: AtomicBool,
-}
-
-pub struct SelfUpdateState {
-    pub stage: AtomicU8,
-    pub progress: AtomicU64,
-    pub total: AtomicU64,
-    pub message: Mutex<String>,
-    pub restart: Mutex<bool>,
-    pub started_at: u64,
 }
 
 pub struct ModelJobStore {
@@ -429,7 +419,6 @@ impl AppState {
             client: reqwest::Client::new(),
             tunnel_child: TokioMutex::new(None),
             tunnel_url: TokioMutex::new(None),
-            self_update: TokioMutex::new(None),
             patch_lock: TokioMutex::new(()),
             snapshot_last_ms: AtomicU64::new(0),
             port: std::sync::atomic::AtomicU16::new(0),

@@ -131,6 +131,8 @@ impl Drop for MockServer {
 }
 
 fn serve(mut stream: TcpStream, kind: &Mock, hits: &AtomicUsize, seen: &Mutex<String>, self_origin: &Mutex<String>) {
+    // On macOS, accepted sockets inherit O_NONBLOCK from a non-blocking TcpListener.
+    let _ = stream.set_nonblocking(false);
     let Some((request_line, header_dump, body)) = read_request(&mut stream) else { return };
     hits.fetch_add(1, Ordering::SeqCst);
     let path = request_line.split_whitespace().nth(1).unwrap_or("/").to_string();

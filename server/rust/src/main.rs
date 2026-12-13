@@ -68,14 +68,7 @@ async fn main() {
     let shutdown = {
         let state = state.clone();
         async move {
-            let ctrl_c = tokio::signal::ctrl_c();
-            let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-            let sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
-            let sig = tokio::select! {
-                _ = ctrl_c => "SIGINT",
-                _ = async { match term { Some(mut s) => { s.recv().await; }, None => std::future::pending().await } } => "SIGTERM",
-                _ = async { match sighup { Some(mut s) => { s.recv().await; }, None => std::future::pending().await } } => "SIGHUP",
-            };
+            let sig = wait_for_shutdown_signal().await;
             println!("Received {sig}, flushing pending data...");
             // server.cjs: flushPendingDb('shutdown'), then checkpointWal('TRUNCATE').
             let _ = pocketrisu_server::routes::flush_pending_db_pub(&state);
@@ -100,6 +93,24 @@ async fn main() {
                 .ok();
         }
     }
+}
+
+#[cfg(unix)]
+async fn wait_for_shutdown_signal() -> &'static str {
+    let ctrl_c = tokio::signal::ctrl_c();
+    let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+    tokio::select! {
+        _ = ctrl_c => "SIGINT",
+        _ = async { match term { Some(mut s) => { s.recv().await; }, None => std::future::pending().await } } => "SIGTERM",
+        _ = async { match sighup { Some(mut s) => { s.recv().await; }, None => std::future::pending().await } } => "SIGHUP",
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_shutdown_signal() -> &'static str {
+    let _ = tokio::signal::ctrl_c().await;
+    "SIGINT"
 }
 
 /// TLS is enabled when a certificate pair is available: explicit `--tls-cert`/
