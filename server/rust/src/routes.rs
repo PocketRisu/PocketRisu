@@ -549,6 +549,17 @@ fn update_check_disabled() -> bool {
     std::env::var("RISU_UPDATE_CHECK").map(|v| v == "false").unwrap_or(false)
 }
 
+fn public_stats_disabled() -> bool {
+    std::env::var("RISU_PUBLIC_STATS_CHECK").map(|v| v == "false").unwrap_or(false)
+}
+
+fn replace_trailing_check(url: &str, suffix: &str) -> String {
+    match url.strip_suffix("/check") {
+        Some(prefix) => format!("{prefix}{suffix}"),
+        None => url.to_string(),
+    }
+}
+
 fn tunnel_disabled() -> bool {
     std::env::var("RISU_TUNNEL_DISABLED").map(|v| v == "true").unwrap_or(false)
 }
@@ -3867,6 +3878,9 @@ async fn character_archive_delete_route(State(state): State<Arc<AppState>>, head
 // ── Public endpoints ─────────────────────────────────────────────────────────
 
 async fn public_stats_route(State(state): State<Arc<AppState>>) -> Response {
+    if public_stats_disabled() {
+        return Json(json!({ "disabled": true })).into_response();
+    }
     let resp = state.client.get(public_stats_url()).send().await;
     let Ok(resp) = resp else {
         return err_json(StatusCode::BAD_GATEWAY, "fetch failed");
@@ -3882,11 +3896,11 @@ async fn public_stats_route(State(state): State<Arc<AppState>>) -> Response {
 }
 
 fn supporters_url() -> String {
-    update_check_url().replace("/check", "/supporters")
+    replace_trailing_check(&update_check_url(), "/supporters")
 }
 
 fn supporter_name_url() -> String {
-    update_check_url().replace("/check", "/patreon/name")
+    replace_trailing_check(&update_check_url(), "/patreon/name")
 }
 
 async fn supporters_route(State(state): State<Arc<AppState>>) -> Response {
@@ -3960,7 +3974,7 @@ async fn self_update_route(State(state): State<Arc<AppState>>, headers: HeaderMa
 }
 
 fn public_stats_url() -> String {
-    update_check_url().replace("/check", "/api/public-stats")
+    replace_trailing_check(&update_check_url(), "/api/public-stats")
 }
 
 // ── Tunnel ───────────────────────────────────────────────────────────────────

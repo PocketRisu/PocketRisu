@@ -22,7 +22,7 @@ use crate::inlay;
 use crate::plugin_storage::PluginStorage;
 use crate::risu_save::{
     decode_risu_save, decode_with_remotes, encode_risu_save_compressed, encode_risu_save_legacy,
-    has_remote_blocks, sha256_hex,
+    has_remote_blocks, has_split_chat_blocks, sha256_hex,
 };
 use crate::state::{now_ms, AppState};
 use axum::{
@@ -234,7 +234,9 @@ pub fn build_full_export_db_value(state: &AppState) -> Result<Option<Vec<u8>>, S
             .as_ref()
             .map(|db| !archived_stubs_of(db).is_empty())
             .unwrap_or(false);
-    if !has_plugin_rows && !has_archive {
+    // A copied upstream folder can still hold split chats before the first
+    // PocketRisu save; older readers need ordinary inline chats in the export.
+    if !has_plugin_rows && !has_archive && !has_split_chat_blocks(&raw) {
         return Ok(Some(raw));
     }
     let mut db_obj = normalize_json(&decode_risu_save(&raw)?);

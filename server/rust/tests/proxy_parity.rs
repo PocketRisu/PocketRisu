@@ -149,13 +149,17 @@ fn serve(mut stream: TcpStream, kind: &Mock, hits: &AtomicUsize, seen: &Mutex<St
         Mock::Echo => match path.as_str() {
             "/redirect-self" => (302, Some(format!("{}/api/read", self_origin.lock().unwrap())), Vec::new()),
             "/redirect-metadata" => (302, Some("http://169.254.169.254/latest/meta-data/".to_string()), Vec::new()),
+            "/no-content" => (204, None, Vec::new()),
+            "/not-modified" => (304, None, Vec::new()),
             _ => (200, None, b"echo-ok".to_vec()),
         },
     };
 
     let reason = match status {
         200 => "OK",
+        204 => "No Content",
         302 => "Found",
+        304 => "Not Modified",
         404 => "Not Found",
         _ => "Status",
     };
@@ -163,7 +167,11 @@ fn serve(mut stream: TcpStream, kind: &Mock, hits: &AtomicUsize, seen: &Mutex<St
     if let Some(location) = location {
         head.push_str(&format!("location: {location}\r\n"));
     }
-    head.push_str(&format!("content-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", reply.len()));
+    if status == 204 || status == 304 {
+        head.push_str("connection: close\r\n\r\n");
+    } else {
+        head.push_str(&format!("content-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", reply.len()));
+    }
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(&reply);
     let _ = stream.flush();
@@ -656,4 +664,35 @@ fn local_network_mode_unlocks_only_configured_origins() {
 
     let off = decode_risu_save(br#"{"forceReplaceUrl":"http://127.0.0.1:1234/echo"}"#).expect("decode database.bin");
     assert!(extract_configured_local_origins(&off, 0).is_empty(), "Local Network Mode off allows no local origin");
+}
+
+#[test]
+fn proxy2_passes_bodyless_204_and_304_for_post_and_get() {
+    let echo = MockServer::start(Mock::Echo);
+    let server = PocketRisu::start("proxy-no-body", None, Some(echo.port()));
+
+    for (method, path, expected_status) in [
+        ("POST", "/no-content", 204u16),
+        ("GET", "/no-content", 204),
+        ("GET", "/not-modified", 304),
+    ] {
+        let before = echo.hits();
+        let target = pct_encode(&echo.url(path));
+        let mut headers = vec![("risu-auth", server.token.as_str()), ("risu-url", target.as_str())];
+        let body: &[u8] = if method == "POST" {
+            headers.push(("content-type", "application/json"));
+            br#"{"hello":"world"}"#
+        } else {
+            b""
+        };
+        let reply = server.request(method, "/proxy2", &headers, body);
+        assert_eq!(reply.status, expected_status, "{method} {path}: {:?}", text(&reply));
+        assert!(reply.body.is_empty(), "{method} {path} returned body: {:?}", text(&reply));
+        assert!(
+            !reply.headers.iter().any(|(k, v)| k == "transfer-encoding" && v.eq_ignore_ascii_case("chunked")),
+            "{method} {path} unexpectedly sent chunked encoding: {:?}",
+            reply.headers
+        );
+        assert_eq!(echo.hits(), before + 1);
+    }
 }

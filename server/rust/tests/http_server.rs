@@ -51,6 +51,7 @@ const MANAGED_ENV: &[&str] = &[
     "PORT",
     "POCKETRISU_ALLOW_NON_LOOPBACK",
     "POCKETRISU_DEPLOYMENT_TYPE",
+    "RISU_PUBLIC_STATS_CHECK",
     "RISU_TUNNEL_DISABLED",
     "RISU_UPDATE_CHECK",
     "RISU_UPDATE_URL",
@@ -1129,4 +1130,74 @@ fn pending_sends_rate_limit_ignores_spoofed_forwarded_headers() {
     assert!(statuses[..30].iter().all(|status| *status == 400), "expected auth-rejected 400s first: {statuses:?}");
     assert_eq!(statuses[30], 429, "spoofed x-forwarded-for bought fresh buckets: {statuses:?}");
     assert_eq!(statuses[31], 429);
+}
+
+#[test]
+fn public_stats_honours_disable_flag_and_update_url_override() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock stats upstream");
+    let mock_addr = listener.local_addr().expect("mock stats addr");
+    listener.set_nonblocking(true).expect("nonblocking mock");
+    let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t_hits = Arc::clone(&hits);
+    let t_stop = Arc::clone(&stop);
+    let worker = thread::spawn(move || {
+        let stats_body = r#"{"dau":4,"yesterdayDau":3,"visits":7,"timezone":"UTC"}"#;
+        while !t_stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut reader = BufReader::new(&stream);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).is_ok() {
+                        if let Some(path) = req_line.split_whitespace().nth(1) {
+                            if path != "/shutdown" {
+                                t_hits.lock().unwrap().push(path.to_string());
+                            }
+                        }
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        stats_body.len(),
+                        stats_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
+                Err(_) => break,
+            }
+        }
+    });
+
+    let update_url = format!("http://{mock_addr}/check");
+    for (enabled, expected_body, expected_hits) in [
+        ("false", serde_json::json!({ "disabled": true }), vec![] as Vec<String>),
+        ("true", serde_json::json!({ "dau": 4, "yesterdayDau": 3, "visits": 7, "timezone": "UTC" }), vec!["/api/public-stats".to_string()]),
+    ] {
+        hits.lock().unwrap().clear();
+        let temp = TempDir::new(&format!("public-stats-{enabled}"));
+        let save = temp.path().join("save");
+        fs::create_dir_all(&save).expect("create save");
+        let server = RunningServer::spawn_with(
+            &["--port", "0", "--save", save.to_str().unwrap()],
+            None,
+            &[
+                ("RISU_UPDATE_URL", &update_url),
+                ("RISU_UPDATE_CHECK", "false"),
+                ("RISU_PUBLIC_STATS_CHECK", enabled),
+            ],
+        );
+        let resp = server.request("GET", "/api/public-stats");
+        assert_eq!(resp.status, 200);
+        let json: serde_json::Value = serde_json::from_str(&resp.body).expect("json response");
+        assert_eq!(json, expected_body);
+        assert_eq!(*hits.lock().unwrap(), expected_hits);
+    }
+
+    stop.store(true, Ordering::SeqCst);
+    if let Ok(mut s) = TcpStream::connect(mock_addr) {
+        let _ = s.write_all(b"GET /shutdown HTTP/1.1\r\nHost: mock\r\n\r\n");
+    }
+    let _ = worker.join();
 }

@@ -3,10 +3,12 @@
 //! the shared preset template.
 
 use crate::msgpack;
-use crate::state::SharedDb;
+use crate::state::{now_ms, SharedDb};
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
-use serde_json::Value;
+use indexmap::IndexMap;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::io::Write;
 
@@ -35,6 +37,7 @@ fn is_too_large(error: &str) -> bool {
 
 const RISU_SAVE_TYPE_ROOT: u8 = 1;
 const RISU_SAVE_TYPE_CHARACTER_WITH_CHAT: u8 = 2;
+const RISU_SAVE_TYPE_CHAT: u8 = 3;
 const RISU_SAVE_TYPE_BOTPRESET: u8 = 4;
 const RISU_SAVE_TYPE_MODULES: u8 = 5;
 const RISU_SAVE_TYPE_REMOTE: u8 = 6;
@@ -244,6 +247,7 @@ fn apply_blocks(
     resolve_remote: &mut Option<&mut dyn FnMut(String, u8) -> Option<Vec<u8>>>,
 ) -> Result<Value, String> {
     let mut db = serde_json::Map::new();
+    let mut chat_records: Vec<Value> = Vec::new();
     let mut resolved_remotes: Vec<String> = Vec::new();
     const MAX_RESOLVED_REMOTES: usize = 10000;
 
@@ -262,6 +266,11 @@ fn apply_blocks(
                         }
                     }
                 }
+                Ok(())
+            }
+            RISU_SAVE_TYPE_CHAT => {
+                let record: Value = serde_json::from_str(&block.content).map_err(|e| e.to_string())?;
+                chat_records.push(record);
                 Ok(())
             }
             RISU_SAVE_TYPE_CHARACTER_WITH_CHAT | RISU_SAVE_TYPE_CHARACTER_WITHOUT_CHAT => {
@@ -345,8 +354,11 @@ fn apply_blocks(
     }
 
     let mut db = Value::Object(db);
-    if !db.get("characters").and_then(|c| c.as_array()).is_some() {
+    if !db.get("characters").is_some_and(Value::is_array) {
         db.as_object_mut().unwrap().insert("characters".into(), Value::Array(Vec::new()));
+    }
+    if let Some(characters) = db.get_mut("characters").and_then(Value::as_array_mut) {
+        attach_split_chats(characters, &chat_records);
     }
     let needs_preset = db
         .get("botPresets")
@@ -362,7 +374,146 @@ fn apply_blocks(
     Ok(db)
 }
 
-pub fn has_remote_blocks(data: &[u8]) -> bool {
+/// Clone `record["chat"]` with `chat.id` backfilled from `record["chatId"]` if null/missing.
+fn materialize_split_chat(record: &Value) -> Value {
+    let chat_id = record["chatId"].as_str().unwrap_or("");
+    let mut chat = record["chat"].clone();
+    if let Some(chat_obj) = chat.as_object_mut() {
+        if chat_obj.get("id").is_none_or(Value::is_null) {
+            chat_obj.insert("id".into(), Value::String(chat_id.to_string()));
+        }
+    }
+    chat
+}
+
+fn is_valid_chat_page(value: Option<&Value>, chats_len: usize) -> bool {
+    value
+        .and_then(|v| {
+            if let Some(u) = v.as_u64() {
+                usize::try_from(u).ok()
+            } else if let Some(i) = v.as_i64() {
+                usize::try_from(i).ok()
+            } else if let Some(f) = v.as_f64() {
+                (f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f < usize::MAX as f64)
+                    .then_some(f as usize)
+            } else {
+                None
+            }
+        })
+        .is_some_and(|p| p < chats_len)
+}
+
+/// Mirror `server/node/splitChats.mjs` `attachSplitChats`: reassemble upstream
+/// type-3 `CHAT` blocks onto their characters in marker order and recover orphans.
+fn attach_split_chats(characters: &mut Vec<Value>, records: &[Value]) {
+    let mut by_owner: IndexMap<String, Vec<usize>> = IndexMap::new();
+    for (idx, record) in records.iter().enumerate() {
+        let Some(cha_id) = record.get("chaId").and_then(Value::as_str) else { continue };
+        let Some(_) = record.get("chatId").and_then(Value::as_str) else { continue };
+        if !record.get("chat").is_some_and(Value::is_object) {
+            continue;
+        }
+        by_owner.entry(cha_id.to_string()).or_default().push(idx);
+    }
+
+    let mut attached = vec![false; records.len()];
+    for character in characters.iter_mut() {
+        let Some(char_obj) = character.as_object_mut() else { continue };
+        let split_ids: Option<Vec<String>> = match char_obj.get("chats").and_then(Value::as_object) {
+            Some(marker) if marker.get("__risuSplitChats").and_then(Value::as_f64) == Some(1.0) => Some(
+                marker
+                    .get("ids")
+                    .and_then(Value::as_array)
+                    .map(|ids| ids.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default(),
+            ),
+            _ => None,
+        };
+        let rows: Vec<usize> = char_obj
+            .get("chaId")
+            .and_then(Value::as_str)
+            .and_then(|id| by_owner.get(id))
+            .cloned()
+            .unwrap_or_default();
+        if split_ids.is_none() && rows.is_empty() {
+            continue;
+        }
+
+        let mut used: HashSet<usize> = HashSet::new();
+        if let Some(ids) = split_ids {
+            let mut by_id: HashMap<&str, VecDeque<usize>> = HashMap::new();
+            for &idx in &rows {
+                let chat_id = records[idx]["chatId"].as_str().unwrap_or("");
+                by_id.entry(chat_id).or_default().push_back(idx);
+            }
+            let assembled: Vec<Value> = ids
+                .into_iter()
+                .map(|id| {
+                    if let Some(idx) = by_id.get_mut(id.as_str()).and_then(VecDeque::pop_front) {
+                        used.insert(idx);
+                        attached[idx] = true;
+                        materialize_split_chat(&records[idx])
+                    } else {
+                        json!({
+                            "id": id,
+                            "name": "Chat (failed to load)",
+                            "note": "",
+                            "localLore": [],
+                            "message": [{
+                                "role": "char",
+                                "time": now_ms(),
+                                "data": format!("[Chat data could not be loaded. Chat ID: {id}. It may still be recoverable from a backup.]"),
+                            }],
+                        })
+                    }
+                })
+                .collect();
+            char_obj.insert("chats".into(), Value::Array(assembled));
+        }
+
+        if !char_obj.get("chats").is_some_and(Value::is_array) {
+            char_obj.insert("chats".into(), Value::Array(Vec::new()));
+        }
+        {
+            let chats_arr = char_obj.get_mut("chats").and_then(Value::as_array_mut).unwrap();
+            for &idx in &rows {
+                if !used.contains(&idx) && !attached[idx] {
+                    used.insert(idx);
+                    attached[idx] = true;
+                    chats_arr.push(materialize_split_chat(&records[idx]));
+                }
+            }
+        }
+        let chats_len = char_obj.get("chats").and_then(Value::as_array).map(Vec::len).unwrap_or(0);
+        if !is_valid_chat_page(char_obj.get("chatPage"), chats_len) {
+            char_obj.insert("chatPage".into(), json!(0));
+        }
+    }
+
+    for (cha_id, rows) in &by_owner {
+        let orphan_chats: Vec<Value> = rows
+            .iter()
+            .copied()
+            .filter(|&idx| !attached[idx])
+            .map(|idx| materialize_split_chat(&records[idx]))
+            .collect();
+        if orphan_chats.is_empty() {
+            continue;
+        }
+        characters.push(json!({
+            "chaId": cha_id,
+            "type": "character",
+            "name": "Recovered chats",
+            "desc": format!("Original character ID: {cha_id}"),
+            "image": "",
+            "firstMessage": "",
+            "chatPage": 0,
+            "chats": orphan_chats,
+        }));
+    }
+}
+
+fn has_block(data: &[u8], target: u8) -> bool {
     if data.len() < MAGIC_RISUSAVE_HEADER.len() {
         return false;
     }
@@ -383,12 +534,23 @@ pub fn has_remote_blocks(data: &[u8]) -> bool {
             data[length_offset + 2],
             data[length_offset + 3],
         ]) as usize;
-        if block_type == RISU_SAVE_TYPE_REMOTE {
+        if block_type == target {
             return true;
         }
-        offset = length_offset + 4 + block_length;
+        let Some(next) = length_offset.checked_add(4).and_then(|o| o.checked_add(block_length)) else {
+            break;
+        };
+        offset = next;
     }
     false
+}
+
+pub fn has_remote_blocks(data: &[u8]) -> bool {
+    has_block(data, RISU_SAVE_TYPE_REMOTE)
+}
+
+pub fn has_split_chat_blocks(data: &[u8]) -> bool {
+    has_block(data, RISU_SAVE_TYPE_CHAT) || has_block(data, RISU_SAVE_TYPE_CHARACTER_WITHOUT_CHAT)
 }
 
 /// decodeRisuSave with remote resolution. `resolve_remote(name, type)` may
@@ -697,5 +859,82 @@ mod tests {
         // RisuSaveDecoder.decode), the legacy paths do not.
         let plain = decode_risu_save(&encode_risu_save_legacy(&serde_json::json!({ "characters": [] }))).unwrap();
         assert!(plain.get("botPresets").is_none());
+    }
+
+    #[test]
+    fn split_chats_reassemble_in_marker_order_and_append_unattached() {
+        let data = save(&[
+            block(RISU_SAVE_TYPE_ROOT, "root", &gzip(br#"{"username":"test","splitChatSaving":true}"#)),
+            block(RISU_SAVE_TYPE_CHAT, "chat-a-first", &gzip(br#"{"v":1,"chaId":"a","chatId":"first","chat":{"name":"first","message":[{"role":"char","data":"first"}]}}"#)),
+            block(RISU_SAVE_TYPE_CHARACTER_WITHOUT_CHAT, "a", &gzip(br#"{"chaId":"a","name":"Alice","type":"character","chatPage":1,"chats":{"__risuSplitChats":1,"ids":["second","first"]}}"#)),
+            block(RISU_SAVE_TYPE_CHAT, "chat-a-second", &gzip(br#"{"v":1,"chaId":"a","chatId":"second","chat":{"id":"second","name":"second","message":[{"role":"char","data":"second"}]}}"#)),
+            block(RISU_SAVE_TYPE_CHAT, "chat-a-extra", &gzip(br#"{"v":1,"chaId":"a","chatId":"extra","chat":{"id":"extra","name":"extra","message":[{"role":"char","data":"extra"}]}}"#)),
+        ]);
+        assert!(has_split_chat_blocks(&data));
+        let db = decode_risu_save(&data).unwrap();
+        let alice = &db["characters"][0];
+        assert_eq!(alice["chatPage"], 1);
+        let ids: Vec<(&str, &str)> = alice["chats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["id"].as_str().unwrap(), c["message"][0]["data"].as_str().unwrap()))
+            .collect();
+        assert_eq!(ids, vec![("second", "second"), ("first", "first"), ("extra", "extra")]);
+    }
+
+    #[test]
+    fn split_chats_missing_block_creates_placeholder_and_clamps_chat_page() {
+        let data = save(&[
+            block(RISU_SAVE_TYPE_ROOT, "root", &gzip(br#"{"username":"test"}"#)),
+            block(RISU_SAVE_TYPE_CHARACTER_WITHOUT_CHAT, "a", &gzip(br#"{"chaId":"a","name":"Alice","type":"character","chatPage":99,"chats":{"__risuSplitChats":1,"ids":["missing-id"]}}"#)),
+        ]);
+        let db = decode_risu_save(&data).unwrap();
+        let alice = &db["characters"][0];
+        assert_eq!(alice["chatPage"], 0);
+        let chat = &alice["chats"][0];
+        assert_eq!(chat["id"], "missing-id");
+        assert_eq!(chat["name"], "Chat (failed to load)");
+        assert!(chat["message"][0]["data"].as_str().unwrap().contains("missing-id"));
+    }
+
+    #[test]
+    fn split_chats_recovers_orphans_without_character_block() {
+        let data = save(&[
+            block(RISU_SAVE_TYPE_ROOT, "root", &gzip(br#"{"username":"test"}"#)),
+            block(RISU_SAVE_TYPE_CHAT, "chat-lost-1", &gzip(br#"{"v":1,"chaId":"lost-char","chatId":"c1","chat":{"name":"Orphan","message":[{"role":"char","data":"orphan"}]}}"#)),
+        ]);
+        let db = decode_risu_save(&data).unwrap();
+        let chars = db["characters"].as_array().unwrap();
+        assert_eq!(chars.len(), 1);
+        assert_eq!(chars[0]["chaId"], "lost-char");
+        assert_eq!(chars[0]["name"], "Recovered chats");
+        assert_eq!(chars[0]["desc"], "Original character ID: lost-char");
+        assert_eq!(chars[0]["chats"][0]["id"], "c1");
+    }
+
+    #[test]
+    fn split_chats_duplicate_owners_and_non_split_detection() {
+        let data = save(&[
+            block(RISU_SAVE_TYPE_ROOT, "root", &gzip(br#"{"username":"test"}"#)),
+            block(RISU_SAVE_TYPE_CHARACTER_WITHOUT_CHAT, "a1", &gzip(br#"{"chaId":"dup","name":"First","type":"character","chatPage":-1,"chats":{"__risuSplitChats":1,"ids":["c1"]}}"#)),
+            block(RISU_SAVE_TYPE_CHARACTER_WITHOUT_CHAT, "a2", &gzip(br#"{"chaId":"dup","name":"Second","type":"character","chatPage":0,"chats":{"__risuSplitChats":1,"ids":["c1"]}}"#)),
+            block(RISU_SAVE_TYPE_CHAT, "c1", &gzip(br#"{"v":1,"chaId":"dup","chatId":"c1","chat":{"id":"c1","name":"Shared","message":[]}}"#)),
+            block(RISU_SAVE_TYPE_CHAT, "c2", &gzip(br#"{"v":1,"chaId":"dup","chatId":"c2","chat":{"id":"c2","name":"Extra","message":[]}}"#)),
+        ]);
+        let db = decode_risu_save(&data).unwrap();
+        let chars = db["characters"].as_array().unwrap();
+        assert_eq!(chars.len(), 2);
+        assert_eq!(chars[0]["chatPage"], 0);
+        assert_eq!(chars[0]["chats"].as_array().unwrap().len(), 2);
+        assert_eq!(chars[1]["chats"].as_array().unwrap().len(), 1);
+        assert_eq!(chars[1]["chats"][0]["id"], "c1");
+
+        let legacy_only = save(&[
+            block(RISU_SAVE_TYPE_ROOT, "root", &gzip(br#"{"username":"test"}"#)),
+            block(RISU_SAVE_TYPE_CHARACTER_WITH_CHAT, "c", &gzip(br#"{"chaId":"c","name":"Legacy","chats":[]}"#)),
+        ]);
+        assert!(!has_split_chat_blocks(&legacy_only));
+        assert!(!has_split_chat_blocks(&encode_risu_save_legacy(&serde_json::json!({ "characters": [] }))));
     }
 }

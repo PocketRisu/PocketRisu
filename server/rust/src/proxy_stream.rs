@@ -761,7 +761,15 @@ fn relay_response(resp: reqwest::Response, strip: &[&str], extra: &[(&'static st
     for (name, value) in extra {
         out_headers.insert(HeaderName::from_static(name), HeaderValue::from_static(value));
     }
-    let mut out = Response::new(Body::from_stream(resp.bytes_stream()));
+    let body = if matches!(
+        status,
+        StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
+    ) {
+        Body::empty()
+    } else {
+        Body::from_stream(resp.bytes_stream())
+    };
+    let mut out = Response::new(body);
     *out.status_mut() = status;
     *out.headers_mut() = out_headers;
     out
