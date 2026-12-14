@@ -122,10 +122,14 @@ impl SessionStore {
 
 pub const SESSION_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// Fixed-window rate limiter.
+/// Fixed-window rate limiter with bounded bucket storage.
 pub struct RateLimiter {
-    buckets: Mutex<HashMap<String, (u32, u64)>>,
+    /// `key -> (count, window_start_ms, expires_at_ms)`
+    buckets: Mutex<HashMap<String, (u32, u64, u64)>>,
 }
+
+const RATE_LIMITER_PRUNE_THRESHOLD: usize = 1024;
+const RATE_LIMITER_HARD_CAP: usize = 16384;
 
 impl RateLimiter {
     pub fn new() -> Self {
@@ -135,10 +139,27 @@ impl RateLimiter {
     pub fn hit(&self, key: &str, limit: u32, window_ms: u64) -> (bool, u64) {
         let now = now_ms();
         let mut buckets = self.buckets.lock().unwrap();
-        let (count, window_start) = buckets.entry(key.to_string()).or_insert((0, now));
+        if !buckets.contains_key(key) && buckets.len() >= RATE_LIMITER_PRUNE_THRESHOLD {
+            buckets.retain(|_, (_, _, expires_at)| *expires_at > now);
+            if buckets.len() >= RATE_LIMITER_HARD_CAP {
+                // Evict the oldest bucket when flooded by distinct peer IPs within one window.
+                if let Some(oldest_key) = buckets
+                    .iter()
+                    .min_by_key(|(_, (_, _, expires_at))| *expires_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    buckets.remove(&oldest_key);
+                }
+            }
+        }
+        let (count, window_start, expires_at) =
+            buckets.entry(key.to_string()).or_insert((0, now, now.saturating_add(window_ms)));
         if now >= *window_start + window_ms {
             *window_start = now;
+            *expires_at = now.saturating_add(window_ms);
             *count = 0;
+        } else {
+            *expires_at = (*window_start).saturating_add(window_ms);
         }
         *count += 1;
         let allowed = *count <= limit;
@@ -152,7 +173,7 @@ impl RateLimiter {
 
     pub fn refund(&self, key: &str) {
         let mut buckets = self.buckets.lock().unwrap();
-        if let Some((count, _)) = buckets.get_mut(key) {
+        if let Some((count, _, _)) = buckets.get_mut(key) {
             if *count > 0 {
                 *count -= 1;
             }
@@ -256,8 +277,6 @@ pub struct AppState {
     pub rate_limiters: RateLimiter,
     pub chat_store: ChatStore,
     pub manifests: ManifestStore,
-    pub inlay_migrated: AtomicBool,
-    pub inlay_remote_migrated: AtomicBool,
     pub db_cache: DbCacheState,
     pub db_etag_counter: AtomicUsize,
     pub pending_sends: TokioMutex<HashMap<String, PendingSend>>,
@@ -292,6 +311,8 @@ pub struct AppState {
     /// True when the listener serves HTTPS (tls.rs acceptor); the cloudflared
     /// tunnel must then use --no-tls-verify and an https:// URL (server.cjs activeHttpsMode).
     pub is_https: AtomicBool,
+    /// Actual bound IP recorded after listener bind (used by `lan_urls`).
+    pub bound_host: Mutex<Option<std::net::IpAddr>>,
 }
 
 pub struct ModelJobStore {
@@ -311,6 +332,9 @@ pub struct ProxyJob {
     pub target: String,
     pub kind: String,
     pub created_at: u64,
+    pub updated_at: AtomicU64,
+    pub cleanup_at: AtomicU64,
+    pub timeout_ms: u64,
     pub state: AtomicU8,
     pub bytes: AtomicU64,
     pub notify: Arc<Notify>,
@@ -386,8 +410,6 @@ impl AppState {
             rate_limiters: RateLimiter::new(),
             chat_store: ChatStore::new(),
             manifests: ManifestStore::new(db.clone()),
-            inlay_migrated: AtomicBool::new(false),
-            inlay_remote_migrated: AtomicBool::new(false),
             db_cache: std::sync::Mutex::new(DbCache::new()),
             db_etag_counter: AtomicUsize::new(0),
             pending_sends: TokioMutex::new(HashMap::new()),
@@ -447,6 +469,7 @@ impl AppState {
             tunnel_error: TokioMutex::new(None),
             last_db_persist_ms: AtomicI64::new(-1),
             is_https: AtomicBool::new(false),
+            bound_host: Mutex::new(None),
         });
         // Ensure persistent identifiers.
         if db.kv_get("jwtSecret").is_none() {

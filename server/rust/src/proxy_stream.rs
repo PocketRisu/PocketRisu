@@ -3,6 +3,7 @@
 //! bound, local-network allowlist, hub relay and WS fan-out stream jobs.
 
 use crate::auth::{auth_header, check_auth, AuthFail};
+use crate::httpx::MaybeConnectInfo;
 use crate::state::{now_ms, AppState, ProxyJob};
 use axum::{
     body::Body,
@@ -16,6 +17,7 @@ use percent_encoding::percent_decode_str;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -33,6 +35,26 @@ pub const PROXY_STREAM_HEARTBEAT_MIN_SEC: u64 = 5;
 pub const PROXY_STREAM_HEARTBEAT_MAX_SEC: u64 = 60;
 pub const PROXY_STREAM_MAX_ACTIVE_JOBS: usize = 64;
 pub const PROXY_STREAM_MAX_BODY_BASE64_BYTES: usize = 8 * 1024 * 1024;
+pub const PROXY_STREAM_GC_INTERVAL_MS: u64 = 60_000;
+pub const PROXY_STREAM_DONE_GRACE_MS: u64 = 30_000;
+const PROXY_STREAM_MAX_PENDING_EVENTS: usize = 512;
+const PROXY_STREAM_MAX_PENDING_BYTES: usize = 2 * 1024 * 1024;
+
+fn env_u64(name: &str, default: u64, min: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v >= min)
+        .unwrap_or(default)
+}
+
+pub fn proxy_stream_gc_interval_ms() -> u64 {
+    env_u64("POCKETRISU_PROXY_STREAM_GC_MS", PROXY_STREAM_GC_INTERVAL_MS, 50)
+}
+
+pub fn proxy_stream_done_grace_ms() -> u64 {
+    env_u64("POCKETRISU_PROXY_STREAM_DONE_GRACE_MS", PROXY_STREAM_DONE_GRACE_MS, 0)
+}
 
 const FORWARD_HEADER_STRIP_LIST: &[&str] = &[
     "risu-auth", "risu-timeout-ms", "risu-redirect", "risu-url", "risu-header", "risu-location",
@@ -781,6 +803,7 @@ pub async fn reverse_proxy(
     method: Method,
     headers: HeaderMap,
     query: axum::extract::RawQuery,
+    remote: MaybeConnectInfo,
     body: Body,
 ) -> Response {
     let query_value = crate::httpx::query_json(&query);
@@ -791,7 +814,7 @@ pub async fn reverse_proxy(
         Ok(parsed) => parsed,
         Err(err) => return bad_request(&err),
     };
-    let client_ip = crate::httpx::header_remote_addr(&headers);
+    let client_ip = remote.0.map(|a| a.ip().to_string()).unwrap_or_default();
     let risu_header_raw = headers.get("risu-header").and_then(|v| v.to_str().ok()).map(str::to_string);
     let req_headers: Vec<(String, String)> = headers
         .iter()
@@ -1080,12 +1103,28 @@ async fn fanout_job(state: &AppState, job_id: &str, target: String, headers: Val
     let emit = |event: Value| {
         let job = job.clone();
         async move {
+            job.updated_at.store(now_ms(), Ordering::Relaxed);
             let text = serde_json::to_string(&event).unwrap();
             let clients = state.proxy_jobs.clients.lock().await;
-            let senders = clients.get(job_id).cloned().unwrap_or_default();
+            let senders: Vec<_> = clients
+                .get(job_id)
+                .map(|list| list.iter().filter(|s| !s.is_closed()).cloned().collect())
+                .unwrap_or_default();
             if senders.is_empty() {
                 drop(clients);
-                job.events.lock().await.push(text);
+                let mut events = job.events.lock().await;
+                let added_bytes = text.len() as u64;
+                events.push(text);
+                let mut total = job.bytes.fetch_add(added_bytes, Ordering::Relaxed) + added_bytes;
+                while (events.len() > PROXY_STREAM_MAX_PENDING_EVENTS
+                    || total > PROXY_STREAM_MAX_PENDING_BYTES as u64)
+                    && !events.is_empty()
+                {
+                    let removed = events.remove(0);
+                    let removed_len = removed.len() as u64;
+                    total = total.saturating_sub(removed_len);
+                    job.bytes.store(total, Ordering::Relaxed);
+                }
             } else {
                 for sender in &senders {
                     let _ = sender.send(text.clone());
@@ -1154,10 +1193,15 @@ async fn done_signal(state: &AppState, job: &ProxyJob) {
     std::future::pending::<()>().await;
 }
 
-async fn finish_job(state: &AppState, job: &ProxyJob) {
-    job.state.store(1, std::sync::atomic::Ordering::Relaxed);
+async fn finish_job(_state: &AppState, job: &ProxyJob) {
+    if job.state.swap(1, Ordering::Relaxed) != 0 {
+        return;
+    }
+    let now = now_ms();
+    job.updated_at.store(now, Ordering::Relaxed);
+    job.cleanup_at
+        .store(now.saturating_add(proxy_stream_done_grace_ms()), Ordering::Relaxed);
     job.done.notify_waiters();
-    state.proxy_jobs.jobs.lock().await.retain(|j| j.id != job.id || j.state.load(std::sync::atomic::Ordering::Relaxed) == 0);
 }
 
 pub async fn create_proxy_stream_job_route(
@@ -1175,7 +1219,7 @@ pub async fn create_proxy_stream_job_route(
     let allow_private_origins = trusted_local_network_origins(&state);
     let policy = SsrfPolicy {
         allow_private_origins: &allow_private_origins,
-        self_port: state.port.load(std::sync::atomic::Ordering::Relaxed),
+        self_port: state.port.load(Ordering::Relaxed),
         redirect_hop: false,
     };
     if let Err(err) = validate_outbound_target_url(&url, &policy).await {
@@ -1191,7 +1235,7 @@ pub async fn create_proxy_stream_job_route(
     }
     let job = {
         let mut jobs = state.proxy_jobs.jobs.lock().await;
-        let running = jobs.iter().filter(|j| j.state.load(std::sync::atomic::Ordering::Relaxed) == 0).count();
+        let running = jobs.iter().filter(|j| j.state.load(Ordering::Relaxed) == 0).count();
         if running >= PROXY_STREAM_MAX_ACTIVE_JOBS {
             return (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "Too many active stream jobs. Retry shortly." }))).into_response();
         }
@@ -1203,36 +1247,56 @@ pub async fn create_proxy_stream_job_route(
         let fwd_headers = body.get("headers").cloned().unwrap_or(json!({}));
         let url_for_run = url.clone();
         let method_for_run = method.clone();
-        let handle = tokio::spawn(async move {
-            fanout_job(&state_for_run, &job_id_for_run, url_for_run, fwd_headers, Method::from_bytes(method_for_run.as_bytes()).unwrap_or(Method::POST), body_base64, timeout_ms).await;
-        });
+        let created = now_ms();
         let job = Arc::new(ProxyJob {
             id: job_id,
             target: url,
             kind: method,
-            created_at: now_ms(),
-            state: std::sync::atomic::AtomicU8::new(0),
-            bytes: std::sync::atomic::AtomicU64::new(0),
+            created_at: created,
+            updated_at: AtomicU64::new(created),
+            cleanup_at: AtomicU64::new(0),
+            timeout_ms,
+            state: AtomicU8::new(0),
+            bytes: AtomicU64::new(0),
             notify: Arc::new(tokio::sync::Notify::new()),
-            abort: tokio::sync::Mutex::new(Some(handle.abort_handle())),
+            abort: tokio::sync::Mutex::new(None),
             events: tokio::sync::Mutex::new(Vec::new()),
             done: Arc::new(tokio::sync::Notify::new()),
         });
         jobs.push(job.clone());
+        drop(jobs);
+        let handle = tokio::spawn(async move {
+            fanout_job(&state_for_run, &job_id_for_run, url_for_run, fwd_headers, Method::from_bytes(method_for_run.as_bytes()).unwrap_or(Method::POST), body_base64, timeout_ms).await;
+        });
+        *job.abort.lock().await = Some(handle.abort_handle());
         (job, heartbeat_sec)
     };
     Json(json!({ "jobId": job.0.id, "heartbeatSec": job.1 })).into_response()
 }
 
-pub async fn delete_proxy_stream_job(State(state): State<Arc<AppState>>, axum::extract::Path(job_id): axum::extract::Path<String>) -> Json<Value> {
-    let job = state.proxy_jobs.jobs.lock().await.iter().find(|j| j.id == job_id).cloned();
+pub async fn delete_proxy_stream_job(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::Path(job_id): axum::extract::Path<String>,
+) -> Response {
+    if let Err(fail) = check_auth(&state, &headers, false) {
+        return auth_fail_response(fail);
+    }
+    let job = {
+        let mut jobs = state.proxy_jobs.jobs.lock().await;
+        let pos = jobs.iter().position(|j| j.id == job_id);
+        pos.map(|idx| jobs.remove(idx))
+    };
     if let Some(job) = job {
+        job.state.store(1, Ordering::Relaxed);
         if let Some(handle) = job.abort.lock().await.as_ref() {
             handle.abort();
         }
-        state.proxy_jobs.jobs.lock().await.retain(|j| j.id != job_id);
+        job.notify.notify_waiters();
+        job.done.notify_waiters();
+        state.proxy_jobs.clients.lock().await.remove(&job_id);
     }
-    Json(json!({ "success": true }))
+    Json(json!({ "success": true })).into_response()
 }
 
 pub async fn proxy_stream_ws(State(state): State<Arc<AppState>>, ws: WebSocketUpgrade, headers: HeaderMap, query: axum::extract::RawQuery, axum::extract::Path(job_id): axum::extract::Path<String>) -> Response {
@@ -1242,7 +1306,12 @@ pub async fn proxy_stream_ws(State(state): State<Arc<AppState>>, ws: WebSocketUp
     let auth = auth_header(&headers).unwrap_or_else(|| crate::httpx::query_param_of(&query, "risu-auth").unwrap_or_default());
     let mut auth_headers = headers.clone();
     if let Some(auth) = auth_header(&auth_headers).or_else(|| (auth.as_str() != "").then_some(auth)) {
-        auth_headers.insert("risu-auth", HeaderValue::from_str(&auth).unwrap());
+        match HeaderValue::from_str(&auth) {
+            Ok(val) => {
+                auth_headers.insert("risu-auth", val);
+            }
+            Err(_) => return bad_request("Invalid Authorization Header"),
+        }
     }
     if let Err(fail) = check_auth(&state, &auth_headers, false) {
         return auth_fail_response(fail);
@@ -1252,58 +1321,156 @@ pub async fn proxy_stream_ws(State(state): State<Arc<AppState>>, ws: WebSocketUp
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "Job not found" }))).into_response();
     };
     ws.on_upgrade(move |socket| async move {
-        let (sink, mut stream) = socket.split();
+        let (mut sink, mut stream) = socket.split();
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-        state.proxy_jobs.clients.lock().await.entry(job_id.clone()).or_default().push(tx.clone());
+        let pending = {
+            let mut clients = state.proxy_jobs.clients.lock().await;
+            clients.entry(job_id.clone()).or_default().push(tx);
+            let taken = std::mem::take(&mut *job.events.lock().await);
+            job.bytes.store(0, Ordering::Relaxed);
+            taken
+        };
         let accepted = serde_json::to_string(&json!({ "type": "job_accepted", "jobId": job_id })).unwrap();
-        let pending = std::mem::take(&mut *job.events.lock().await);
         let heartbeat = std::time::Duration::from_secs(normalize_heartbeat_sec(None));
-        let mut sink = sink;
-        if sink.send(axum::extract::ws::Message::Text(accepted.into())).await.is_err() {
-            return;
-        }
-        for event in pending {
-            if sink.send(axum::extract::ws::Message::Text(event.into())).await.is_err() {
-                return;
+        let mut send_ok = sink.send(axum::extract::ws::Message::Text(accepted.into())).await.is_ok();
+        if send_ok {
+            for event in pending {
+                if sink.send(axum::extract::ws::Message::Text(event.into())).await.is_err() {
+                    send_ok = false;
+                    break;
+                }
             }
         }
-        let mut tick = tokio::time::interval(heartbeat);
-        let notify = job.notify.clone();
-        'outer: loop {
-            tokio::select! {
-                event = rx.recv() => match event {
-                    Some(event) => { if !event.is_empty() && sink.send(axum::extract::ws::Message::Text(event.into())).await.is_err() { break 'outer; } }
-                    _ => break 'outer,
-                },
-                _ = notify.notified() => {
-                    let drained = std::mem::take(&mut *job.events.lock().await);
-                    for event in drained {
-                        if sink.send(axum::extract::ws::Message::Text(event.into())).await.is_err() {
+        let mut peer_closed = false;
+        let mut close_echo: Option<Option<axum::extract::ws::CloseFrame>> = None;
+        if send_ok {
+            let mut tick = tokio::time::interval(heartbeat);
+            let notify = job.notify.clone();
+            'outer: loop {
+                tokio::select! {
+                    event = rx.recv() => match event {
+                        Some(event) => { if !event.is_empty() && sink.send(axum::extract::ws::Message::Text(event.into())).await.is_err() { break 'outer; } }
+                        _ => break 'outer,
+                    },
+                    _ = notify.notified() => {
+                        let drained = std::mem::take(&mut *job.events.lock().await);
+                        for event in drained {
+                            if sink.send(axum::extract::ws::Message::Text(event.into())).await.is_err() {
+                                break 'outer;
+                            }
+                        }
+                        let _ = sink.send(axum::extract::ws::Message::Text(serde_json::to_string(&json!({ "type": "ping", "ts": now_ms() })).unwrap().into())).await;
+                    }
+                    _ = tick.tick() => {
+                        if sink.send(axum::extract::ws::Message::Text(serde_json::to_string(&json!({ "type": "ping", "ts": now_ms() })).unwrap().into())).await.is_err() {
                             break 'outer;
                         }
                     }
-                    let _ = sink.send(axum::extract::ws::Message::Text(serde_json::to_string(&json!({ "type": "ping", "ts": now_ms() })).unwrap().into())).await;
-                }
-                _ = tick.tick() => {
-                    if sink.send(axum::extract::ws::Message::Text(serde_json::to_string(&json!({ "type": "ping", "ts": now_ms() })).unwrap().into())).await.is_err() {
-                        break 'outer;
+                    msg = stream.next() => match msg {
+                        Some(Ok(axum::extract::ws::Message::Close(frame))) => {
+                            close_echo = Some(frame);
+                            break 'outer;
+                        }
+                        None | Some(Err(_)) => {
+                            peer_closed = true;
+                            break 'outer;
+                        }
+                        _ => {}
                     }
-                }
-                msg = stream.next() => if matches!(msg, Some(Ok(axum::extract::ws::Message::Close(_))) | None) {
-                    break 'outer;
                 }
             }
         }
-        state.proxy_jobs.clients.lock().await.entry(job_id.clone()).or_default().retain(|c| c.send(String::new()).is_ok());
+        if let Some(frame) = close_echo {
+            let _ = sink.send(axum::extract::ws::Message::Close(frame)).await;
+            let _ = sink.close().await;
+        } else if !peer_closed {
+            let _ = sink.send(axum::extract::ws::Message::Close(None)).await;
+            let _ = sink.close().await;
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+                while let Some(Ok(m)) = stream.next().await {
+                    if matches!(m, axum::extract::ws::Message::Close(_)) {
+                        break;
+                    }
+                }
+            })
+            .await;
+        }
+        drop(rx);
+        let no_clients_left = {
+            let mut clients = state.proxy_jobs.clients.lock().await;
+            let empty = if let Some(list) = clients.get_mut(&job_id) {
+                list.retain(|c| !c.is_closed());
+                list.is_empty()
+            } else {
+                true
+            };
+            if empty {
+                clients.remove(&job_id);
+            }
+            empty
+        };
+        if no_clients_left && job.state.load(Ordering::Relaxed) != 0 {
+            state.proxy_jobs.jobs.lock().await.retain(|j| j.id != job_id);
+        }
     })
 }
 
 pub async fn gc_proxy_stream_jobs(state: Arc<AppState>) {
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(proxy_stream_gc_interval_ms()));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await;
     loop {
         tick.tick().await;
-        let mut jobs = state.proxy_jobs.jobs.lock().await;
-        jobs.retain(|j| j.state.load(std::sync::atomic::Ordering::Relaxed) == 0);
+        let now = now_ms();
+        let mut removed_ids = Vec::new();
+        {
+            let mut jobs = state.proxy_jobs.jobs.lock().await;
+            let mut keep = Vec::with_capacity(jobs.len());
+            for job in jobs.drain(..) {
+                let is_done = job.state.load(Ordering::Relaxed) != 0;
+                if is_done {
+                    let cleanup_at = job.cleanup_at.load(Ordering::Relaxed);
+                    if cleanup_at > 0 && now >= cleanup_at {
+                        removed_ids.push(job.id.clone());
+                        continue;
+                    }
+                } else {
+                    let updated = job.updated_at.load(Ordering::Relaxed);
+                    let stale_limit = job.timeout_ms.saturating_mul(2).max(PROXY_STREAM_DEFAULT_TIMEOUT_MS);
+                    if now.saturating_sub(updated) > stale_limit {
+                        if let Some(handle) = job.abort.lock().await.as_ref() {
+                            handle.abort();
+                        }
+                        removed_ids.push(job.id.clone());
+                        continue;
+                    }
+                }
+                keep.push(job);
+            }
+            *jobs = keep;
+        }
+        if !removed_ids.is_empty() {
+            let mut clients = state.proxy_jobs.clients.lock().await;
+            for id in &removed_ids {
+                clients.remove(id);
+            }
+        }
+        let live_ids: HashSet<String> = state
+            .proxy_jobs
+            .jobs
+            .lock()
+            .await
+            .iter()
+            .map(|j| j.id.clone())
+            .collect();
+        let mut clients = state.proxy_jobs.clients.lock().await;
+        clients.retain(|id, list| {
+            if !live_ids.contains(id) {
+                return false;
+            }
+            list.retain(|c| !c.is_closed());
+            !list.is_empty()
+        });
     }
 }
 

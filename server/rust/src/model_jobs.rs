@@ -159,11 +159,27 @@ pub fn mark_running_jobs_failed(state: &AppState, reason: &str) {
     let _ = conn.execute("UPDATE model_jobs SET status = 'failed', error = ?1, ended_at = ?2 WHERE status = 'running'", params![reason, now_ms() as i64]);
 }
 
+pub fn model_job_cleanup_interval_ms() -> u64 {
+    std::env::var("POCKETRISU_MODEL_JOB_CLEANUP_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v >= 50)
+        .unwrap_or(MODEL_JOB_CLEANUP_INTERVAL_MS)
+}
+
+pub fn model_job_retention_ms() -> u64 {
+    std::env::var("POCKETRISU_MODEL_JOB_RETENTION_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(MODEL_JOB_MAX_RETAINED_AGE_MS)
+}
+
 pub fn cleanup_terminal_jobs(state: &AppState) {
     let conn = state.db.conn();
+    let retention_ms = model_job_retention_ms() as i64;
     let expired: Vec<String> = conn
         .prepare("SELECT id FROM model_jobs WHERE status IN ('done','failed','aborted') AND (claimed = 1 OR kind = 'aux' OR status = 'aborted') AND ended_at < ?1")
-        .and_then(|mut s| s.query_map(params![now_ms() as i64 - MODEL_JOB_MAX_RETAINED_AGE_MS as i64], |r| r.get(0)).map(|rows| rows.filter_map(|r| r.ok()).collect()))
+        .and_then(|mut s| s.query_map(params![now_ms() as i64 - retention_ms], |r| r.get(0)).map(|rows| rows.filter_map(|r| r.ok()).collect()))
         .unwrap_or_default();
     let overflow: Vec<String> = conn
         .prepare("SELECT id FROM model_jobs WHERE status IN ('done','failed','aborted') ORDER BY (CASE WHEN claimed = 0 AND kind = 'main' AND status != 'aborted' THEN 0 ELSE 1 END) ASC, ended_at DESC LIMIT -1 OFFSET ?1")
@@ -809,7 +825,7 @@ fn journal_stream(state: Arc<AppState>, job_id: String) -> impl futures_util::St
                     offset = 0;
                 }
                 let mut buf = vec![0u8; 64 * 1024];
-                match file.read_buf(&mut buf).await {
+                match file.read(&mut buf).await {
                     Ok(0) => None,
                     Ok(n) => {
                         offset += n as u64;
@@ -936,8 +952,17 @@ pub async fn model_job_ws_route(State(state): State<Arc<AppState>>, ws: WebSocke
     let auth = crate::httpx::query_param_of(&query, "risu-auth").unwrap_or_default();
     let mut auth_headers = headers.clone();
     if !auth.is_empty() && auth_header_value(&auth_headers).is_none() {
-        if let Ok(val) = HeaderValue::from_str(&auth) {
-            auth_headers.insert("risu-auth", val);
+        match HeaderValue::from_str(&auth) {
+            Ok(val) => {
+                auth_headers.insert("risu-auth", val);
+            }
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "Invalid Authorization Header" })),
+                )
+                    .into_response();
+            }
         }
     }
     if let Err(fail) = crate::auth::check_auth(&state, &auth_headers, false) {
@@ -958,12 +983,29 @@ fn auth_header_value(headers: &HeaderMap) -> Option<String> {
     headers.get("risu-auth").and_then(|v| v.to_str().ok()).map(str::to_string)
 }
 
+async fn close_ws_cleanly(
+    mut sink: futures_util::stream::SplitSink<axum::extract::ws::WebSocket, axum::extract::ws::Message>,
+    mut stream: futures_util::stream::SplitStream<axum::extract::ws::WebSocket>,
+) {
+    let _ = sink.send(axum::extract::ws::Message::Close(None)).await;
+    let _ = sink.close().await;
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+        while let Some(Ok(msg)) = stream.next().await {
+            if matches!(msg, axum::extract::ws::Message::Close(_)) {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
 async fn stream_job_ws(state: Arc<AppState>, job_id: String, start_offset: u64, socket: axum::extract::ws::WebSocket) {
-    let (mut sink, mut stream) = socket.split();
+    let (mut sink, stream) = socket.split();
     let mut job = match get_job(&state, &job_id) {
         Some(job) => job,
         None => {
             let _ = sink.send(axum::extract::ws::Message::Text(serde_json::to_string(&json!({ "type": "end", "status": "failed", "error": "Job not found" })).unwrap().into())).await;
+            close_ws_cleanly(sink, stream).await;
             return;
         }
     };
@@ -974,6 +1016,7 @@ async fn stream_job_ws(state: Arc<AppState>, job_id: String, start_offset: u64, 
             Some(next) => job = next,
             None => {
                 let _ = sink.send(axum::extract::ws::Message::Text(serde_json::to_string(&json!({ "type": "end", "status": "failed", "error": "Job not found" })).unwrap().into())).await;
+                close_ws_cleanly(sink, stream).await;
                 return;
             }
         }
@@ -1001,7 +1044,7 @@ async fn stream_job_ws(state: Arc<AppState>, job_id: String, start_offset: u64, 
                 offset = 0;
             }
             let mut buf = vec![0u8; 64 * 1024];
-            match file.read_buf(&mut buf).await {
+            match file.read(&mut buf).await {
                 Ok(0) => None,
                 Ok(n) => {
                     offset += n as u64;
@@ -1041,7 +1084,7 @@ async fn stream_job_ws(state: Arc<AppState>, job_id: String, start_offset: u64, 
             .into(),
         ))
         .await;
-    let _ = stream.next().await;
+    close_ws_cleanly(sink, stream).await;
 }
 
 // ── Pending sends ────────────────────────────────────────────────────────────
@@ -1192,10 +1235,13 @@ pub async fn claim_pending_send_route(State(state): State<Arc<AppState>>, header
 }
 
 pub async fn cleanup_loop(state: Arc<AppState>) {
-    let mut tick = tokio::time::interval(std::time::Duration::from_millis(MODEL_JOB_CLEANUP_INTERVAL_MS));
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(model_job_cleanup_interval_ms()));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await;
     loop {
         tick.tick().await;
-        cleanup_terminal_jobs(&state);
+        let state_ref = state.clone();
+        let _ = tokio::task::spawn_blocking(move || cleanup_terminal_jobs(&state_ref)).await;
     }
 }
 

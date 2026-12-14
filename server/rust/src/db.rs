@@ -284,10 +284,12 @@ pub fn open_db(save_dir: &Path) -> rusqlite::Result<Db> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL; \
          PRAGMA synchronous = NORMAL; \
+         PRAGMA cache_size = -64000; \
          PRAGMA temp_store = MEMORY; \
+         PRAGMA busy_timeout = 5000; \
          PRAGMA mmap_size = 268435456; \
-         PRAGMA wal_autocheckpoint = 256; \
-         PRAGMA cache_size = -16384;",
+         PRAGMA journal_size_limit = 268435456; \
+         PRAGMA wal_autocheckpoint = 256;",
     )?;
     conn.execute(
         "CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value BLOB NOT NULL, updated_at INTEGER NOT NULL DEFAULT (julianday('now') * 86400000 + 210866760000))",
@@ -361,15 +363,20 @@ fn migrate_from_save_dir(save_dir: &Path, conn: &mut Connection) -> rusqlite::Re
             name[..name.len() - 10].to_string()
         } else if name.ends_with(".json") {
             name[..name.len() - 5].to_string()
-        } else {
+        } else if name.bytes().all(|b| b.is_ascii_hexdigit()) {
             hex_name_bytes(&name)
                 .map(|b| String::from_utf8_lossy(&b).into_owned())
                 .unwrap_or_default()
+        } else {
+            String::new()
         };
         if key.is_empty() || key.starts_with('.') {
             continue;
         }
         entries.push((key, path));
+    }
+    if entries.is_empty() {
+        return Ok(());
     }
     let now = now_ms();
     for (key, path) in entries {

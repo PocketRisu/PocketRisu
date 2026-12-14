@@ -386,6 +386,7 @@ struct Response {
 
 pub struct RisuAccountImport {
     inner: tokio::sync::Mutex<Inner>,
+    blocking: std::sync::atomic::AtomicBool,
     next_request_at: std::sync::atomic::AtomicU64,
     /// risu-account-import.cjs `downloadedBytes`: bytes streamed from the
     /// account since the last prepare, held against MAX_STAGED_BYTES.
@@ -468,6 +469,7 @@ impl RisuAccountImport {
             message: "The server restarted during the import. Log in again to continue.".to_string(),
             code: Some("ACCOUNT_IMPORT_INTERRUPTED".to_string()),
         });
+        let is_blocking = started.is_some();
         Arc::new(Self {
             inner: tokio::sync::Mutex::new(Inner {
                 state: if started.is_some() { "needs-login".to_string() } else { "idle".to_string() },
@@ -479,6 +481,7 @@ impl RisuAccountImport {
                 last_result: None,
                 started,
             }),
+            blocking: std::sync::atomic::AtomicBool::new(is_blocking),
             next_request_at: std::sync::atomic::AtomicU64::new(0),
             downloaded_bytes: std::sync::atomic::AtomicU64::new(0),
             origin: url_origin(&base_url),
@@ -496,9 +499,7 @@ impl RisuAccountImport {
     }
 
     pub fn is_blocking(&self) -> bool {
-        // Sync caller (checkActiveSession): a held lock means a state change is
-        // in flight, which is the safe answer either way.
-        self.inner.try_lock().map(|g| g.started.is_some()).unwrap_or(true)
+        self.blocking.load(Ordering::Acquire)
     }
 
     pub fn config(&self) -> Value {
@@ -1183,6 +1184,7 @@ impl RisuAccountImport {
                 };
                 write_started_meta(&self.staging.join("meta.json"), &next);
                 inner.started = Some(next);
+                self.blocking.store(true, Ordering::Release);
             }
             inner.state = "downloading".to_string();
             inner.last_error = None;
@@ -1537,6 +1539,7 @@ impl RisuAccountImport {
                 inner.token = None;
                 inner.job = None;
                 inner.started = None;
+                self.blocking.store(false, Ordering::Release);
                 // Stays `applying` until the staged files are gone, so a new
                 // prepare cannot stage files this cleanup would then delete.
             }
@@ -1566,6 +1569,7 @@ impl RisuAccountImport {
             }
             let _ = std::fs::remove_file(self.staging.join("meta.json"));
             inner.started = None;
+            self.blocking.store(false, Ordering::Release);
             let checking = inner.preparing.take();
             let job = inner.job.take();
             inner.token = None;
@@ -1648,6 +1652,7 @@ mod tests {
                 last_result: None,
                 started: None,
             }),
+            blocking: std::sync::atomic::AtomicBool::new(false),
             next_request_at: std::sync::atomic::AtomicU64::new(0),
             downloaded_bytes: std::sync::atomic::AtomicU64::new(0),
             origin: url_origin(&base_url),
@@ -1738,6 +1743,19 @@ mod tests {
         assert_eq!(err.code, "ACCOUNT_RESPONSE_TOO_LARGE");
         // Some bytes had already arrived and were counted.
         assert!(import.downloaded_bytes.load(Ordering::Relaxed) > MAX_STAGED_BYTES - 2 * 1024 * 1024);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_blocking_is_lock_free_while_inner_mutex_is_held() {
+        let dir = temp_dir("lock-free-blocking");
+        let import = RisuAccountImport::new(&dir);
+        let _guard = import.inner.blocking_lock();
+        // Contending on inner mutex must not falsely report an active import (423 Locked).
+        assert!(!import.is_blocking());
+        import.blocking.store(true, Ordering::Release);
+        assert!(import.is_blocking());
+        drop(_guard);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

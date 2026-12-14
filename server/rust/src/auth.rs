@@ -223,18 +223,15 @@ pub fn check_active_session(
     Ok(auth)
 }
 
-pub fn rate_limit(state: &AppState, route: &str, headers: &HeaderMap, limit: u32, window_ms: u64) -> Option<(u64, u32)> {
-    let ip = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(|s| s.trim().to_string())
-        .or_else(|| {
-            headers
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string())
-        })
+pub fn rate_limit(
+    state: &AppState,
+    route: &str,
+    remote: Option<std::net::SocketAddr>,
+    limit: u32,
+    window_ms: u64,
+) -> Option<(u64, u32)> {
+    let ip = remote
+        .map(|addr| addr.ip().to_string())
         .unwrap_or_else(|| "local".to_string());
     let key = format!("{route}:{ip}");
     let (allowed, reset_at) = state.rate_limiters.hit(&key, limit, window_ms);

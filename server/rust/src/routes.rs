@@ -237,6 +237,49 @@ fn import_gate(state: &AppState) -> Option<Response> {
     None
 }
 
+struct RouteImportFlag(Arc<AppState>);
+impl Drop for RouteImportFlag {
+    fn drop(&mut self) {
+        self.0.import_in_progress.store(false, Ordering::Release);
+    }
+}
+
+fn try_acquire_import_flag(state: &Arc<AppState>) -> Result<RouteImportFlag, Response> {
+    if state
+        .import_in_progress
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err(err_json(StatusCode::CONFLICT, "Another import is already in progress"));
+    }
+    Ok(RouteImportFlag(state.clone()))
+}
+
+struct InlayCompressGuard(Arc<AppState>);
+impl Drop for InlayCompressGuard {
+    fn drop(&mut self) {
+        self.0.inlay_compress.store(false, Ordering::Release);
+    }
+}
+
+fn try_acquire_inlay_compress(state: &Arc<AppState>) -> Result<InlayCompressGuard, Response> {
+    if state.import_in_progress.load(Ordering::Acquire) {
+        return Err(err_json(StatusCode::CONFLICT, "Inlay compression or import is already in progress"));
+    }
+    if state
+        .inlay_compress
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err(err_json(StatusCode::CONFLICT, "Inlay compression or import is already in progress"));
+    }
+    if state.import_in_progress.load(Ordering::Acquire) {
+        state.inlay_compress.store(false, Ordering::Release);
+        return Err(err_json(StatusCode::CONFLICT, "Inlay compression or import is already in progress"));
+    }
+    Ok(InlayCompressGuard(state.clone()))
+}
+
 fn db_cache_view(state: &AppState) -> Option<Value> {
     let cached = state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).db.clone();
     if cached.is_some() {
@@ -666,14 +709,64 @@ fn x_session_id_of(headers: &HeaderMap) -> Option<String> {
     httpx::header_str(headers, "x-session-id")
 }
 
+fn format_lan_url(scheme: &str, ip: std::net::IpAddr, port: u16) -> String {
+    match ip {
+        std::net::IpAddr::V4(v4) => format!("{scheme}://{v4}:{port}"),
+        std::net::IpAddr::V6(v6) => format!("{scheme}://[{v6}]:{port}"),
+    }
+}
+
+fn lan_urls_for(
+    port: u16,
+    is_https: bool,
+    bound_host: Option<std::net::IpAddr>,
+    ifaces: &[std::net::IpAddr],
+) -> Vec<String> {
+    let scheme = if is_https { "https" } else { "http" };
+    if let Some(ip) = bound_host {
+        let is_loopback = match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        };
+        if is_loopback {
+            return Vec::new();
+        }
+        if !ip.is_unspecified() {
+            return vec![format_lan_url(scheme, ip, port)];
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut urls = Vec::new();
+    for ip in ifaces {
+        if ip.is_loopback() {
+            continue;
+        }
+        if let std::net::IpAddr::V4(v4) = ip {
+            let url = format!("{scheme}://{v4}:{port}");
+            if seen.insert(url.clone()) {
+                urls.push(url);
+            }
+        }
+    }
+    urls
+}
+
 fn lan_urls(state: &AppState) -> Vec<String> {
-    let port = { let p = state.port.load(std::sync::atomic::Ordering::Relaxed); if p > 0 { p } else { DEFAULT_PORT } };
-    if_addrs::get_if_addrs()
+    let port = {
+        let p = state.port.load(Ordering::Relaxed);
+        if p > 0 { p } else { DEFAULT_PORT }
+    };
+    let is_https = state.is_https.load(Ordering::Relaxed);
+    let bound_host = *state.bound_host.lock().unwrap_or_else(|e| e.into_inner());
+    let ifaces: Vec<std::net::IpAddr> = if_addrs::get_if_addrs()
         .unwrap_or_default()
-        .iter()
+        .into_iter()
         .filter(|i| !i.is_loopback())
-        .map(|i| format!("http://{}:{port}", i.ip()))
-        .collect()
+        .map(|i| i.ip())
+        .collect();
+    lan_urls_for(port, is_https, bound_host, &ifaces)
 }
 
 // ── Static serving ───────────────────────────────────────────────────────────
@@ -708,7 +801,13 @@ fn static_mime_from_ext(ext: &str, bytes: &[u8]) -> &'static str {
     }
 }
 
-fn serve_asset(dist_dir: &std::path::Path, relative: &str, immutable: bool) -> Response {
+fn serve_asset(
+    dist_dir: &std::path::Path,
+    relative: &str,
+    immutable: bool,
+    is_head: bool,
+    if_none_match: Option<&str>,
+) -> Response {
     // Exact-case walk: macOS/Windows FS are case-insensitive, but aliases like
     // /API/leak.txt must not resolve to dist/api/leak.txt.
     let mut dir = dist_dir.to_path_buf();
@@ -729,15 +828,51 @@ fn serve_asset(dist_dir: &std::path::Path, relative: &str, immutable: bool) -> R
         return err_json(StatusCode::NOT_FOUND, "Not found");
     }
     let candidate = dir;
+    let Ok(meta) = std::fs::metadata(&candidate) else {
+        return err_json(StatusCode::NOT_FOUND, "Not found");
+    };
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let size = meta.len();
+    let etag = format!("\"{mtime_ms}-{size}\"");
+    let cache = if immutable { "public, max-age=31536000, immutable" } else { "public, max-age=0" };
+    if if_none_match.map(str::trim) == Some(etag.as_str()) {
+        let mut res = Response::new(Body::empty());
+        *res.status_mut() = StatusCode::NOT_MODIFIED;
+        res.headers_mut().insert("cache-control", HeaderValue::from_static(cache));
+        if let Ok(v) = HeaderValue::from_str(&etag) {
+            res.headers_mut().insert("etag", v);
+        }
+        return res;
+    }
+    let ext = relative.rsplit('.').next().unwrap_or("");
+    if is_head {
+        let mime = static_mime_from_ext(ext, &[]);
+        let mut res = Response::new(Body::empty());
+        res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_str(mime).unwrap());
+        res.headers_mut().insert("cache-control", HeaderValue::from_static(cache));
+        if let Ok(v) = HeaderValue::from_str(&size.to_string()) {
+            res.headers_mut().insert(header::CONTENT_LENGTH, v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&etag) {
+            res.headers_mut().insert("etag", v);
+        }
+        return res;
+    }
     let Ok(bytes) = std::fs::read(&candidate) else {
         return err_json(StatusCode::NOT_FOUND, "Not found");
     };
-    let ext = relative.rsplit('.').next().unwrap_or("");
     let mime = static_mime_from_ext(ext, &bytes);
     let mut res = Response::new(Body::from(bytes));
     res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_str(mime).unwrap());
-    let cache = if immutable { "public, max-age=31536000, immutable" } else { "public, max-age=0" };
-    res.headers_mut().insert("cache-control", HeaderValue::from_str(cache).unwrap());
+    res.headers_mut().insert("cache-control", HeaderValue::from_static(cache));
+    if let Ok(v) = HeaderValue::from_str(&etag) {
+        res.headers_mut().insert("etag", v);
+    }
     res
 }
 
@@ -765,22 +900,28 @@ async fn index_handler(State(state): State<Arc<AppState>>) -> Response {
     let Some(dist) = state.dist_dir.clone() else {
         return err_json(StatusCode::NOT_FOUND, "Not found");
     };
-    let Ok(html) = std::fs::read_to_string(dist.join("index.html")) else {
+    let Ok(html) = tokio::fs::read_to_string(dist.join("index.html")).await else {
         return err_json(StatusCode::NOT_FOUND, "Not found");
     };
     let mut res = Response::new(Body::from(inject_node_flags(&html)));
     res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    res.headers_mut().insert("cache-control", HeaderValue::from_static("no-cache"));
     res
 }
 
 async fn static_handler(State(state): State<Arc<AppState>>, req: axum::extract::Request) -> Response {
     let method = req.method().clone();
     let uri = req.uri().clone();
+    let if_none_match = req
+        .headers()
+        .get("if-none-match")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let Some(dist) = state.dist_dir.clone() else {
         return err_json(StatusCode::NOT_FOUND, "Not found");
     };
     let raw = uri.path();
-    let path = raw.strip_prefix('/').unwrap_or(raw);
+    let path = raw.strip_prefix('/').unwrap_or(raw).to_string();
     if path.is_empty() {
         return index_handler(State(state)).await;
     }
@@ -795,19 +936,25 @@ async fn static_handler(State(state): State<Arc<AppState>>, req: axum::extract::
     if method != axum::http::Method::GET && method != axum::http::Method::HEAD {
         return err_json(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed");
     }
+    let is_head = method == axum::http::Method::HEAD;
     let immutable = path.starts_with("assets/");
-    serve_asset(&dist, path, immutable)
+    tokio::task::spawn_blocking(move || serve_asset(&dist, &path, immutable, is_head, if_none_match.as_deref()))
+        .await
+        .unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"))
 }
 
 // ── Auth / session routes ────────────────────────────────────────────────────
 
-async fn termux_notify(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Json<Value>) -> Response {
+async fn termux_notify(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    remote: httpx::MaybeConnectInfo,
+    body: Json<Value>,
+) -> Response {
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let addr = httpx::header_remote_addr(&headers);
-    let loopback = addr.is_empty() || addr.starts_with("127.") || addr == "::1" || addr == "localhost";
-    if !loopback {
+    if !auth::is_loopback_remote(remote.0) {
         return err_json(StatusCode::FORBIDDEN, "localhost only");
     }
     let prefix = std::env::var("PREFIX").unwrap_or_default();
@@ -852,17 +999,27 @@ async fn test_auth(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
     out
 }
 
-async fn login(State(state): State<Arc<AppState>>, headers: HeaderMap, raw: Body) -> Response {
+async fn login(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    remote: httpx::MaybeConnectInfo,
+    raw: Body,
+) -> Response {
     let body = lenient_json(raw).await;
-    let mut res = login_inner(&state, &headers, body);
+    let mut res = login_inner(&state, &headers, remote.0, body);
     // server.cjs /api/login: res.setHeader('cache-control', 'no-store') — on
     // every response the handler produces, errors included.
     res.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
     res
 }
 
-fn login_inner(state: &AppState, headers: &HeaderMap, body: Value) -> Response {
-    if let Some((_, limit)) = auth::rate_limit(state, "login", headers, 10, 30_000) {
+fn login_inner(
+    state: &AppState,
+    _headers: &HeaderMap,
+    remote: Option<std::net::SocketAddr>,
+    body: Value,
+) -> Response {
+    if let Some((_, limit)) = auth::rate_limit(state, "login", remote, 10, 30_000) {
         return err_json_with(StatusCode::TOO_MANY_REQUESTS, "Too many attempts. Please wait and try again later.", json!({ "ratelimitLimit": limit }));
     }
     let password = password_of(state);
@@ -879,16 +1036,24 @@ fn login_inner(state: &AppState, headers: &HeaderMap, body: Value) -> Response {
     }
 }
 
-async fn token_refresh(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let mut res = token_refresh_inner(&state, &headers).await;
+async fn token_refresh(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    remote: httpx::MaybeConnectInfo,
+) -> Response {
+    let mut res = token_refresh_inner(&state, &headers, remote.0).await;
     // server.cjs /api/token/refresh: cache-control: no-store on the response
     // itself (both the error and the success paths).
     res.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
     res
 }
 
-async fn token_refresh_inner(state: &AppState, headers: &HeaderMap) -> Response {
-    if let Some((_, _)) = auth::rate_limit(state, "refresh", headers, 30, 30_000) {
+async fn token_refresh_inner(
+    state: &AppState,
+    headers: &HeaderMap,
+    remote: Option<std::net::SocketAddr>,
+) -> Response {
+    if let Some((_, _)) = auth::rate_limit(state, "refresh", remote, 30, 30_000) {
         return (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "Too many refresh attempts. Please try again later." }))).into_response();
     }
     let session_ok = session_cookie_ok(state, headers);
@@ -977,9 +1142,14 @@ async fn session_post(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
     res
 }
 
-async fn set_password(State(state): State<Arc<AppState>>, headers: HeaderMap, raw: Body) -> Response {
+async fn set_password(
+    State(state): State<Arc<AppState>>,
+    _headers: HeaderMap,
+    remote: httpx::MaybeConnectInfo,
+    raw: Body,
+) -> Response {
     // server.cjs: set_password shares the loginRouteLimiter bucket ("login").
-    if let Some((_, limit)) = auth::rate_limit(&state, "login", &headers, 10, 30_000) {
+    if let Some((_, limit)) = auth::rate_limit(&state, "login", remote.0, 10, 30_000) {
         return err_json_with(StatusCode::TOO_MANY_REQUESTS, "Too many attempts. Please wait and try again later.", json!({ "ratelimitLimit": limit }));
     }
     let body = lenient_json(raw).await;
@@ -1189,19 +1359,24 @@ async fn asset_handler(State(state): State<Arc<AppState>>, headers: HeaderMap, P
         return res;
     }
     if key.starts_with("inlay_thumb/") {
-        let id = key.strip_prefix("inlay_thumb/").unwrap();
-        let Some(sidecar) = inlay::read_inlay_sidecar(&state.save_dir, id) else { return none_store() };
-        if sidecar.r#type != "image" || !matches!(sidecar.ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
+        let id = key.strip_prefix("inlay_thumb/").unwrap().to_string();
+        let Some(sidecar) = inlay::read_inlay_sidecar(&state.save_dir, &id) else { return none_store() };
+        if sidecar.r#type != "image"
+            || !matches!(sidecar.ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
+        {
             return none_store();
         }
-        let Some(path) = inlay::resolve_inlay_file_path(&state.save_dir, id) else { return none_store() };
-        let stat = std::fs::metadata(&path).ok();
+        let Some(path) = inlay::resolve_inlay_file_path(&state.save_dir, &id) else { return none_store() };
         let etag = format!("thumb-{}", stat_mtime_ms(&path).unwrap_or(0.0) as u64);
         if if_none.as_deref() == Some(format!("\"{etag}\"").as_str()) {
             return cached_headers(&etag);
         }
-        let _ = stat;
-        if let Some((thumb, _)) = inlay::ensure_inlay_thumb(&state.save_dir, id, 320) {
+        let save_dir = state.save_dir.clone();
+        let built = tokio::task::spawn_blocking(move || inlay::ensure_inlay_thumb(&save_dir, &id, 320))
+            .await
+            .ok()
+            .flatten();
+        if let Some((thumb, _)) = built {
             let mut res = Response::new(Body::from(thumb));
             res.headers_mut().insert("content-type", HeaderValue::from_static("image/webp"));
             res.headers_mut().insert("cache-control", HeaderValue::from_static("private, max-age=31536000, immutable"));
@@ -2360,148 +2535,155 @@ async fn db_stats_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         return auth_resp(fail);
     }
     let bdir0 = backups_dir(&state).await;
-    let _ = &bdir0;
-    let (page_size, page_count, freelist, auto_vacuum, journal_mode, chunk_stat, kv_rows, kv_total_bytes) = {
-    let conn = state.db.conn();
-    let pragma = |name: &str| -> i64 {
-        conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0)).unwrap_or(0)
-    };
-    let page_size = pragma("page_size");
-    let page_count = pragma("page_count");
-    let freelist = pragma("freelist_count");
-    let auto_vacuum = pragma("auto_vacuum");
-    let journal_mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap_or_default();
-    let chunk_stat: (i64, i64) = conn
-        .query_row("SELECT COUNT(*), COALESCE(SUM(LENGTH(data)),0) FROM chunks", [], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap_or((0, 0));
-    let kv_rows = conn.query_row("SELECT COUNT(*) FROM kv", [], |r| r.get(0)).unwrap_or(0);
-    let kv_total_bytes: i64 = conn.query_row("SELECT COALESCE(SUM(LENGTH(value)),0) FROM kv", [], |r| r.get(0)).unwrap_or(0);
-    (page_size, page_count, freelist, auto_vacuum, journal_mode, chunk_stat, kv_rows, kv_total_bytes)
-    };
-    let orphan_chunk_bytes = state.db.reclaimable_chunk_bytes().unwrap_or(0) as i64;
-    let live_chunked = state.db.is_db_blob_chunked().unwrap_or(false);
-    let mut prefixes = serde_json::Map::new();
-    let backup_keys = state.db.kv_list(DB_BACKUP_PREFIX).unwrap_or_default();
-    let mut backup_total = 0i64;
-    let mut backup_oldest: Option<i64> = None;
-    let mut backup_newest: Option<i64> = None;
-    for key in &backup_keys {
-        let logical = if is_snapshot_key(key) {
-            PluginStorage::snapshot_logical_bytes(&state.db, &snapshot_plugin_id(key)) as i64
-        } else { 0 };
-        let size = state.db.kv_size(key).unwrap_or(0) as i64 + logical;
-        backup_total += size;
-        if let Some(ts) = key.strip_prefix(DB_BACKUP_PREFIX).and_then(|s| s.strip_suffix(".bin")).and_then(|s| s.parse::<i64>().ok()) {
-            let ts = ts * 100;
-            backup_oldest = Some(backup_oldest.map(|o| o.min(ts)).unwrap_or(ts));
-            backup_newest = Some(backup_newest.map(|n| n.max(ts)).unwrap_or(ts));
-        }
-    }
-    prefixes.insert(DB_BACKUP_PREFIX.into(), json!({ "totalSize": backup_total, "count": backup_keys.len() }));
-    for prefix in ["assets/", "remotes/", "inlay/", "inlay_thumb/", "inlay_meta/", "inlay_info/", "coldstorage/", "archive/", "archive-meta/"] {
-        let items = state.db.kv_list_with_sizes(prefix).unwrap_or_default();
-        // server.cjs reports logical (reassembled) sizes per kv key.
-        let total: i64 = items.iter().map(|(key, _)| state.db.kv_size(key).unwrap_or(0) as i64).sum();
-        prefixes.insert(prefix.into(), json!({ "totalSize": total, "count": items.len()}));
-    }
-    let dir = &state.save_dir;
-    let files = json!({
-        "db": stat_size(&dir.join("risuai.db")),
-        "wal": stat_size(&dir.join("risuai.db-wal")),
-        "shm": stat_size(&dir.join("risuai.db-shm")),
-    });
-    let (free, total) = disk_free_stat(dir);
-    let disk = json!({ "free": free, "total": total });
-    let bdir = bdir0;
-    let (bfree, btotal) = disk_free_stat(&bdir);
-    let backup_disk = json!({ "free": bfree, "total": btotal, "path": bdir.to_string_lossy(), "sameAsSaveDir": bdir == *dir });
-    let mut file_backups = json!({ "count": 0, "totalSize": 0, "oldest": null, "newest": null });
-    if let Ok(entries) = std::fs::read_dir(&bdir) {
-        let mut count = 0;
-        let mut size = 0i64;
-        let mut oldest: Option<f64> = None;
-        let mut newest: Option<f64> = None;
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !is_backup_filename(&name) { continue; }
-            let path = entry.path();
-            let st = match std::fs::metadata(&path) { Ok(m) => m, Err(_) => continue };
-            count += 1;
-            size += st.len() as i64;
-            let ts = st.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as f64);
-            if let Some(ts) = ts {
-                oldest = Some(oldest.map(|o| o.min(ts)).unwrap_or(ts));
-                newest = Some(newest.map(|n| n.max(ts)).unwrap_or(ts));
+    let state2 = state.clone();
+    let payload = tokio::task::spawn_blocking(move || {
+        let state = &state2;
+        let (page_size, page_count, freelist, auto_vacuum, journal_mode, chunk_stat, kv_rows, kv_total_bytes) = {
+            let conn = state.db.conn();
+            let pragma = |name: &str| -> i64 {
+                conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0)).unwrap_or(0)
+            };
+            let page_size = pragma("page_size");
+            let page_count = pragma("page_count");
+            let freelist = pragma("freelist_count");
+            let auto_vacuum = pragma("auto_vacuum");
+            let journal_mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap_or_default();
+            let chunk_stat: (i64, i64) = conn
+                .query_row("SELECT COUNT(*), COALESCE(SUM(LENGTH(data)),0) FROM chunks", [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap_or((0, 0));
+            let kv_rows = conn.query_row("SELECT COUNT(*) FROM kv", [], |r| r.get(0)).unwrap_or(0);
+            let kv_total_bytes: i64 = conn.query_row("SELECT COALESCE(SUM(LENGTH(value)),0) FROM kv", [], |r| r.get(0)).unwrap_or(0);
+            (page_size, page_count, freelist, auto_vacuum, journal_mode, chunk_stat, kv_rows, kv_total_bytes)
+        };
+        let orphan_chunk_bytes = state.db.reclaimable_chunk_bytes().unwrap_or(0) as i64;
+        let live_chunked = state.db.is_db_blob_chunked().unwrap_or(false);
+        let mut prefixes = serde_json::Map::new();
+        let backup_keys = state.db.kv_list(DB_BACKUP_PREFIX).unwrap_or_default();
+        let mut backup_total = 0i64;
+        let mut backup_oldest: Option<i64> = None;
+        let mut backup_newest: Option<i64> = None;
+        for key in &backup_keys {
+            let logical = if is_snapshot_key(key) {
+                PluginStorage::snapshot_logical_bytes(&state.db, &snapshot_plugin_id(key)) as i64
+            } else { 0 };
+            let size = state.db.kv_size(key).unwrap_or(0) as i64 + logical;
+            backup_total += size;
+            if let Some(ts) = key.strip_prefix(DB_BACKUP_PREFIX).and_then(|s| s.strip_suffix(".bin")).and_then(|s| s.parse::<i64>().ok()) {
+                let ts = ts * 100;
+                backup_oldest = Some(backup_oldest.map(|o| o.min(ts)).unwrap_or(ts));
+                backup_newest = Some(backup_newest.map(|n| n.max(ts)).unwrap_or(ts));
             }
         }
-        file_backups = json!({ "count": count, "totalSize": size, "oldest": oldest, "newest": newest });
-    }
-    let stripped = db_cache_view(&state);
-    let mut trashed = json!({ "count": 0, "available": false });
-    let mut orphan = json!({ "count": 0, "totalSize": 0, "available": false });
-    let mut archive_orphan = json!({ "count": 0, "totalSize": 0, "available": false });
-    if let Some(view) = &stripped {
-        if view.get("characters").and_then(|c| c.as_array()).is_some() {
-            let rows = list_orphan_archive_rows(&state.db, view);
-            archive_orphan = json!({ "count": rows.0.len(), "totalSize": rows.2, "available": true });
-            let mut trash_count = 0;
-            for c in view.get("characters").and_then(|c| c.as_array()).unwrap() {
-                if c.get("trashTime").and_then(|v| v.as_i64()).unwrap_or(0) != 0 { trash_count += 1; }
-            }
-            for stub in archived_stubs_of(view) {
-                if stub.archived_at > 0 { trash_count += 1; }
-            }
-            trashed = json!({ "count": trash_count, "available": true });
-            // node wraps the whole scan in try/catch: a failing reference scan
-            // reports `available: false` rather than calling everything orphan.
-            let scanned = (|| -> Result<Value, String> {
-                let mut names: Vec<String> = build_uncleanable_set(view, true);
-                add_live_manifest_refs(&mut names, &state.manifests, view)?;
-                add_archived_character_refs(&mut names, &state.db, view)?;
-                for bn in collect_plugin_storage_asset_refs(&state.db) { names.push(bn); }
-                let set: HashSet<String> = names.into_iter().collect();
-                let mut count = 0;
-                let mut size = 0;
-                for (key, item) in state.db.kv_list_with_sizes("assets/").unwrap_or_default() {
-                    let bn = stats_basename(&json!(key)).unwrap_or_default();
-                    if !set.contains(&bn) { count += 1; size += item; }
+        prefixes.insert(DB_BACKUP_PREFIX.into(), json!({ "totalSize": backup_total, "count": backup_keys.len() }));
+        for prefix in ["assets/", "remotes/", "inlay/", "inlay_thumb/", "inlay_meta/", "inlay_info/", "coldstorage/", "archive/", "archive-meta/"] {
+            let items = state.db.kv_list_with_sizes(prefix).unwrap_or_default();
+            // server.cjs reports logical (reassembled) sizes per kv key.
+            let total: i64 = items.iter().map(|(key, _)| state.db.kv_size(key).unwrap_or(0) as i64).sum();
+            prefixes.insert(prefix.into(), json!({ "totalSize": total, "count": items.len()}));
+        }
+        let dir = &state.save_dir;
+        let files = json!({
+            "db": stat_size(&dir.join("risuai.db")),
+            "wal": stat_size(&dir.join("risuai.db-wal")),
+            "shm": stat_size(&dir.join("risuai.db-shm")),
+        });
+        let (free, total) = disk_free_stat(dir);
+        let disk = json!({ "free": free, "total": total });
+        let bdir = bdir0;
+        let (bfree, btotal) = disk_free_stat(&bdir);
+        let backup_disk = json!({ "free": bfree, "total": btotal, "path": bdir.to_string_lossy(), "sameAsSaveDir": bdir == *dir });
+        let mut file_backups = json!({ "count": 0, "totalSize": 0, "oldest": null, "newest": null });
+        if let Ok(entries) = std::fs::read_dir(&bdir) {
+            let mut count = 0;
+            let mut size = 0i64;
+            let mut oldest: Option<f64> = None;
+            let mut newest: Option<f64> = None;
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !is_backup_filename(&name) { continue; }
+                let path = entry.path();
+                let st = match std::fs::metadata(&path) { Ok(m) => m, Err(_) => continue };
+                count += 1;
+                size += st.len() as i64;
+                let ts = st.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as f64);
+                if let Some(ts) = ts {
+                    oldest = Some(oldest.map(|o| o.min(ts)).unwrap_or(ts));
+                    newest = Some(newest.map(|n| n.max(ts)).unwrap_or(ts));
                 }
-                Ok(json!({ "count": count, "totalSize": size, "available": true }))
-            })();
-            if let Ok(value) = scanned {
-                orphan = value;
+            }
+            file_backups = json!({ "count": count, "totalSize": size, "oldest": oldest, "newest": newest });
+        }
+        let stripped = db_cache_view(state);
+        let mut trashed = json!({ "count": 0, "available": false });
+        let mut orphan = json!({ "count": 0, "totalSize": 0, "available": false });
+        let mut archive_orphan = json!({ "count": 0, "totalSize": 0, "available": false });
+        if let Some(view) = &stripped {
+            if view.get("characters").and_then(|c| c.as_array()).is_some() {
+                let rows = list_orphan_archive_rows(&state.db, view);
+                archive_orphan = json!({ "count": rows.0.len(), "totalSize": rows.2, "available": true });
+                let mut trash_count = 0;
+                for c in view.get("characters").and_then(|c| c.as_array()).unwrap() {
+                    if c.get("trashTime").and_then(|v| v.as_i64()).unwrap_or(0) != 0 { trash_count += 1; }
+                }
+                for stub in archived_stubs_of(view) {
+                    if stub.archived_at > 0 { trash_count += 1; }
+                }
+                trashed = json!({ "count": trash_count, "available": true });
+                // node wraps the whole scan in try/catch: a failing reference scan
+                // reports `available: false` rather than calling everything orphan.
+                let scanned = (|| -> Result<Value, String> {
+                    let mut names: Vec<String> = build_uncleanable_set(view, true);
+                    add_live_manifest_refs(&mut names, &state.manifests, view)?;
+                    add_archived_character_refs(&mut names, &state.db, view)?;
+                    for bn in collect_plugin_storage_asset_refs(&state.db) { names.push(bn); }
+                    let set: HashSet<String> = names.into_iter().collect();
+                    let mut count = 0;
+                    let mut size = 0;
+                    for (key, item) in state.db.kv_list_with_sizes("assets/").unwrap_or_default() {
+                        let bn = stats_basename(&json!(key)).unwrap_or_default();
+                        if !set.contains(&bn) { count += 1; size += item; }
+                    }
+                    Ok(json!({ "count": count, "totalSize": size, "available": true }))
+                })();
+                if let Ok(value) = scanned {
+                    orphan = value;
+                }
             }
         }
+        let inlay_fs_bytes = sum_inlay_fs_bytes(state) as i64;
+        json!({
+            "files": files,
+            "disk": disk,
+            "backupDisk": backup_disk,
+            "sqlite": {
+                "pageSize": page_size,
+                "pageCount": page_count,
+                "freelistCount": freelist,
+                "reclaimable": freelist * page_size,
+                "journalMode": journal_mode,
+                "autoVacuum": auto_vacuum,
+            },
+            "chunks": { "count": chunk_stat.0, "bytes": chunk_stat.1, "orphanBytes": orphan_chunk_bytes, "liveChunked": live_chunked },
+            "prefixes": prefixes,
+            "kvRows": kv_rows,
+            "kvTotalBytes": kv_total_bytes,
+            "estimatedBackupSize": estimate_server_backup_size(state) as i64,
+            "inlayFsBytes": inlay_fs_bytes,
+            "backups": {
+                "kv": { "count": backup_keys.len(), "totalSize": backup_total, "oldest": backup_oldest, "newest": backup_newest },
+                "file": file_backups,
+            },
+            "trashed": trashed,
+            "orphan": orphan,
+            "archiveOrphan": archive_orphan,
+            "etag": state.db_etag.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        })
+    })
+    .await;
+    match payload {
+        Ok(value) => Json(value).into_response(),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
     }
-    let inlay_fs_bytes = sum_inlay_fs_bytes(&state) as i64;
-    Json(json!({
-        "files": files,
-        "disk": disk,
-        "backupDisk": backup_disk,
-        "sqlite": {
-            "pageSize": page_size,
-            "pageCount": page_count,
-            "freelistCount": freelist,
-            "reclaimable": freelist * page_size,
-            "journalMode": journal_mode,
-            "autoVacuum": auto_vacuum,
-        },
-        "chunks": { "count": chunk_stat.0, "bytes": chunk_stat.1, "orphanBytes": orphan_chunk_bytes, "liveChunked": live_chunked },
-        "prefixes": prefixes,
-        "kvRows": kv_rows,
-        "kvTotalBytes": kv_total_bytes,
-        "estimatedBackupSize": estimate_server_backup_size(&state) as i64,
-        "inlayFsBytes": inlay_fs_bytes,
-        "backups": {
-            "kv": { "count": backup_keys.len(), "totalSize": backup_total, "oldest": backup_oldest, "newest": backup_newest },
-            "file": file_backups,
-        },
-        "trashed": trashed,
-        "orphan": orphan,
-        "archiveOrphan": archive_orphan,
-        "etag": state.db_etag.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-    }))
-    .into_response()
 }
 
 
@@ -2509,172 +2691,190 @@ async fn db_stats_characters_route(State(state): State<Arc<AppState>>, headers: 
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    ensure_chat_store(&state);
-    let raw = state.db.kv_get(DB_BLOB_KEY);
-    let Some(raw) = raw else {
-        return Json(json!({ "characters": [], "orphan": { "count": 0, "totalSize": 0 }, "chatBytesNote": "estimate" })).into_response();
-    };
-    let Ok(db_obj) = decode_risu_save(&raw) else {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Database decode failed");
-    };
-    let mut asset_size: Vec<(String, i64)> = Vec::new();
-    for (key, size) in state.db.kv_list_with_sizes("assets/").unwrap_or_default() {
-        asset_size.push((stats_basename(&json!(key)).unwrap_or_default(), size as i64));
-    }
-    let mut remote_size: Vec<(String, i64)> = Vec::new();
-    for (key, size) in state.db.kv_list_with_sizes("remotes/").unwrap_or_default() {
-        let bn = stats_basename(&json!(key)).unwrap_or_default();
-        let bn = bn.strip_suffix(".meta").unwrap_or(&bn).to_string();
-        let cha_id = bn.strip_suffix(".local.bin").unwrap_or(&bn).to_string();
-        if !cha_id.is_empty() {
-            remote_size.push((cha_id, size as i64));
-        }
-    }
-    let remote_get = |id: &str| remote_size.iter().filter(|(k, _)| k == id).map(|(_, v)| *v).sum::<i64>();
-    let mut claimed: HashSet<String> = HashSet::new();
-    let mut characters: Vec<Value> = Vec::new();
-    let chars = db_obj.get("characters").and_then(|c| c.as_array()).cloned().unwrap_or_default();
-    for cha in &chars {
-        let mut refs: Vec<String> = Vec::new();
-        let mut collect = |v: Option<&Value>| { if let Some(v) = v { if let Some(bn) = stats_basename(v) { refs.push(bn); } } };
-        collect(cha.get("image"));
-        if let Some(list) = cha.get("emotionImages").and_then(|e| e.as_array()) {
-            for em in list { collect(em.get(1)); }
-        }
-        if let Some(list) = cha.get("additionalAssets").and_then(|e| e.as_array()) {
-            for em in list { collect(em.get(1)); }
-        }
-        if let Some(files) = cha.get("vits").and_then(|v| v.get("files")).and_then(|f| f.as_object()) {
-            for value in files.values() { collect(Some(value)); }
-        }
-        if let Some(list) = cha.get("ccAssets").and_then(|a| a.as_array()) {
-            for a in list { collect(a.get("uri")); }
-        }
-        let mut img_bytes = 0i64;
-        for bn in &refs {
-            if claimed.contains(bn) { continue; }
-            if let Some((_, sz)) = asset_size.iter().find(|(k, _)| k == bn) {
-                img_bytes += sz;
-                claimed.insert(bn.clone());
-            }
-        }
-        let remote_bytes = remote_get(cha.get("chaId").and_then(|v| v.as_str()).unwrap_or(""));
-        let char_chats = state.chat_store.chats_of(cha.get("chaId").and_then(|v| v.as_str()).unwrap_or(""));
-        let chat_bytes: i64 = char_chats.map(|m| m.values().map(|c| c.to_string().len() as i64).sum()).unwrap_or(0);
-        let mut card = cha.as_object().cloned().unwrap_or_default();
-        card.remove("chats");
-        let card_bytes = serde_json::to_string(&Value::Object(card)).map(|t| t.len() as i64).unwrap_or(0);
-        characters.push(json!({
-            "chaId": cha.get("chaId").and_then(|v| v.as_str()).unwrap_or(""),
-            "name": cha.get("name").and_then(|v| v.as_str()).unwrap_or(""),
-            "image": cha.get("image").and_then(|v| v.as_str()).unwrap_or(""),
-            "trashed": cha.get("trashTime").and_then(|v| v.as_i64()).unwrap_or(0) != 0,
-            "cardBytes": card_bytes,
-            "imgBytes": img_bytes + remote_bytes,
-            "chatBytes": chat_bytes,
-            "totalBytes": card_bytes + img_bytes + remote_bytes + chat_bytes,
-        }));
-    }
-    for stub in archived_stubs_of(&db_obj) {
-        let meta = read_archive_meta(&state.db, &stub.cha_id, stub.archived_at).ok().flatten();
-        let refs: Vec<String> = match &meta {
-            Some(meta) => meta.get("assetRefs").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_else(|| vec![stub.stub.get("image").and_then(|v| v.as_str()).unwrap_or("").to_string()]),
-            None => vec![stub.stub.get("image").and_then(|v| v.as_str()).unwrap_or("").to_string()],
+    let state2 = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let state = &state2;
+        ensure_chat_store(state);
+        let raw = state.db.kv_get(DB_BLOB_KEY);
+        let Some(raw) = raw else {
+            return Ok(json!({ "characters": [], "orphan": { "count": 0, "totalSize": 0 }, "chatBytesNote": "estimate" }));
         };
-        let mut img_bytes = remote_get(&stub.cha_id);
-        for reference in &refs {
-            let bn = stats_basename(&json!(reference)).unwrap_or_default();
-            if bn.is_empty() || claimed.contains(&bn) { continue; }
-            if let Some((_, sz)) = asset_size.iter().find(|(k, _)| k == &bn) {
-                img_bytes += sz;
-                claimed.insert(bn);
+        let Ok(db_obj) = decode_risu_save(&raw) else {
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, "Database decode failed".to_string()));
+        };
+        let mut asset_size: Vec<(String, i64)> = Vec::new();
+        for (key, size) in state.db.kv_list_with_sizes("assets/").unwrap_or_default() {
+            asset_size.push((stats_basename(&json!(key)).unwrap_or_default(), size as i64));
+        }
+        let mut remote_size: Vec<(String, i64)> = Vec::new();
+        for (key, size) in state.db.kv_list_with_sizes("remotes/").unwrap_or_default() {
+            let bn = stats_basename(&json!(key)).unwrap_or_default();
+            let bn = bn.strip_suffix(".meta").unwrap_or(&bn).to_string();
+            let cha_id = bn.strip_suffix(".local.bin").unwrap_or(&bn).to_string();
+            if !cha_id.is_empty() {
+                remote_size.push((cha_id, size as i64));
             }
         }
-        let card_bytes = meta.as_ref().and_then(|m| m.get("cardBytes")).and_then(|v| v.as_i64()).unwrap_or(0);
-        let chat_bytes = meta.as_ref().and_then(|m| m.get("chatBytes")).and_then(|v| v.as_i64()).unwrap_or(0);
-        let archived_at = stub.archived_at;
-        let payload = state.db.kv_size(&archive_key(&stub.cha_id, archived_at)).unwrap_or(0);
-        characters.push(json!({
-            "chaId": stub.cha_id,
-            "name": stub.name,
-            "image": stub.stub.get("image").and_then(|v| v.as_str()).unwrap_or(""),
-            "trashed": false,
-            "archived": true,
-            "archiveMissing": meta.is_none() || payload == 0,
-            "cardBytes": card_bytes,
-            "imgBytes": img_bytes,
-            "chatBytes": chat_bytes,
-            "totalBytes": card_bytes + img_bytes + chat_bytes,
-        }));
-    }
-    let mut orphan = json!({ "count": 0, "totalSize": 0, "available": false });
-    {
-        let mut names = build_uncleanable_set(&db_obj, true);
-        let scanned = add_live_manifest_refs(&mut names, &state.manifests, &db_obj)
-            .and_then(|()| add_archived_character_refs(&mut names, &state.db, &db_obj));
-        if scanned.is_ok() {
-            for bn in collect_plugin_storage_asset_refs(&state.db) { names.push(bn); }
-            let set: HashSet<String> = names.into_iter().collect();
-            let mut count = 0;
-            let mut total = 0i64;
-            for (key, size) in state.db.kv_list_with_sizes("assets/").unwrap_or_default() {
-                let bn = stats_basename(&json!(key)).unwrap_or_default();
-                if !set.contains(&bn) { count += 1; total += size as i64; }
+        let remote_get = |id: &str| remote_size.iter().filter(|(k, _)| k == id).map(|(_, v)| *v).sum::<i64>();
+        let mut claimed: HashSet<String> = HashSet::new();
+        let mut characters: Vec<Value> = Vec::new();
+        let chars = db_obj.get("characters").and_then(|c| c.as_array()).cloned().unwrap_or_default();
+        for cha in &chars {
+            let mut refs: Vec<String> = Vec::new();
+            let mut collect = |v: Option<&Value>| { if let Some(v) = v { if let Some(bn) = stats_basename(v) { refs.push(bn); } } };
+            collect(cha.get("image"));
+            if let Some(list) = cha.get("emotionImages").and_then(|e| e.as_array()) {
+                for em in list { collect(em.get(1)); }
             }
-            orphan = json!({ "count": count, "totalSize": total, "available": true });
+            if let Some(list) = cha.get("additionalAssets").and_then(|e| e.as_array()) {
+                for em in list { collect(em.get(1)); }
+            }
+            if let Some(files) = cha.get("vits").and_then(|v| v.get("files")).and_then(|f| f.as_object()) {
+                for value in files.values() { collect(Some(value)); }
+            }
+            if let Some(list) = cha.get("ccAssets").and_then(|a| a.as_array()) {
+                for a in list { collect(a.get("uri")); }
+            }
+            let mut img_bytes = 0i64;
+            for bn in &refs {
+                if claimed.contains(bn) { continue; }
+                if let Some((_, sz)) = asset_size.iter().find(|(k, _)| k == bn) {
+                    img_bytes += sz;
+                    claimed.insert(bn.clone());
+                }
+            }
+            let remote_bytes = remote_get(cha.get("chaId").and_then(|v| v.as_str()).unwrap_or(""));
+            let char_chats = state.chat_store.chats_of(cha.get("chaId").and_then(|v| v.as_str()).unwrap_or(""));
+            let chat_bytes: i64 = char_chats.map(|m| m.values().map(|c| c.to_string().len() as i64).sum()).unwrap_or(0);
+            let mut card = cha.as_object().cloned().unwrap_or_default();
+            card.remove("chats");
+            let card_bytes = serde_json::to_string(&Value::Object(card)).map(|t| t.len() as i64).unwrap_or(0);
+            characters.push(json!({
+                "chaId": cha.get("chaId").and_then(|v| v.as_str()).unwrap_or(""),
+                "name": cha.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                "image": cha.get("image").and_then(|v| v.as_str()).unwrap_or(""),
+                "trashed": cha.get("trashTime").and_then(|v| v.as_i64()).unwrap_or(0) != 0,
+                "cardBytes": card_bytes,
+                "imgBytes": img_bytes + remote_bytes,
+                "chatBytes": chat_bytes,
+                "totalBytes": card_bytes + img_bytes + remote_bytes + chat_bytes,
+            }));
         }
+        for stub in archived_stubs_of(&db_obj) {
+            let meta = read_archive_meta(&state.db, &stub.cha_id, stub.archived_at).ok().flatten();
+            let refs: Vec<String> = match &meta {
+                Some(meta) => meta.get("assetRefs").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_else(|| vec![stub.stub.get("image").and_then(|v| v.as_str()).unwrap_or("").to_string()]),
+                None => vec![stub.stub.get("image").and_then(|v| v.as_str()).unwrap_or("").to_string()],
+            };
+            let mut img_bytes = remote_get(&stub.cha_id);
+            for reference in &refs {
+                let bn = stats_basename(&json!(reference)).unwrap_or_default();
+                if bn.is_empty() || claimed.contains(&bn) { continue; }
+                if let Some((_, sz)) = asset_size.iter().find(|(k, _)| k == &bn) {
+                    img_bytes += sz;
+                    claimed.insert(bn);
+                }
+            }
+            let card_bytes = meta.as_ref().and_then(|m| m.get("cardBytes")).and_then(|v| v.as_i64()).unwrap_or(0);
+            let chat_bytes = meta.as_ref().and_then(|m| m.get("chatBytes")).and_then(|v| v.as_i64()).unwrap_or(0);
+            let archived_at = stub.archived_at;
+            let payload = state.db.kv_size(&archive_key(&stub.cha_id, archived_at)).unwrap_or(0);
+            characters.push(json!({
+                "chaId": stub.cha_id,
+                "name": stub.name,
+                "image": stub.stub.get("image").and_then(|v| v.as_str()).unwrap_or(""),
+                "trashed": false,
+                "archived": true,
+                "archiveMissing": meta.is_none() || payload == 0,
+                "cardBytes": card_bytes,
+                "imgBytes": img_bytes,
+                "chatBytes": chat_bytes,
+                "totalBytes": card_bytes + img_bytes + chat_bytes,
+            }));
+        }
+        let mut orphan = json!({ "count": 0, "totalSize": 0, "available": false });
+        {
+            let mut names = build_uncleanable_set(&db_obj, true);
+            let scanned = add_live_manifest_refs(&mut names, &state.manifests, &db_obj)
+                .and_then(|()| add_archived_character_refs(&mut names, &state.db, &db_obj));
+            if scanned.is_ok() {
+                for bn in collect_plugin_storage_asset_refs(&state.db) { names.push(bn); }
+                let set: HashSet<String> = names.into_iter().collect();
+                let mut count = 0;
+                let mut total = 0i64;
+                for (key, size) in state.db.kv_list_with_sizes("assets/").unwrap_or_default() {
+                    let bn = stats_basename(&json!(key)).unwrap_or_default();
+                    if !set.contains(&bn) { count += 1; total += size as i64; }
+                }
+                orphan = json!({ "count": count, "totalSize": total, "available": true });
+            }
+        }
+        characters.sort_by(|a, b| b.get("totalBytes").and_then(|v| v.as_i64()).unwrap_or(0).cmp(&a.get("totalBytes").and_then(|v| v.as_i64()).unwrap_or(0)).then_with(|| b.get("archived").is_some().cmp(&a.get("archived").is_some())));
+        let etag = state.db_etag.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Ok(json!({
+            "characters": characters,
+            "orphan": orphan,
+            "chatBytesNote": "JSON.stringify estimate; on-disk msgpack ~0.6x",
+            "etag": etag,
+        }))
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err((status, msg))) => err_json(status, &msg),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
     }
-    characters.sort_by(|a, b| b.get("totalBytes").and_then(|v| v.as_i64()).unwrap_or(0).cmp(&a.get("totalBytes").and_then(|v| v.as_i64()).unwrap_or(0)).then_with(|| b.get("archived").is_some().cmp(&a.get("archived").is_some())));
-    let etag = state.db_etag.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    Json(json!({
-        "characters": characters,
-        "orphan": orphan,
-        "chatBytesNote": "JSON.stringify estimate; on-disk msgpack ~0.6x",
-        "etag": etag,
-    }))
-    .into_response()
 }
 
 async fn db_stats_modules_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let Some(raw) = state.db.kv_get(DB_BLOB_KEY) else {
-        return Json(json!({ "modules": [] })).into_response();
-    };
-    let Ok(db_obj) = decode_risu_save(&raw) else {
-        return Json(json!({ "modules": [] })).into_response();
-    };
-    let asset_size: HashMap<String, usize> = state
-        .db
-        .kv_list_with_sizes("assets/")
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|(key, size)| stats_basename(&json!(key)).map(|bn| (bn, *size)))
-        .collect();
-    let list = db_obj.get("modules").and_then(|m| m.as_array()).cloned().unwrap_or_default();
-    let mut modules: Vec<Value> = Vec::new();
-    for m in &list {
-        let id = m.get("id").or_else(|| m.get("namespace")).or_else(|| m.get("name")).and_then(|v| v.as_str()).unwrap_or("");
-        let name = m.get("name").or_else(|| m.get("namespace")).and_then(|v| v.as_str()).unwrap_or("");
-        let mut body = m.as_object().unwrap().clone();
-        body.remove("assets");
-        let body_bytes = serde_json::to_string(&Value::Object(body)).map(|s| s.len()).unwrap_or(0);
-        let mut seen = HashSet::new();
-        let mut asset_bytes = 0usize;
-        for a in m.get("assets").and_then(|a| a.as_array()).unwrap_or(&Vec::new()) {
-            let Some(bn) = a.get(1).and_then(|v| v.as_str()).and_then(|v| stats_basename(&json!(v))) else { continue };
-            if !seen.insert(bn.clone()) {
-                continue;
+    let state2 = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let state = &state2;
+        let Some(raw) = state.db.kv_get(DB_BLOB_KEY) else {
+            return json!({ "modules": [] });
+        };
+        let Ok(db_obj) = decode_risu_save(&raw) else {
+            return json!({ "modules": [] });
+        };
+        let asset_size: HashMap<String, usize> = state
+            .db
+            .kv_list_with_sizes("assets/")
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|(key, size)| stats_basename(&json!(key)).map(|bn| (bn, *size)))
+            .collect();
+        let list = db_obj.get("modules").and_then(|m| m.as_array()).cloned().unwrap_or_default();
+        let mut modules: Vec<Value> = Vec::new();
+        for m in &list {
+            let id = m.get("id").or_else(|| m.get("namespace")).or_else(|| m.get("name")).and_then(|v| v.as_str()).unwrap_or("");
+            let name = m.get("name").or_else(|| m.get("namespace")).and_then(|v| v.as_str()).unwrap_or("");
+            let mut body = m.as_object().unwrap().clone();
+            body.remove("assets");
+            let body_bytes = serde_json::to_string(&Value::Object(body)).map(|s| s.len()).unwrap_or(0);
+            let mut seen = HashSet::new();
+            let mut asset_bytes = 0usize;
+            for a in m.get("assets").and_then(|a| a.as_array()).unwrap_or(&Vec::new()) {
+                let Some(bn) = a.get(1).and_then(|v| v.as_str()).and_then(|v| stats_basename(&json!(v))) else { continue };
+                if !seen.insert(bn.clone()) {
+                    continue;
+                }
+                if let Some(size) = asset_size.get(&bn) {
+                    asset_bytes += *size;
+                }
             }
-            if let Some(size) = asset_size.get(&bn) {
-                asset_bytes += *size;
-            }
+            modules.push(json!({ "id": id, "name": name, "bodyBytes": body_bytes, "assetBytes": asset_bytes, "totalBytes": body_bytes + asset_bytes }));
         }
-        modules.push(json!({ "id": id, "name": name, "bodyBytes": body_bytes, "assetBytes": asset_bytes, "totalBytes": body_bytes + asset_bytes }));
+        modules.sort_by(|a, b| b["totalBytes"].as_i64().unwrap().cmp(&a["totalBytes"].as_i64().unwrap()));
+        json!({ "modules": modules, "etag": state.db_etag.lock().unwrap_or_else(|e| e.into_inner()).clone() })
+    })
+    .await;
+    match res {
+        Ok(val) => Json(val).into_response(),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
     }
-    modules.sort_by(|a, b| b["totalBytes"].as_i64().unwrap().cmp(&a["totalBytes"].as_i64().unwrap()));
-    Json(json!({ "modules": modules, "etag": state.db_etag.lock().unwrap_or_else(|e| e.into_inner()).clone() })).into_response()
 }
 
 async fn db_optimize_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -2689,22 +2889,29 @@ async fn db_optimize_route(State(state): State<Arc<AppState>>, headers: HeaderMa
     if let Some(resp) = import_gate(&state) {
         return resp;
     }
-    let pre = stat_size(&state.save_dir.join("risuai.db"));
-    let (free, _) = disk_free_stat(&state.save_dir);
-    if pre > 0 && free.unwrap_or(i64::MAX) < (pre as f64 * 2.2) as i64 {
-        return err_json_with(StatusCode::BAD_REQUEST, "Insufficient disk space for VACUUM", json!({ "required": (pre as f64 * 2.2) as i64, "free": free }));
-    }
-    if let Err(fail) = flush_pending_db(&state) {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
-    }
-    let chunks_reclaimed = state.db.gc_chunks().unwrap_or(0);
-    let _ = state.db.checkpoint_wal();
-    let _ = state.db.with(|c| c.execute("PRAGMA temp_store = FILE", []));
-    let result = state.db.with(|c| c.execute("VACUUM", []));
-    let _ = state.db.with(|c| c.execute("PRAGMA temp_store = MEMORY", []));
-    let _ = state.db.checkpoint_wal();
-    let post = stat_size(&state.save_dir.join("risuai.db"));
-    Json(json!({ "ok": result.is_ok(), "preDbSize": pre, "postDbSize": post, "reclaimed": (pre - post).max(0), "chunksReclaimed": chunks_reclaimed })).into_response()
+    let state2 = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let _guard = _session_guard;
+        let state = &state2;
+        let pre = stat_size(&state.save_dir.join("risuai.db"));
+        let (free, _) = disk_free_stat(&state.save_dir);
+        if pre > 0 && free.unwrap_or(i64::MAX) < (pre as f64 * 2.2) as i64 {
+            return err_json_with(StatusCode::BAD_REQUEST, "Insufficient disk space for VACUUM", json!({ "required": (pre as f64 * 2.2) as i64, "free": free }));
+        }
+        if let Err(fail) = flush_pending_db(state) {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
+        }
+        let chunks_reclaimed = state.db.gc_chunks().unwrap_or(0);
+        let _ = state.db.checkpoint_wal();
+        let _ = state.db.with(|c| c.execute("PRAGMA temp_store = FILE", []));
+        let result = state.db.with(|c| c.execute("VACUUM", []));
+        let _ = state.db.with(|c| c.execute("PRAGMA temp_store = MEMORY", []));
+        let _ = state.db.checkpoint_wal();
+        let post = stat_size(&state.save_dir.join("risuai.db"));
+        Json(json!({ "ok": result.is_ok(), "preDbSize": pre, "postDbSize": post, "reclaimed": (pre - post).max(0), "chunksReclaimed": chunks_reclaimed })).into_response()
+    })
+    .await;
+    res.unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"))
 }
 
 async fn db_wal_checkpoint_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -2716,14 +2923,21 @@ async fn db_wal_checkpoint_route(State(state): State<Arc<AppState>>, headers: He
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
-    let wal = state.save_dir.join("risuai.db-wal");
-    let pre = stat_size(&wal);
-    if let Err(fail) = flush_pending_db(&state) {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
-    }
-    let _ = state.db.checkpoint_wal();
-    let post = stat_size(&wal);
-    Json(json!({ "ok": true, "preWalSize": pre, "postWalSize": post, "reclaimed": (pre - post).max(0) })).into_response()
+    let state2 = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let _guard = _session_guard;
+        let state = &state2;
+        let wal = state.save_dir.join("risuai.db-wal");
+        let pre = stat_size(&wal);
+        if let Err(fail) = flush_pending_db(state) {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
+        }
+        let _ = state.db.checkpoint_wal();
+        let post = stat_size(&wal);
+        Json(json!({ "ok": true, "preWalSize": pre, "postWalSize": post, "reclaimed": (pre - post).max(0) })).into_response()
+    })
+    .await;
+    res.unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"))
 }
 
 async fn db_snapshots_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -2876,11 +3090,17 @@ async fn db_assets_purge_route(State(state): State<Arc<AppState>>, headers: Head
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
-    let sweep = compute_asset_sweep(&state, true, 0, false);
-    if sweep.get("error").is_some() {
-        return (StatusCode::BAD_REQUEST, Json(sweep)).into_response();
-    }
-    Json(json!({ "ok": true, "deleted": sweep["deleted"], "bytes": sweep["bytes"], "scanned": sweep["scanned"] })).into_response()
+    let state2 = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let _guard = _session_guard;
+        let sweep = compute_asset_sweep(&state2, true, 0, false);
+        if sweep.get("error").is_some() {
+            return (StatusCode::BAD_REQUEST, Json(sweep)).into_response();
+        }
+        Json(json!({ "ok": true, "deleted": sweep["deleted"], "bytes": sweep["bytes"], "scanned": sweep["scanned"] })).into_response()
+    })
+    .await;
+    res.unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"))
 }
 
 async fn db_assets_auto_sweep_route(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Json<Value>) -> Response {
@@ -2893,11 +3113,17 @@ async fn db_assets_auto_sweep_route(State(state): State<Arc<AppState>>, headers:
         Err(fail) => return auth_resp(fail),
     };
     let include_assets = body.get("assets").and_then(|v| v.as_bool()) == Some(true);
-    let sweep = compute_asset_sweep(&state, include_assets, AUTO_SWEEP_GRACE_MS, true);
-    if sweep.get("error").is_some() {
-        return (StatusCode::BAD_REQUEST, Json(sweep)).into_response();
-    }
-    Json(sweep).into_response()
+    let state2 = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let _guard = _session_guard;
+        let sweep = compute_asset_sweep(&state2, include_assets, AUTO_SWEEP_GRACE_MS, true);
+        if sweep.get("error").is_some() {
+            return (StatusCode::BAD_REQUEST, Json(sweep)).into_response();
+        }
+        Json(sweep).into_response()
+    })
+    .await;
+    res.unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"))
 }
 
 async fn db_archive_purge_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -2909,15 +3135,22 @@ async fn db_archive_purge_route(State(state): State<Arc<AppState>>, headers: Hea
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
-    let _ = flush_pending_db(&state);
-    let Some(view) = db_cache_view(&state) else {
-        return err_json(StatusCode::BAD_REQUEST, "Database unavailable — refusing to purge");
-    };
-    if view.get("characters").and_then(|c| c.as_array()).is_none() {
-        return err_json(StatusCode::BAD_REQUEST, "Database decode failed — refusing to purge");
-    }
-    let result = purge_orphan_archive_rows(&state.db, &view);
-    Json(result).into_response()
+    let state2 = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let _guard = _session_guard;
+        let state = &state2;
+        let _ = flush_pending_db(state);
+        let Some(view) = db_cache_view(state) else {
+            return err_json(StatusCode::BAD_REQUEST, "Database unavailable — refusing to purge");
+        };
+        if view.get("characters").and_then(|c| c.as_array()).is_none() {
+            return err_json(StatusCode::BAD_REQUEST, "Database decode failed — refusing to purge");
+        }
+        let result = purge_orphan_archive_rows(&state.db, &view);
+        Json(result).into_response()
+    })
+    .await;
+    res.unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"))
 }
 
 // ── Server-side backups ──────────────────────────────────────────────────────
@@ -3080,15 +3313,25 @@ async fn backup_server_save_route(State(state): State<Arc<AppState>>, headers: H
         return auth_resp(fail);
     }
     let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: true, allow_during_import: false, replaces_data: false };
-    let _session_guard = match auth::check_active_session(&state, &headers, opts) {
+    let session_guard = match auth::check_active_session(&state, &headers, opts) {
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
-    let _ = flush_pending_db(&state);
-    let estimate = estimate_server_backup_size(&state) as i64;
     let dir = backups_dir(&state).await;
-    let (free, _) = disk_free_stat(&dir);
-    let required = (estimate as f64 * 1.05) as i64;
+    let state_preflight = state.clone();
+    let dir_preflight = dir.clone();
+    let preflight = tokio::task::spawn_blocking(move || {
+        let _ = flush_pending_db(&state_preflight);
+        let estimate = estimate_server_backup_size(&state_preflight) as i64;
+        let (free, _) = disk_free_stat(&dir_preflight);
+        let required = (estimate as f64 * 1.05) as i64;
+        (estimate, free, required)
+    })
+    .await;
+    let (estimate, free, required) = match preflight {
+        Ok(v) => v,
+        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
+    };
     if estimate > 0 && free.unwrap_or(0) < required {
         return err_json_with(StatusCode::BAD_REQUEST, &format!("Insufficient disk space (need ~{} MB, free {} MB)", required / 1024 / 1024, free.unwrap_or(0) / 1024 / 1024), json!({ "code": "insufficient_space", "required": required, "free": free }));
     }
@@ -3098,58 +3341,61 @@ async fn backup_server_save_route(State(state): State<Arc<AppState>>, headers: H
     let dir2 = dir.clone();
     let filename2 = filename.clone();
     tokio::spawn(async move {
-        // Same reassembly as /api/backup/export (server.cjs:6430): the database
-        // entry is a full-export reassembly (lazy chat bodies + plugin storage
-        // ride inside database.risudat), and assets/coldstorage/inlay_meta/
-        // inlay/inlay_sidecar ship as their own entries.
-        let tmp = dir2.join(format!("{filename2}.tmp"));
-        let final_path = dir2.join(&filename2);
-        let ndjson = |frame: Value| format!("{}\n", serde_json::to_string(&frame).unwrap());
-        let result: Result<(), String> = async {
-            let (entries, db_value) = backups::collect_export_entries(&state2, false, false, false)
-                .map_err(|err| format!("Backup collect failed: {err}"))?;
-            let total_entries = entries.len() + usize::from(db_value.is_some());
-            let total_bytes: u64 = entries.iter().map(|entry| entry.size as u64).sum::<u64>()
-                + db_value.as_ref().map(|value| value.len() as u64).unwrap_or(0);
-            let file = std::fs::File::create(&tmp).map_err(|err| format!("Backup write failed: {err}"))?;
-            let mut out = std::io::BufWriter::new(file);
-            let mut written: usize = 0;
-            let mut bytes_written: u64 = 0;
-            for entry in &entries {
-                let data = match &entry.kind {
-                    backups::EntryKind::Kv(key) => state2.db.kv_get(key),
-                    backups::EntryKind::Buffer(buffer) => Some(buffer.clone()),
-                    backups::EntryKind::File(path) => std::fs::read(path).ok(),
-                };
-                if let Some(data) = data {
-                    out.write_all(&backups::encode_backup_entry(&entry.backup_name, &data))
+        let _ = tokio::task::spawn_blocking(move || {
+            let _session_guard = session_guard;
+            // Same reassembly as /api/backup/export (server.cjs:6430): the database
+            // entry is a full-export reassembly (lazy chat bodies + plugin storage
+            // ride inside database.risudat), and assets/coldstorage/inlay_meta/
+            // inlay/inlay_sidecar ship as their own entries.
+            let tmp = dir2.join(format!("{filename2}.tmp"));
+            let final_path = dir2.join(&filename2);
+            let ndjson = |frame: Value| format!("{}\n", serde_json::to_string(&frame).unwrap());
+            let result: Result<(), String> = (|| {
+                let (entries, db_value) = backups::collect_export_entries(&state2, false, false, false)
+                    .map_err(|err| format!("Backup collect failed: {err}"))?;
+                let total_entries = entries.len() + usize::from(db_value.is_some());
+                let total_bytes: u64 = entries.iter().map(|entry| entry.size as u64).sum::<u64>()
+                    + db_value.as_ref().map(|value| value.len() as u64).unwrap_or(0);
+                let file = std::fs::File::create(&tmp).map_err(|err| format!("Backup write failed: {err}"))?;
+                let mut out = std::io::BufWriter::new(file);
+                let mut written: usize = 0;
+                let mut bytes_written: u64 = 0;
+                for entry in &entries {
+                    let data = match &entry.kind {
+                        backups::EntryKind::Kv(key) => state2.db.kv_get(key),
+                        backups::EntryKind::Buffer(buffer) => Some(buffer.clone()),
+                        backups::EntryKind::File(path) => std::fs::read(path).ok(),
+                    };
+                    if let Some(data) = data {
+                        out.write_all(&backups::encode_backup_entry(&entry.backup_name, &data))
+                            .map_err(|err| format!("Backup write failed: {err}"))?;
+                        bytes_written += data.len() as u64;
+                    }
+                    written += 1;
+                    if written.is_multiple_of(50) || written == entries.len() {
+                        let _ = tx.blocking_send(ndjson(json!({ "type": "progress", "current": written, "total": total_entries, "bytes": bytes_written, "totalBytes": total_bytes })));
+                    }
+                }
+                if let Some(db_value) = &db_value {
+                    out.write_all(&backups::encode_backup_entry("database.risudat", db_value))
                         .map_err(|err| format!("Backup write failed: {err}"))?;
-                    bytes_written += data.len() as u64;
+                    bytes_written += db_value.len() as u64;
                 }
-                written += 1;
-                if written.is_multiple_of(50) || written == entries.len() {
-                    let _ = tx.send(ndjson(json!({ "type": "progress", "current": written, "total": total_entries, "bytes": bytes_written, "totalBytes": total_bytes }))).await;
-                }
+                let _ = tx.blocking_send(ndjson(json!({ "type": "progress", "current": total_entries, "total": total_entries, "bytes": bytes_written, "totalBytes": total_bytes })));
+                out.flush().map_err(|err| format!("Backup write failed: {err}"))?;
+                drop(out);
+                // Atomic rename: only expose the file after a successful write.
+                std::fs::rename(&tmp, &final_path).map_err(|err| format!("Backup rename failed: {err}"))?;
+                let size = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+                let _ = tx.blocking_send(ndjson(json!({ "type": "done", "ok": true, "filename": filename2, "size": size, "dir": dir2.to_string_lossy() })));
+                Ok(())
+            })();
+            if let Err(message) = result {
+                let _ = std::fs::remove_file(&tmp);
+                let _ = tx.blocking_send(ndjson(json!({ "type": "error", "message": message })));
             }
-            if let Some(db_value) = &db_value {
-                out.write_all(&backups::encode_backup_entry("database.risudat", db_value))
-                    .map_err(|err| format!("Backup write failed: {err}"))?;
-                bytes_written += db_value.len() as u64;
-            }
-            let _ = tx.send(ndjson(json!({ "type": "progress", "current": total_entries, "total": total_entries, "bytes": bytes_written, "totalBytes": total_bytes }))).await;
-            out.flush().map_err(|err| format!("Backup write failed: {err}"))?;
-            drop(out);
-            // Atomic rename: only expose the file after a successful write.
-            std::fs::rename(&tmp, &final_path).map_err(|err| format!("Backup rename failed: {err}"))?;
-            let size = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
-            let _ = tx.send(ndjson(json!({ "type": "done", "ok": true, "filename": filename2, "size": size, "dir": dir2.to_string_lossy() }))).await;
-            Ok(())
-        }
+        })
         .await;
-        if let Err(message) = result {
-            let _ = std::fs::remove_file(&tmp);
-            let _ = tx.send(ndjson(json!({ "type": "error", "message": message }))).await;
-        }
     });
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(|line| Ok::<bytes::Bytes, std::io::Error>(line.into()));
     let body = Body::from_stream(stream);
@@ -3164,7 +3410,7 @@ async fn backup_server_restore_route(State(state): State<Arc<AppState>>, headers
         return auth_resp(fail);
     }
     let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: true, allow_during_import: false, replaces_data: true };
-    let _session_guard = match auth::check_active_session(&state, &headers, opts) {
+    let session_guard = match auth::check_active_session(&state, &headers, opts) {
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
@@ -3176,21 +3422,37 @@ async fn backup_server_restore_route(State(state): State<Arc<AppState>>, headers
         return err_json(StatusCode::BAD_REQUEST, "Invalid backup filename");
     }
     let path = backups_dir(&state).await.join(filename);
-    let Ok(stat) = std::fs::metadata(&path) else {
-        return err_json(StatusCode::NOT_FOUND, "Backup file not found");
-    };
-    let required = stat.len() * 2;
-    let (ok, free) = check_disk_space(&state.save_dir, required);
-    if !ok {
-        return err_json_with(StatusCode::INSUFFICIENT_STORAGE, "Insufficient disk space", json!({ "available": free, "required": required }));
+    let path_check = path.clone();
+    let save_dir = state.save_dir.clone();
+    let space = tokio::task::spawn_blocking(move || {
+        let Ok(stat) = std::fs::metadata(&path_check) else {
+            return Err(err_json(StatusCode::NOT_FOUND, "Backup file not found"));
+        };
+        let required = stat.len() * 2;
+        let (ok, free) = check_disk_space(&save_dir, required);
+        if !ok {
+            return Err(err_json_with(StatusCode::INSUFFICIENT_STORAGE, "Insufficient disk space", json!({ "available": free, "required": required })));
+        }
+        Ok(())
+    })
+    .await;
+    match space {
+        Ok(Ok(())) => {}
+        Ok(Err(resp)) => return resp,
+        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
     }
-    state.import_in_progress.store(true, Ordering::Relaxed);
+    let import_flag = match try_acquire_import_flag(&state) {
+        Ok(flag) => flag,
+        Err(resp) => return resp,
+    };
     let state2 = state.clone();
     let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
     tokio::spawn(async move {
-        let outcome = match std::fs::File::open(&path) {
+        let _session_guard = session_guard;
+        let _import_flag = import_flag;
+        let outcome = match tokio::fs::File::open(&path).await {
             Ok(file) => {
-                let body = Body::from_stream(tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(file)));
+                let body = Body::from_stream(tokio_util::io::ReaderStream::new(file));
                 backups::import_backup_from_source(&state2, body, backups::backup_import_max_bytes()).await
             }
             Err(_) => Err(backups::ImportError { status: StatusCode::NOT_FOUND, message: "Backup file not found".into(), code: "BACKUP_NOT_FOUND".into() }),
@@ -3210,7 +3472,6 @@ async fn backup_server_restore_route(State(state): State<Arc<AppState>>, headers
                     .await;
             }
         }
-        state2.import_in_progress.store(false, Ordering::Relaxed);
     });
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(|line| Ok::<bytes::Bytes, std::io::Error>(line.into()));
     let mut res = Response::new(Body::from_stream(stream));
@@ -3375,9 +3636,17 @@ fn clear_existing_data(state: &AppState) {
     let _ = state.db.kv_del(REMOTE_MIGRATION_MARKER_KEY);
 }
 
-fn import_hex_entries(state: &AppState, entries: &[(String, Vec<u8>)]) -> Value {
+fn import_hex_entries(state: &AppState, entries: &[(String, Vec<u8>)]) -> Result<Value, String> {
+    if entries.is_empty() {
+        return Ok(json!({ "ok": true, "imported": 0 }));
+    }
+    if !entries.iter().any(|(k, _)| k == DB_BLOB_KEY) {
+        return Err("Data does not contain database/database.bin".to_string());
+    }
+    let _ = flush_pending_db(state);
     // server.cjs importHexEntries snapshots the PRE-import database first.
     let _ = state.db.create_backup_and_rotate(false);
+    invalidate_db_cache(state);
     clear_existing_data(state);
     let mut imported = 0;
     for (key, value) in entries {
@@ -3385,10 +3654,13 @@ fn import_hex_entries(state: &AppState, entries: &[(String, Vec<u8>)]) -> Value 
             imported += 1;
         }
     }
+    state.session_lock.revoke_all();
+    let _ = std::fs::remove_dir_all(inlay::inlay_dir(&state.save_dir));
+    inlay::migrate_inlays_to_filesystem(&state.db, &state.save_dir);
     let marker = state.save_dir.join(".migrated_to_sqlite");
     let _ = std::fs::write(&marker, format!("{}", now_ms()));
     invalidate_db_cache(state);
-    json!({ "ok": true, "imported": imported })
+    Ok(json!({ "ok": true, "imported": imported }))
 }
 
 async fn migrate_scan_route(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Json<Value>) -> Response {
@@ -3396,20 +3668,26 @@ async fn migrate_scan_route(State(state): State<Arc<AppState>>, headers: HeaderM
         return auth_resp(fail);
     }
     let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: true, allow_during_import: false, replaces_data: false };
-    let _session_guard = match auth::check_active_session(&state, &headers, opts) {
+    let session_guard = match auth::check_active_session(&state, &headers, opts) {
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
-    let folder = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let resolved = if folder.is_empty() { state.save_dir.clone() } else { PathBuf::from(folder) };
-    let Ok(stat) = std::fs::metadata(&resolved) else {
-        return err_json(StatusCode::BAD_REQUEST, "Cannot access directory");
-    };
-    if !stat.is_dir() {
-        return err_json(StatusCode::BAD_REQUEST, "Path is not a directory");
-    }
-    let (count, total_size, has_database) = scan_hex_files_in_dir(&resolved);
-    Json(json!({ "count": count, "totalSize": total_size, "hasDatabase": has_database })).into_response()
+    let folder = body.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let save_dir = state.save_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let _guard = session_guard;
+        let resolved = if folder.is_empty() { save_dir } else { PathBuf::from(&folder) };
+        let Ok(stat) = std::fs::metadata(&resolved) else {
+            return err_json(StatusCode::BAD_REQUEST, "Cannot access directory");
+        };
+        if !stat.is_dir() {
+            return err_json(StatusCode::BAD_REQUEST, "Path is not a directory");
+        }
+        let (count, total_size, has_database) = scan_hex_files_in_dir(&resolved);
+        Json(json!({ "count": count, "totalSize": total_size, "hasDatabase": has_database })).into_response()
+    })
+    .await;
+    res.unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"))
 }
 
 async fn migrate_execute_route(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Json<Value>) -> Response {
@@ -3417,37 +3695,45 @@ async fn migrate_execute_route(State(state): State<Arc<AppState>>, headers: Head
         return auth_resp(fail);
     }
     let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: true, allow_during_import: false, replaces_data: true };
-    let _session_guard = match auth::check_active_session(&state, &headers, opts) {
+    let session_guard = match auth::check_active_session(&state, &headers, opts) {
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
-    if let Some(resp) = import_gate(&state) {
-        return resp;
-    }
-    let folder = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let resolved = if folder.is_empty() { state.save_dir.clone() } else { PathBuf::from(folder) };
-    let Ok(stat) = std::fs::metadata(&resolved) else {
-        return err_json(StatusCode::BAD_REQUEST, "Cannot access directory");
+    let import_flag = match try_acquire_import_flag(&state) {
+        Ok(flag) => flag,
+        Err(resp) => return resp,
     };
-    if !stat.is_dir() {
-        return err_json(StatusCode::BAD_REQUEST, "Path is not a directory");
-    }
-    let re = hex_re();
-    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-    for entry in std::fs::read_dir(&resolved).into_iter().flatten().flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !entry.path().is_file() || !re.is_match(&name) {
-            continue;
+    let folder = body.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let state2 = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let _guard = session_guard;
+        let _flag = import_flag;
+        let resolved = if folder.is_empty() { state2.save_dir.clone() } else { PathBuf::from(&folder) };
+        let Ok(stat) = std::fs::metadata(&resolved) else {
+            return err_json(StatusCode::BAD_REQUEST, "Cannot access directory");
+        };
+        if !stat.is_dir() {
+            return err_json(StatusCode::BAD_REQUEST, "Path is not a directory");
         }
-        let Ok(value) = std::fs::read(entry.path()) else { continue };
-        if let Some(key) = httpx::hex_to_string(&name) {
-            entries.push((key, value));
+        let re = hex_re();
+        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+        for entry in std::fs::read_dir(&resolved).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !entry.path().is_file() || !re.is_match(&name) {
+                continue;
+            }
+            let Ok(value) = std::fs::read(entry.path()) else { continue };
+            if let Some(key) = httpx::hex_to_string(&name) {
+                entries.push((key, value));
+            }
         }
-    }
-    state.import_in_progress.store(true, Ordering::Relaxed);
-    let result = import_hex_entries(&state, &entries);
-    state.import_in_progress.store(false, Ordering::Relaxed);
-    Json(result).into_response()
+        match import_hex_entries(&state2, &entries) {
+            Ok(out) => Json(out).into_response(),
+            Err(message) => err_json(StatusCode::BAD_REQUEST, &message),
+        }
+    })
+    .await;
+    res.unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"))
 }
 
 async fn migrate_upload_route(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Body) -> Response {
@@ -3455,120 +3741,146 @@ async fn migrate_upload_route(State(state): State<Arc<AppState>>, headers: Heade
         return auth_resp(fail);
     }
     let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: true, allow_during_import: false, replaces_data: true };
-    let _session_guard = match auth::check_active_session(&state, &headers, opts) {
+    let session_guard = match auth::check_active_session(&state, &headers, opts) {
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
-    if let Some(resp) = import_gate(&state) {
-        return resp;
-    }
-    let zip_bytes = drain_body(body).await;
+    let import_flag = match try_acquire_import_flag(&state) {
+        Ok(flag) => flag,
+        Err(resp) => return resp,
+    };
     let max_bytes = backups::backup_import_max_bytes();
-    if max_bytes > 0 && zip_bytes.len() as u64 > max_bytes {
+    let content_length: u64 = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    if max_bytes > 0 && content_length > max_bytes {
         return err_json(StatusCode::PAYLOAD_TOO_LARGE, "Zip file exceeds max allowed size");
     }
-    state.import_in_progress.store(true, Ordering::Relaxed);
-    let re = hex_re();
-    let result = match zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)) {
-        Ok(archive) => {
-            let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-            let mut total_uncompressed = 0u64;
-            let cap = if max_bytes > 0 { max_bytes } else { 2 * 1024 * 1024 * 1024 };
-            let mut over = false;
-            let mut bad = false;
-            let mut reader = archive;
-            for i in 0..reader.len() {
-                let mut file = match reader.by_index(i) { Ok(f) => f, Err(_) => continue };
-                let name = file.name().to_owned();
-                let basename = name.rsplit('/').next().unwrap_or(&name).to_string();
-                if !re.is_match(&basename) {
-                    continue;
-                }
-                let mut buffer = Vec::new();
-                if file.read_to_end(&mut buffer).is_err() {
-                    bad = true;
-                    break;
-                }
-                total_uncompressed += buffer.len() as u64;
-                if total_uncompressed > cap {
-                    over = true;
-                    break;
-                }
-                if buffer.is_empty() {
-                    continue;
-                }
-                let Some(key) = httpx::hex_to_string(&basename) else { continue };
-                if MIGRATE_RESERVED_PREFIXES.iter().any(|prefix| key.starts_with(prefix)) {
-                    continue;
-                }
-                entries.push((key, buffer));
-            }
-            if over {
-                Err("Decompressed zip exceeds max allowed size".to_string())
-            } else if bad {
-                Err("Invalid zip entry size".to_string())
-            } else if entries.is_empty() {
-                Err("No compatible hex files found in zip".to_string())
-            } else {
-                Ok(entries)
-            }
+    let zip_bytes = match backups::read_upload(body, max_bytes).await {
+        Ok(bytes) => bytes,
+        Err(err) if err.status == StatusCode::PAYLOAD_TOO_LARGE => {
+            return err_json(StatusCode::PAYLOAD_TOO_LARGE, "Zip file exceeds max allowed size");
         }
-        Err(_) => Err("Invalid or corrupted zip file".to_string()),
+        Err(err) => return err_json_with(err.status, &err.message, json!({ "code": err.code })),
     };
-    let result = match result {
-        Ok(entries) => Ok(import_hex_entries(&state, &entries)),
-        Err(message) => {
-            let status = if message.contains("max allowed size") {
-                StatusCode::PAYLOAD_TOO_LARGE
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            Err((status, message))
+    let state2 = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let _guard = session_guard;
+        let _flag = import_flag;
+        let re = hex_re();
+        let result = match zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)) {
+            Ok(mut reader) => {
+                let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+                let mut total_uncompressed = 0u64;
+                let cap = if max_bytes > 0 { max_bytes } else { 2 * 1024 * 1024 * 1024 };
+                let mut over = false;
+                let mut bad = false;
+                for i in 0..reader.len() {
+                    let mut file = match reader.by_index(i) { Ok(f) => f, Err(_) => continue };
+                    let name = file.name().to_owned();
+                    let basename = name.rsplit('/').next().unwrap_or(&name).to_string();
+                    if !re.is_match(&basename) {
+                        continue;
+                    }
+                    let mut buffer = Vec::new();
+                    if file.read_to_end(&mut buffer).is_err() {
+                        bad = true;
+                        break;
+                    }
+                    total_uncompressed += buffer.len() as u64;
+                    if total_uncompressed > cap {
+                        over = true;
+                        break;
+                    }
+                    if buffer.is_empty() {
+                        continue;
+                    }
+                    let Some(key) = httpx::hex_to_string(&basename) else { continue };
+                    if MIGRATE_RESERVED_PREFIXES.iter().any(|prefix| key.starts_with(prefix)) {
+                        continue;
+                    }
+                    entries.push((key, buffer));
+                }
+                if over {
+                    Err("Decompressed zip exceeds max allowed size".to_string())
+                } else if bad {
+                    Err("Invalid zip entry size".to_string())
+                } else if entries.is_empty() {
+                    Err("No compatible hex files found in zip".to_string())
+                } else {
+                    Ok(entries)
+                }
+            }
+            Err(_) => Err("Invalid or corrupted zip file".to_string()),
+        };
+        let result = match result {
+            Ok(entries) => import_hex_entries(&state2, &entries).map_err(|message| (StatusCode::BAD_REQUEST, message)),
+            Err(message) => {
+                let status = if message.contains("max allowed size") {
+                    StatusCode::PAYLOAD_TOO_LARGE
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                Err((status, message))
+            }
+        };
+        match result {
+            Ok(out) => Json(out).into_response(),
+            Err((status, message)) => err_json(status, &message),
         }
-    };
-    state.import_in_progress.store(false, Ordering::Relaxed);
-    match result {
-        Ok(out) => Json(out).into_response(),
-        Err((status, message)) => err_json(status, &message),
-    }
+    })
+    .await;
+    res.unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"))
 }
 
 async fn migrate_cleanup_scan_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let marker = state.save_dir.join(".migrated_to_sqlite");
-    if !marker.exists() {
-        return err_json(StatusCode::BAD_REQUEST, "Migration has not been completed yet");
-    }
-    let (count, total_size, _) = scan_hex_files_in_dir(&state.save_dir);
-    Json(json!({ "count": count, "totalSize": total_size })).into_response()
+    let save_dir = state.save_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let marker = save_dir.join(".migrated_to_sqlite");
+        if !marker.exists() {
+            return err_json(StatusCode::BAD_REQUEST, "Migration has not been completed yet");
+        }
+        let (count, total_size, _) = scan_hex_files_in_dir(&save_dir);
+        Json(json!({ "count": count, "totalSize": total_size })).into_response()
+    })
+    .await;
+    res.unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"))
 }
 
 async fn migrate_cleanup_execute_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let marker = state.save_dir.join(".migrated_to_sqlite");
-    if !marker.exists() {
-        return err_json(StatusCode::BAD_REQUEST, "Migration has not been completed yet");
-    }
-    let re = hex_re();
-    let mut removed = 0;
-    let mut freed = 0i64;
-    for entry in std::fs::read_dir(&state.save_dir).into_iter().flatten().flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !entry.path().is_file() || !re.is_match(&name) {
-            continue;
+    let save_dir = state.save_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let marker = save_dir.join(".migrated_to_sqlite");
+        if !marker.exists() {
+            return err_json(StatusCode::BAD_REQUEST, "Migration has not been completed yet");
         }
-        if let Ok(stat) = std::fs::metadata(entry.path()) {
-            if std::fs::remove_file(entry.path()).is_ok() {
-                removed += 1;
-                freed += stat.len() as i64;
+        let re = hex_re();
+        let mut removed = 0;
+        let mut freed = 0i64;
+        for entry in std::fs::read_dir(&save_dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !entry.path().is_file() || !re.is_match(&name) {
+                continue;
+            }
+            if let Ok(stat) = std::fs::metadata(entry.path()) {
+                if std::fs::remove_file(entry.path()).is_ok() {
+                    removed += 1;
+                    freed += stat.len() as i64;
+                }
             }
         }
-    }
-    Json(json!({ "ok": true, "removed": removed, "freedBytes": freed })).into_response()
+        Json(json!({ "ok": true, "removed": removed, "freedBytes": freed })).into_response()
+    })
+    .await;
+    res.unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"))
 }
 
 // ── Inlay references / compress ──────────────────────────────────────────────
@@ -3651,60 +3963,73 @@ async fn inlays_compress_route(State(state): State<Arc<AppState>>, headers: Head
         return err_json(StatusCode::FORBIDDEN, "Cross-origin request rejected");
     }
     let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: true, allow_during_import: false, replaces_data: false };
-    let _session_guard = match auth::check_active_session(&state, &headers, opts) {
+    let session_guard = match auth::check_active_session(&state, &headers, opts) {
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
-    if state.inlay_compress.load(Ordering::Relaxed) || state.import_in_progress.load(Ordering::Relaxed) {
-        return err_json(StatusCode::CONFLICT, "Inlay compression or import is already in progress");
-    }
-    state.inlay_compress.store(true, Ordering::Relaxed);
+    let compress_guard = match try_acquire_inlay_compress(&state) {
+        Ok(guard) => guard,
+        Err(resp) => return resp,
+    };
     let quality = body.get("quality").and_then(|v| v.as_f64()).map(|q| q.round().clamp(1.0, 100.0) as u8).unwrap_or(85);
     let state2 = state.clone();
     let (tx, rx) = tokio::sync::mpsc::channel::<String>(256);
     tokio::spawn(async move {
-        let files = inlay::list_inlay_files(&state2.save_dir);
-        let image_files: Vec<_> = files
-            .into_iter()
-            .filter(|entry| COMPRESS_IMAGE_EXTS.contains(&entry.ext.as_str()))
-            .filter(|entry| {
-                inlay::read_inlay_sidecar(&state2.save_dir, &entry.id).map(|s| s.r#type == "image").unwrap_or(true)
-            })
-            .collect();
+        let _session_guard = session_guard;
+        let _compress_guard = compress_guard;
+        let save_dir_list = state2.save_dir.clone();
+        let image_files = tokio::task::spawn_blocking(move || {
+            inlay::list_inlay_files(&save_dir_list)
+                .into_iter()
+                .filter(|entry| COMPRESS_IMAGE_EXTS.contains(&entry.ext.as_str()))
+                .filter(|entry| {
+                    inlay::read_inlay_sidecar(&save_dir_list, &entry.id)
+                        .map(|s| s.r#type == "image")
+                        .unwrap_or(true)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
         let total = image_files.len();
         let mut compressed = 0usize;
         let mut skipped = 0usize;
         let mut total_saved = 0i64;
-        let _ = quality;
-        for (i, entry) in image_files.iter().enumerate() {
-            let Ok(original) = std::fs::read(&entry.file_path) else {
-                skipped += 1;
-                continue;
-            };
-            let webp = image::load_from_memory(&original).and_then(|img| {
-                let mut cursor = std::io::Cursor::new(Vec::new());
-                img.write_to(&mut cursor, image::ImageFormat::WebP)?;
-                Ok(cursor.into_inner())
-            });
-            let webp = webp.unwrap_or_default();
-            if !webp.is_empty() && (webp.len() as i64) < original.len() as i64 {
-                let info = inlay::read_inlay_sidecar(&state2.save_dir, &entry.id).map(|s| json!({ "ext": "webp", "name": s.name, "type": s.r#type, "height": s.height, "width": s.width })).unwrap_or(json!({ "ext": "webp" }));
-                if inlay::write_inlay_file(&state2.save_dir, &entry.id, "webp", &webp, Some(&info)).is_ok() {
-                    let _ = state2.db.kv_del(&format!("inlay_thumb/{}", entry.id));
-                    total_saved += original.len() as i64 - webp.len() as i64;
-                    compressed += 1;
-                } else {
-                    skipped += 1;
+        for (i, entry) in image_files.into_iter().enumerate() {
+            let state_step = state2.clone();
+            let saved_bytes = tokio::task::spawn_blocking(move || -> Option<i64> {
+                let original = std::fs::read(&entry.file_path).ok()?;
+                let img = image::load_from_memory(&original).ok()?;
+                let webp = inlay::encode_lossy_webp(&img, quality)?;
+                if webp.is_empty() || (webp.len() as i64) >= original.len() as i64 {
+                    return None;
                 }
+                let info = inlay::read_inlay_sidecar(&state_step.save_dir, &entry.id)
+                    .map(|s| json!({ "ext": "webp", "name": s.name, "type": s.r#type, "height": s.height, "width": s.width }))
+                    .unwrap_or(json!({ "ext": "webp" }));
+                inlay::write_inlay_file(&state_step.save_dir, &entry.id, "webp", &webp, Some(&info)).ok()?;
+                let _ = state_step.db.kv_del(&format!("inlay_thumb/{}", entry.id));
+                Some(original.len() as i64 - webp.len() as i64)
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(saved) = saved_bytes {
+                total_saved += saved;
+                compressed += 1;
             } else {
                 skipped += 1;
             }
-            let _ = tx
+            if tx
                 .send(format!(
                     "data: {}\n\n",
                     serde_json::to_string(&json!({ "type": "progress", "current": i + 1, "total": total, "compressed": compressed, "skipped": skipped, "totalSaved": total_saved })).unwrap()
                 ))
-                .await;
+                .await
+                .is_err()
+            {
+                return;
+            }
         }
         let _ = tx
             .send(format!(
@@ -3712,7 +4037,6 @@ async fn inlays_compress_route(State(state): State<Arc<AppState>>, headers: Head
                 serde_json::to_string(&json!({ "type": "done", "total": total, "compressed": compressed, "skipped": skipped, "totalSaved": total_saved })).unwrap()
             ))
             .await;
-        state2.inlay_compress.store(false, Ordering::Relaxed);
     });
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(|line| Ok::<bytes::Bytes, std::io::Error>(line.into()));
     let mut res = Response::new(Body::from_stream(stream));
@@ -4155,8 +4479,18 @@ async fn tunnel_start_route(State(state): State<Arc<AppState>>, headers: HeaderM
     }
     let port = { let p = state.port.load(std::sync::atomic::Ordering::Relaxed); if p > 0 { p } else { DEFAULT_PORT } };
     let bin_name = if cfg!(windows) { "cloudflared.exe" } else { "cloudflared" };
-    let candidate = state.save_dir.join("bin").join(bin_name);
-    let cf = if candidate.exists() { Some(candidate) } else { which_cloudflared() };
+    let app_bin = app_root_dir(&state).join("bin").join(bin_name);
+    let cwd_bin = std::env::current_dir().ok().map(|d| d.join("bin").join(bin_name));
+    let save_bin = state.save_dir.join("bin").join(bin_name);
+    let cf = if app_bin.exists() {
+        Some(app_bin)
+    } else if cwd_bin.as_ref().is_some_and(|p| p.exists()) {
+        cwd_bin
+    } else if save_bin.exists() {
+        Some(save_bin)
+    } else {
+        which_cloudflared()
+    };
     // An unverified cloudflared is never downloaded automatically (server.cjs:9844).
     let Some(cf) = cf else {
         return err_json(StatusCode::SERVICE_UNAVAILABLE, "Install cloudflared manually before starting a tunnel.");
@@ -4241,6 +4575,18 @@ fn which_cloudflared() -> Option<std::path::PathBuf> {
     None
 }
 
+pub async fn stop_tunnel_pub(state: &AppState) {
+    state.tunnel_status.store(0, Ordering::Relaxed);
+    *state.tunnel_url.lock().await = None;
+    *state.tunnel_error.lock().await = None;
+    // Kill the running cloudflared outside the lock so the monitor can reap it.
+    let child = state.tunnel_child.lock().await.take();
+    if let Some(mut child) = child {
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await;
+    }
+}
+
 async fn tunnel_stop_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
@@ -4250,15 +4596,7 @@ async fn tunnel_stop_route(State(state): State<Arc<AppState>>, headers: HeaderMa
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
-    state.tunnel_status.store(0, Ordering::Relaxed);
-    *state.tunnel_url.lock().await = None;
-    *state.tunnel_error.lock().await = None;
-    // Kill the running cloudflared outside the lock so the monitor can reap it.
-    let child = state.tunnel_child.lock().await.take();
-    if let Some(mut child) = child {
-        let _ = child.start_kill();
-        let _ = child.wait().await;
-    }
+    stop_tunnel_pub(&state).await;
     Json(json!({ "status": "off" })).into_response()
 }
 
@@ -4660,6 +4998,30 @@ mod tests {
         assert_eq!(
             replace_trailing_check("https://example.com/check/custom", "/api/public-stats"),
             "https://example.com/check/custom"
+        );
+    }
+
+    #[test]
+    fn lan_urls_respects_bound_host_and_https_scheme() {
+        let ifaces = vec![
+            "127.0.0.1".parse().unwrap(),
+            "192.168.1.42".parse().unwrap(),
+            "192.168.1.42".parse().unwrap(),
+            "fe80::1".parse().unwrap(),
+        ];
+        assert!(lan_urls_for(16177, false, Some("127.0.0.1".parse().unwrap()), &ifaces).is_empty());
+        assert!(lan_urls_for(16177, true, Some("::1".parse().unwrap()), &ifaces).is_empty());
+        assert_eq!(
+            lan_urls_for(16177, true, Some("10.0.0.5".parse().unwrap()), &ifaces),
+            vec!["https://10.0.0.5:16177"]
+        );
+        assert_eq!(
+            lan_urls_for(8443, true, Some("fd00::5".parse().unwrap()), &ifaces),
+            vec!["https://[fd00::5]:8443"]
+        );
+        assert_eq!(
+            lan_urls_for(16177, true, Some("0.0.0.0".parse().unwrap()), &ifaces),
+            vec!["https://192.168.1.42:16177"]
         );
     }
 }

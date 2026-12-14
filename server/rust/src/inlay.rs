@@ -83,6 +83,9 @@ pub fn inlay_thumb_path(save_dir: &Path, id: &str, version: &str) -> Option<Path
 }
 
 pub fn detect_mime(buf: &[u8]) -> &'static str {
+    if buf.len() >= 14 && buf[0] == 0x42 && buf[1] == 0x4d {
+        return "image/bmp";
+    }
     if buf.len() < 12 {
         return "application/octet-stream";
     }
@@ -113,6 +116,7 @@ pub fn asset_ext_mime(ext: &str) -> Option<&'static str> {
         "jpg" | "jpeg" => Some("image/jpeg"),
         "gif" => Some("image/gif"),
         "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
         "mp4" => Some("video/mp4"),
         "webm" => Some("video/webm"),
         "mp3" => Some("audio/mpeg"),
@@ -415,7 +419,37 @@ pub fn migrate_inlays_to_filesystem(db: &crate::db::Db, save_dir: &Path) {
     let _ = std::fs::write(marker, chrono::Local::now().to_rfc3339());
 }
 
-/// Lazy webp thumbnail, cached by source version (inlay/.thumbs).
+/// Encode a `DynamicImage` to lossy WebP at `quality` (1..=100), falling back
+/// to lossless WebP if VP8 bounds are exceeded.
+pub fn encode_lossy_webp(image: &image::DynamicImage, quality: u8) -> Option<Vec<u8>> {
+    let q = (quality as f32).clamp(1.0, 100.0);
+    let encoder = webp_lossy::Encoder::new(webp_lossy::Config::new(q));
+    let lossy = if image.color().has_alpha() {
+        let rgba = image.to_rgba8();
+        encoder.encode_rgba(rgba.width(), rgba.height(), rgba.as_raw())
+    } else {
+        let rgb = image.to_rgb8();
+        encoder.encode_rgb(rgb.width(), rgb.height(), rgb.as_raw())
+    };
+    if let Ok(bytes) = lossy {
+        return Some(bytes);
+    }
+    use image::ImageEncoder;
+    let rgba = image.to_rgba8();
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    let enc = image::codecs::webp::WebPEncoder::new_lossless(&mut cursor);
+    enc.write_image(
+        rgba.as_raw(),
+        rgba.width(),
+        rgba.height(),
+        image::ExtendedColorType::Rgba8,
+    )
+    .ok()?;
+    Some(cursor.into_inner())
+}
+
+/// Lazy lossy webp thumbnail (Q=75, max 320px side), cached atomically by source
+/// version in `inlays/.thumbs/`.
 pub fn ensure_inlay_thumb(save_dir: &Path, id: &str, width: u32) -> Option<(Vec<u8>, String)> {
     let file = read_inlay_file(save_dir, id)?;
     let version = inlay_source_version(file.mtime_ms, file.size);
@@ -425,33 +459,28 @@ pub fn ensure_inlay_thumb(save_dir: &Path, id: &str, width: u32) -> Option<(Vec<
             return Some((buffer, version));
         }
     }
-    if !matches!(file.mime, "image/png" | "image/jpeg" | "image/webp" | "image/gif") {
+    if !matches!(
+        file.mime,
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "image/bmp"
+    ) {
         return None;
     }
     let image = image::load_from_memory(&file.buffer).ok()?;
-    let target_width = width.clamp(16, 2048);
-    let thumb = if image.width() > target_width {
-        let height = (image.height() as f64 * target_width as f64 / image.width() as f64).round() as u32;
-        image.thumbnail(target_width, height.max(1))
+    let target_side = width.clamp(16, 2048);
+    let thumb = if image.width() > target_side || image.height() > target_side {
+        image.thumbnail(target_side, target_side)
     } else {
         image
     };
-    let rgba = thumb.to_rgba8();
-    let _ = std::fs::create_dir_all(thumb_dir(save_dir));
-    use image::ImageEncoder;
-    let mut cursor = std::io::Cursor::new(Vec::new());
+    let buffer = encode_lossy_webp(&thumb, 75)?;
+    let dir = thumb_dir(save_dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let tmp_path = dir.join(format!(".tmp-{id}-{}-{:x}", now_ms(), rand::random::<u32>()));
+    if std::fs::write(&tmp_path, &buffer).is_ok()
+        && std::fs::rename(&tmp_path, &thumb_path).is_err()
     {
-        let enc = image::codecs::webp::WebPEncoder::new_lossless(&mut cursor);
-        enc.write_image(
-            rgba.as_raw(),
-            rgba.width(),
-            rgba.height(),
-            image::ExtendedColorType::Rgba8,
-        )
-        .ok()?;
+        let _ = std::fs::remove_file(&tmp_path);
     }
-    let buffer = cursor.into_inner();
-    let _ = std::fs::write(&thumb_path, &buffer);
     Some((buffer, version))
 }
 

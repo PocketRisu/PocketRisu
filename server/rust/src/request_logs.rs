@@ -284,6 +284,11 @@ impl RequestLogs {
         Ok(store)
     }
 
+    pub fn checkpoint_wal(&self) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+    }
+
     pub fn add_batch(&self, entries: &[Value]) -> rusqlite::Result<usize> {
         let capped = if entries.len() > MAX_BATCH_SIZE {
             &entries[entries.len() - MAX_BATCH_SIZE..]

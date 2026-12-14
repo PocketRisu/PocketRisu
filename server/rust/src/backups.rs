@@ -628,13 +628,20 @@ pub async fn export_backup_route(State(state): State<Arc<AppState>>, headers: He
             return err.into_response();
         }
     }
-    // Flush pending patches so the export carries the latest database.
-    let _ = crate::routes::flush_pending_db_pub(&state);
     let q = crate::httpx::query_json(&query);
     let target_upstream = q.get("target").and_then(|t| t.as_str()) == Some("upstream");
     let settings_only = q.get("mode").and_then(|t| t.as_str()) == Some("settings");
     let include_module_assets = q.get("moduleAssets").and_then(|t| t.as_str()) != Some("0");
-    let (entries, db_value) = match collect_export_entries(&state, settings_only, target_upstream, include_module_assets) {
+    let state_collect = state.clone();
+    let collected = tokio::task::spawn_blocking(move || {
+        // Flush pending patches so the export carries the latest database.
+        let _ = crate::routes::flush_pending_db_pub(&state_collect);
+        collect_export_entries(&state_collect, settings_only, target_upstream, include_module_assets)
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r);
+    let (entries, db_value) = match collected {
         Ok(pair) => pair,
         Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": err }))).into_response(),
     };
@@ -647,13 +654,19 @@ pub async fn export_backup_route(State(state): State<Arc<AppState>>, headers: He
     let filename = format!("{filename_base}-{}{filename_suffix}.bin", now_ms());
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(32);
     let entries2 = entries.clone();
+    let state_stream = state.clone();
     tokio::spawn(async move {
         for entry in entries2 {
-            let value = match &entry.kind {
-                EntryKind::Kv(key) => state.db.kv_get(key.as_str()),
-                EntryKind::Buffer(buffer) => Some(buffer.clone()),
+            let state_read = state_stream.clone();
+            let kind = entry.kind.clone();
+            let value = tokio::task::spawn_blocking(move || match kind {
+                EntryKind::Kv(key) => state_read.db.kv_get(key.as_str()),
+                EntryKind::Buffer(buffer) => Some(buffer),
                 EntryKind::File(path) => std::fs::read(path).ok(),
-            };
+            })
+            .await
+            .ok()
+            .flatten();
             let Some(value) = value else { continue };
             let chunk = encode_backup_entry(&entry.backup_name, &value);
             if tx.send(Ok(bytes::Bytes::from(chunk))).await.is_err() {
@@ -737,7 +750,7 @@ fn upload_stall_ms() -> u64 {
 // would leave the import waiting for ever, and as a write the cap never
 // releases it would hold every page boot back. Bytes that keep arriving reset
 // the timer; a silent upload is cut off.
-async fn read_upload(mut body: Body, max_bytes: u64) -> Result<bytes::Bytes, ImportError> {
+pub async fn read_upload(mut body: Body, max_bytes: u64) -> Result<bytes::Bytes, ImportError> {
     let stall_ms = upload_stall_ms();
     let mut chunks: Vec<bytes::Bytes> = Vec::new();
     let mut total = 0u64;

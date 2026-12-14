@@ -97,7 +97,8 @@ impl LogStore {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
-             PRAGMA busy_timeout = 5000;",
+             PRAGMA busy_timeout = 5000;
+             PRAGMA journal_size_limit = 67108864;",
         )?;
         conn.execute(
             "CREATE TABLE IF NOT EXISTS logs (
@@ -118,6 +119,11 @@ impl LogStore {
         conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON logs(timestamp DESC)", [])?;
         conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level)", [])?;
         Ok(Self { conn: Mutex::new(conn), inserted_since_rotate: Mutex::new(0) })
+    }
+
+    pub fn checkpoint_wal(&self) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
     }
 
     fn insert_entry(&self, entry: &LogEntry) -> rusqlite::Result<()> {

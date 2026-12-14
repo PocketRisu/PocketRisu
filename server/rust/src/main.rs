@@ -5,8 +5,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let config = match pocketrisu_server::routes::Config::parse_args(args.iter()) {
         Ok(Some(cfg)) => cfg,
@@ -17,17 +16,37 @@ async fn main() {
             std::process::exit(2);
         }
     };
-    let dist_dir = config.dist.clone();
-    let addr = config.bind_addr();
-    let port = addr.port();
-    let save_dir = config.save.clone();
-    let host = Some(addr.ip());
-    if let Some(dist) = &dist_dir {
+    if let Some(dist) = &config.dist {
         if let Err(err) = validate_dist_dir(dist) {
             eprintln!("invalid --dist directory: {err}");
             std::process::exit(2);
         }
     }
+    let _ = std::fs::create_dir_all(&config.save);
+    if std::env::var_os("SQLITE_TMPDIR").is_none_or(|v| v.is_empty()) {
+        let abs_save = std::fs::canonicalize(&config.save).unwrap_or_else(|_| {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&config.save))
+                .unwrap_or_else(|_| config.save.clone())
+        });
+        std::env::set_var("SQLITE_TMPDIR", &abs_save);
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|err| {
+            eprintln!("failed to build tokio runtime: {err}");
+            std::process::exit(1);
+        });
+    rt.block_on(async_main(config));
+}
+
+async fn async_main(config: pocketrisu_server::routes::Config) {
+    let dist_dir = config.dist.clone();
+    let addr = config.bind_addr();
+    let port = addr.port();
+    let save_dir = config.save.clone();
+    let host = Some(addr.ip());
 
     let shared = match pocketrisu_server::db::open_db(&save_dir) {
         Ok(db) => db,
@@ -47,6 +66,13 @@ async fn main() {
     // /api/tunnel/start mirrors server.cjs activeHttpsMode: an https listener
     // needs `cloudflared tunnel --no-tls-verify --url https://localhost:<port>`.
     state.is_https.store(acceptor.is_some(), std::sync::atomic::Ordering::Relaxed);
+    {
+        let state_migrate = state.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            pocketrisu_server::inlay::migrate_inlays_to_filesystem(&state_migrate.db, &state_migrate.save_dir);
+        })
+        .await;
+    }
     let app = pocketrisu_server::routes::build_app(state.clone());
 
     let listener = tokio::net::TcpListener::bind(addr)
@@ -55,8 +81,11 @@ async fn main() {
             eprintln!("failed to bind: {err}");
             std::process::exit(1);
         });
-    let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+    let local_addr = listener.local_addr().ok();
+    let bound_port = local_addr.map(|a| a.port()).unwrap_or(port);
     state.port.store(bound_port, std::sync::atomic::Ordering::Relaxed);
+    *state.bound_host.lock().unwrap_or_else(|e| e.into_inner()) =
+        local_addr.map(|a| a.ip()).or(host);
     let scheme = if acceptor.is_some() { "https" } else { "http" };
     let host_str = host.map(|h| h.to_string()).unwrap_or_else(|| "127.0.0.1".into());
     println!("listening on {scheme}://{host_str}:{bound_port}");
@@ -65,18 +94,50 @@ async fn main() {
         save_dir.display()
     );
 
+    let model_gc = tokio::spawn(pocketrisu_server::model_jobs::cleanup_loop(state.clone())).abort_handle();
+    let proxy_gc = tokio::spawn(pocketrisu_server::proxy_stream::gc_proxy_stream_jobs(state.clone())).abort_handle();
+    let wal_gc = tokio::spawn({
+        let state = state.clone();
+        async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(5 * 60));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let state_ref = state.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = state_ref.db.checkpoint_wal();
+                })
+                .await;
+            }
+        }
+    })
+    .abort_handle();
+    let bg_handles = vec![model_gc, proxy_gc, wal_gc];
+    let bg_cleanup = bg_handles.clone();
+
     let shutdown = {
         let state = state.clone();
         async move {
             let sig = wait_for_shutdown_signal().await;
             println!("Received {sig}, flushing pending data...");
+            for handle in &bg_cleanup {
+                handle.abort();
+            }
+            pocketrisu_server::routes::stop_tunnel_pub(&state).await;
             // server.cjs: flushPendingDb('shutdown'), then checkpointWal('TRUNCATE').
-            let _ = pocketrisu_server::routes::flush_pending_db_pub(&state);
-            // Flush the log buffer and checkpoint WAL before exiting.
+            let state_flush = state.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = pocketrisu_server::routes::flush_pending_db_pub(&state_flush);
+                let _ = state_flush.db.checkpoint_wal();
+                let _ = state_flush.log_store.checkpoint_wal();
+                let _ = state_flush.request_log_store.checkpoint_wal();
+            })
+            .await;
+            // Flush the log buffer before exiting.
             for (ms, level, message) in state.logs.lines.lock().unwrap().drain(..) {
                 println!("[{ms} {}] {message}", level);
             }
-            let _ = state.db.checkpoint_wal();
             let _ = std::io::stdout().flush();
         }
     };
@@ -84,14 +145,17 @@ async fn main() {
     match acceptor {
         Some(acceptor) => pocketrisu_server::tls::serve_https(listener, acceptor, app, shutdown).await,
         None => {
-            // ConnectInfo<SocketAddr> for the pending-send rate limiter
-            // (model-jobs.cjs validate:{xForwardedForHeader:false}); tls.rs
-            // already inserts it on the HTTPS path.
+            // ConnectInfo<SocketAddr> for the pending-send and auth rate limiters
+            // (validate:{xForwardedForHeader:false}); tls.rs already inserts it
+            // on the HTTPS path.
             axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
                 .with_graceful_shutdown(shutdown)
                 .await
                 .ok();
         }
+    }
+    for handle in &bg_handles {
+        handle.abort();
     }
 }
 
