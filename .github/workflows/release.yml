@@ -28,6 +28,24 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Verify release version alignment
+        run: |
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const tauri = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8")).version;
+            const cargo = (fs.readFileSync("src-tauri/Cargo.toml", "utf8").match(/^version\s*=\s*"([^"]+)"/m) || [])[1] || "";
+            if (pkg !== tauri || pkg !== cargo) {
+              console.error(`Version mismatch: package.json=${pkg}, tauri.conf.json=${tauri}, Cargo.toml=${cargo}`);
+              process.exit(1);
+            }
+            const ref = process.env.GITHUB_REF_NAME || "";
+            if (ref.startsWith("v") && ref.slice(1) !== pkg) {
+              console.error(`Tag ${ref} does not match manifest version ${pkg}`);
+              process.exit(1);
+            }
+          '
+
       - name: Build
         run: pnpm build
         env:
@@ -412,10 +430,45 @@ jobs:
         shell: bash
         run: |
           if [[ "$GITHUB_REF_NAME" == v* ]]; then
-            echo "version=${GITHUB_REF_NAME#v}" >> $GITHUB_OUTPUT
+            VERSION="${GITHUB_REF_NAME#v}"
           else
-            echo "version=$(node -e "console.log(require('./app-build/package.json').version)")" >> $GITHUB_OUTPUT
+            VERSION="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' app-build/package.json | head -n 1)"
           fi
+          if [ -z "$VERSION" ]; then
+            echo "Failed to determine release version" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Download cloudflared (Windows)
+        if: matrix.platform == 'win'
+        shell: bash
+        run: |
+          mkdir -p rust-portable/bin
+          curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe" -o rust-portable/bin/cloudflared.exe
+
+      - name: Download cloudflared (Linux)
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          mkdir -p rust-portable/bin
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            CLOUDFLARED_ARCH="arm64"
+          else
+            CLOUDFLARED_ARCH="amd64"
+          fi
+          curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${CLOUDFLARED_ARCH}" -o rust-portable/bin/cloudflared
+          chmod +x rust-portable/bin/cloudflared
+
+      - name: Download cloudflared (macOS)
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          mkdir -p rust-portable/bin
+          curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64.tgz" -o cloudflared.tgz
+          tar -xzf cloudflared.tgz
+          mv cloudflared rust-portable/bin/cloudflared
+          chmod +x rust-portable/bin/cloudflared
 
       - name: Assemble Rust portable package
         shell: bash
@@ -451,17 +504,21 @@ jobs:
           SERVER_PID=$!
           OK=0
           for i in $(seq 1 30); do
-            if curl -fsS -o /dev/null http://127.0.0.1:6099/healthz 2>/dev/null; then OK=1; break; fi
+            if curl -fsS -o /dev/null http://127.0.0.1:6099/healthz 2>/dev/null \
+              && curl -fsS http://127.0.0.1:6099/ 2>/dev/null | grep -q "__NODE__"; then
+              OK=1
+              break
+            fi
             sleep 1
           done
           kill $SERVER_PID 2>/dev/null || true
           wait $SERVER_PID 2>/dev/null || true
           if [ "$OK" != "1" ]; then
-            echo "Rust server failed to respond on port 6099. Boot log:"
+            echo "Rust server failed to respond on port 6099 (/healthz and /). Boot log:"
             cat smoke.log
             exit 1
           fi
-          echo "Rust server booted and served /healthz successfully."
+          echo "Rust server booted and served /healthz and / successfully."
           for i in 1 2 3; do
             rm -rf save backups smoke.log 2>/dev/null && break
             sleep 2

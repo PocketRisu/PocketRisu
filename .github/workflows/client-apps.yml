@@ -13,6 +13,7 @@ jobs:
   desktop-clients:
     name: Desktop Client (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -71,20 +72,39 @@ jobs:
         if: matrix.platform == 'macos'
         shell: bash
         run: |
+          shopt -s nullglob
           mkdir -p dist-artifacts
-          for app in src-tauri/target/release/bundle/macos/*.app; do
+          apps=(src-tauri/target/release/bundle/macos/*.app)
+          if [ ${#apps[@]} -eq 0 ]; then
+            echo "Expected at least one macOS .app bundle" >&2
+            exit 1
+          fi
+          for app in "${apps[@]}"; do
             ditto -c -k --sequesterRsrc --keepParent "$app" "dist-artifacts/PocketRisu-macos-app.zip"
           done
 
       - name: Generate client checksums (${{ matrix.platform }})
         shell: bash
         run: |
+          shopt -s nullglob
           mkdir -p dist-artifacts
           if [ "${{ matrix.platform }}" = "macos" ]; then
-            cp src-tauri/target/release/bundle/dmg/*.dmg dist-artifacts/
+            dmgs=(src-tauri/target/release/bundle/dmg/*.dmg)
+            zips=(dist-artifacts/*.zip)
+            if [ ${#dmgs[@]} -eq 0 ] || [ ${#zips[@]} -eq 0 ]; then
+              echo "Expected macOS .dmg and .zip artifacts" >&2
+              exit 1
+            fi
+            cp "${dmgs[@]}" dist-artifacts/
             (cd dist-artifacts && shasum -a 256 *.dmg *.zip > SHA256SUMS-macos.txt)
           else
-            cp src-tauri/target/release/bundle/msi/*.msi src-tauri/target/release/bundle/nsis/*.exe dist-artifacts/
+            msis=(src-tauri/target/release/bundle/msi/*.msi)
+            exes=(src-tauri/target/release/bundle/nsis/*.exe)
+            if [ ${#msis[@]} -eq 0 ] || [ ${#exes[@]} -eq 0 ]; then
+              echo "Expected Windows .msi and .exe installers" >&2
+              exit 1
+            fi
+            cp "${msis[@]}" "${exes[@]}" dist-artifacts/
             (cd dist-artifacts && sha256sum *.msi *.exe > SHA256SUMS-windows.txt)
           fi
 
@@ -113,6 +133,7 @@ jobs:
   android-client:
     name: Android Client (APK)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -175,14 +196,39 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Verify client version alignment
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const tauri = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8")).version;
+            const cargo = (fs.readFileSync("src-tauri/Cargo.toml", "utf8").match(/^version\s*=\s*"([^"]+)"/m) || [])[1] || "";
+            if (pkg !== tauri || pkg !== cargo) {
+              console.error(`Version mismatch: package.json=${pkg}, tauri.conf.json=${tauri}, Cargo.toml=${cargo}`);
+              process.exit(1);
+            }
+            const ref = process.env.GITHUB_REF_NAME || "";
+            if (ref.startsWith("v") && ref.slice(1) !== pkg) {
+              console.error(`Tag ${ref} does not match manifest version ${pkg}`);
+              process.exit(1);
+            }
+          '
+
       - name: Build Android APK (aarch64)
         run: pnpm run tauri:android:build
 
       - name: Generate Android checksums
         shell: bash
         run: |
+          shopt -s nullglob
           mkdir -p dist-artifacts
-          find src-tauri/gen/android/app/build/outputs/apk -path '*/release/*.apk' -exec cp {} dist-artifacts/ \;
+          mapfile -t apks < <(find src-tauri/gen/android/app/build/outputs/apk -path '*/release/*.apk' | sort)
+          if [ ${#apks[@]} -eq 0 ]; then
+            echo "Expected at least one release APK" >&2
+            exit 1
+          fi
+          cp "${apks[@]}" dist-artifacts/
           (cd dist-artifacts && sha256sum *.apk > SHA256SUMS-android.txt)
 
       - name: Upload Android APK

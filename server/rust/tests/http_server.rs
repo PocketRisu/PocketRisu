@@ -527,6 +527,7 @@ fn spawn_update_upstream(body: &'static str) -> u16 {
     port
 }
 
+#[cfg(unix)]
 fn wait_for_file(path: &Path, needle: &str, secs: u64) -> bool {
     for _ in 0..secs * 10 {
         if fs::read_to_string(path).is_ok_and(|text| text.contains(needle)) {
@@ -734,6 +735,7 @@ fn refuses_unverified_self_update_and_cloudflared_download() {
 }
 
 /// `kill -0`: true while the pid exists (including the pre-reap zombie window).
+#[cfg(unix)]
 fn process_alive(pid: u32) -> bool {
     Command::new("kill")
         .args(["-0", &pid.to_string()])

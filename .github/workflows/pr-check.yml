@@ -62,6 +62,19 @@ jobs:
           node scripts/portable/gen-server-deps.cjs . /tmp/server-deps-check
           diff -u --strip-trailing-cr /tmp/server-deps-check/package.json scripts/portable/server-deps/package.json
 
+      - name: Run help-key audit
+        run: pnpm check:help
+
+      - name: Validate CI workflows, Docker ignore, and scripts
+        run: |
+          bash -n scripts/termux/build-rust.sh
+          ruby -ryaml -e 'Dir[".github/workflows/*.yml"].sort.each { |f| YAML.safe_load(File.read(f), aliases: true) }'
+          test -f Dockerfile.rust.dockerignore
+          if grep -Eq '^[[:space:]]*server/rust/?[[:space:]]*$' Dockerfile.rust.dockerignore; then
+            echo "Dockerfile.rust.dockerignore must not ignore server/rust" >&2
+            exit 1
+          fi
+
       - name: Run svelte-check
         run: pnpm check
 

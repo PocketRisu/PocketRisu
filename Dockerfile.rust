@@ -17,10 +17,11 @@ RUN pnpm build
 # ------------------------------------------------------------------------------------------
 
 FROM rust:1-bookworm AS rust-builder
+ARG TARGETARCH
 WORKDIR /app
 COPY server/rust ./server/rust
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/app/server/rust/target \
+RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=rust-target-${TARGETARCH},sharing=locked,target=/app/server/rust/target \
     cargo build --release --locked --manifest-path server/rust/Cargo.toml --workspace \
     && mkdir -p /out \
     && cp /app/server/rust/target/release/pocketrisu-server /app/server/rust/target/release/pocketrisu-backup /out/
@@ -28,10 +29,16 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # ------------------------------------------------------------------------------------------
 
 FROM debian:bookworm-slim AS runtime
+ARG TARGETARCH
 WORKDIR /app
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get install -y --no-install-recommends curl ca-certificates \
+    && curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${TARGETARCH}" \
+       -o /usr/local/bin/cloudflared \
+    && chmod +x /usr/local/bin/cloudflared \
+    && apt-get purge -y curl \
+    && apt-get autoremove -y \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home pocketrisu
 
