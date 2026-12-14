@@ -575,3 +575,66 @@ fn write_log_lands_in_logs_db_not_in_risuai_kv() {
     assert_eq!(instance.trim().len(), 36);
     assert!(state.db.kv_get("instanceId").is_some());
 }
+
+#[test]
+fn login_rate_limit_ignores_spoofed_xff_headers() {
+    let server = Server::start("login-rl", Some("parity-pass"));
+    for i in 1..=10 {
+        let xff = format!("10.99.0.{i}");
+        let res = login(&server, "wrong-password", &xff);
+        assert_eq!(res.status, 400, "attempt #{i} with xff={xff} should fail auth, not rate limit");
+        res.assert_no_store();
+    }
+    let blocked = login(&server, "parity-pass", "10.99.0.99");
+    assert_eq!(blocked.status, 429, "attempt #11 must be rate-limited even with rotated X-Forwarded-For");
+    blocked.assert_no_store();
+    assert_eq!(blocked.json()["ratelimitLimit"], 10);
+}
+
+#[test]
+fn termux_notify_rejects_non_loopback_peer_even_with_spoofed_xff() {
+    use axum::extract::ConnectInfo;
+    use axum::http::Request;
+    use tower::ServiceExt as _;
+
+    let save = TempDir::new("termux-peer");
+    fs::write(save.path().join("__password"), "parity-pass").unwrap();
+    let db = pocketrisu_server::db::open_db(save.path()).expect("open db");
+    let state = pocketrisu_server::state::AppState::new(std::sync::Arc::new(db), save.path().to_path_buf(), None);
+    let secret = fs::read_to_string(save.path().join("__jwt_secret")).unwrap().trim().to_string();
+    let token = pocketrisu_server::auth::create_server_jwt(&secret);
+    let app = pocketrisu_server::routes::build_app(state);
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (status, body) = rt.block_on(async move {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/api/termux-notify")
+            .header("content-type", "application/json")
+            .header("risu-auth", token)
+            .header("x-forwarded-for", "127.0.0.1")
+            .header("x-real-ip", "127.0.0.1")
+            .body(axum::body::Body::from(r#"{"elapsedMs":500}"#))
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo("203.0.113.9:12345".parse::<SocketAddr>().unwrap()));
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status().as_u16();
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    });
+    assert_eq!(status, 403, "body: {body}");
+    assert!(body.contains("localhost only"), "body: {body}");
+}
+
+#[test]
+fn delete_proxy_stream_job_requires_auth_and_ws_rejects_bad_auth_header() {
+    let server = Server::start("proxy-job-sec", Some("parity-pass"));
+    let del_unauth = server.request("DELETE", "/proxy-stream-jobs/nonexistent", &[], None);
+    assert_eq!(del_unauth.status, 400, "DELETE without auth must fail: {:?}", String::from_utf8_lossy(&del_unauth.body));
+
+    let bad_ws = server.request("GET", "/proxy-stream-jobs/nonexistent/ws?risu-auth=%0d%0a", &[], None);
+    assert_eq!(bad_ws.status, 400, "invalid query auth header must 400 without panic");
+
+    let health = server.request("GET", "/healthz", &[], None);
+    assert_eq!(health.status, 200);
+}

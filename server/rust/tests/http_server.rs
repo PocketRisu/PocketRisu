@@ -800,26 +800,44 @@ fn tunnel_stop_kills_cloudflared_child() {
 struct RawResponse {
     status: u16,
     content_type: String,
+    headers: Vec<(String, String)>,
     body: Vec<u8>,
 }
 
 impl RawResponse {
+    fn header(&self, name: &str) -> Option<&str> {
+        let target = name.to_ascii_lowercase();
+        self.headers
+            .iter()
+            .find(|(k, _)| k == &target)
+            .map(|(_, v)| v.as_str())
+    }
+
     fn parse(raw: &[u8]) -> Self {
         let split = raw
             .windows(4)
             .position(|w| w == b"\r\n\r\n")
             .expect("header terminator");
         let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+        let head_orig = String::from_utf8_lossy(&raw[..split]).to_string();
+        let mut lines_orig = head_orig.lines();
+        let _ = lines_orig.next();
+        let mut headers = Vec::new();
+        for line in lines_orig {
+            if let Some((name, value)) = line.split_once(':') {
+                headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+            }
+        }
         let status: u16 = head
             .lines()
             .next()
             .and_then(|line| line.split_whitespace().nth(1))
             .and_then(|code| code.parse().ok())
             .expect("status code");
-        let content_type = head
-            .lines()
-            .find_map(|line| line.strip_prefix("content-type:"))
-            .map(|value| value.trim().to_string())
+        let content_type = headers
+            .iter()
+            .find(|(k, _)| k == "content-type")
+            .map(|(_, v)| v.to_ascii_lowercase())
             .unwrap_or_default();
         let raw_body = &raw[split + 4..];
         let body = if head.contains("transfer-encoding: chunked") {
@@ -838,7 +856,7 @@ impl RawResponse {
         } else {
             raw_body.to_vec()
         };
-        Self { status, content_type, body }
+        Self { status, content_type, headers, body }
     }
 }
 
@@ -1377,5 +1395,603 @@ fn supporters_route_caches_and_respects_disable_flag() {
     if let Ok(mut s) = TcpStream::connect(mock_addr) {
         let _ = s.write_all(b"GET /shutdown HTTP/1.1\r\nHost: mock\r\n\r\n");
     }
+    let _ = worker.join();
+}
+
+fn hex_str(s: &str) -> String {
+    s.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+fn make_textured_image(width: u32, height: u32) -> image::DynamicImage {
+    let mut img = image::RgbImage::new(width, height);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        let r = ((x.wrapping_mul(17) ^ y.wrapping_mul(31)) & 0xff) as u8;
+        let g = ((x.wrapping_mul(7).wrapping_add(y.wrapping_mul(13))) & 0xff) as u8;
+        let b = ((x ^ y).wrapping_mul(19) & 0xff) as u8;
+        *px = image::Rgb([r, g, b]);
+    }
+    image::DynamicImage::ImageRgb8(img)
+}
+
+#[test]
+fn inlay_compress_uses_lossy_webp_quality_and_handles_jpeg_and_bmp() {
+    use base64::Engine as _;
+
+    let temp = TempDir::new("inlay-lossy");
+    let save = temp.path().join("save");
+    fs::create_dir_all(&save).expect("create save");
+    let jwt = jwt_for(&save);
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+
+    let session = http_exchange(&server.addr, "POST", "/api/session", &[("risu-auth", jwt.as_str())], b"");
+    assert_eq!(session.status, 200);
+    let cookie = session
+        .header("set-cookie")
+        .expect("set-cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let mut jpg_bytes = Vec::new();
+    {
+        let tex = make_textured_image(256, 256).to_rgb8();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg_bytes, 98);
+        enc.encode_image(&tex).expect("encode jpeg");
+    }
+    let mut bmp_bytes = Vec::new();
+    make_textured_image(128, 128)
+        .write_to(&mut std::io::Cursor::new(&mut bmp_bytes), image::ImageFormat::Bmp)
+        .expect("encode bmp");
+    let mut portrait_png = Vec::new();
+    make_textured_image(200, 800)
+        .write_to(&mut std::io::Cursor::new(&mut portrait_png), image::ImageFormat::Png)
+        .expect("encode png");
+
+    for (id, ext, mime, raw) in [
+        ("jpg1", "jpg", "image/jpeg", jpg_bytes.as_slice()),
+        ("bmp1", "bmp", "image/bmp", bmp_bytes.as_slice()),
+        ("png1", "png", "image/png", portrait_png.as_slice()),
+    ] {
+        let data_uri = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(raw));
+        let payload = serde_json::json!({ "data": data_uri, "ext": ext, "type": "image", "name": id });
+        let w = http_exchange(
+            &server.addr,
+            "POST",
+            "/api/write",
+            &[
+                ("risu-auth", jwt.as_str()),
+                ("content-type", "application/octet-stream"),
+                ("file-path", hex_str(&format!("inlay/{id}")).as_str()),
+            ],
+            payload.to_string().as_bytes(),
+        );
+        assert_eq!(w.status, 200, "write inlay {id}");
+    }
+
+    let compress = http_exchange(
+        &server.addr,
+        "POST",
+        "/api/inlays/compress",
+        &[("risu-auth", jwt.as_str()), ("content-type", "application/json")],
+        br#"{"quality":70}"#,
+    );
+    assert_eq!(compress.status, 200);
+    let sse = String::from_utf8_lossy(&compress.body);
+    let done = sse
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .find(|v| v["type"] == "done")
+        .unwrap_or_else(|| panic!("missing done SSE frame: {sse}"));
+    assert_eq!(done["total"], 3);
+    assert!(done["compressed"].as_u64().unwrap_or(0) >= 2, "expected JPEG & BMP to compress: {done}");
+    assert!(done["totalSaved"].as_i64().unwrap_or(0) > 0, "expected bytes saved: {done}");
+    assert!(save.join("inlays").join("bmp1.webp").exists(), "BMP should convert to webp");
+
+    let thumb_png = http_exchange(
+        &server.addr,
+        "GET",
+        &format!("/api/asset/{}", hex_str("inlay_thumb/png1")),
+        &[("cookie", cookie.as_str())],
+        b"",
+    );
+    assert_eq!(thumb_png.status, 200);
+    assert_eq!(thumb_png.content_type, "image/webp");
+    let decoded = image::load_from_memory(&thumb_png.body).expect("decode webp thumb");
+    assert!(decoded.width() <= 320 && decoded.height() <= 320, "dims: {}x{}", decoded.width(), decoded.height());
+    assert_eq!(decoded.height(), 320, "portrait 200x800 must scale height to 320");
+}
+
+#[test]
+fn background_gc_reaps_proxy_stream_and_model_jobs() {
+    use base64::Engine as _;
+
+    let mock = TcpListener::bind("127.0.0.1:0").expect("bind mock target");
+    let mock_addr = mock.local_addr().unwrap();
+    mock.set_nonblocking(true).unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t_stop = Arc::clone(&stop);
+    let worker = thread::spawn(move || {
+        while !t_stop.load(Ordering::SeqCst) {
+            match mock.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf);
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+    });
+
+    let temp = TempDir::new("bg-gc");
+    let save = temp.path().join("save");
+    fs::create_dir_all(&save).expect("create save");
+    {
+        let db = pocketrisu_server::db::open_db(&save).expect("open db");
+        let doc = serde_json::json!({
+            "localNetworkMode": true,
+            "forceReplaceUrl": format!("http://{mock_addr}/chat"),
+            "characters": []
+        });
+        db.kv_set("database/database.bin", &pocketrisu_server::risu_save::encode_risu_save_legacy(&doc)).unwrap();
+    }
+    let jwt = jwt_for(&save);
+    let server = RunningServer::spawn_with(
+        &["--port", "0", "--save", save.to_str().unwrap()],
+        None,
+        &[
+            ("POCKETRISU_PROXY_STREAM_GC_MS", "100"),
+            ("POCKETRISU_PROXY_STREAM_DONE_GRACE_MS", "100"),
+            ("POCKETRISU_MODEL_JOB_CLEANUP_MS", "100"),
+            ("POCKETRISU_MODEL_JOB_RETENTION_MS", "100"),
+        ],
+    );
+    let auth = [("risu-auth", jwt.as_str()), ("content-type", "application/json")];
+
+    let proxy_job = http_json(
+        &server.addr,
+        "POST",
+        "/proxy-stream-jobs",
+        &auth,
+        serde_json::json!({
+            "url": format!("http://{mock_addr}/chat"),
+            "method": "POST",
+            "bodyBase64": base64::engine::general_purpose::STANDARD.encode(b"hi")
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let p_id = proxy_job["jobId"].as_str().expect("proxy jobId").to_string();
+
+    let model_job = http_json(
+        &server.addr,
+        "POST",
+        "/api/model-jobs",
+        &auth,
+        serde_json::json!({
+            "targetUrl": format!("http://{mock_addr}/chat"),
+            "chatId": "gc-chat-1",
+            "kind": "aux",
+            "body": "hi"
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let m_id = model_job["jobId"].as_str().expect("model jobId").to_string();
+
+    // Poll until background GC reaps both completed jobs.
+    let mut reaped_proxy = false;
+    let mut reaped_model = false;
+    let mut last_ws_status = 0u16;
+    let mut last_ws_body = String::new();
+    thread::sleep(Duration::from_millis(350));
+    for _ in 0..40 {
+        if !reaped_proxy {
+            let ws_check = http_exchange(
+                &server.addr,
+                "GET",
+                &format!("/proxy-stream-jobs/{p_id}/ws?risu-auth={jwt}"),
+                &[
+                    ("connection", "Upgrade"),
+                    ("upgrade", "websocket"),
+                    ("sec-websocket-version", "13"),
+                    ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+                ],
+                b"",
+            );
+            last_ws_status = ws_check.status;
+            last_ws_body = String::from_utf8_lossy(&ws_check.body).into_owned();
+            if ws_check.status == 404 {
+                reaped_proxy = true;
+            }
+        }
+        if !reaped_model {
+            let m_check = http_exchange(
+                &server.addr,
+                "GET",
+                &format!("/api/model-jobs/{m_id}"),
+                &[("risu-auth", jwt.as_str())],
+                b"",
+            );
+            if m_check.status == 404 && !save.join("model-jobs").join(format!("{m_id}.journal")).exists() {
+                reaped_model = true;
+            }
+        }
+        if reaped_proxy && reaped_model {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        reaped_proxy,
+        "gc_proxy_stream_jobs did not reap completed proxy job (last status {last_ws_status}: {last_ws_body})"
+    );
+    assert!(reaped_model, "model_jobs::cleanup_loop did not reap completed aux model job");
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = worker.join();
+}
+
+#[test]
+fn static_head_has_empty_body_and_index_is_no_cache_and_304_etag() {
+    let temp = TempDir::new("static-head");
+    let dist = temp.path().join("dist");
+    let assets = dist.join("assets");
+    let save = temp.path().join("save");
+    fs::create_dir_all(&assets).unwrap();
+    fs::create_dir_all(&save).unwrap();
+    fs::write(dist.join("index.html"), "<!doctype html><html><head><title>x</title></head><body>ok</body></html>").unwrap();
+    let js = b"console.log(123);";
+    fs::write(assets.join("app.js"), js).unwrap();
+
+    let server = RunningServer::spawn(
+        &["--port", "0", "--dist", dist.to_str().unwrap(), "--save", save.to_str().unwrap()],
+        None,
+    );
+
+    let idx = http_exchange(&server.addr, "GET", "/", &[], b"");
+    assert_eq!(idx.status, 200);
+    assert_eq!(idx.header("cache-control"), Some("no-cache"));
+    assert!(String::from_utf8_lossy(&idx.body).contains("globalThis.__NODE__ = true"));
+
+    let head = http_exchange(&server.addr, "HEAD", "/assets/app.js", &[], b"");
+    assert_eq!(head.status, 200);
+    assert_eq!(head.header("content-length"), Some("17"));
+    assert!(head.body.is_empty(), "HEAD response must have empty body");
+    let etag = head.header("etag").expect("static asset etag").to_string();
+
+    let cached = http_exchange(&server.addr, "GET", "/assets/app.js", &[("if-none-match", etag.as_str())], b"");
+    assert_eq!(cached.status, 304);
+    assert!(cached.body.is_empty());
+}
+
+#[test]
+fn migrate_upload_rejects_oversized_body_while_streaming() {
+    let temp = TempDir::new("migrate-cap");
+    let save = temp.path().join("save");
+    fs::create_dir_all(&save).unwrap();
+    let jwt = jwt_for(&save);
+    let server = RunningServer::spawn_with(
+        &["--port", "0", "--save", save.to_str().unwrap()],
+        None,
+        &[("RISU_BACKUP_IMPORT_MAX_BYTES", "1024")],
+    );
+
+    let big = vec![b'Z'; 2048];
+    let mut stream = TcpStream::connect_timeout(&server.addr, Duration::from_secs(5)).expect("connect");
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let head = format!(
+        "POST /api/migrate/save-folder/upload HTTP/1.1\r\nHost: {}\r\nrisu-auth: {}\r\nContent-Type: application/zip\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+        server.addr,
+        jwt,
+        big.len()
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    let _ = stream.write_all(&big);
+    let _ = stream.write_all(b"\r\n0\r\n\r\n");
+    let _ = stream.flush();
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let resp = RawResponse::parse(&raw);
+    assert_eq!(resp.status, 413, "body: {}", String::from_utf8_lossy(&resp.body));
+}
+
+#[test]
+#[cfg(unix)]
+fn shutdown_kills_running_tunnel_child() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = TempDir::new("shutdown-tunnel");
+    let save = temp.path().join("save");
+    let bin_dir = save.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let log = temp.path().join("cf.log");
+    let script = bin_dir.join("cloudflared");
+    fs::write(
+        &script,
+        "#!/bin/sh\necho \"started $$\" >> \"$FAKE_CF_LOG\"\n\
+         echo \"https://shutdown-test.trycloudflare.com\" >&2\n\
+         while :; do sleep 0.2; done\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let jwt = jwt_for(&save);
+    let mut server = RunningServer::spawn_with(
+        &["--port", "0", "--save", save.to_str().unwrap()],
+        None,
+        &[("PATH", ""), ("FAKE_CF_LOG", log.to_str().unwrap())],
+    );
+    let start = server.request_with("POST", "/api/tunnel/start", &[("risu-auth", jwt.as_str())]);
+    assert_eq!(start.status, 200);
+    assert!(wait_for_file(&log, "started", 5));
+    let cf_pid: u32 = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix("started ").and_then(|p| p.trim().parse().ok()))
+        .expect("cloudflared pid");
+    assert!(process_alive(cf_pid));
+
+    let srv_pid = server.child.id();
+    assert!(Command::new("kill").args(["-TERM", &srv_pid.to_string()]).status().unwrap().success());
+    let exit_status = server.child.wait().expect("wait server exit");
+    assert!(exit_status.success(), "server should exit cleanly on SIGTERM, got {exit_status:?}");
+
+    for _ in 0..50 {
+        if !process_alive(cf_pid) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!process_alive(cf_pid), "graceful shutdown left cloudflared child {cf_pid} orphaned");
+}
+
+#[test]
+fn startup_migrates_legacy_kv_inlays_to_filesystem() {
+    use base64::Engine as _;
+
+    let temp = TempDir::new("startup-inlay-migrate");
+    let save = temp.path().join("save");
+    fs::create_dir_all(&save).unwrap();
+    let mut png = Vec::new();
+    make_textured_image(8, 8)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let data_uri = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&png));
+    {
+        let db = pocketrisu_server::db::open_db(&save).unwrap();
+        let row = serde_json::json!({ "type": "image", "ext": "png", "name": "legacy1", "data": data_uri });
+        db.kv_set("inlay/legacy1", row.to_string().as_bytes()).unwrap();
+    }
+    let _server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+
+    let migrated_file = save.join("inlays").join("legacy1.png");
+    assert!(migrated_file.exists(), "legacy1.png should be migrated to filesystem on boot");
+    assert_eq!(fs::read(&migrated_file).unwrap(), png);
+    assert!(save.join("inlays").join(".migrated_to_fs").exists());
+    let db = pocketrisu_server::db::open_db(&save).unwrap();
+    assert!(db.kv_get("inlay/legacy1").is_none(), "legacy KV inlay row should be deleted");
+}
+
+#[test]
+fn ws_streams_model_job_bytes_and_performs_clean_close_handshake() {
+    fn connect_ws(addr: std::net::SocketAddr, path: &str) -> (TcpStream, Vec<u8>) {
+        let mut s = TcpStream::connect(addr).expect("connect ws");
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let req = format!(
+            "GET {path} HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Connection: Upgrade\r\n\
+             Upgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        loop {
+            let n = s.read(&mut tmp).expect("read upgrade response");
+            assert!(n > 0, "EOF during WS upgrade");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let hdr = String::from_utf8_lossy(&buf[..pos]);
+                assert!(hdr.starts_with("HTTP/1.1 101"), "expected 101, got: {hdr}");
+                let rest = buf.split_off(pos + 4);
+                return (s, rest);
+            }
+        }
+    }
+
+    fn read_exact_buffered(s: &mut TcpStream, buf: &mut Vec<u8>, need: usize) {
+        let mut tmp = [0u8; 1024];
+        while buf.len() < need {
+            let n = s.read(&mut tmp).expect("read ws bytes");
+            assert!(n > 0, "unexpected EOF waiting for {need} bytes (have {})", buf.len());
+            buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+
+    fn next_ws_frame(s: &mut TcpStream, buf: &mut Vec<u8>) -> (u8, Vec<u8>) {
+        read_exact_buffered(s, buf, 2);
+        let b0 = buf[0];
+        let b1 = buf[1];
+        buf.drain(..2);
+        let opcode = b0 & 0x0f;
+        let masked = (b1 & 0x80) != 0;
+        let mut len = (b1 & 0x7f) as usize;
+        if len == 126 {
+            read_exact_buffered(s, buf, 2);
+            len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+            buf.drain(..2);
+        } else if len == 127 {
+            read_exact_buffered(s, buf, 8);
+            len = u64::from_be_bytes(buf[..8].try_into().unwrap()) as usize;
+            buf.drain(..8);
+        }
+        let mask = if masked {
+            read_exact_buffered(s, buf, 4);
+            let m = [buf[0], buf[1], buf[2], buf[3]];
+            buf.drain(..4);
+            Some(m)
+        } else {
+            None
+        };
+        read_exact_buffered(s, buf, len);
+        let mut payload: Vec<u8> = buf.drain(..len).collect();
+        if let Some(m) = mask {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= m[i % 4];
+            }
+        }
+        (opcode, payload)
+    }
+
+    let mock = TcpListener::bind("127.0.0.1:0").expect("bind mock target");
+    let mock_addr = mock.local_addr().unwrap();
+    mock.set_nonblocking(true).unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t_stop = Arc::clone(&stop);
+    let worker = thread::spawn(move || {
+        while !t_stop.load(Ordering::SeqCst) {
+            match mock.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf);
+                    let body = b"hello-ws-payload";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.write_all(body);
+                    let _ = s.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+    });
+
+    let temp = TempDir::new("ws-close");
+    let save = temp.path().join("save");
+    fs::create_dir_all(&save).unwrap();
+    {
+        let db = pocketrisu_server::db::open_db(&save).unwrap();
+        let doc = serde_json::json!({
+            "localNetworkMode": true,
+            "forceReplaceUrl": format!("http://{mock_addr}/chat"),
+            "characters": []
+        });
+        db.kv_set("database/database.bin", &pocketrisu_server::risu_save::encode_risu_save_legacy(&doc)).unwrap();
+    }
+    let jwt = jwt_for(&save);
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+    let auth = [("risu-auth", jwt.as_str()), ("content-type", "application/json")];
+
+    // 1. Model-job WS must stream non-empty binary payload and send a Close frame.
+    let mj = http_json(
+        &server.addr,
+        "POST",
+        "/api/model-jobs",
+        &auth,
+        serde_json::json!({
+            "targetUrl": format!("http://{mock_addr}/chat"),
+            "chatId": "ws-chat-1",
+            "kind": "aux",
+            "body": "hi"
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let m_id = mj["jobId"].as_str().expect("model jobId");
+    let (mut m_ws, mut m_buf) = connect_ws(server.addr, &format!("/api/model-jobs/{m_id}/ws?risu-auth={jwt}"));
+    let mut saw_headers = false;
+    let mut binary_data = Vec::new();
+    let mut saw_end = false;
+    let mut saw_close = false;
+    for _ in 0..32 {
+        let (op, payload) = next_ws_frame(&mut m_ws, &mut m_buf);
+        match op {
+            1 => {
+                let s = String::from_utf8_lossy(&payload);
+                if s.contains("\"headers\"") {
+                    saw_headers = true;
+                }
+                if s.contains("\"end\"") {
+                    saw_end = true;
+                }
+            }
+            2 => binary_data.extend_from_slice(&payload),
+            8 => {
+                saw_close = true;
+                // Complete RFC 6455 close handshake cleanly.
+                let _ = m_ws.write_all(&[0x88, 0x80, 0x11, 0x22, 0x33, 0x44]);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_headers, "model-job WS missing headers text frame");
+    assert_eq!(binary_data, b"hello-ws-payload", "model-job WS did not stream journal bytes");
+    assert!(saw_end, "model-job WS missing end text frame");
+    assert!(saw_close, "model-job WS did not send RFC 6455 Close frame");
+
+    // 1b. HTTP GET /api/model-jobs/{m_id}/stream must also stream journal bytes (not 0 bytes).
+    let m_stream = http_exchange(
+        &server.addr,
+        "GET",
+        &format!("/api/model-jobs/{m_id}/stream"),
+        &[("risu-auth", jwt.as_str())],
+        b"",
+    );
+    assert_eq!(m_stream.status, 200);
+    assert_eq!(m_stream.body, b"hello-ws-payload", "model-job HTTP stream must return full journal bytes");
+
+    // 2. Proxy-stream WS must echo Close frame when client sends Close after done.
+    let pj = http_json(
+        &server.addr,
+        "POST",
+        "/proxy-stream-jobs",
+        &auth,
+        serde_json::json!({
+            "url": format!("http://{mock_addr}/chat"),
+            "method": "POST",
+            "bodyBase64": ""
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let p_id = pj["jobId"].as_str().expect("proxy jobId");
+    let (mut p_ws, mut p_buf) = connect_ws(server.addr, &format!("/proxy-stream-jobs/{p_id}/ws?risu-auth={jwt}"));
+    let mut saw_done = false;
+    for _ in 0..32 {
+        let (op, payload) = next_ws_frame(&mut p_ws, &mut p_buf);
+        if op == 1 && String::from_utf8_lossy(&payload).contains("\"done\"") {
+            saw_done = true;
+            break;
+        }
+    }
+    assert!(saw_done, "proxy-stream WS did not deliver done frame");
+    p_ws.write_all(&[0x88, 0x80, 0xaa, 0xbb, 0xcc, 0xdd]).unwrap();
+    p_ws.flush().unwrap();
+    let mut echoed_close = false;
+    for _ in 0..8 {
+        let (op, _) = next_ws_frame(&mut p_ws, &mut p_buf);
+        if op == 8 {
+            echoed_close = true;
+            break;
+        }
+    }
+    assert!(echoed_close, "proxy-stream WS did not echo Close frame on client close");
+
+    stop.store(true, Ordering::SeqCst);
     let _ = worker.join();
 }
