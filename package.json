@@ -28,7 +28,7 @@
     "test:server": "vitest run --config vitest.config.server.ts",
     "runserver": "node server/node/server.cjs",
     "build:rust": "cargo build --locked --manifest-path server/rust/Cargo.toml --workspace",
-    "runserver:rust": "cargo run --locked -q --manifest-path server/rust/Cargo.toml --bin pocketrisu-server",
+    "runserver:rust": "cargo run --locked -q --manifest-path server/rust/Cargo.toml --bin pocketrisu-server -- --dist dist",
     "test:rust": "cargo test --locked --manifest-path server/rust/Cargo.toml --workspace"
   },
   "dependencies": {
