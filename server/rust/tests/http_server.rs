@@ -880,10 +880,15 @@ fn http_exchange(
         request.push_str(&format!("{name}: {value}\r\n"));
     }
     request.push_str("Connection: close\r\n\r\n");
-    stream.write_all(request.as_bytes()).expect("write request");
-    stream.write_all(body).expect("write body");
+    let mut full_request = request.into_bytes();
+    full_request.extend_from_slice(body);
+    stream.write_all(&full_request).expect("write request");
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).expect("read response");
+    match stream.read_to_end(&mut raw) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset && !raw.is_empty() => {}
+        Err(err) => panic!("read response: {err:?}"),
+    }
     RawResponse::parse(&raw)
 }
 
@@ -2299,4 +2304,172 @@ fn proxy_stream_job_emits_error_not_done_on_abrupt_upstream_drop() {
 
     stop.store(true, Ordering::SeqCst);
     let _ = worker.join();
+}
+
+#[test]
+fn wave3_stats_queries_non_db_patch_bulk_and_streaming_plugin_storage() {
+    use pocketrisu_server::hash::calculate_hash;
+    use pocketrisu_server::msgpack;
+    use pocketrisu_server::risu_save::encode_risu_save_legacy;
+
+    let temp = TempDir::new("wave3-regressions");
+    let save = temp.path().join("save");
+    fs::create_dir_all(&save).unwrap();
+    {
+        let db = pocketrisu_server::db::open_db(&save).unwrap();
+        let doc = serde_json::json!({
+            "username": "wave3",
+            "characters": [
+                { "chaId": "c-live", "name": "Live", "chats": [], "trashTime": 100 }
+            ],
+            "nodeOnlyArchivedCharacters": [
+                { "chaId": "c-arch-not-trashed", "archivedAt": 50 },
+                { "chaId": "c-arch-trashed", "archivedAt": 60, "trashedAt": 70 }
+            ],
+            "modules": []
+        });
+        db.kv_set("database/database.bin", &encode_risu_save_legacy(&doc)).unwrap();
+        db.kv_set("custom/settings.bin", &msgpack::encode(&serde_json::json!({ "k": 1 }))).unwrap();
+        pocketrisu_server::plugin_storage::PluginStorage::set(&db, "p1", &serde_json::json!({ "v": "x".repeat(400) })).unwrap();
+    }
+
+    let jwt = jwt_for(&save);
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+    let auth = [("risu-auth", jwt.as_str()), ("content-type", "application/json")];
+
+    let send_raw = |method: &str, path: &str, hdrs: &[(&str, &str)], body: &[u8]| -> (u16, String, Vec<u8>) {
+        let mut s = TcpStream::connect_timeout(&server.addr, Duration::from_secs(3)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let has_cl = hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n", server.addr);
+        if !has_cl && !body.is_empty() {
+            req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        for (k, v) in hdrs {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        s.write_all(req.as_bytes()).unwrap();
+        if !body.is_empty() {
+            s.write_all(body).unwrap();
+        }
+        s.flush().unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).unwrap();
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("http header split");
+        let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+        let status: u16 = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+        let mut body_bytes = raw[split + 4..].to_vec();
+        if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+            let mut decoded = Vec::new();
+            let mut pos = 0usize;
+            while pos < body_bytes.len() {
+                let Some(crlf) = body_bytes[pos..].windows(2).position(|w| w == b"\r\n") else { break };
+                let size_hex = String::from_utf8_lossy(&body_bytes[pos..pos + crlf]);
+                let size = usize::from_str_radix(size_hex.split(';').next().unwrap().trim(), 16).unwrap_or(0);
+                pos += crlf + 2;
+                if size == 0 || pos + size > body_bytes.len() {
+                    break;
+                }
+                decoded.extend_from_slice(&body_bytes[pos..pos + size]);
+                pos += size + 2;
+            }
+            body_bytes = decoded;
+        }
+        (status, head, body_bytes)
+    };
+
+    // 1. Claim session + warm db_cache via /api/read
+    let sid = "wave3-sess";
+    let claim = http_json(&server.addr, "POST", "/api/session/claim", &[("risu-auth", jwt.as_str()), ("x-session-id", sid)], b"{}");
+    assert_eq!(claim["ok"], true, "{claim}");
+    let auth_sess = [("risu-auth", jwt.as_str()), ("x-session-id", sid), ("content-type", "application/json")];
+    let read_resp = http_exchange(&server.addr, "GET", "/api/read", &[("risu-auth", jwt.as_str()), ("file-path", "64617461626173652f64617461626173652e62696e")], b"");
+    assert_eq!(read_resp.status, 200);
+
+    // 2. /api/db/stats exposes prefixes["database/database.bin"] and counts trashedAt (not archivedAt).
+    let stats = http_json(&server.addr, "GET", "/api/db/stats", &[("risu-auth", jwt.as_str())], b"");
+    assert!(stats["prefixes"]["database/database.bin"]["totalSize"].as_u64().unwrap_or(0) > 0, "{stats}");
+    assert_eq!(stats["prefixes"]["database/database.bin"]["count"], 1);
+    assert_eq!(stats["trashed"]["available"], true);
+    assert_eq!(stats["trashed"]["count"], 2, "1 live trashTime + 1 archived trashedAt: {stats}");
+
+    // 3. /api/logs honours numeric query params (`limit`, `before_id`) and count excludes `before_id`.
+    let _ = http_json(
+        &server.addr,
+        "POST",
+        "/api/logs",
+        &auth,
+        br#"[{"message":"m1"},{"message":"m2"},{"message":"m3"}]"#,
+    );
+    let page1 = http_json(&server.addr, "GET", "/api/logs?limit=2", &[("risu-auth", jwt.as_str())], b"");
+    assert_eq!(page1["content"].as_array().unwrap().len(), 2);
+    let total_all = page1["total"].as_i64().unwrap();
+    let oldest_id = page1["content"][1]["id"].as_i64().unwrap();
+    let page2 = http_json(&server.addr, "GET", &format!("/api/logs?limit=2&before_id={oldest_id}"), &[("risu-auth", jwt.as_str())], b"");
+    assert_eq!(page2["total"].as_i64().unwrap(), total_all);
+    assert!(page2["content"].as_array().unwrap().iter().all(|r| r["id"].as_i64().unwrap() < oldest_id));
+
+    // 4. Non-DB /api/patch isolates custom key and never overwrites live db_cache.
+    let custom_hex: String = "custom/settings.bin".as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    let custom_hash = format!("{:x}", calculate_hash(&serde_json::json!({ "k": 1 })));
+    let patch_res = http_json(
+        &server.addr,
+        "POST",
+        "/api/patch",
+        &[("risu-auth", jwt.as_str()), ("x-session-id", sid), ("file-path", custom_hex.as_str()), ("content-type", "application/json")],
+        serde_json::json!({ "expectedHash": custom_hash, "patch": [{ "op": "replace", "path": "/k", "value": 2 }] }).to_string().as_bytes(),
+    );
+    assert_eq!(patch_res["success"], true, "{patch_res}");
+    let custom_read = http_exchange(&server.addr, "GET", "/api/read", &[("risu-auth", jwt.as_str()), ("file-path", custom_hex.as_str())], b"");
+    let decoded_custom = msgpack::decode(&custom_read.body).unwrap();
+    assert_eq!(decoded_custom["k"], 2);
+    let db_stats_after = http_json(&server.addr, "GET", "/api/db/stats", &[("risu-auth", jwt.as_str())], b"");
+    assert_eq!(db_stats_after["trashed"]["available"], true, "live db_cache preserved after non-DB patch");
+
+    // 5. /api/assets/bulk-read enforces 2000-key limit and non-array rejection.
+    let too_many: Vec<String> = (0..2001).map(|i| format!("assets/{i}.png")).collect();
+    let bulk_resp = http_exchange(
+        &server.addr,
+        "POST",
+        "/api/assets/bulk-read",
+        &auth_sess,
+        serde_json::to_string(&too_many).unwrap().as_bytes(),
+    );
+    assert_eq!(bulk_resp.status, 413);
+
+    // 6. /api/characters/archive-batch returns non-null stub payload.
+    let batch_res = http_json(
+        &server.addr,
+        "POST",
+        "/api/characters/archive-batch",
+        &auth_sess,
+        br#"{"chaIds":["c-live"]}"#,
+    );
+    assert_eq!(batch_res["ok"], true, "{batch_res}");
+    assert_eq!(batch_res["results"][0]["stub"]["chaId"], "c-live", "{batch_res}");
+
+    // 7. /api/plugin-storage/all streams NDJSON and supports gzip when requested.
+    let ps_resp = http_exchange(
+        &server.addr,
+        "GET",
+        "/api/plugin-storage/all",
+        &[("risu-auth", jwt.as_str()), ("accept-encoding", "gzip")],
+        b"",
+    );
+    assert_eq!(ps_resp.status, 200);
+    assert!(ps_resp.headers.iter().any(|(k, v)| k == "content-encoding" && v.to_ascii_lowercase().contains("gzip")), "expected gzip on /api/plugin-storage/all: {:?}", ps_resp.headers);
+    let mut dec = flate2::read::GzDecoder::new(ps_resp.body.as_slice());
+    let mut gunzipped = String::new();
+    std::io::Read::read_to_string(&mut dec, &mut gunzipped).unwrap();
+    assert!(gunzipped.contains("\"p1\""));
+
+    // 8. Malformed Content-Length returns 400 fail-closed.
+    let (bad_cl_status, _, _) = send_raw(
+        "POST",
+        "/api/logs",
+        &[("risu-auth", jwt.as_str()), ("content-length", "abc")],
+        b"[]",
+    );
+    assert_eq!(bad_cl_status, 400);
 }

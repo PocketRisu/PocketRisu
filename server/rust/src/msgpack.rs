@@ -7,6 +7,8 @@
 
 use serde_json::Value;
 
+const MAX_MSGPACK_DEPTH: usize = 128;
+
 pub fn encode(v: &Value) -> Vec<u8> {
     let mut out = Vec::with_capacity(estimate(v));
     write_value(&mut out, v);
@@ -14,17 +16,27 @@ pub fn encode(v: &Value) -> Vec<u8> {
 }
 
 fn estimate(v: &Value) -> usize {
+    estimate_inner(v, 0)
+}
+
+fn estimate_inner(v: &Value, depth: usize) -> usize {
+    if depth > 64 {
+        return 8;
+    }
     match v {
-        Value::Null => 1,
-        Value::Bool(_) => 1,
+        Value::Null | Value::Bool(_) => 1,
         Value::Number(_) => 9,
-        Value::String(s) => 1 + s.len() + s.len() / 8,
-        Value::Array(a) => 1 + a.iter().map(estimate).sum::<usize>(),
-        node if crate::hash::as_bin(node).is_some() => {
-            let b = crate::hash::as_bin(node).unwrap();
-            1 + b.len() + b.len() / 8
+        Value::String(s) => 5 + s.len(),
+        Value::Array(a) => 5 + a.iter().map(|x| estimate_inner(x, depth + 1)).sum::<usize>(),
+        node if crate::hash::as_bin_array(node).is_some() => {
+            5 + crate::hash::as_bin_array(node).map(|a| a.len()).unwrap_or(0)
         }
-        Value::Object(m) => 1 + m.len() * 2 + m.len() / 4,
+        Value::Object(m) => {
+            5 + m
+                .iter()
+                .map(|(k, val)| 5 + k.len() + estimate_inner(val, depth + 1))
+                .sum::<usize>()
+        }
     }
 }
 
@@ -137,8 +149,9 @@ fn write_value(out: &mut Vec<u8>, v: &Value) {
                 write_value(out, item);
             }
         }
-        node if crate::hash::as_bin(node).is_some() => {
-            let b = crate::hash::as_bin(node).unwrap();
+        node if crate::hash::as_bin_array(node).is_some() => {
+            let arr = crate::hash::as_bin_array(node).unwrap();
+            let b: Vec<u8> = arr.iter().map(|x| x.as_u64().unwrap_or(0) as u8).collect();
             write_bin(out, &b)
         }
         Value::Object(m) => {
@@ -166,6 +179,9 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
     fn u8(&mut self) -> Option<u8> {
         let b = *self.data.get(self.pos)?;
         self.pos += 1;
@@ -189,12 +205,27 @@ impl<'a> Reader<'a> {
 
 fn read_str(r: &mut Reader, len: usize) -> Option<Value> {
     let s = r.take(len)?;
-    // Invalid UTF-8 keeps as lossy like Buffer.toString('utf-8') replacement.
-    let text = String::from_utf8_lossy(s).into_owned();
+    let text = match std::str::from_utf8(s) {
+        Ok(valid) => valid.to_string(),
+        Err(_) => String::from_utf8_lossy(s).into_owned(),
+    };
     Some(Value::String(text))
 }
 
-fn read_value(r: &mut Reader) -> Option<Value> {
+fn float_to_value(f: f64) -> Value {
+    if !f.is_finite() {
+        return Value::Null;
+    }
+    if f.fract() == 0.0 && f > -9_007_199_254_740_992.0 && f < 9_007_199_254_740_992.0 {
+        return Value::Number(serde_json::Number::from(f as i64));
+    }
+    serde_json::Number::from_f64(f).map(Value::Number).unwrap_or(Value::Null)
+}
+
+fn read_value(r: &mut Reader, depth: usize) -> Option<Value> {
+    if depth >= MAX_MSGPACK_DEPTH {
+        return None;
+    }
     let t = r.u8()?;
     match t {
         0xc0 => Some(Value::Null),
@@ -204,13 +235,13 @@ fn read_value(r: &mut Reader) -> Option<Value> {
             let len = match t {
                 0xc4 => r.u8()? as usize,
                 0xc5 => r.bytes(2)? as usize,
-                _ => r.bytes(4)? as usize,
+                _ => usize::try_from(r.bytes(4)?).ok()?,
             };
             let s = r.take(len)?;
             Some(crate::hash::bin_value(s))
         }
-        0xca => Some(Value::Number(serde_json::Number::from_f64(f32::from_be_bytes(read_arr::<4>(r)?) as f64).unwrap_or(serde_json::Number::from(0)))),
-        0xcb => Some(Value::Number(serde_json::Number::from_f64(f64::from_be_bytes(read_arr::<8>(r)?)).unwrap_or(serde_json::Number::from(0)))),
+        0xca => Some(float_to_value(f32::from_be_bytes(read_arr::<4>(r)?) as f64)),
+        0xcb => Some(float_to_value(f64::from_be_bytes(read_arr::<8>(r)?))),
         0xcc => Some(Value::Number(u64::from(r.u8()?).into())),
         0xcd => Some(Value::Number(r.bytes(2)?.into())),
         0xce => Some(Value::Number(r.bytes(4)?.into())),
@@ -236,7 +267,11 @@ fn read_value(r: &mut Reader) -> Option<Value> {
             Some(crate::hash::bin_value(s))
         }
         0xc7..=0xc9 => {
-            let len = match t { 0xc7 => r.u8()? as usize, 0xc8 => r.bytes(2)? as usize, _ => r.bytes(4)? as usize };
+            let len = match t {
+                0xc7 => r.u8()? as usize,
+                0xc8 => r.bytes(2)? as usize,
+                _ => usize::try_from(r.bytes(4)?).ok()?,
+            };
             r.u8()?; // ext type
             let s = r.take(len)?;
             Some(crate::hash::bin_value(s))
@@ -250,55 +285,61 @@ fn read_value(r: &mut Reader) -> Option<Value> {
             read_str(r, len)
         }
         0xdb => {
-            let len = r.bytes(4)? as usize;
+            let len = usize::try_from(r.bytes(4)?).ok()?;
             read_str(r, len)
         }
         0xdc => {
             let len = r.bytes(2)? as usize;
-            read_array(r, len)
+            read_array(r, len, depth + 1)
         }
         0xdd => {
-            let len = r.bytes(4)? as usize;
-            read_array(r, len)
+            let len = usize::try_from(r.bytes(4)?).ok()?;
+            read_array(r, len, depth + 1)
         }
         0xde => {
             let len = r.bytes(2)? as usize;
-            read_map(r, len)
+            read_map(r, len, depth + 1)
         }
         0xdf => {
-            let len = r.bytes(4)? as usize;
-            read_map(r, len)
+            let len = usize::try_from(r.bytes(4)?).ok()?;
+            read_map(r, len, depth + 1)
         }
         t if (0xa0..=0xbf).contains(&t) => {
             let len = (t & 0x1f) as usize;
             read_str(r, len)
         }
-        t if (0x90..=0x9f).contains(&t) => read_array(r, (t & 0x0f) as usize),
-        t if (0x80..=0x8f).contains(&t) => read_map(r, (t & 0x0f) as usize),
+        t if (0x90..=0x9f).contains(&t) => read_array(r, (t & 0x0f) as usize, depth + 1),
+        t if (0x80..=0x8f).contains(&t) => read_map(r, (t & 0x0f) as usize, depth + 1),
         t if t <= 0x7f => Some(Value::Number(u64::from(t).into())),
         t if t >= 0xe0 => Some(Value::Number(i64::from(t as i8).into())),
         _ => None,
     }
 }
 
-fn read_array(r: &mut Reader, len: usize) -> Option<Value> {
-    let mut out = Vec::with_capacity(len.min(64));
+fn read_array(r: &mut Reader, len: usize, depth: usize) -> Option<Value> {
+    if len > r.remaining() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(len.min(4096));
     for _ in 0..len {
-        out.push(read_value(r)?);
+        out.push(read_value(r, depth)?);
     }
     Some(Value::Array(out))
 }
 
-fn read_map(r: &mut Reader, len: usize) -> Option<Value> {
-    let mut out = serde_json::Map::with_capacity(len.min(64));
+fn read_map(r: &mut Reader, len: usize, depth: usize) -> Option<Value> {
+    if len.saturating_mul(2) > r.remaining() {
+        return None;
+    }
+    let mut out = serde_json::Map::with_capacity(len.min(4096));
     for _ in 0..len {
-        let key = read_value(r)?;
+        let key = read_value(r, depth)?;
         let key = match key {
             Value::String(s) => s,
             Value::Number(n) => n.to_string(),
             other => other.to_string(),
         };
-        let val = read_value(r)?;
+        let val = read_value(r, depth)?;
         out.insert(key, val);
     }
     Some(Value::Object(out))
@@ -313,7 +354,7 @@ fn read_arr<const N: usize>(r: &mut Reader) -> Option<[u8; N]> {
 
 pub fn decode(data: &[u8]) -> Option<Value> {
     let mut r = Reader { data, pos: 0 };
-    let v = read_value(&mut r)?;
+    let v = read_value(&mut r, 0)?;
     Some(v)
 }
 
@@ -354,5 +395,20 @@ mod tests {
         assert_eq!(dec["x"], crate::hash::bin_value(&[0, 255, 128]));
         let enc2 = encode(&dec);
         assert_eq!(decode(&enc2).unwrap(), dec);
+    }
+
+    #[test]
+    fn guards_non_finite_and_oversized_headers_and_depth() {
+        // Non-finite float64 (NaN) decodes as Value::Null.
+        let mut nan_bytes = vec![0xcb];
+        nan_bytes.extend_from_slice(&f64::NAN.to_be_bytes());
+        assert_eq!(decode(&nan_bytes), Some(Value::Null));
+
+        // Malformed array header claiming 2^32 elements is rejected without OOM.
+        assert_eq!(decode(&[0xdd, 0xff, 0xff, 0xff, 0xff]), None);
+
+        // Excessively nested arrays stop cleanly at MAX_MSGPACK_DEPTH.
+        let deep = vec![0x91; 200];
+        assert_eq!(decode(&deep), None);
     }
 }

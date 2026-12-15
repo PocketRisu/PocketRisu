@@ -3,11 +3,12 @@
 //! `archive-meta/` index rows; guards protect stub-flag and asset references.
 
 use crate::chat_store::{merge_chat_stub_with_full_chat, ChatStore};
-use crate::db::{Db, SharedDb};
+use crate::db::Db;
 use crate::hash::calculate_hash;
 use crate::manifests::{hydrate_asset_manifests, ManifestStore};
 use crate::risu_save::{decode_risu_save, encode_risu_save_legacy, preset_template};
 use crate::state::now_ms;
+use indexmap::IndexSet;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -76,6 +77,7 @@ pub struct ArchivedStub {
     pub cha_id: String,
     pub name: String,
     pub archived_at: i64,
+    pub trashed_at: Option<i64>,
     pub stub: Value,
 }
 
@@ -89,6 +91,7 @@ pub fn archived_stubs_of(db_obj: &Value) -> Vec<ArchivedStub> {
             cha_id: s.get("chaId").and_then(|v| v.as_str()).unwrap().to_string(),
             name: s.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
             archived_at: s.get("archivedAt").and_then(crate::hash::as_i64).unwrap(),
+            trashed_at: s.get("trashedAt").and_then(crate::hash::as_i64).filter(|&n| n > 0),
             stub: s.clone(),
         })
         .collect()
@@ -143,7 +146,7 @@ pub fn has_any_archive_payload(db: &Db, cha_id: &str) -> bool {
     db.kv_list(&format!("{ARCHIVE_PREFIX}{cha_id}/")).map(|l| !l.is_empty()).unwrap_or(false)
 }
 
-pub fn build_archived_character_stub(character: &Value, archived_at: i64, bytes: usize) -> Value {
+pub fn build_archived_character_stub(character: &Value, archived_at: i64, bytes: u64) -> Value {
     let chats = character.get("chats").and_then(|c| c.as_array()).cloned().unwrap_or_default();
     let mut stub = json!({
         "chaId": character.get("chaId"),
@@ -199,7 +202,12 @@ pub fn hydrate_character_for_archive(
         let store = crate::chat_store::reassemble_full_db(&state.chat_store, &hydrated);
         store.get("characters").and_then(|c| c.as_array()).unwrap()[0].clone()
     };
-    let full = if full.get("chats").and_then(|c| c.as_array()).map(|chats| chats.iter().any(|ch| ch.get("_stub").and_then(|v| v.as_bool()) == Some(true))).unwrap_or(false) {
+    let full = if full
+        .get("chats")
+        .and_then(|c| c.as_array())
+        .map(|chats| chats.iter().any(|ch| ch.get("_stub").and_then(|v| v.as_bool()) == Some(true) && ch.get("message").and_then(|v| v.as_array()).is_none()))
+        .unwrap_or(false)
+    {
         restore_unmerged_archived_chats(state, &json!({ "characters": [full] })).db.get("characters").and_then(|c| c.as_array()).unwrap()[0].clone()
     } else {
         full
@@ -226,7 +234,13 @@ pub struct ArchiveHydrateError {
     pub chats: Vec<String>,
 }
 
-pub fn find_archive_conflicts(prev: Option<&Value>, next: &Value, patch: Option<&Value>) -> Option<String> {
+pub fn find_archive_conflicts(
+    prev: Option<&Value>,
+    next: &Value,
+    patch: Option<&Value>,
+    db: Option<&Db>,
+    chat_store: Option<&ChatStore>,
+) -> Option<String> {
     if !patch_touches_character_lists(patch) {
         return None;
     }
@@ -250,7 +264,8 @@ pub fn find_archive_conflicts(prev: Option<&Value>, next: &Value, patch: Option<
         if prev_ids.contains(cha_id) {
             continue;
         }
-        if !has_any_archive_payload_lazy(cha_id) {
+        let has_payload = db.map(|d| has_any_archive_payload(d, cha_id)).unwrap_or(false);
+        if !has_payload {
             continue;
         }
         let has_stub_chat = c
@@ -258,7 +273,8 @@ pub fn find_archive_conflicts(prev: Option<&Value>, next: &Value, patch: Option<
             .and_then(|ch| ch.as_array())
             .map(|chats| chats.iter().any(|ch| ch.get("_stub").and_then(|v| v.as_bool()) == Some(true)))
             .unwrap_or(false);
-        if has_stub_chat && !chat_store_has(cha_id) {
+        let store_has_char = chat_store.map(|s| s.chats_of(cha_id).is_some()).unwrap_or(true);
+        if has_stub_chat && !store_has_char {
             return Some(format!("character {cha_id} returned from the archive without activation"));
         }
     }
@@ -272,28 +288,6 @@ pub fn patch_touches_character_lists(patch: Option<&Value>) -> bool {
             path.is_empty() || path.starts_with("/characters") || path.starts_with("/nodeOnlyArchivedCharacters")
         }).unwrap_or(false)
     })
-}
-
-// Wired by state bootstrap: lazy guards need the live db and chat store.
-static LAZY_DB: RwLock<Option<SharedDb>> = RwLock::new(None);
-static LAZY_STORE: RwLock<Option<ChatStoreRef>> = RwLock::new(None);
-type ChatStoreRef = std::sync::Arc<ChatStore>;
-
-pub fn wire_lazy_state(db: &SharedDb, chat_store: &ChatStoreRef) {
-    *LAZY_DB.write().unwrap() = Some(db.clone());
-    *LAZY_STORE.write().unwrap() = Some(chat_store.clone());
-}
-
-fn lazy_db() -> Option<SharedDb> {
-    LAZY_DB.read().unwrap().clone()
-}
-
-fn chat_store_has(cha_id: &str) -> bool {
-    LAZY_STORE.read().unwrap().as_ref().map(|store| store.chats_of(cha_id).is_some()).unwrap_or(true)
-}
-
-fn has_any_archive_payload_lazy(cha_id: &str) -> bool {
-    lazy_db().map(|db| has_any_archive_payload(&db, cha_id)).unwrap_or(false)
 }
 
 pub fn find_unmerged_archived_chats(state: &crate::state::AppState, full_db: &Value) -> Vec<String> {
@@ -349,10 +343,12 @@ pub fn restore_unmerged_archived_chats(state: &crate::state::AppState, full_db: 
                 break;
             }
             let Ok(Some(decoded)) = decode_archive_payload(&state.db, cha_id, row.archived_at) else { continue };
-            for chat in decoded.0.get("character").and_then(|c| c.get("chats").and_then(|v| v.as_array())).cloned().unwrap_or_default() {
-                if let Some(id) = chat.get("id").and_then(|v| v.as_str()) {
-                    if wanted.contains(id) && !found.contains_key(id) && chat.get("message").and_then(|m| m.as_array()).is_some() {
-                        found.insert(id.to_string(), chat);
+            if let Some(archive_chats) = decoded.0.get("character").and_then(|c| c.get("chats")).and_then(|v| v.as_array()) {
+                for chat in archive_chats {
+                    if let Some(id) = chat.get("id").and_then(|v| v.as_str()) {
+                        if wanted.contains(id) && !found.contains_key(id) && chat.get("message").and_then(|m| m.as_array()).is_some() {
+                            found.insert(id.to_string(), chat.clone());
+                        }
                     }
                 }
             }
@@ -422,9 +418,8 @@ pub fn inline_archived_characters(state: &crate::state::AppState, db_obj: &mut V
                 continue;
             };
             let mut inlined = decoded.0.get("character").unwrap().as_object().unwrap().clone();
-            let trashed_at = stub.stub.get("trashedAt").cloned();
-            if is_valid_archived_at(trashed_at.as_ref()) {
-                inlined.insert("trashTime".into(), trashed_at.unwrap());
+            if let Some(trashed_at) = stub.trashed_at {
+                inlined.insert("trashTime".into(), json!(trashed_at));
             } else {
                 inlined.remove("trashTime");
             }
@@ -505,19 +500,29 @@ pub fn write_archive_row(
         "character": full,
     });
     let encoded = encode_risu_save_legacy(&payload);
-    let _ = state.db.kv_set(&archive_key(cha_id, archived_at), &encoded);
-    // Read back and verify.
-    let verified = decode_archive_payload(&state.db, cha_id, archived_at).err().or_else(|| {
-        decode_archive_payload(&state.db, cha_id, archived_at).ok().flatten().and_then(|(payload, _)| {
-            if calculate_hash(&payload["character"]) != calculate_hash(&full) {
+    let key = archive_key(cha_id, archived_at);
+    if let Err(err) = state.db.kv_set(&key, &encoded) {
+        return Err(ArchiveWriteResult {
+            status: 500,
+            error: format!("Archive write failed: {err}"),
+            code: "ARCHIVE_WRITE_FAILED",
+            chats: vec![],
+        });
+    }
+    // Read back and verify once.
+    let verify_err = match decode_archive_payload(&state.db, cha_id, archived_at) {
+        Err(err) => Some(err),
+        Ok(None) => Some("archive row disappeared after write".to_string()),
+        Ok(Some((readback, _))) => {
+            if calculate_hash(&readback["character"]) != calculate_hash(&full) {
                 Some("read-back does not match".to_string())
             } else {
                 None
             }
-        })
-    });
-    if let Some(err) = verified {
-        let _ = state.db.kv_del(&archive_key(cha_id, archived_at));
+        }
+    };
+    if let Some(err) = verify_err {
+        let _ = state.db.kv_del(&key);
         return Err(ArchiveWriteResult { status: 500, error: format!("Archive verification failed: {err}"), code: "ARCHIVE_VERIFY_FAILED", chats: vec![] });
     }
     let full_chats = full.get("chats").and_then(|c| c.as_array()).cloned().unwrap_or_default();
@@ -540,8 +545,16 @@ pub fn write_archive_row(
         "inlayRefs": inlay_refs,
         "inlayRefsVersion": INLAY_REFS_VERSION,
     });
-    let _ = state.db.kv_set(&archive_meta_key(cha_id, archived_at), &serde_json::to_vec(&meta).unwrap());
-    Ok(build_archived_character_stub(&full, archived_at, encoded.len()))
+    if let Err(err) = state.db.kv_set(&archive_meta_key(cha_id, archived_at), &serde_json::to_vec(&meta).unwrap()) {
+        let _ = state.db.kv_del(&key);
+        return Err(ArchiveWriteResult {
+            status: 500,
+            error: format!("Archive index write failed: {err}"),
+            code: "ARCHIVE_META_WRITE_FAILED",
+            chats: vec![],
+        });
+    }
+    Ok(build_archived_character_stub(&full, archived_at, encoded.len() as u64))
 }
 
 pub struct ArchiveWriteResult {
@@ -556,7 +569,7 @@ pub fn json_length(value: &Value) -> usize {
 
 fn inlay_ref_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\{\{(?:inlay|inlayed|inlayeddata)::(.+?)\}\}?").unwrap())
+    RE.get_or_init(|| Regex::new(r"\{\{(?:inlay|inlayed|inlayeddata)::(.+?)\}\}").unwrap())
 }
 
 /// Counts every place a chat keeps an inlay token: message texts, swipes and
@@ -594,12 +607,12 @@ pub fn add_inlay_ref_counts(chats: &[Value]) -> Value {
     Value::Object(map)
 }
 
-pub fn list_orphan_archive_rows(db: &Db, db_obj: &Value) -> (Vec<(String, usize)>, Vec<String>, usize) {
+pub fn list_orphan_archive_rows(db: &Db, db_obj: &Value) -> (Vec<(String, u64)>, Vec<String>, u64) {
     let referenced: HashSet<String> = archived_stubs_of(db_obj).into_iter().map(|s| archive_row_id(&s.cha_id, s.archived_at)).collect();
     let youngest_orphan = (now_ms() as i64) - archive_orphan_grace_ms() as i64;
     let mut payloads = Vec::new();
     let mut metas = Vec::new();
-    let mut bytes = 0usize;
+    let mut bytes = 0u64;
     for key in db.kv_list(ARCHIVE_PREFIX).unwrap_or_default() {
         let Some(parsed) = parse_archive_row_key(&key, ARCHIVE_PREFIX) else { continue };
         if referenced.contains(&parsed.row_id) || parsed.archived_at > youngest_orphan {
@@ -607,7 +620,7 @@ pub fn list_orphan_archive_rows(db: &Db, db_obj: &Value) -> (Vec<(String, usize)
         }
         let size = db.kv_size(&key).unwrap_or(0);
         payloads.push((key, size));
-        bytes += size;
+        bytes = bytes.saturating_add(size);
     }
     for key in db.kv_list(ARCHIVE_META_PREFIX).unwrap_or_default() {
         let Some(parsed) = parse_archive_row_key(&key, ARCHIVE_META_PREFIX) else { continue };
@@ -648,13 +661,11 @@ fn extract_asset_refs_from_text(value: &Value) -> Vec<String> {
 }
 
 pub fn build_uncleanable_set(db_obj: &Value, include_module_assets: bool) -> Vec<String> {
-    let mut set: Vec<String> = Vec::new();
+    let mut set: IndexSet<String> = IndexSet::new();
     let mut add = |v: Option<&Value>| {
         if let Some(v) = v {
             if let Some(bn) = stats_basename(v) {
-                if !set.contains(&bn) {
-                    set.push(bn);
-                }
+                set.insert(bn);
             }
         }
     };
@@ -712,54 +723,46 @@ pub fn build_uncleanable_set(db_obj: &Value, include_module_assets: bool) -> Vec
         for value in storage.values() {
             for ref_ in extract_asset_refs_from_text(value) {
                 if let Some(bn) = stats_basename(&Value::String(ref_)) {
-                    if !set.contains(&bn) {
-                        set.push(bn);
-                    }
+                    set.insert(bn);
                 }
             }
         }
     }
-    set
+    set.into_iter().collect()
 }
 
 pub fn collect_plugin_storage_asset_refs(db: &Db) -> Vec<String> {
-    let mut set: Vec<String> = Vec::new();
-    let mut prefixes = vec!["cache/plugin-storage/".to_string(), crate::plugin_storage::PREFIX.to_string()];
-    prefixes.push("plugin-storage/".into());
+    let mut set: IndexSet<String> = IndexSet::new();
+    let prefixes = ["cache/plugin-storage/", crate::plugin_storage::PREFIX];
     for prefix in prefixes {
-        for key in db.kv_list(&prefix).unwrap_or_default() {
+        for key in db.kv_list(prefix).unwrap_or_default() {
             let Some(raw) = db.kv_get(&key) else { continue };
             let text = String::from_utf8_lossy(&raw).into_owned();
             for ref_ in extract_asset_refs_from_text(&Value::String(text)) {
                 if let Some(bn) = stats_basename(&Value::String(ref_)) {
-                    if !set.contains(&bn) {
-                        set.push(bn);
-                    }
+                    set.insert(bn);
                 }
             }
         }
     }
-    set
+    set.into_iter().collect()
 }
 
 /// addLiveManifestRefs: every asset referenced by the manifests the owners
 /// of dbObj point at. Throws on an unreadable manifest.
 pub fn add_live_manifest_refs(uncleanable: &mut Vec<String>, store: &ManifestStore, db_obj: &Value) -> Result<(), String> {
-    let mut manifest_ids: Vec<String> = Vec::new();
+    let mut existing: HashSet<String> = uncleanable.iter().cloned().collect();
+    let mut manifest_ids: IndexSet<String> = IndexSet::new();
     let mut add_owner = |kind: &str, owner_id: &str, descriptor: Option<&Value>, inline_items: Option<&Value>| {
         let has_descriptor = descriptor.and_then(|d| d.get("id").and_then(|v| v.as_str())).is_some();
         if !has_descriptor && inline_items.map(|a| a.as_array().map(|arr| arr.is_empty()).unwrap_or(true)).unwrap_or(true) {
             return;
         }
         if let Some(id) = descriptor.and_then(|d| d.get("id")).and_then(|v| v.as_str()) {
-            if !manifest_ids.contains(&id.to_string()) {
-                manifest_ids.push(id.to_string());
-            }
+            manifest_ids.insert(id.to_string());
         }
         if let Some(live) = store.get_live_descriptor(kind, owner_id) {
-            if !manifest_ids.contains(&live.id) {
-                manifest_ids.push(live.id);
-            }
+            manifest_ids.insert(live.id);
         }
     };
     for (index, module) in db_obj.get("modules").and_then(|m| m.as_array()).unwrap_or(&Vec::new()).iter().enumerate() {
@@ -786,7 +789,7 @@ pub fn add_live_manifest_refs(uncleanable: &mut Vec<String>, store: &ManifestSto
         if let Some(items) = store.load_items(id) {
             for item in items.as_array().unwrap_or(&Vec::new()) {
                 if let Some(bn) = stats_basename(&item.get(1).cloned().unwrap_or(Value::Null)) {
-                    if !uncleanable.contains(&bn) {
+                    if existing.insert(bn.clone()) {
                         uncleanable.push(bn);
                     }
                 }
@@ -797,6 +800,7 @@ pub fn add_live_manifest_refs(uncleanable: &mut Vec<String>, store: &ManifestSto
 }
 
 pub fn add_archived_character_refs(uncleanable: &mut Vec<String>, db: &Db, db_obj: &Value) -> Result<(), String> {
+    let mut existing: HashSet<String> = uncleanable.iter().cloned().collect();
     let referenced: HashSet<String> = archived_stubs_of(db_obj).into_iter().map(|s| archive_row_id(&s.cha_id, s.archived_at)).collect();
     let mut indexed: HashSet<String> = HashSet::new();
     for meta in list_archive_metas(db)? {
@@ -812,7 +816,7 @@ pub fn add_archived_character_refs(uncleanable: &mut Vec<String>, db: &Db, db_ob
         }
         for ref_ in meta.get("assetRefs").and_then(|a| a.as_array()).unwrap_or(&Vec::new()) {
             if let Some(bn) = stats_basename(ref_) {
-                if !uncleanable.contains(&bn) {
+                if existing.insert(bn.clone()) {
                     uncleanable.push(bn);
                 }
             }
@@ -854,7 +858,7 @@ mod tests {
     fn inlay_counts() {
         let chats = vec![json!({
             "message": [
-                { "data": "{{inlay::abc}} and {{inlayed::abc}}", "swipes": ["{{inlayeddata::abc}"] },
+                { "data": "{{inlay::abc}} and {{inlayed::abc}}", "swipes": ["{{inlayeddata::abc}}", "{{inlay::unclosed"] },
                 { "data": "{{inlay::xyz}}" }
             ],
             "scriptstate": { "s": "{{inlay::xyz}}" }
@@ -862,12 +866,25 @@ mod tests {
         let counts = add_inlay_ref_counts(&chats);
         assert_eq!(counts["abc"], 3);
         assert_eq!(counts["xyz"], 2);
+        assert!(counts.get("unclosed").is_none());
     }
 
     #[test]
     fn conflicts() {
-        let next = json!({ "characters": [{ "chaId": "a" }], "nodeOnlyArchivedCharacters": [{ "chaId": "a", "archivedAt": 1 }] });
-        assert!(find_archive_conflicts(None, &next, None).unwrap().contains("both active and deactivated"));
-        assert_eq!(find_archive_conflicts(None, &next, Some(&json!([{ "op": "replace", "path": "/botPresets/0/name", "value": "x" }]))), None);
+        let dir = std::env::temp_dir().join(format!("prust-arch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::open_db(&dir).unwrap();
+        let store = ChatStore::new();
+        let next = json!({ "characters": [{ "chaId": "a" }], "nodeOnlyArchivedCharacters": [{ "chaId": "a", "archivedAt": 1, "trashedAt": 9 }] });
+        assert_eq!(archived_stubs_of(&next)[0].trashed_at, Some(9));
+        assert!(find_archive_conflicts(None, &next, None, Some(&db), Some(&store)).unwrap().contains("both active and deactivated"));
+        assert_eq!(find_archive_conflicts(None, &next, Some(&json!([{ "op": "replace", "path": "/botPresets/0/name", "value": "x" }])), Some(&db), Some(&store)), None);
+
+        db.kv_set(&archive_key("b", 10), b"payload").unwrap();
+        let returning = json!({ "characters": [{ "chaId": "b", "chats": [{ "id": "c1", "_stub": true }] }] });
+        assert!(find_archive_conflicts(None, &returning, None, Some(&db), Some(&store)).unwrap().contains("without activation"));
+        store.store_chat("b", "c1", json!({ "id": "c1", "message": [] }));
+        assert_eq!(find_archive_conflicts(None, &returning, None, Some(&db), Some(&store)), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

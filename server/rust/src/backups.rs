@@ -187,17 +187,17 @@ pub fn build_settings_only_plan(state: &AppState, include_module_assets: bool) -
     let without_modules = crate::archive::build_uncleanable_set(&trimmed, false);
     let keep_names = if include_module_assets { with_modules.clone() } else { without_modules.clone() };
     let mut base_count = 0usize;
-    let mut base_bytes = 0usize;
+    let mut base_bytes = 0u64;
     let mut module_count = 0usize;
-    let mut module_bytes = 0usize;
+    let mut module_bytes = 0u64;
     for (key, size) in state.db.kv_list_with_sizes("assets/").unwrap_or_default() {
         let name = key.rsplit('/').next().unwrap_or(&key).to_string();
         if without_modules.contains(&name) {
             base_count += 1;
-            base_bytes += size;
+            base_bytes = base_bytes.saturating_add(size);
         } else if with_modules.contains(&name) {
             module_count += 1;
-            module_bytes += size;
+            module_bytes = module_bytes.saturating_add(size);
         }
     }
     let modules_with_assets = trimmed
@@ -414,7 +414,12 @@ pub fn restore_cold_plugin_storage_in_db(db: &Db, db_obj: &mut Value) -> Option<
     if !crate::upstream_plugin_storage::has_reserved_keys(storage) {
         return None;
     }
-    let mut read_cold = |cold_id: String| crate::cold_storage::read_cold_plugin_item(db, &cold_id);
+    let mut read_cold = |cold_id: String| {
+        crate::cold_storage::read_cold_plugin_item(db, &cold_id).unwrap_or_else(|e| {
+            eprintln!("[ColdStorage] {cold_id}: {e}");
+            None
+        })
+    };
     let is_present = |key: &str| db_obj.get("pluginCustomStorage").and_then(|s| s.get(key)).is_some();
     let resolved = crate::upstream_plugin_storage::resolve_upstream_plugin_storage(storage, &mut read_cold, &is_present, "database");
     let map = db_obj.as_object_mut().unwrap();
@@ -446,7 +451,12 @@ pub fn recover_leaked_plugin_storage_keys(db: &Db, db_obj: &mut Value) -> Option
     let _ = db.create_backup_and_rotate(false);
     let present: HashSet<String> = PluginStorage::list(db).into_iter().map(|(k, _)| k).collect();
     let is_present = |key: &str| present.contains(key);
-    let mut read_cold = |cold_id: String| crate::cold_storage::read_cold_plugin_item(db, &cold_id);
+    let mut read_cold = |cold_id: String| {
+        crate::cold_storage::read_cold_plugin_item(db, &cold_id).unwrap_or_else(|e| {
+            eprintln!("[ColdStorage] {cold_id}: {e}");
+            None
+        })
+    };
     let resolved = crate::upstream_plugin_storage::resolve_upstream_plugin_storage(&Value::Object(leaked.clone()), &mut read_cold, &is_present, "leaked-kv");
     for (key, value) in &resolved.assign {
         let _ = PluginStorage::set(db, key, value);
@@ -527,11 +537,11 @@ pub fn init_chat_store_from_disk(state: &AppState, db_obj: &Value) -> Value {
 }
 
 pub fn ensure_chat_store(state: &AppState) {
-    if !state.chat_store.is_empty() {
+    if state.chat_store.is_initialized() {
         return;
     }
     let (ran, _, _) = migrate_remote_blocks_if_needed(state);
-    if !ran && !state.chat_store.is_empty() {
+    if !ran && state.chat_store.is_initialized() {
         return;
     }
     let Some(raw) = state.db.kv_get("database/database.bin") else { return };
@@ -547,7 +557,7 @@ pub struct ExportEntry {
     pub kind: EntryKind,
     pub backup_name: String,
     pub sort_key: String,
-    pub size: usize,
+    pub size: u64,
 }
 
 #[derive(Clone)]
@@ -594,21 +604,23 @@ pub fn collect_export_entries(
         entries.push(ExportEntry { kind: EntryKind::Kv(key.clone()), backup_name: basename, sort_key: key, size });
     }    if !settings_only {
         for entry in list_cold_storage_backup_entries(&state.db)? {
-            let backup_name = entry.get("backupName").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            // entry["buffer"] is the plain JSON payload as a byte array.
-            let buffer = entry.get("buffer").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|n| n.as_u64()).map(|b| b as u8).collect::<Vec<u8>>()).unwrap_or_default();
-            entries.push(ExportEntry { kind: EntryKind::Buffer(buffer), backup_name: backup_name.clone(), sort_key: backup_name.clone(), size: entry.get("size").and_then(|v| v.as_u64()).unwrap_or(0) as usize });
+            entries.push(ExportEntry {
+                kind: EntryKind::Buffer(entry.buffer),
+                backup_name: entry.backup_name,
+                sort_key: entry.sort_key,
+                size: entry.size as u64,
+            });
         }
     }
     let skip_inlay = settings_only || target_upstream;
     if !skip_inlay {
         for entry in inlay::list_inlay_files(&state.save_dir) {
-            let size = std::fs::metadata(&entry.file_path).map(|m| m.len() as usize).unwrap_or(0);
+            let size = std::fs::metadata(&entry.file_path).map(|m| m.len()).unwrap_or(0);
             let backup_name = format!("inlay/{}.{}", entry.id, entry.ext);
             entries.push(ExportEntry { kind: EntryKind::File(entry.file_path), backup_name: backup_name.clone(), sort_key: format!("inlay/{}", entry.id), size });
             if let Some(sidecar) = inlay::inlay_sidecar_path(&state.save_dir, &entry.id) {
                 if let Ok(stat) = std::fs::metadata(&sidecar) {
-                    entries.push(ExportEntry { kind: EntryKind::File(sidecar), backup_name: format!("inlay_sidecar/{}", entry.id), sort_key: format!("inlay_sidecar/{}", entry.id), size: stat.len() as usize });
+                    entries.push(ExportEntry { kind: EntryKind::File(sidecar), backup_name: format!("inlay_sidecar/{}", entry.id), sort_key: format!("inlay_sidecar/{}", entry.id), size: stat.len() });
                 }
             }
         }
@@ -652,9 +664,9 @@ pub async fn export_backup_route(State(state): State<Arc<AppState>>, headers: He
         Ok(pair) => pair,
         Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": err }))).into_response(),
     };
-    let db_bytes = db_value.as_ref().map(|v| v.len()).unwrap_or(0);
-    let total_bytes: usize =
-        entries.iter().map(|e| 8 + e.backup_name.len() + e.size).sum::<usize>() + if db_bytes > 0 { 8 + "database.risudat".len() + db_bytes } else { 0 };
+    let db_bytes = db_value.as_ref().map(|v| v.len() as u64).unwrap_or(0);
+    let total_bytes: u64 =
+        entries.iter().map(|e| 8 + e.backup_name.len() as u64 + e.size).sum::<u64>() + if db_bytes > 0 { 8 + "database.risudat".len() as u64 + db_bytes } else { 0 };
     let asset_count = entries.len();
     let filename_base = if settings_only { "risu-settings" } else { "risu-backup" };
     let filename_suffix = if settings_only { "" } else if target_upstream { "-upstream" } else { "" };
@@ -1100,6 +1112,7 @@ pub async fn import_route(State(state): State<Arc<AppState>>, headers: HeaderMap
                 tokio_stream::wrappers::UnboundedReceiverStream::new(prx).map(|line| line.into_bytes()).map(Ok::<_, std::io::Error>),
             ));
             res.headers_mut().insert("content-type", HeaderValue::from_static("application/x-ndjson; charset=utf-8"));
+            res.headers_mut().insert("cache-control", HeaderValue::from_static("no-cache, no-transform"));
             if stalled {
                 res.headers_mut().insert(axum::http::header::CONNECTION, HeaderValue::from_static("close"));
             }
@@ -1118,6 +1131,7 @@ pub async fn import_route(State(state): State<Arc<AppState>>, headers: HeaderMap
             tokio_stream::wrappers::UnboundedReceiverStream::new(prx).map(|line| line.into_bytes()).map(Ok::<_, std::io::Error>),
         ));
         res.headers_mut().insert("content-type", HeaderValue::from_static("application/x-ndjson; charset=utf-8"));
+        res.headers_mut().insert("cache-control", HeaderValue::from_static("no-cache, no-transform"));
         return res.into_response();
     }
     // Non-ndjson path: enforce stall cutoff and truncated-upload guard.

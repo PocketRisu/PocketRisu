@@ -220,12 +220,6 @@ pub fn query_param_of(query: &axum::extract::RawQuery, name: &str) -> Option<Str
     })
 }
 
-pub fn remote_addr(req: &Request) -> Option<std::net::SocketAddr> {
-    req.extensions()
-        .get::<tokio::net::TcpStream>()
-        .and_then(|c| c.peer_addr().ok())
-}
-
 pub fn x_session_id(req: &Request) -> Option<String> {
     header_str(req.headers(), "x-session-id")
 }
@@ -254,12 +248,6 @@ fn percent_decode(value: &str) -> String {
 
 pub fn query_numbers(req: &Request, name: &str) -> Option<f64> {
     query_param(req, name).and_then(|v| v.parse::<f64>().ok())
-}
-
-pub fn is_loopback_request(req: &Request) -> bool {
-    let Some(addr) = remote_addr(req) else { return true };
-    let ip = addr.ip();
-    ip.is_loopback()
 }
 
 pub fn request_body_text(kind: &BodyKind) -> String {

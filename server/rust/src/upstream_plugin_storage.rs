@@ -2,7 +2,9 @@
 //! and _coldpluginIndex layouts read from cold storage map back to plain
 //! plugin keys.
 
+use indexmap::IndexMap;
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 
 pub const LEGACY_MAP_KEY: &str = "_coldplugin";
 pub const INDEX_KEY: &str = "_coldpluginIndex";
@@ -41,14 +43,14 @@ pub fn resolve_upstream_plugin_storage(
     source: &str,
 ) -> ResolveResult {
     let mut assign: Vec<(String, Value)> = Vec::new();
-    let mut assigned: Vec<String> = Vec::new();
+    let mut assigned: HashSet<String> = HashSet::new();
     let mut record = json!({ "source": source, "at": crate::state::now_ms() });
     let mut failed = 0usize;
     let mut keep_record = false;
 
     let storage_map = storage.as_object();
-    let index_entries: Vec<(String, EntryKind)> = {
-        let mut entries: Vec<(String, EntryKind)> = Vec::new();
+    let index_entries: IndexMap<String, EntryKind> = {
+        let mut entries: IndexMap<String, EntryKind> = IndexMap::new();
         if let (Some(_map), Some(pointer)) = (storage_map, storage_map.and_then(|m| m.get(INDEX_KEY))) {
             record.as_object_mut().unwrap().insert("pointer".into(), pointer.clone());
             keep_record = true;
@@ -67,7 +69,7 @@ pub fn resolve_upstream_plugin_storage(
                         if index.get("type").and_then(|t| t.as_str()) != Some(INDEX_TYPE) {
                             record.as_object_mut().unwrap().insert("pointerError".into(), json!("not a plugin storage index"));
                             failed += 1;
-                        } else if index.get("version").and_then(|v| v.as_i64()) != Some(INDEX_VERSION) {
+                        } else if index.get("version").and_then(crate::hash::as_i64) != Some(INDEX_VERSION) {
                             record.as_object_mut().unwrap().insert(
                                 "pointerError".into(),
                                 json!(format!("unsupported index version {}", index.get("version").unwrap_or(&Value::Null))),
@@ -87,11 +89,7 @@ pub fn resolve_upstream_plugin_storage(
                                         } else {
                                             continue;
                                         };
-                                        if let Some(existing) = entries.iter_mut().find(|e| e.0.as_str() == k) {
-                                            *existing = (k.to_string(), kind);
-                                        } else {
-                                            entries.push((k.to_string(), kind));
-                                        }
+                                        entries.insert(k.to_string(), kind);
                                     }
                                     record.as_object_mut().unwrap().insert("trashCount".into(), json!(trash.len()));
                                 }
@@ -125,7 +123,7 @@ pub fn resolve_upstream_plugin_storage(
         match value {
             Some(value) => {
                 assign.push((key.to_string(), value));
-                assigned.push(key.to_string());
+                assigned.insert(key.to_string());
             }
             None => {
                 failed_entries.push(match entry {
@@ -149,22 +147,18 @@ pub fn resolve_upstream_plugin_storage(
                 if is_reserved_key(&key) {
                     continue;
                 }
-                if index_entries.iter().any(|(ek, _)| ek == &key) || assigned.contains(&key) || is_present(&key) {
+                if index_entries.contains_key(&key) || assigned.contains(&key) || is_present(&key) {
                     shadowed_legacy.push(key.clone());
                     continue;
                 }
                 let value = id.as_str().filter(|s| !s.is_empty()).and_then(|id| read_cold(id.to_string()));
-                let value = match value {
-                    Some(v) => Some(v),
-                    None => id.as_str().filter(|s| !s.is_empty()).and_then(|id| read_cold(id.to_string())),
-                };
-                if value.is_none() {
+                let Some(value) = value else {
                     legacy_failed.insert(key.clone(), id.clone());
                     failed += 1;
                     continue;
-                }
-                assign.push((key.clone(), value.unwrap()));
-                assigned.push(key.to_string());
+                };
+                assign.push((key.clone(), value));
+                assigned.insert(key);
             }
         }
     }
@@ -232,5 +226,17 @@ mod tests {
         assert_eq!(result.restored, 2);
         assert_eq!(result.assign[0], ("a".into(), json!("x")));
         assert_eq!(result.assign[1], ("b".into(), json!(2)));
+    }
+
+    #[test]
+    fn missing_legacy_cold_item_reads_only_once() {
+        let storage = json!({ "_coldplugin": { "missing": "cold-404" } });
+        let mut calls = 0usize;
+        let result = resolve_upstream_plugin_storage(&storage, &mut |_| {
+            calls += 1;
+            None
+        }, &|_| false, "test");
+        assert_eq!(calls, 1);
+        assert_eq!(result.failed, 1);
     }
 }

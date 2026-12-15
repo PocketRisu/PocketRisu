@@ -34,9 +34,27 @@ fn op_str<'a>(op: &'a Value, field: &str) -> Option<&'a str> {
     op.get(field).and_then(|v| v.as_str())
 }
 
+fn validate_pointer(path: &str) -> Result<(), String> {
+    if !path.is_empty() && !path.starts_with('/') {
+        return Err("path must be empty or start with '/'".to_string());
+    }
+    Ok(())
+}
+
+fn parse_array_index(token: &str) -> Result<usize, String> {
+    if token.is_empty()
+        || !token.bytes().all(|b| b.is_ascii_digit())
+        || (token.len() > 1 && token.starts_with('0'))
+    {
+        return Err(format!("invalid array index: {token}"));
+    }
+    token.parse::<usize>().map_err(|_| format!("invalid array index: {token}"))
+}
+
 fn apply_op(doc: &mut Value, op: &Value, _index: usize) -> Result<(), (String, String)> {
     let kind = op_str(op, "op").ok_or_else(|| ("missing op".to_string(), String::new()))?;
-    let path = op_str(op, "path").unwrap_or("");
+    let path = op_str(op, "path").ok_or_else(|| ("missing path".to_string(), String::new()))?;
+    validate_pointer(path).map_err(|m| (m, path.to_string()))?;
     match kind {
         "add" => {
             let value = op.get("value").cloned().ok_or_else(|| ("missing value".to_string(), path.to_string()))?;
@@ -51,12 +69,14 @@ fn apply_op(doc: &mut Value, op: &Value, _index: usize) -> Result<(), (String, S
         }
         "move" => {
             let from = op_str(op, "from").ok_or_else(|| ("missing from".to_string(), path.to_string()))?;
+            validate_pointer(from).map_err(|m| (m, from.to_string()))?;
             let value = get_at(doc, from).cloned().ok_or_else(|| ("missing from path".to_string(), path.to_string()))?;
             remove_at(doc, from).map_err(|m| (m, path.to_string()))?;
             add_at(doc, path, value).map_err(|m| (m, path.to_string()))
         }
         "copy" => {
             let from = op_str(op, "from").ok_or_else(|| ("missing from".to_string(), path.to_string()))?;
+            validate_pointer(from).map_err(|m| (m, from.to_string()))?;
             let value = get_at(doc, from).cloned().ok_or_else(|| ("missing from path".to_string(), path.to_string()))?;
             add_at(doc, path, value).map_err(|m| (m, path.to_string()))
         }
@@ -79,7 +99,7 @@ fn split_tokens(path: &str) -> Vec<String> {
     path.strip_prefix('/')
         .unwrap_or(path)
         .split('/')
-        .map(|t| t.replace("~1", "/").replace("~0", "~"))
+        .map(crate::hash::decode_pointer_segment)
         .collect()
 }
 
@@ -89,7 +109,7 @@ fn get_at<'a>(doc: &'a Value, path: &str) -> Option<&'a Value> {
     for token in &tokens {
         cur = match cur {
             Value::Array(items) => {
-                let idx = token.parse::<usize>().ok()?;
+                let idx = parse_array_index(token).ok()?;
                 items.get(idx)?
             }
             Value::Object(map) => map.get(token)?,
@@ -118,9 +138,11 @@ fn add_in_parent(doc: &mut Value, tokens: &[String], value: Value) -> Result<(),
                 Ok(())
             }
             Value::Array(items) => {
-                // splice() clamps: an index past the end appends.
-                let idx: usize = token.parse().map_err(|_| format!("invalid array index: {token}"))?;
-                items.insert(idx.min(items.len()), value);
+                let idx = parse_array_index(token)?;
+                if idx > items.len() {
+                    return Err(format!("array index out of range: {idx}"));
+                }
+                items.insert(idx, value);
                 Ok(())
             }
             Value::Object(map) => {
@@ -130,35 +152,21 @@ fn add_in_parent(doc: &mut Value, tokens: &[String], value: Value) -> Result<(),
             _ => Err("cannot add into scalar".into()),
         };
     }
-    // Descend one level, then add inside the child.
+    // Descend one level (strict fast-json-patch `validateOperation = true`:
+    // missing intermediate parents and out-of-range array indices are rejected).
     match doc {
         Value::Object(map) => {
-            let child = match map.get_mut(token) {
-                Some(child) => child,
-                // add on a missing intermediate member: fast-json-patch errors
-                // unless the next token is "-" or an index.
-                None => {
-                    let created = if rest[0] == "-" {
-                        Value::Array(vec![value])
-                    } else if let Ok(idx) = rest[0].parse::<usize>() {
-                        let mut arr = vec![Value::Null; idx];
-                        arr.push(value);
-                        Value::Array(arr)
-                    } else {
-                        return Err(format!("object member does not exist: {token}/{}", rest[0]));
-                    };
-                    map.insert(token.clone(), created);
-                    return Ok(());
-                }
+            let Some(child) = map.get_mut(token) else {
+                return Err(format!("object member does not exist: {token}"));
             };
             add_in_parent(child, rest, value)
         }
         Value::Array(items) => {
-            let idx: usize = token.parse().map_err(|_| format!("invalid array index: {token}"))?;
-            if idx >= items.len() {
-                items.push(Value::Null);
-            }
-            add_in_parent(&mut items[idx], rest, value)
+            let idx = parse_array_index(token)?;
+            let Some(child) = items.get_mut(idx) else {
+                return Err(format!("array index out of range: {idx}"));
+            };
+            add_in_parent(child, rest, value)
         }
         _ => Err(format!("cannot descend into {token}")),
     }
@@ -208,9 +216,7 @@ fn remove_in(node: Value, token: &str, rest: &[String]) -> Result<Value, String>
                 if token == "-" {
                     return Err("invalid array index -".into());
                 }
-                let idx: usize = token
-                    .parse()
-                    .map_err(|_| format!("invalid array index: {token}"))?;
+                let idx = parse_array_index(token)?;
                 if idx >= items.len() {
                     return Err(format!("array index out of range: {idx}"));
                 }
@@ -237,9 +243,7 @@ fn child_mut<'a>(node: &'a mut Value, token: &str) -> Result<&'a mut Value, Stri
             if token == "-" {
                 return Err("invalid array index -".into());
             }
-            let idx: usize = token
-                .parse()
-                .map_err(|_| format!("invalid array index: {token}"))?;
+            let idx = parse_array_index(token)?;
             items
                 .get_mut(idx)
                 .ok_or_else(|| format!("array index out of range: {idx}"))
@@ -280,13 +284,22 @@ mod tests {
         let patch = serde_json::json!([
             { "op": "add", "path": "/characters/0/chats/1", "value": { "id": "c1" } },
             { "op": "add", "path": "/characters/0/chats/-", "value": { "id": "c2" } },
-            { "op": "add", "path": "/characters/0/chats/9", "value": { "id": "c9" } },
         ]);
-        let (out, _) = apply_patch(doc, &patch).unwrap();
+        let (out, _) = apply_patch(doc.clone(), &patch).unwrap();
         assert_eq!(out["characters"][0]["chats"][1]["id"], serde_json::json!("c1"));
         assert_eq!(out["characters"][0]["chats"][2]["id"], serde_json::json!("c2"));
-        assert_eq!(out["characters"][0]["chats"][3]["id"], serde_json::json!("c9"));
         assert_eq!(out["characters"].as_array().unwrap().len(), 1);
+
+        // Reject out-of-range array indices, missing parents, leading zeros, and malformed paths.
+        for bad in [
+            serde_json::json!([{ "op": "add", "path": "/characters/0/chats/9", "value": 1 }]),
+            serde_json::json!([{ "op": "add", "path": "/missing/1000000/x", "value": 1 }]),
+            serde_json::json!([{ "op": "add", "path": "/characters/01", "value": {} }]),
+            serde_json::json!([{ "op": "add", "path": "no-leading-slash", "value": 1 }]),
+            serde_json::json!([{ "op": "add", "value": 1 }]),
+        ] {
+            assert!(apply_patch(doc.clone(), &bad).is_err(), "must reject {bad}");
+        }
     }
 
     #[test]

@@ -106,7 +106,8 @@ impl LogStore {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 5000;
-             PRAGMA journal_size_limit = 67108864;",
+             PRAGMA journal_size_limit = 67108864;
+             PRAGMA auto_vacuum = INCREMENTAL;",
         )?;
         conn.execute(
             "CREATE TABLE IF NOT EXISTS logs (
@@ -144,10 +145,13 @@ impl LogStore {
             return Ok(());
         }
         inner.inserted_since_rotate = 0;
-        inner.conn.execute(
+        let deleted = inner.conn.execute(
             "DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT ?)",
             params![MAX_ROWS],
         )?;
+        if deleted > 0 {
+            let _ = inner.conn.execute_batch("PRAGMA incremental_vacuum;");
+        }
         Ok(())
     }
 
@@ -230,6 +234,7 @@ impl LogStore {
         let mut inner = lock_inner(&self.inner);
         inner.conn.execute("DELETE FROM logs", [])?;
         inner.inserted_since_rotate = 0;
+        let _ = inner.conn.execute_batch("PRAGMA incremental_vacuum;");
         Ok(())
     }
 }
@@ -288,7 +293,7 @@ pub struct LogFilter {
     pub limit: Option<i64>,
 }
 
-fn build_filter_where(filter: &LogFilter) -> (Vec<String>, Vec<rusqlite::types::Value>) {
+fn build_filter_where(filter: &LogFilter, include_before_id: bool) -> (Vec<String>, Vec<rusqlite::types::Value>) {
     let mut conditions: Vec<String> = Vec::new();
     let mut params: Vec<rusqlite::types::Value> = Vec::new();
     if let Some(level) = &filter.level {
@@ -318,15 +323,17 @@ fn build_filter_where(filter: &LogFilter) -> (Vec<String>, Vec<rusqlite::types::
         conditions.push(format!("(source IS NULL OR source NOT IN ({placeholders}))"));
         params.extend(BACKGROUND_SOURCES.iter().map(|s| s.to_string().into()));
     }
-    if let Some(before_id) = filter.before_id {
-        conditions.push("id < ?".into());
-        params.push(before_id.into());
+    if include_before_id {
+        if let Some(before_id) = filter.before_id {
+            conditions.push("id < ?".into());
+            params.push(before_id.into());
+        }
     }
     (conditions, params)
 }
 
 pub fn query_logs(store: &LogStore, filter: &LogFilter) -> Value {
-    let (conditions, params) = build_filter_where(filter);
+    let (conditions, params) = build_filter_where(filter, true);
     let where_sql = if conditions.is_empty() { String::new() } else { format!("WHERE {}", conditions.join(" AND ")) };
     let lim = filter.limit.unwrap_or(500).clamp(1, 5000);
     let sql = format!("SELECT * FROM logs {where_sql} ORDER BY id DESC LIMIT ?");
@@ -359,7 +366,7 @@ pub fn query_logs(store: &LogStore, filter: &LogFilter) -> Value {
 }
 
 pub fn count_logs(store: &LogStore, filter: &LogFilter) -> i64 {
-    let (conditions, params) = build_filter_where(filter);
+    let (conditions, params) = build_filter_where(filter, false);
     let where_sql = if conditions.is_empty() { String::new() } else { format!("WHERE {}", conditions.join(" AND ")) };
     let inner = lock_inner(&store.inner);
     let sql = format!("SELECT COUNT(*) FROM logs {where_sql}");
@@ -466,6 +473,9 @@ mod tests {
         assert_eq!(count_logs(&store, &filter), 1);
         let rows = query_logs(&store, &filter);
         assert_eq!(rows[0]["message"], "world");
+        let with_before = LogFilter { level: None, origin: None, since: None, exclude_levels: vec![], exclude_origins: vec![], exclude_background: false, before_id: Some(2), limit: None };
+        assert_eq!(count_logs(&store, &with_before), 2);
+        assert_eq!(query_logs(&store, &with_before).as_array().unwrap().len(), 1);
         store.clear().unwrap();
         assert_eq!(count_logs(&store, &filter), 0);
         let _ = std::fs::remove_dir_all(&dir);

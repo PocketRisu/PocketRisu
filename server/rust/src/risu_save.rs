@@ -176,7 +176,7 @@ pub struct DecodeReport {
 /// `Err` only for the size ceiling (utils.cjs rethrows `ERR_BUFFER_TOO_LARGE`
 /// instead of reporting it as a per-block error); a block that merely fails to
 /// decompress is reported and skipped.
-fn decode_blocks(data: &[u8], on_block_error: &mut dyn FnMut(String, u8, String)) -> Result<Vec<Block>, String> {
+fn decode_blocks(data: &[u8], on_block_error: &mut dyn FnMut(String, u8, String)) -> Result<(Vec<Block>, usize), String> {
     let mut blocks = Vec::new();
     let mut decoded_bytes: usize = 0;
     let mut offset = 0;
@@ -238,23 +238,25 @@ fn decode_blocks(data: &[u8], on_block_error: &mut dyn FnMut(String, u8, String)
             content: String::from_utf8_lossy(&content_bytes).into_owned(),
         });
     }
-    Ok(blocks)
+    Ok((blocks, decoded_bytes))
 }
 
 fn apply_blocks(
     blocks: &mut Vec<Block>,
+    mut total_decoded_bytes: usize,
     on_block_error: &mut dyn FnMut(String, u8, String),
     resolve_remote: &mut Option<&mut dyn FnMut(String, u8) -> Option<Vec<u8>>>,
 ) -> Result<Value, String> {
     let mut db = serde_json::Map::new();
     let mut chat_records: Vec<Value> = Vec::new();
-    let mut resolved_remotes: Vec<String> = Vec::new();
+    let mut resolved_remotes: std::collections::HashSet<String> = std::collections::HashSet::new();
     const MAX_RESOLVED_REMOTES: usize = 10000;
 
     let mut i = 0;
     while i < blocks.len() {
         let block = blocks[i].clone();
-        let result: Result<(), String> = match block.block_type {
+        let result: Result<(), String> = (|| -> Result<(), String> {
+            match block.block_type {
             RISU_SAVE_TYPE_ROOT => {
                 let root: Value = serde_json::from_str(&block.content).map_err(|e| e.to_string())?;
                 if let Some(root_map) = root.as_object() {
@@ -325,10 +327,11 @@ fn apply_blocks(
                         && !resolved_remotes.contains(&name)
                         && resolved_remotes.len() < MAX_RESOLVED_REMOTES
                     {
-                        resolved_remotes.push(name.clone());
+                        resolved_remotes.insert(name.clone());
                         let f = resolve_remote.as_mut().unwrap();
                         if let Some(resolved) = f(name.clone(), remote_type) {
-                            if resolved.len() > MAX_EXPANDED_BYTES {
+                            total_decoded_bytes = total_decoded_bytes.saturating_add(resolved.len());
+                            if total_decoded_bytes > MAX_EXPANDED_BYTES {
                                 return Err(too_large());
                             }
                             blocks.push(Block {
@@ -343,8 +346,12 @@ fn apply_blocks(
             }
             // KV (12) and CONFIG (0): reported / skipped.
             _ => Ok(()),
-        };
+        }
+        })();
         if let Err(message) = result {
+            if is_too_large(&message) {
+                return Err(message);
+            }
             on_block_error(block.name.clone(), block.block_type, message.clone());
             if block.block_type == RISU_SAVE_TYPE_ROOT {
                 return Err(format!("Failed to decode root block: {message}"));
@@ -570,51 +577,57 @@ pub fn decode_risu_save_with(
     resolve_remote: Option<&mut dyn FnMut(String, u8) -> Option<Vec<u8>>>,
     on_block_error: &mut Vec<(String, u8, String)>,
 ) -> Result<Value, String> {
-    match decode_risu_save_inner(data, resolve_remote, on_block_error) {
-        Ok(mut db) => {
-            ensure_bot_preset_ids(&mut db);
-            Ok(db)
-        }
+    let mut db = match decode_risu_save_inner(data, resolve_remote, on_block_error) {
+        Ok(db) => db,
         Err(first) => {
             // utils.cjs rethrows `ERR_BUFFER_TOO_LARGE` before its fallbacks:
             // retrying a bomb through more decompressors only costs memory.
             if is_too_large(&first) {
                 return Err(first);
             }
-            // Lenient fallbacks (utils.cjs): "\0\0RISU" prefix, raw inflate,
-            // msgpack or JSON of the buffer.
-            let prefix = [0u8, 0, 82, 73, 83, 85];
-            if data.len() >= prefix.len() && data[..5] == prefix {
-                if let Some(v) = msgpack::decode(&data[5..]) {
-                    return Ok(v);
-                }
-            }
-            // utils.cjs: fflate.decompressSync accepts zlib AND gzip, then JSON,
-            // then msgpack. A bare gzip stream carries no magic header, so it
-            // only lands here.
-            let inflated: [Box<dyn Read>; 2] = [
-                Box::new(flate2::read::ZlibDecoder::new(data)),
-                Box::new(flate2::read::MultiGzDecoder::new(data)),
-            ];
-            for inflate in inflated {
-                // boundedDecompress: maxOutputLength 256 MiB — a bomb must not
-                // be inflated past the ceiling here either.
-                let mut buf = Vec::new();
-                if inflate.take((MAX_EXPANDED_BYTES + 1) as u64).read_to_end(&mut buf).is_err() || buf.len() > MAX_EXPANDED_BYTES {
-                    continue;
-                }
-                if let Ok(text) = String::from_utf8(buf.clone()) {
-                    if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                        return Ok(v);
-                    }
-                }
-                if let Some(v) = msgpack::decode(&buf) {
-                    return Ok(v);
-                }
-            }
-            Err(first)
+            decode_risu_save_fallback(data, first)?
+        }
+    };
+    ensure_bot_preset_ids(&mut db);
+    Ok(db)
+}
+
+fn decode_risu_save_fallback(data: &[u8], first: String) -> Result<Value, String> {
+    // Lenient fallbacks (utils.cjs): "\0\0RISU" prefix, raw inflate,
+    // msgpack or JSON of the buffer.
+    let prefix = b"\0\0RISU";
+    if data.len() >= prefix.len() && data[..prefix.len()] == prefix[..] {
+        if let Some(v) = msgpack::decode(&data[prefix.len()..]) {
+            return Ok(v);
         }
     }
+    // utils.cjs: fflate.decompressSync accepts zlib AND gzip, then JSON,
+    // then msgpack. A bare gzip stream carries no magic header, so it
+    // only lands here.
+    let inflated: [Box<dyn Read>; 2] = [
+        Box::new(flate2::read::ZlibDecoder::new(data)),
+        Box::new(flate2::read::MultiGzDecoder::new(data)),
+    ];
+    for inflate in inflated {
+        // boundedDecompress: maxOutputLength 256 MiB — a bomb must not
+        // be inflated past the ceiling here either.
+        let mut buf = Vec::new();
+        if inflate.take((MAX_EXPANDED_BYTES + 1) as u64).read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        if buf.len() > MAX_EXPANDED_BYTES {
+            return Err(too_large());
+        }
+        if let Ok(text) = String::from_utf8(buf.clone()) {
+            if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                return Ok(v);
+            }
+        }
+        if let Some(v) = msgpack::decode(&buf) {
+            return Ok(v);
+        }
+    }
+    Err(first)
 }
 
 fn decode_risu_save_inner(
@@ -641,7 +654,7 @@ fn decode_risu_save_inner(
         }
         "risusave" => {
             let mut report = std::mem::take(on_block_error);
-            let mut blocks = match decode_blocks(&data[9..], &mut |name, ty, err| {
+            let (mut blocks, decoded_bytes) = match decode_blocks(&data[9..], &mut |name, ty, err| {
                 report.push((name, ty, err));
             }) {
                 Ok(blocks) => blocks,
@@ -651,7 +664,7 @@ fn decode_risu_save_inner(
                 }
             };
             let mut resolver = resolve_remote;
-            let db = apply_blocks(&mut blocks, &mut |name, ty, err| {
+            let db = apply_blocks(&mut blocks, decoded_bytes, &mut |name, ty, err| {
                 report.push((name, ty, err));
             }, &mut resolver);
             *on_block_error = report;
@@ -936,5 +949,42 @@ mod tests {
         ]);
         assert!(!has_split_chat_blocks(&legacy_only));
         assert!(!has_split_chat_blocks(&encode_risu_save_legacy(&serde_json::json!({ "characters": [] }))));
+    }
+
+    #[test]
+    fn corrupt_json_block_reports_error_and_lenient_risu_prefix_decodes() {
+        let gzip = |body: &[u8]| {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            std::io::Write::write_all(&mut enc, body).unwrap();
+            enc.finish().unwrap()
+        };
+        let block = |ty: u8, name: &str, payload: &[u8]| {
+            let mut b = vec![ty, 1u8, name.len() as u8];
+            b.extend_from_slice(name.as_bytes());
+            b.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            b.extend_from_slice(payload);
+            b
+        };
+        let mut with_corrupt_char = b"RISUSAVE\0".to_vec();
+        with_corrupt_char.extend_from_slice(&block(RISU_SAVE_TYPE_ROOT, "root", &gzip(br#"{"username":"ok"}"#)));
+        with_corrupt_char.extend_from_slice(&block(
+            RISU_SAVE_TYPE_CHARACTER_WITHOUT_CHAT,
+            "bad-char",
+            &gzip(b"{not json"),
+        ));
+        let mut errors = Vec::new();
+        let db = decode_risu_save_with(&with_corrupt_char, None, &mut errors).unwrap();
+        assert_eq!(db["username"], "ok");
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].0, "bad-char");
+        assert_eq!(errors[0].1, RISU_SAVE_TYPE_CHARACTER_WITHOUT_CHAT);
+
+        let mut prefixed = b"\0\0RISU".to_vec();
+        prefixed.extend_from_slice(&crate::msgpack::encode(&serde_json::json!({
+            "botPresets": [{ "name": "Fallback" }]
+        })));
+        let fallback_db = decode_risu_save(&prefixed).unwrap();
+        let preset_id = fallback_db["botPresets"][0]["id"].as_str().unwrap();
+        assert!(!preset_id.is_empty());
     }
 }

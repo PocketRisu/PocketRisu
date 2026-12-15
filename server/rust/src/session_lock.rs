@@ -31,9 +31,29 @@ pub struct SessionLock {
 
 struct Inner {
     active: Option<Holder>,
-    boots: IndexMap<String, u64>,
-    claimed_from: IndexMap<String, Option<Holder>>,
+    active_seq: u64,
+    last_ts: u64,
+    seq: u64,
+    boots: IndexMap<String, (u64, u64)>,
+    claimed_from: IndexMap<String, (Option<Holder>, u64)>,
     running: u32,
+}
+
+impl Inner {
+    fn tick(&mut self) -> (u64, u64) {
+        let ts = now_ms().max(self.last_ts);
+        self.last_ts = ts;
+        self.seq = self.seq.saturating_add(1);
+        (ts, self.seq)
+    }
+
+    fn is_fresh(&self, boot: (u64, u64)) -> bool {
+        if boot.0 == 0 {
+            return false;
+        }
+        let active_ts = self.active.as_ref().map(|a| a.last_write_at).unwrap_or(0);
+        (boot.0, boot.1) > (active_ts, self.active_seq)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -72,9 +92,13 @@ impl SessionLock {
             .kv_get(SESSION_LOCK_KEY)
             .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
             .and_then(|v| stored_holder(&v));
+        let last_ts = initial.as_ref().map(|h| h.last_write_at).unwrap_or(0);
         Arc::new(Self {
             inner: Arc::new(Mutex::new(Inner {
                 active: initial,
+                active_seq: 0,
+                last_ts,
+                seq: 0,
                 boots: IndexMap::new(),
                 claimed_from: IndexMap::new(),
                 running: 0,
@@ -97,30 +121,27 @@ impl SessionLock {
         }
     }
 
-    fn set_active(&self, next: Option<Holder>) {
-        {
-            let mut inner = lock(&self.inner);
-            inner.active = next;
-        }
-        self.persist_active();
-    }
-
     fn register_locked(inner: &mut Inner, id: &str, missed_writes: bool) -> (bool, bool) {
         inner.boots.shift_remove(id);
         inner.claimed_from.shift_remove(id);
-        inner.boots.insert(id.to_string(), if missed_writes { 0 } else { now_ms() });
+        let stamp = if missed_writes { (0, 0) } else { inner.tick() };
+        inner.boots.insert(id.to_string(), stamp);
         while inner.boots.len() > MAX_TRACKED_BOOTS {
             inner.boots.shift_remove_index(0);
         }
         if missed_writes {
             let revoke = inner.active.as_ref().and_then(|a| a.id.as_deref()) == Some(id);
             if revoke {
-                inner.active = Some(Holder { id: None, last_write_at: now_ms() });
+                let (ts, seq) = inner.tick();
+                inner.active = Some(Holder { id: None, last_write_at: ts });
+                inner.active_seq = seq;
                 return (true, true);
             }
             (false, false)
         } else if inner.active.is_none() {
-            inner.active = Some(Holder { id: Some(id.to_string()), last_write_at: now_ms() });
+            let (ts, seq) = inner.tick();
+            inner.active = Some(Holder { id: Some(id.to_string()), last_write_at: ts });
+            inner.active_seq = seq;
             (false, true)
         } else {
             (false, false)
@@ -186,25 +207,30 @@ impl SessionLock {
         let (result, persist) = {
             let mut inner = lock(&self.inner);
             if inner.active.is_none() {
-                if inner.boots.get(id) == Some(&0) {
+                if inner.boots.get(id).map(|b| b.0) == Some(0) {
                     (WriteCheck { ok: false, took_over: false, passive: false }, false)
                 } else {
-                    inner.active = Some(Holder { id: Some(id.to_string()), last_write_at: now_ms() });
+                    let (ts, seq) = inner.tick();
+                    inner.active = Some(Holder { id: Some(id.to_string()), last_write_at: ts });
+                    inner.active_seq = seq;
                     (WriteCheck { ok: true, took_over: false, passive: false }, true)
                 }
             } else {
                 let active_id_matches = inner.active.as_ref().and_then(|a| a.id.as_deref()) == Some(id);
-                let active_last = inner.active.as_ref().map(|a| a.last_write_at).unwrap_or(0);
                 if active_id_matches {
+                    let (ts, seq) = inner.tick();
                     if let Some(active) = &mut inner.active {
-                        active.last_write_at = now_ms();
+                        active.last_write_at = ts;
                     }
+                    inner.active_seq = seq;
                     (WriteCheck { ok: true, took_over: false, passive: false }, true)
                 } else {
                     let boot = inner.boots.get(id).copied();
-                    let fresh = boot.map(|b| b > active_last).unwrap_or(false);
+                    let fresh = boot.map(|b| inner.is_fresh(b)).unwrap_or(false);
                     if fresh && user_active {
-                        inner.active = Some(Holder { id: Some(id.to_string()), last_write_at: now_ms() });
+                        let (ts, seq) = inner.tick();
+                        inner.active = Some(Holder { id: Some(id.to_string()), last_write_at: ts });
+                        inner.active_seq = seq;
                         (WriteCheck { ok: true, took_over: true, passive: false }, true)
                     } else if fresh {
                         (WriteCheck { ok: true, took_over: false, passive: true }, false)
@@ -221,7 +247,13 @@ impl SessionLock {
     }
 
     pub fn revoke_all(&self) {
-        self.set_active(Some(Holder { id: None, last_write_at: now_ms() }));
+        {
+            let mut inner = lock(&self.inner);
+            let (ts, seq) = inner.tick();
+            inner.active = Some(Holder { id: None, last_write_at: ts });
+            inner.active_seq = seq;
+        }
+        self.persist_active();
     }
 
     pub fn claim(&self, id: &str) -> bool {
@@ -234,11 +266,14 @@ impl SessionLock {
                 return false;
             }
             let replaced = inner.active.clone();
-            inner.claimed_from.insert(id.to_string(), replaced);
+            let replaced_seq = inner.active_seq;
+            inner.claimed_from.insert(id.to_string(), (replaced, replaced_seq));
             while inner.claimed_from.len() > MAX_TRACKED_BOOTS {
                 inner.claimed_from.shift_remove_index(0);
             }
-            inner.active = Some(Holder { id: Some(id.to_string()), last_write_at: now_ms() });
+            let (ts, seq) = inner.tick();
+            inner.active = Some(Holder { id: Some(id.to_string()), last_write_at: ts });
+            inner.active_seq = seq;
         }
         self.persist_active();
         true
@@ -247,20 +282,21 @@ impl SessionLock {
     pub fn unclaim(&self, id: &str) {
         {
             let mut inner = lock(&self.inner);
-            let Some(replaced) = inner.claimed_from.shift_remove(id) else { return };
+            let Some((replaced, replaced_seq)) = inner.claimed_from.shift_remove(id) else { return };
             let still = inner.active.as_ref().and_then(|a| a.id.as_deref()) == Some(id);
             if still {
                 inner.active = replaced;
+                inner.active_seq = replaced_seq;
             } else {
                 // A later claim replaced this one: it hands back further.
                 let later: Vec<String> = inner
                     .claimed_from
                     .iter()
-                    .filter(|(_, holder)| holder.as_ref().and_then(|h| h.id.as_deref()) == Some(id))
+                    .filter(|(_, (holder, _))| holder.as_ref().and_then(|h| h.id.as_deref()) == Some(id))
                     .map(|(k, _)| k.clone())
                     .collect();
                 for k in later {
-                    inner.claimed_from.insert(k, replaced.clone());
+                    inner.claimed_from.insert(k, (replaced.clone(), replaced_seq));
                 }
             }
         }
@@ -331,13 +367,13 @@ impl SessionLock {
         }
         let Some(active) = &inner.active else {
             // No holder at all: the session is free to take the lock.
-            return if inner.boots.get(id) == Some(&0) { "stale" } else { "free" };
+            return if inner.boots.get(id).map(|b| b.0) == Some(0) { "stale" } else { "free" };
         };
         if active.id.as_deref() == Some(id) {
             return "active";
         }
         let Some(boot) = inner.boots.get(id).copied() else { return "unknown" };
-        if boot > active.last_write_at {
+        if inner.is_fresh(boot) {
             "fresh"
         } else {
             "stale"
@@ -599,6 +635,25 @@ mod tests {
             drop(cap);
             assert_ne!(lock.peek("tab-1"), "active", "dropping released cap must revoke holder");
         });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_millisecond_events_preserve_strict_order() {
+        let dir = std::env::temp_dir().join(format!("prust-lock-seq-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(crate::db::open_db(&dir).unwrap());
+        let lock = SessionLock::new(db);
+        lock.register("a", false);
+        lock.revoke_all();
+        lock.register("b", false);
+        assert_eq!(lock.peek("a"), "stale");
+        assert_eq!(lock.peek("b"), "fresh");
+        let takeover = lock.check_write("b", true);
+        assert!(takeover.ok && takeover.took_over);
+        assert_eq!(lock.peek("b"), "active");
+        lock.register("c", false);
+        assert_eq!(lock.peek("c"), "fresh");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

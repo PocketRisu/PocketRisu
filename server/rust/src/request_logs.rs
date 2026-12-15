@@ -197,7 +197,7 @@ fn normalize_entry(entry: &Value) -> NormalizedEntry {
     ];
     let usage = vec![
         (timestamp).into(),
-        day_key(timestamp as u64).into(),
+        day_key(timestamp.max(0) as u64).into(),
         category.to_string().into(),
         source.to_string().into(),
         str_value(entry.get("model"), Some(128)).map(Into::into).unwrap_or(rusqlite::types::Value::Null),
@@ -302,10 +302,10 @@ impl RequestLogs {
             .filter(|entry| entry.is_object() && entry.get("url").and_then(|v| v.as_str()).is_some())
             .map(normalize_entry)
             .collect();
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         for entry in &prepared {
-            tx.prepare(
+            tx.prepare_cached(
                 "INSERT INTO requests (
                     timestamp, category, source, chat_id, generation_id, model, provider,
                     url, method, status, success, aborted, route, streaming,
@@ -319,7 +319,7 @@ impl RequestLogs {
             if !entry.llm {
                 continue;
             }
-            tx.prepare(
+            tx.prepare_cached(
                 "INSERT INTO usage (
                     timestamp, day, category, source, model, provider, success, streaming, duration_ms,
                     input_tokens, output_tokens, cached_tokens, reasoning_tokens
@@ -330,40 +330,48 @@ impl RequestLogs {
         tx.commit()?;
         let n = prepared.len();
         drop(conn);
-        {
-            let mut since = self.inserted_since_rotate.lock().unwrap();
+        let should_rotate = {
+            let mut since = self.inserted_since_rotate.lock().unwrap_or_else(|e| e.into_inner());
             *since += n as i64;
-        }
-        if *self.inserted_since_rotate.lock().unwrap() >= ROTATE_EVERY_N_ROWS {
+            *since >= ROTATE_EVERY_N_ROWS
+        };
+        if should_rotate {
             self.rotate_now();
         }
         Ok(n)
     }
 
     fn rotate_now(&self) {
-        let conn = self.conn.lock().unwrap();
-        let _ = conn.execute(
-            "DELETE FROM requests WHERE id IN (
-                SELECT id FROM (
-                    SELECT id,
-                           SUM(size_bytes) OVER (ORDER BY id DESC) AS running,
-                           ROW_NUMBER() OVER (ORDER BY id DESC) AS rn
-                    FROM requests
-                )
-                WHERE running > ?1 AND rn > ?2
-            )",
-            params![MAX_TOTAL_BYTES, MIN_ROWS],
-        );
-        let _ = conn.execute(
-            "DELETE FROM requests WHERE id IN (
-                SELECT id FROM (
-                    SELECT id, SUM(size_bytes) OVER (ORDER BY id DESC) AS running
-                    FROM requests WHERE source = 'plugin'
-                ) WHERE running > ?1
-            )",
-            params![MAX_PLUGIN_BYTES],
-        );
-        *self.inserted_since_rotate.lock().unwrap() = 0;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let deleted_plugin = conn
+            .execute(
+                "DELETE FROM requests WHERE id IN (
+                    SELECT id FROM (
+                        SELECT id, SUM(size_bytes) OVER (ORDER BY id DESC) AS running
+                        FROM requests WHERE source = 'plugin'
+                    ) WHERE running > ?1
+                )",
+                params![MAX_PLUGIN_BYTES],
+            )
+            .unwrap_or(0);
+        let deleted_total = conn
+            .execute(
+                "DELETE FROM requests WHERE id IN (
+                    SELECT id FROM (
+                        SELECT id,
+                               SUM(size_bytes) OVER (ORDER BY id DESC) AS running,
+                               ROW_NUMBER() OVER (ORDER BY id DESC) AS rn
+                        FROM requests
+                    )
+                    WHERE running > ?1 AND rn > ?2
+                )",
+                params![MAX_TOTAL_BYTES, MIN_ROWS],
+            )
+            .unwrap_or(0);
+        if deleted_plugin > 0 || deleted_total > 0 {
+            let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
+        }
+        *self.inserted_since_rotate.lock().unwrap_or_else(|e| e.into_inner()) = 0;
     }
 
     /// URL query params arrive as strings (httpx::query_json) while unit tests
@@ -397,18 +405,22 @@ impl RequestLogs {
             || query.get(url_name).and_then(|v| v.as_bool()) == Some(true)
     }
 
-    fn request_where(query: &Value) -> (String, Vec<rusqlite::types::Value>) {
+    fn request_where(query: &Value, include_before_id: bool) -> (String, Vec<rusqlite::types::Value>) {
         let mut conditions = Vec::new();
         let mut params: Vec<rusqlite::types::Value> = Vec::new();
         if let Some(categories) = Self::param_str(query, &["categories"]).map(|s| s.split(',').filter(|p| !p.is_empty()).map(str::to_string).collect::<Vec<_>>()) {
-            let placeholders = vec!["?"; categories.len()].join(",");
-            conditions.push(format!("category IN ({placeholders})"));
-            params.extend(categories.into_iter().map(Into::into));
+            if !categories.is_empty() {
+                let placeholders = vec!["?"; categories.len()].join(",");
+                conditions.push(format!("category IN ({placeholders})"));
+                params.extend(categories.into_iter().map(Into::into));
+            }
         }
         if let Some(sources) = Self::param_str(query, &["sources"]).map(|s| s.split(',').filter(|p| !p.is_empty()).map(str::to_string).collect::<Vec<_>>()) {
-            let placeholders = vec!["?"; sources.len()].join(",");
-            conditions.push(format!("source IN ({placeholders})"));
-            params.extend(sources.into_iter().map(Into::into));
+            if !sources.is_empty() {
+                let placeholders = vec!["?"; sources.len()].join(",");
+                conditions.push(format!("source IN ({placeholders})"));
+                params.extend(sources.into_iter().map(Into::into));
+            }
         }
         if let Some(chat_id) = Self::param_str(query, &["chat_id", "chatId"]) {
             conditions.push("chat_id = ?".into());
@@ -428,16 +440,18 @@ impl RequestLogs {
             conditions.push("timestamp <= ?".into());
             params.push(until.into());
         }
-        if let Some(before_id) = Self::param_num(query, &["before_id", "beforeId"]) {
-            conditions.push("id < ?".into());
-            params.push(before_id.into());
+        if include_before_id {
+            if let Some(before_id) = Self::param_num(query, &["before_id", "beforeId"]) {
+                conditions.push("id < ?".into());
+                params.push(before_id.into());
+            }
         }
         let where_sql = if conditions.is_empty() { String::new() } else { format!("WHERE {}", conditions.join(" AND ")) };
         (where_sql, params)
     }
 
     pub fn query(&self, query: &Value, with_bodies: bool) -> Value {
-        let (where_sql, params) = Self::request_where(query);
+        let (where_sql, params) = Self::request_where(query, true);
         // request-logs.cjs: Math.min(Math.max(Number(limit) || 50, 1), 500).
         let limit = Self::param_num(query, &["limit"])
             .filter(|n| *n != 0)
@@ -454,12 +468,14 @@ impl RequestLogs {
                  FROM requests {where_sql} ORDER BY id DESC LIMIT ?"
             )
         };
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = match conn.prepare(&sql) {
             Ok(stmt) => stmt,
             Err(_) => return json!([]),
         };
-        let mut rows = stmt.query(rusqlite::params_from_iter(params.into_iter().chain(std::iter::once(limit.into())))).unwrap();
+        let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(params.into_iter().chain(std::iter::once(limit.into())))) else {
+            return json!([]);
+        };
         let mut out = Vec::new();
         while let Ok(Some(row)) = rows.next() {
             out.push(row_to_value(row, with_bodies));
@@ -468,8 +484,8 @@ impl RequestLogs {
     }
 
     pub fn count(&self, query: &Value) -> i64 {
-        let (where_sql, params) = Self::request_where(query);
-        let conn = self.conn.lock().unwrap();
+        let (where_sql, params) = Self::request_where(query, false);
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.query_row(
             &format!("SELECT COUNT(*) FROM requests {where_sql}"),
             rusqlite::params_from_iter(params),
@@ -515,19 +531,25 @@ impl RequestLogs {
         let mut conditions = Vec::new();
         let mut params: Vec<rusqlite::types::Value> = Vec::new();
         if let Some(categories) = Self::param_str(query, &["categories"]).map(|s| s.split(',').filter(|p| !p.is_empty()).map(str::to_string).collect::<Vec<_>>()) {
-            let placeholders = vec!["?"; categories.len()].join(",");
-            conditions.push(format!("category IN ({placeholders})"));
-            params.extend(categories.into_iter().map(Into::into));
+            if !categories.is_empty() {
+                let placeholders = vec!["?"; categories.len()].join(",");
+                conditions.push(format!("category IN ({placeholders})"));
+                params.extend(categories.into_iter().map(Into::into));
+            }
         }
         if let Some(sources) = Self::param_str(query, &["sources"]).map(|s| s.split(',').filter(|p| !p.is_empty()).map(str::to_string).collect::<Vec<_>>()) {
-            let placeholders = vec!["?"; sources.len()].join(",");
-            conditions.push(format!("source IN ({placeholders})"));
-            params.extend(sources.into_iter().map(Into::into));
+            if !sources.is_empty() {
+                let placeholders = vec!["?"; sources.len()].join(",");
+                conditions.push(format!("source IN ({placeholders})"));
+                params.extend(sources.into_iter().map(Into::into));
+            }
         }
         if let Some(models) = Self::param_str(query, &["models"]).map(|s| s.split(',').filter(|p| !p.is_empty()).map(str::to_string).collect::<Vec<_>>()) {
-            let placeholders = vec!["?"; models.len()].join(",");
-            conditions.push(format!("model IN ({placeholders})"));
-            params.extend(models.into_iter().map(Into::into));
+            if !models.is_empty() {
+                let placeholders = vec!["?"; models.len()].join(",");
+                conditions.push(format!("model IN ({placeholders})"));
+                params.extend(models.into_iter().map(Into::into));
+            }
         }
         if let Some(since) = Self::param_num(query, &["since"]) {
             conditions.push("timestamp >= ?".into());
@@ -832,6 +854,10 @@ mod tests {
         assert_eq!(logs.query(&json!({ "chatId": "c2", "successOnly": false, "failedOnly": true }), false).as_array().unwrap().len(), 1);
         assert_eq!(logs.query(&json!({ "beforeId": 2, "since": 1000, "until": 1000 }), false).as_array().unwrap().len(), 1);
         assert_eq!(logs.count(&json!({ "success": "1" })), 1);
+        // Pagination cursor before_id must not reduce count().
+        assert_eq!(logs.count(&json!({ "before_id": "2" })), 2);
+        // Empty CSV filters must not emit invalid IN ().
+        assert_eq!(logs.count(&json!({ "categories": "", "sources": ",,," })), 2);
         // usage_where binds the same vocabularies (categories/sources/models CSV).
         let usage = logs.usage(&json!({ "categories": "llm", "success": "1", "since": "1", "until": "99999999999" }));
         assert_eq!(usage["total"]["requests"], 1);

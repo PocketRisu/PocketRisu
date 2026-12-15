@@ -35,7 +35,7 @@ pub struct ReportedUnlisted {
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
+        .unwrap_or_default()
         .as_millis() as u64
 }
 
@@ -90,7 +90,8 @@ pub fn merge_chat_stub_with_full_chat(stub: &Value, full: Option<&Value>) -> Val
     if !is_stub {
         return full.clone();
     }
-    let mut merged = full.as_object().unwrap().clone();
+    let Some(full_obj) = full.as_object() else { return stub.clone() };
+    let mut merged = full_obj.clone();
     merged.insert(
         "id".into(),
         stub
@@ -165,7 +166,7 @@ pub struct ArchivedStub {
 }
 
 fn archived_stubs_of(db: &Value) -> Vec<ArchivedStub> {
-    let Some(entries) = db.get("archive").and_then(|a| a.as_array()) else { return Vec::new() };
+    let Some(entries) = db.get("nodeOnlyArchivedCharacters").and_then(|a| a.as_array()) else { return Vec::new() };
     entries
         .iter()
         .filter_map(|s| {
@@ -185,6 +186,10 @@ impl ChatStore {
                 reported: HashSet::new(),
             }),
         }
+    }
+
+    pub fn is_initialized(&self) -> bool {
+        lock(&self.inner).chars.is_some()
     }
 
     pub fn reported(&self) -> Vec<ReportedUnlisted> {
@@ -248,14 +253,15 @@ impl ChatStore {
             }
             // carryPendingActivations: an activated character's chats are
             // registered before the client's save puts it back on the list.
-            if !self.pending_snapshot().is_empty() {
+            let pending = self.pending_snapshot();
+            if !pending.is_empty() {
                 let listed: HashSet<String> = db
                     .get("characters")
                     .and_then(|c| c.as_array())
                     .map(|chars| chars.iter().filter_map(|c| c.get("chaId").and_then(|v| v.as_str()).map(|s| s.to_string())).collect())
                     .unwrap_or_default();
                 let stubs: IndexMap<String, Value> = archived_stubs_of(db).into_iter().map(|s| (s.cha_id.clone(), s.archived_at)).collect();
-                let kept: IndexMap<String, IndexMap<String, Value>> = self.pending_snapshot()
+                let kept: IndexMap<String, IndexMap<String, Value>> = pending
                     .iter()
                     .filter(|(cha_id, archived_at)| !listed.contains(*cha_id) && stubs.get(*cha_id) == Some(*archived_at))
                     .filter_map(|(cha_id, _)| previous.as_ref().and_then(|prev| prev.get(cha_id)).map(|chats| (cha_id.clone(), chats.clone())))
@@ -280,7 +286,7 @@ impl ChatStore {
                     let post = &inner.unlisted[&key];
                     (post.cha_id.clone(), post.chat_id.clone(), post.at)
                 };
-                if now - at > UNLISTED_CHAT_POST_TTL_MS || is_chat_listed(Some(db), &cha_id, &chat_id) {
+                if now.saturating_sub(at) > UNLISTED_CHAT_POST_TTL_MS || is_chat_listed(Some(db), &cha_id, &chat_id) {
                     inner.unlisted.shift_remove(&key);
                     continue;
                 }
@@ -329,7 +335,7 @@ impl ChatStore {
         if let Some(chars) = &mut inner.chars {
             chars.shift_remove(cha_id);
         }
-        inner.unlisted.retain(|key, _| key != cha_id);
+        inner.unlisted.retain(|_, post| post.cha_id != cha_id);
     }
 
     pub fn store_chat(&self, cha_id: &str, chat_id: &str, chat: Value) {
@@ -350,6 +356,31 @@ impl ChatStore {
     pub fn chats_of(&self, cha_id: &str) -> Option<IndexMap<String, Value>> {
         let inner = lock(&self.inner);
         inner.chars.as_ref().and_then(|chars| chars.get(cha_id)).cloned()
+    }
+
+    pub fn chats_bytes_of(&self, cha_id: &str) -> u64 {
+        struct CountingWriter(u64);
+        impl std::io::Write for CountingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0 = self.0.saturating_add(buf.len() as u64);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let inner = lock(&self.inner);
+        let Some(char_chats) = inner.chars.as_ref().and_then(|chars| chars.get(cha_id)) else {
+            return 0;
+        };
+        let mut total = 0u64;
+        for chat in char_chats.values() {
+            let mut cw = CountingWriter(0);
+            if serde_json::to_writer(&mut cw, chat).is_ok() {
+                total = total.saturating_add(cw.0);
+            }
+        }
+        total
     }
 
     pub fn set_chat(&self, cha_id: &str, chat_id: &str, chat: Value) {
@@ -453,5 +484,21 @@ mod tests {
         assert_eq!(merged["folderId"], Value::Null);
         assert_eq!(merged["modules"], Value::Array(vec![Value::Number(1.into())]));
         assert!(merged.get("_stub").is_none());
+    }
+
+    #[test]
+    fn archived_stubs_and_forget_character_unlisted_posts() {
+        let store = ChatStore::new();
+        assert!(!store.is_initialized());
+        let mut db = serde_json::json!({
+            "characters": [{ "chaId": "c1", "chats": [{ "id": "chat1", "name": "C", "message": [] }] }],
+            "nodeOnlyArchivedCharacters": [{ "chaId": "c2", "archivedAt": 100 }]
+        });
+        store.init_from_disk(&mut db);
+        assert!(store.is_initialized());
+        store.record_chat_post(Some(&db), "c2", "unlisted-1");
+        assert_eq!(archived_stubs_of(&db).len(), 1);
+        store.forget_character("c2");
+        assert!(lock(&store.inner).unlisted.is_empty());
     }
 }

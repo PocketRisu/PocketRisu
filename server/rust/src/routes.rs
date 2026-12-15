@@ -10,7 +10,7 @@ use crate::archive::{
     purge_orphan_archive_rows, read_archive_meta, restore_unmerged_archived_chats, write_archive_row,
     add_archived_character_refs, add_live_manifest_refs, collect_plugin_storage_asset_refs,
     stats_basename, ArchiveWriteResult, ARCHIVE_META_PREFIX,
-    ARCHIVE_PREFIX, INLAY_REFS_VERSION,
+    INLAY_REFS_VERSION,
 };
 use crate::auth::{self, CheckActiveSessionOpts};
 use crate::backups::{
@@ -173,6 +173,8 @@ const REMOTE_MIGRATION_MARKER_KEY: &str = "migration/disable-remote-saving";
 const PLUGIN_STORAGE_POINTER: &str = "/pluginCustomStorage";
 const CHAT_FIELD_PATH_RE: &str = "^/characters/\\d+/chats/\\d+/([^/]+)";
 const ALLOWED_CHAT_OP_TYPES: &[&str] = &["add", "replace", "remove"];
+const BULK_READ_MAX_KEYS: usize = 2000;
+const BULK_BATCH: usize = 50;
 const BULK_READ_MAX_BYTES: usize = 256 * 1024 * 1024;
 const BULK_WRITE_RESERVED_PREFIXES: &[&str] = &[
     "inlay/", "inlay_info/", "inlay_thumb/", "config/", "plugin-storage-snapshot/", "plugin-storage-blob/",
@@ -280,14 +282,66 @@ fn try_acquire_inlay_compress(state: &Arc<AppState>) -> Result<InlayCompressGuar
     Ok(InlayCompressGuard(state.clone()))
 }
 
-fn db_cache_view(state: &AppState) -> Option<Value> {
-    let cached = state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).db.clone();
+fn query_param_i64(q: &Value, name: &str) -> Option<i64> {
+    let v = q.get(name)?;
+    if let Some(n) = v.as_i64() {
+        return Some(n);
+    }
+    if let Some(f) = v.as_f64() {
+        return f.is_finite().then_some(f as i64);
+    }
+    let s = v.as_str()?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    s.parse::<f64>().ok().filter(|f| f.is_finite()).map(|f| f as i64)
+}
+
+fn query_param_u64(q: &Value, name: &str) -> Option<u64> {
+    query_param_i64(q, name).filter(|n| *n >= 0).map(|n| n as u64)
+}
+
+fn json_byte_len_without_key(value: &Value, omitted_key: Option<&str>) -> u64 {
+    use serde::ser::{SerializeMap, Serializer as _};
+    struct CountingWriter(u64);
+    impl std::io::Write for CountingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len() as u64);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut cw = CountingWriter(0);
+    if let (Some(omit), Some(obj)) = (omitted_key, value.as_object()) {
+        let mut ser = serde_json::Serializer::new(&mut cw);
+        if let Ok(mut map) = ser.serialize_map(Some(obj.len().saturating_sub(usize::from(obj.contains_key(omit))))) {
+            for (k, v) in obj {
+                if k != omit {
+                    let _ = map.serialize_entry(k, v);
+                }
+            }
+            let _ = map.end();
+        }
+        return cw.0;
+    }
+    let _ = serde_json::to_writer(&mut cw, value);
+    cw.0
+}
+
+fn db_cache_cached(state: &AppState) -> Option<Arc<Value>> {
+    state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).db.clone()
+}
+
+fn db_cache_view(state: &AppState) -> Option<Arc<Value>> {
+    let cached = db_cache_cached(state);
     if cached.is_some() {
         return cached;
     }
-    // server.cjs reads dbCache lazily; a cold stats call must load from disk.
+    // server.cjs reads dbCache lazily; a cold load pulls from disk.
     let _ = load_db_cache_if_missing(state);
-    state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).db.clone()
+    db_cache_cached(state)
 }
 
 fn compute_db_etag(_state: &AppState, view: &Value) -> String {
@@ -320,10 +374,12 @@ fn load_db_cache_if_missing(state: &AppState) -> Result<bool, String> {
     let db_obj = backups::init_chat_store_from_disk(state, &db_obj);
     let view0 = strip_for_client(state, &db_obj, true);
     let view = normalize_json(&view0);
+    let view_arc = Arc::new(view);
+    let hash = calculate_hash(&view_arc);
     let mut cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
-    cache.set_db(view);
+    cache.set_db_arc(view_arc);
     cache.loaded = true;
-    cache.hash = calculate_hash(&cache.db.clone().unwrap());
+    cache.hash = hash;
     Ok(true)
 }
 
@@ -485,7 +541,8 @@ fn persist_db_cache_unlocked(state: &AppState) -> Result<Option<String>, Persist
     // landed on disk so characters that left the db (archived, removed) drop out.
     let still_current = state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).write_seq == snap_seq;
     if still_current {
-        state.chat_store.init_from_disk(&mut full.clone());
+        let mut full = full;
+        state.chat_store.init_from_disk(&mut full);
         let client_view = normalize_json(&strip_for_client(state, &full, true));
         let etag = compute_db_etag(state, &client_view);
         {
@@ -671,42 +728,92 @@ fn stat_mtime_ms(path: &std::path::Path) -> Option<f64> {
         .map(|d| d.as_millis() as f64)
 }
 
-fn sum_inlay_fs_bytes(state: &AppState) -> usize {
-    let mut total = 0usize;
+fn same_device(a: &std::path::Path, b: &std::path::Path) -> Option<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let ma = std::fs::metadata(a).ok()?;
+        let mb = std::fs::metadata(b).ok()?;
+        Some(ma.dev() == mb.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        None
+    }
+}
+
+fn sum_inlay_fs_bytes(state: &AppState) -> u64 {
+    let mut total = 0u64;
     for entry in inlay::list_inlay_files(&state.save_dir) {
         if let Ok(st) = std::fs::metadata(&entry.file_path) {
-            total += st.len() as usize;
+            total = total.saturating_add(st.len());
         }
         if let Some(sidecar) = inlay::inlay_sidecar_path(&state.save_dir, &entry.id) {
             if let Ok(st) = std::fs::metadata(&sidecar) {
-                total += st.len() as usize;
+                total = total.saturating_add(st.len());
             }
         }
     }
     total
 }
 
-fn estimate_server_backup_size(state: &AppState) -> usize {
-    let mut total = state.db.kv_size(DB_BLOB_KEY).unwrap_or(0);
+fn estimate_server_backup_size_with(
+    state: &AppState,
+    db_blob_size: u64,
+    assets_bytes: u64,
+    inlay_meta_bytes: u64,
+    archive_bytes: u64,
+    inlay_fs_bytes: u64,
+) -> u64 {
+    let mut total = db_blob_size
+        .saturating_add(assets_bytes)
+        .saturating_add(inlay_meta_bytes)
+        .saturating_add(archive_bytes)
+        .saturating_add(inlay_fs_bytes);
     for (_, size) in PluginStorage::list(&state.db) {
-        total += size;
-    }
-    for (_, size) in state.db.kv_list_with_sizes("assets/").unwrap_or_default() {
-        total += size;
-    }
-    for (_, size) in state.db.kv_list_with_sizes("inlay_meta/").unwrap_or_default() {
-        total += size;
+        total = total.saturating_add(size);
     }
     if let Ok(entries) = crate::cold_storage::list_cold_storage_backup_entries(&state.db) {
         for entry in entries {
-            total += entry.get("size").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            total = total.saturating_add(entry.size as u64);
         }
     }
-    for key in state.db.kv_list(ARCHIVE_PREFIX).unwrap_or_default() {
-        total += state.db.kv_size(&key).unwrap_or(0);
-    }
-    total += sum_inlay_fs_bytes(state);
     total
+}
+
+fn estimate_server_backup_size(state: &AppState) -> u64 {
+    let db_blob_size = state.db.kv_size(DB_BLOB_KEY).unwrap_or(0);
+    let assets_bytes: u64 = state
+        .db
+        .kv_list_with_sizes("assets/")
+        .unwrap_or_default()
+        .iter()
+        .map(|(_, s)| *s)
+        .fold(0u64, u64::saturating_add);
+    let inlay_meta_bytes: u64 = state
+        .db
+        .kv_list_with_sizes("inlay_meta/")
+        .unwrap_or_default()
+        .iter()
+        .map(|(_, s)| *s)
+        .fold(0u64, u64::saturating_add);
+    let archive_bytes: u64 = state
+        .db
+        .kv_list_with_sizes("archive/")
+        .unwrap_or_default()
+        .iter()
+        .map(|(_, s)| *s)
+        .fold(0u64, u64::saturating_add);
+    let inlay_fs_bytes = sum_inlay_fs_bytes(state);
+    estimate_server_backup_size_with(
+        state,
+        db_blob_size,
+        assets_bytes,
+        inlay_meta_bytes,
+        archive_bytes,
+        inlay_fs_bytes,
+    )
 }
 
 fn password_of(state: &AppState) -> String {
@@ -1512,6 +1619,9 @@ async fn asset_handler(State(state): State<Arc<AppState>>, headers: HeaderMap, P
         if if_none.as_deref() == Some(format!("\"{etag}\"").as_str()) {
             return cached_headers(&etag);
         }
+        let Ok(_thumb_permit) = state.inlay_thumb_semaphore.clone().acquire_owned().await else {
+            return err_json(StatusCode::SERVICE_UNAVAILABLE, "Server shutting down");
+        };
         let save_dir = state.save_dir.clone();
         let built = tokio::task::spawn_blocking(move || inlay::ensure_inlay_thumb(&save_dir, &id, 320))
             .await
@@ -1644,7 +1754,10 @@ async fn write_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
         let buffer = if info_type == "signature" {
             parsed.get("data").and_then(|v| v.as_str()).unwrap_or("").as_bytes().to_vec()
         } else {
-            inlay::decode_data_uri(parsed.get("data").and_then(|v| v.as_str()).unwrap_or("")).map(|(b, _)| b).unwrap_or_default()
+            let Some((buf, _)) = parsed.get("data").and_then(|v| v.as_str()).and_then(inlay::decode_data_uri) else {
+                return err_json(StatusCode::BAD_REQUEST, "Invalid inlay data URI");
+            };
+            buf
         };
         let info = json!({
             "ext": ext,
@@ -1699,7 +1812,7 @@ async fn write_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
             cache.loaded = true;
         }
         let current = db_cache_view(&state).unwrap();
-        if let Some(conflict) = find_archive_conflicts(Some(&current), &incoming, None) {
+        if let Some(conflict) = find_archive_conflicts(Some(&current), &incoming, None, Some(&state.db), Some(&state.chat_store)) {
             return err_json_with(StatusCode::CONFLICT, &format!("Write rejected: {conflict}"), json!({ "code": "ARCHIVE_GUARD_REJECTED", "currentEtag": current_etag }));
         }
         let losses = manifests::find_asset_manifest_loss_owners(&current, &incoming);
@@ -1727,13 +1840,16 @@ async fn write_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
         }
         let persisted_view = normalize_json(&strip_for_client(&state, &full_db, true));
         let persisted_etag = compute_db_etag(&state, &persisted_view);
+        let persisted_hash = calculate_hash(&persisted_view);
+        let diagnostics = database_hash_diagnostics(&persisted_view);
+        let persisted_arc = Arc::new(persisted_view);
         *state.db_etag.lock().unwrap_or_else(|e| e.into_inner()) = Some(persisted_etag.clone());
         {
             let mut cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(handle) = cache.persisting.take() {
                 handle.abort();
             }
-            cache.set_db(persisted_view.clone());
+            cache.set_db_arc(persisted_arc);
             cache.etag = persisted_etag.clone();
             cache.persist_queued = false;
             cache.last_persist_failure = None;
@@ -1741,14 +1857,13 @@ async fn write_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
             cache.persisted_seq = cache.write_seq;
         }
         let _ = state.db.create_backup_and_rotate(false);
-        let diagnostics = database_hash_diagnostics(&persisted_view);
         return Json(json!({
             "success": true,
             "etag": persisted_etag,
             "keyHashes": diagnostics.0,
             "characterHashes": diagnostics.1,
             "duplicateCharIds": diagnostics.2,
-            "serverHash": format!("{:x}", calculate_hash(&persisted_view)),
+            "serverHash": format!("{:x}", persisted_hash),
         })).into_response();
     }
     if state.db.kv_set(&key, &content).is_err() {
@@ -1813,15 +1928,36 @@ fn partition_plugin_storage_ops(patch: &Value) -> PluginPartition {
     out
 }
 
-fn apply_plugin_kv_ops(state: &AppState, kv_ops: &[Value]) {
-    for kv_op in kv_ops {
-        let key = kv_op.get("key").and_then(|v| v.as_str()).unwrap_or("");
-        if kv_op.get("op").and_then(|v| v.as_str()) == Some("remove") {
-            let _ = PluginStorage::remove(&state.db, key);
-        } else {
-            let _ = PluginStorage::set(&state.db, key, kv_op.get("value").unwrap_or(&Value::Null));
-        }
+fn apply_plugin_kv_ops(state: &AppState, kv_ops: &[Value]) -> Result<(), String> {
+    if kv_ops.is_empty() {
+        return Ok(());
     }
+    let now = now_ms() as i64;
+    state
+        .db
+        .with(|c| {
+            let tx = c.transaction()?;
+            let mut del_stmt = tx.prepare_cached("DELETE FROM kv WHERE key = ?1")?;
+            let mut set_stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO kv(key, value, updated_at) VALUES(?1, ?2, ?3)",
+            )?;
+            for kv_op in kv_ops {
+                let key = kv_op.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                let kv_key = crate::plugin_storage::kv_key_for(key);
+                if kv_op.get("op").and_then(|v| v.as_str()) == Some("remove") {
+                    del_stmt.execute(rusqlite::params![kv_key])?;
+                } else {
+                    let bytes = serde_json::to_vec(kv_op.get("value").unwrap_or(&Value::Null))
+                        .unwrap_or_else(|_| b"null".to_vec());
+                    set_stmt.execute(rusqlite::params![kv_key, bytes, now])?;
+                }
+            }
+            drop(del_stmt);
+            drop(set_stmt);
+            tx.commit()?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
 }
 
 async fn patch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Body) -> Response {
@@ -1839,14 +1975,7 @@ async fn patch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
     if let Some(resp) = import_gate(&state) {
         return resp;
     }
-    let content = drain_body(body).await;
-    let body_json: Value = serde_json::from_slice(&content).unwrap_or(Value::Null);
     let Some(file_path) = httpx::normalize_file_path_header(headers.get("file-path").and_then(|v| v.to_str().ok())) else {
-        return err_json(StatusCode::BAD_REQUEST, "File path, patch, and expected hash required");
-    };
-    let patch = body_json.get("patch").cloned().filter(|p| !p.is_null());
-    let expected_hash = body_json.get("expectedHash").and_then(|v| v.as_str()).unwrap_or("");
-    let Some(patch) = patch else {
         return err_json(StatusCode::BAD_REQUEST, "File path, patch, and expected hash required");
     };
     if !httpx::is_hex(&file_path) {
@@ -1855,13 +1984,23 @@ async fn patch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
     let Some(decoded_key) = httpx::hex_to_string(&file_path) else {
         return err_json(StatusCode::BAD_REQUEST, "Invaild Path");
     };
+    let content = drain_body(body).await;
+    let body_json: Value = serde_json::from_slice(&content).unwrap_or(Value::Null);
+    let patch = body_json.get("patch").cloned().filter(|p| !p.is_null());
+    let expected_hash = body_json.get("expectedHash").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(patch) = patch else {
+        return err_json(StatusCode::BAD_REQUEST, "File path, patch, and expected hash required");
+    };
+    if expected_hash.is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "File path, patch, and expected hash required");
+    }
     let is_db = decoded_key == DB_BLOB_KEY;
     // server.cjs queueStorageOperation: every /api/patch serializes behind the
     // storage queue. Nothing inside patch_route re-locks patch_lock (only
     // backups.rs's account-import swap does), so holding it here cannot deadlock.
     let _patch_guard = state.patch_lock.lock().await;
     let queue_ms = patch_started.elapsed().as_millis() as u64;
-    if is_db {
+    let current: Arc<Value> = if is_db {
         let loaded = match load_db_cache_if_missing(&state) {
             Ok(loaded) => loaded,
             Err(fail) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail),
@@ -1869,9 +2008,28 @@ async fn patch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
         if !loaded {
             state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).set_db(json!({}));
         }
-    }
-    let current = db_cache_view(&state).unwrap_or(json!({}));
-    let partition = partition_plugin_storage_ops(&patch);
+        db_cache_view(&state).unwrap_or_else(|| Arc::new(json!({})))
+    } else {
+        // Non-DB patch keys must never read or mutate the live database cache.
+        let non_db = match state.db.kv_get(&decoded_key) {
+            Some(raw) => decode_risu_save(&raw)
+                .ok()
+                .or_else(|| serde_json::from_slice(&raw).ok())
+                .map(|v| normalize_json(&v))
+                .unwrap_or_else(|| json!({})),
+            None => json!({}),
+        };
+        Arc::new(non_db)
+    };
+    let partition = if is_db {
+        partition_plugin_storage_ops(&patch)
+    } else {
+        PluginPartition {
+            kv_ops: Vec::new(),
+            rejected: Vec::new(),
+            rest: patch.as_array().cloned().unwrap_or_default(),
+        }
+    };
     if is_db {
         let chat_ops = find_chat_internal_field_ops(&patch);
         if !chat_ops.is_empty() {
@@ -1895,16 +2053,18 @@ async fn patch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
     }
     // server.cjs: the DB part is partitioned off first, then the hash is
     // checked — an all-plugin-op (or empty) patch still has to match it.
-    let rest = Value::Array(partition.rest.clone());
+    let rest = if is_db {
+        Value::Array(partition.rest.clone())
+    } else {
+        patch.clone()
+    };
     let hash_started = std::time::Instant::now();
-    let server_hash = {
+    let server_hash = if is_db {
         let gen = state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).gen;
         let mut cache = state.patch_cache.lock().await;
-        if is_db {
-            format!("{:x}", cache.hash(&current, gen))
-        } else {
-            format!("{:x}", calculate_hash(&current))
-        }
+        format!("{:x}", cache.hash(&current, gen))
+    } else {
+        format!("{:x}", calculate_hash(&current))
     };
     let hash_ms = hash_started.elapsed().as_millis() as u64;
     if expected_hash != server_hash {
@@ -1928,7 +2088,12 @@ async fn patch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
     }
     // Nothing to apply: the client already matches the server.
     if rest.as_array().map(|a| a.is_empty()).unwrap_or(false) {
-        apply_plugin_kv_ops(&state, &partition.kv_ops);
+        if is_db {
+            if let Err(err) = apply_plugin_kv_ops(&state, &partition.kv_ops) {
+                record_persist_failure(&state, err.clone(), None, "patch:plugin-storage");
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, &err);
+            }
+        }
         let etag_started = std::time::Instant::now();
         let etag = if is_db {
             let etag = if partition.kv_ops.is_empty() {
@@ -1960,12 +2125,13 @@ async fn patch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
         return Json(resp).into_response();
     }
     let apply_started = std::time::Instant::now();
-    let snapshot = if is_db { clone_patch_snapshot(&current, &rest) } else { current.clone() };
+    let snapshot = if is_db { clone_patch_snapshot(&current, &rest) } else { (*current).clone() };
     let (applied, applied_count) = match apply_patch(snapshot, &rest) {
         Ok(result) => result,
         Err(err) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, &format!("Patch application failed: {}", err.message)),
     };
-    if !applied.is_object() {
+    let valid_root = applied.is_object() || (!is_db && applied.is_array());
+    if !valid_root {
         return err_json(StatusCode::BAD_REQUEST, "Patch must leave the document as an object");
     }
     let next = applied;
@@ -1980,39 +2146,41 @@ async fn patch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
                 json!({ "code": "ASSET_MANIFEST_GUARD_REJECTED", "assetManifestGuardRejected": true, "currentEtag": etag }),
             );
         }
-        if let Some(conflict) = find_archive_conflicts(Some(&current), &next, Some(&rest)) {
+        if let Some(conflict) = find_archive_conflicts(Some(&current), &next, Some(&rest), Some(&state.db), Some(&state.chat_store)) {
             let etag = compute_db_etag(&state, &current);
             *state.db_etag.lock().unwrap_or_else(|e| e.into_inner()) = Some(etag.clone());
             return err_json_with(StatusCode::CONFLICT, &format!("Patch rejected: {conflict}"), json!({ "code": "ARCHIVE_GUARD_REJECTED", "currentEtag": etag }));
         }
-    }
-    if is_db {
         let gen = state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).gen;
         state.patch_cache.lock().await.update(&current, &next, &rest, gen);
     }
-    state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).set_db(next.clone());
-    if is_db {
-        let gen = state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).gen;
-        state.patch_cache.lock().await.adopt_gen(gen);
-    }
-    if is_db {
-        state.chat_store.forget_listed_chat_posts(&next);
-        // The kv writes land only after the DB patch succeeded.
-        apply_plugin_kv_ops(&state, &partition.kv_ops);
-        schedule_db_persist(state.clone(), "patch");
-    } else {
-        let encoded = msgpack::encode(&next);
-        let _ = state.db.kv_set(&decoded_key, &encoded);
-    }
-    let apply_ms = apply_started.elapsed().as_millis() as u64;
     let etag_started = std::time::Instant::now();
     let etag = if is_db {
         let etag = compute_db_etag(&state, &next);
+        state.chat_store.forget_listed_chat_posts(&next);
+        let next_arc = Arc::new(next);
+        let next_gen = {
+            let mut cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.set_db_arc(next_arc);
+            cache.gen
+        };
+        state.patch_cache.lock().await.adopt_gen(next_gen);
+        // The kv writes land only after the DB patch succeeded.
+        if let Err(err) = apply_plugin_kv_ops(&state, &partition.kv_ops) {
+            record_persist_failure(&state, err.clone(), None, "patch:plugin-storage");
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, &err);
+        }
+        schedule_db_persist(state.clone(), "patch");
         *state.db_etag.lock().unwrap_or_else(|e| e.into_inner()) = Some(etag.clone());
         json!(etag)
     } else {
+        let encoded = msgpack::encode(&next);
+        if let Err(err) = state.db.kv_set(&decoded_key, &encoded) {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string());
+        }
         Value::Null
     };
+    let apply_ms = apply_started.elapsed().as_millis() as u64;
     let etag_ms = etag_started.elapsed().as_millis() as u64;
     let mut timings = json!({
         "queueMs": queue_ms,
@@ -2152,12 +2320,12 @@ async fn logs_get_route(State(state): State<Arc<AppState>>, headers: HeaderMap, 
     let filter = LogFilter {
         level: q.get("level").and_then(|v| v.as_str()).map(str::to_string),
         origin: q.get("origin").and_then(|v| v.as_str()).map(str::to_string),
-        since: q.get("since").and_then(|v| v.as_f64()).map(|v| v as u64),
+        since: query_param_u64(&q, "since"),
         exclude_levels: csv("exclude_levels"),
         exclude_origins: csv("exclude_origins"),
         exclude_background: q.get("exclude_background").and_then(|v| v.as_str()) == Some("1"),
-        before_id: q.get("before_id").and_then(|v| v.as_f64()).map(|v| v as i64),
-        limit: q.get("limit").and_then(|v| v.as_f64()).map(|v| v as i64),
+        before_id: query_param_i64(&q, "before_id").or_else(|| query_param_i64(&q, "beforeId")),
+        limit: query_param_i64(&q, "limit"),
     };
     let content = logs::query_logs(&state.log_store, &filter);
     let total = logs::count_logs(&state.log_store, &filter);
@@ -2270,11 +2438,55 @@ async fn plugin_storage_all_route(State(state): State<Arc<AppState>>, headers: H
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let body: String = PluginStorage::entries_raw(&state.db)
-        .into_iter()
-        .map(|(key, text)| format!("{}\n", serde_json::to_string(&[Value::String(key), Value::String(text)]).unwrap()))
-        .collect();
-    let mut res = Response::new(Body::from(body));
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(64);
+    let state2 = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let (start, end) = crate::db::prefix_range(crate::plugin_storage::PREFIX);
+        let mut cursor = start;
+        let mut chunk = String::with_capacity(64 * 1024);
+        loop {
+            let batch: Vec<(String, Vec<u8>)> = state2
+                .db
+                .with(|c| {
+                    let mut stmt = c.prepare_cached(
+                        "SELECT key, value FROM kv WHERE key >= ?1 AND key < ?2 ORDER BY key LIMIT 128",
+                    )?;
+                    let rows = stmt.query_map(rusqlite::params![&cursor, &end], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+                    })?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap_or_default();
+            if batch.is_empty() {
+                break;
+            }
+            for (k, raw) in &batch {
+                if k == crate::plugin_storage::MIGRATED_MARKER_KEY {
+                    continue;
+                }
+                let decoded_k = crate::plugin_storage::decode_key(k);
+                let text = String::from_utf8_lossy(raw);
+                if let Ok(line) = serde_json::to_string(&(decoded_k, text.as_ref())) {
+                    chunk.push_str(&line);
+                    chunk.push('\n');
+                }
+                if chunk.len() >= 64 * 1024 {
+                    let bytes = std::mem::take(&mut chunk).into_bytes();
+                    if tx.blocking_send(Ok(bytes::Bytes::from(bytes))).is_err() {
+                        return;
+                    }
+                    chunk = String::with_capacity(64 * 1024);
+                }
+            }
+            let last_key = &batch.last().unwrap().0;
+            cursor = format!("{last_key}\0");
+        }
+        if !chunk.is_empty() {
+            let _ = tx.blocking_send(Ok(bytes::Bytes::from(chunk.into_bytes())));
+        }
+    });
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    let mut res = Response::new(Body::from_stream(stream));
     res.headers_mut().insert("content-type", HeaderValue::from_static("application/x-ndjson; charset=utf-8"));
     res
 }
@@ -2285,11 +2497,22 @@ async fn manifests_stats_route(State(state): State<Arc<AppState>>, headers: Head
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let mut out = state.manifests.stats();
-    if let Some(map) = out.as_object_mut() {
-        map.insert("success".into(), json!(true));
+    let state2 = state.clone();
+    let runtime = db_cache_cached(&state).map(|db| manifests::asset_manifest_summary(&db));
+    let out = tokio::task::spawn_blocking(move || {
+        let mut out = state2.manifests.stats();
+        if let Some(map) = out.as_object_mut() {
+            map.insert("migration".into(), Value::Array(state2.manifests.list_migration_state()));
+            map.insert("runtime".into(), runtime.unwrap_or(Value::Null));
+            map.insert("success".into(), json!(true));
+        }
+        out
+    })
+    .await;
+    match out {
+        Ok(val) => Json(val).into_response(),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
     }
-    Json(out).into_response()
 }
 
 async fn manifests_owner_get_route(State(state): State<Arc<AppState>>, headers: HeaderMap, Path((kind, owner_id)): Path<(String, String)>) -> Response {
@@ -2323,8 +2546,8 @@ async fn manifests_page_route(State(state): State<Arc<AppState>>, headers: Heade
         return auth_resp(fail);
     }
     let q = httpx::query_json(&query);
-    let offset = q.get("offset").and_then(|v| v.as_i64()).unwrap_or(0);
-    let limit = q.get("limit").and_then(|v| v.as_i64()).unwrap_or(200);
+    let offset = query_param_i64(&q, "offset").unwrap_or(0);
+    let limit = query_param_i64(&q, "limit").unwrap_or(200);
     let search = q.get("search").and_then(|v| v.as_str()).unwrap_or("");
     match state.manifests.get_page(&manifest_id, offset, limit, search) {
         Some(page) => {
@@ -2374,7 +2597,7 @@ async fn manifests_owner_patch_route(State(state): State<Arc<AppState>>, headers
     if let Err(fail) = load_db_cache_if_missing(&state) {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
     }
-    let current = db_cache_view(&state).unwrap_or(json!({}));
+    let current = db_cache_view(&state).unwrap_or_else(|| Arc::new(json!({})));
     // locateAssetManifestOwner(): the owner must exist in the client view
     // before the SQLite live pointer advances.
     let Some((collection_key, index, descriptor_key, nested)) = locate_asset_manifest_owner(&current, &kind, &owner_id) else {
@@ -2503,55 +2726,74 @@ async fn bulk_read_route(State(state): State<Arc<AppState>>, headers: HeaderMap,
         return auth_resp(fail);
     }
     let content = drain_body(body).await;
-    let keys: Value = serde_json::from_slice(&content).unwrap_or(Value::Array(Vec::new()));
-    let keys: Vec<String> = keys.as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
-    let accepts_binary = headers.get("accept").and_then(|v| v.to_str().ok()).unwrap_or("").contains("application/octet-stream");
-    let resolve = |key: &str| -> Option<Vec<u8>> {
-        let mut value = if key.starts_with("inlay_info/") {
-            inlay::read_inlay_info_payload(&state.db, &state.save_dir, key.strip_prefix("inlay_info/").unwrap())
-        } else {
-            None
-        };
-        if value.is_none() {
-            value = state.db.kv_get(key);
-        }
-        value
+    let Ok(parsed_keys) = serde_json::from_slice::<Value>(&content) else {
+        return err_json(StatusCode::BAD_REQUEST, "Body must be a JSON array of keys");
     };
-    if accepts_binary {
-        let mut total = 4usize;
-        let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let Some(keys_arr) = parsed_keys.as_array() else {
+        return err_json(StatusCode::BAD_REQUEST, "Body must be a JSON array of keys");
+    };
+    if keys_arr.len() > BULK_READ_MAX_KEYS {
+        return err_json(StatusCode::PAYLOAD_TOO_LARGE, &format!("Too many keys requested in bulk-read (max {BULK_READ_MAX_KEYS})"));
+    }
+    let keys: Vec<String> = keys_arr
+        .iter()
+        .filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string))
+        .collect();
+    let accepts_binary = headers.get("accept").and_then(|v| v.to_str().ok()).unwrap_or("").contains("application/octet-stream");
+    let state2 = state.clone();
+    let work = tokio::task::spawn_blocking(move || -> Result<Response, Response> {
+        let resolve = |key: &str| -> Option<Vec<u8>> {
+            let mut value = if key.starts_with("inlay_info/") {
+                inlay::read_inlay_info_payload(&state2.db, &state2.save_dir, key.strip_prefix("inlay_info/").unwrap())
+            } else {
+                None
+            };
+            if value.is_none() {
+                value = state2.db.kv_get(key);
+            }
+            value
+        };
+        if accepts_binary {
+            let mut total = 4usize;
+            let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            for key in &keys {
+                let Some(value) = resolve(key) else { continue };
+                total = total.saturating_add(4 + key.len() + 4 + value.len());
+                if total > BULK_READ_MAX_BYTES {
+                    return Err(err_json(StatusCode::PAYLOAD_TOO_LARGE, "Bulk-read response exceeds maximum allowed size"));
+                }
+                entries.push((key.as_bytes().to_vec(), value));
+            }
+            let mut out = Vec::with_capacity(total);
+            out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+            for (key, value) in &entries {
+                out.extend_from_slice(&(key.len() as u32).to_be_bytes());
+                out.extend_from_slice(key);
+                out.extend_from_slice(&(value.len() as u32).to_be_bytes());
+                out.extend_from_slice(value);
+            }
+            let mut res = Response::new(Body::from(out));
+            res.headers_mut().insert("content-type", HeaderValue::from_static("application/octet-stream"));
+            return Ok(res);
+        }
+        let mut results: Vec<Value> = Vec::new();
+        let mut total = 2usize;
         for key in &keys {
             let Some(value) = resolve(key) else { continue };
-            total += 4 + key.len() + 4 + value.len();
+            total = total.saturating_add(key.len() + (value.len() * 4 / 3) + 32);
             if total > BULK_READ_MAX_BYTES {
-                return err_json(StatusCode::PAYLOAD_TOO_LARGE, "Bulk-read response exceeds maximum allowed size");
+                return Err(err_json(StatusCode::PAYLOAD_TOO_LARGE, "Bulk-read response exceeds maximum allowed size"));
             }
-            entries.push((key.as_bytes().to_vec(), value));
+            use base64::Engine;
+            results.push(json!({ "key": key, "value": base64::engine::general_purpose::STANDARD.encode(&value) }));
         }
-        let mut out = Vec::with_capacity(total);
-        out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
-        for (key, value) in &entries {
-            out.extend_from_slice(&(key.len() as u32).to_be_bytes());
-            out.extend_from_slice(key);
-            out.extend_from_slice(&(value.len() as u32).to_be_bytes());
-            out.extend_from_slice(value);
-        }
-        let mut res = Response::new(Body::from(out));
-        res.headers_mut().insert("content-type", HeaderValue::from_static("application/octet-stream"));
-        return res;
+        Ok(Json(results).into_response())
+    })
+    .await;
+    match work {
+        Ok(Ok(res)) | Ok(Err(res)) => res,
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
     }
-    let mut results: Vec<Value> = Vec::new();
-    let mut total = 2usize;
-    for key in &keys {
-        let Some(value) = resolve(key) else { continue };
-        total += key.len() + (value.len() * 4 / 3) + 32;
-        if total > BULK_READ_MAX_BYTES {
-            return err_json(StatusCode::PAYLOAD_TOO_LARGE, "Bulk-read response exceeds maximum allowed size");
-        }
-        use base64::Engine;
-        results.push(json!({ "key": key, "value": base64::engine::general_purpose::STANDARD.encode(&value) }));
-    }
-    Json(results).into_response()
 }
 
 async fn bulk_write_route(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Body) -> Response {
@@ -2567,43 +2809,80 @@ async fn bulk_write_route(State(state): State<Arc<AppState>>, headers: HeaderMap
         return resp;
     }
     let content = drain_body(body).await;
-    let entries: Value = serde_json::from_slice(&content).unwrap_or(Value::Array(Vec::new()));
-    let entries: Vec<Value> = entries.as_array().cloned().unwrap_or_default();
-    for entry in &entries {
+    let Ok(parsed_entries) = serde_json::from_slice::<Value>(&content) else {
+        return err_json(StatusCode::BAD_REQUEST, "Body must be a JSON array of {key, value}");
+    };
+    let Some(entries_arr) = parsed_entries.as_array() else {
+        return err_json(StatusCode::BAD_REQUEST, "Body must be a JSON array of {key, value}");
+    };
+    use base64::Engine;
+    let mut decoded_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(entries_arr.len());
+    for entry in entries_arr {
         let key = entry.get("key").and_then(|v| v.as_str()).unwrap_or("");
-        if key.is_empty() || entry.get("value").and_then(|v| v.as_str()).is_none() {
+        let Some(val_b64) = entry.get("value").and_then(|v| v.as_str()) else {
+            return err_json(StatusCode::BAD_REQUEST, "Each bulk-write entry requires string key and base64 value");
+        };
+        if key.is_empty() {
             return err_json(StatusCode::BAD_REQUEST, "Each bulk-write entry requires string key and base64 value");
         }
         if key == DB_BLOB_KEY || BULK_WRITE_RESERVED_PREFIXES.iter().any(|prefix| key.starts_with(prefix)) {
             return err_json_with(StatusCode::BAD_REQUEST, &format!("Key cannot be written through bulk-write: {key}"), json!({}));
         }
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(val_b64) else {
+            return err_json(StatusCode::BAD_REQUEST, &format!("Invalid base64 payload for key: {key}"));
+        };
+        decoded_entries.push((key.to_string(), bytes));
     }
-    use base64::Engine;
-    for entry in &entries {
-        let key = entry.get("key").and_then(|v| v.as_str()).unwrap_or("");
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(entry.get("value").and_then(|v| v.as_str()).unwrap_or(""));
-        if let Ok(bytes) = decoded {
-            let _ = state.db.kv_set(key, &bytes);
+    let _patch_guard = state.patch_lock.lock().await;
+    if let Some(resp) = import_gate(&state) {
+        return resp;
+    }
+    let count = decoded_entries.len();
+    let state2 = state.clone();
+    let written = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let now = now_ms() as i64;
+        for chunk in decoded_entries.chunks(BULK_BATCH) {
+            state2
+                .db
+                .with(|c| {
+                    let tx = c.transaction()?;
+                    {
+                        let mut stmt = tx.prepare_cached(
+                            "INSERT OR REPLACE INTO kv(key, value, updated_at) VALUES(?1, ?2, ?3)",
+                        )?;
+                        for (k, bytes) in chunk {
+                            stmt.execute(rusqlite::params![k, bytes, now])?;
+                        }
+                    }
+                    tx.commit()?;
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?;
         }
+        Ok(())
+    })
+    .await;
+    match written {
+        Ok(Ok(())) => Json(json!({ "success": true, "count": count })).into_response(),
+        Ok(Err(err)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, &err),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
     }
-    Json(json!({ "success": true, "count": entries.len() })).into_response()
 }
 
 // ── Storage dashboard ────────────────────────────────────────────────────────
 
 fn compute_asset_sweep(state: &AppState, include_assets: bool, asset_grace_ms: u64, include_remotes: bool) -> Value {
-    let db_obj;
-    let mut asset_victims: Vec<(String, usize)> = Vec::new();
+    let db_obj: Arc<Value>;
+    let mut asset_victims: Vec<(String, u64)> = Vec::new();
     let mut uncleanable: HashSet<String> = HashSet::new();
-    let mut assets: Vec<(String, usize)> = Vec::new();
+    let mut assets: Vec<(String, u64)> = Vec::new();
     if include_assets {
         if let Err(fail) = flush_pending_db(state) {
             return json!({ "error": fail });
         }
         let Some(raw) = state.db.kv_get(DB_BLOB_KEY) else { return json!({ "error": "No database blob" }) };
         let Ok(decoded) = decode_risu_save(&raw) else { return json!({ "error": "Database decode failed" }) };
-        db_obj = decoded;
+        db_obj = Arc::new(decoded);
         let mut names: Vec<String> = build_uncleanable_set(&db_obj, true);
         if let Err(err) = add_live_manifest_refs(&mut names, &state.manifests, &db_obj) {
             return json!({ "error": format!("Manifest reference scan failed — refusing to purge: {err}") });
@@ -2644,12 +2923,12 @@ fn compute_asset_sweep(state: &AppState, include_assets: bool, asset_grace_ms: u
         if let Err(fail) = load_db_cache_if_missing(state) {
             return json!({ "error": fail });
         }
-        if state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).db.is_none() {
+        let Some(cached) = db_cache_cached(state) else {
             return json!({ "error": "No database blob" });
-        }
-        db_obj = db_cache_view(state).unwrap();
+        };
+        db_obj = cached;
     }
-    let mut remote_victims: Vec<(String, usize)> = Vec::new();
+    let mut remote_victims: Vec<(String, u64)> = Vec::new();
     let mut meta_creates: Vec<String> = Vec::new();
     let mut remotes_scanned = 0usize;
     if include_remotes {
@@ -2662,17 +2941,21 @@ fn compute_asset_sweep(state: &AppState, include_assets: bool, asset_grace_ms: u
             character_ids.insert(stub.cha_id);
         }
         let remote_rows = state.db.kv_list_with_sizes("remotes/").unwrap_or_default();
+        let remote_non_meta_keys: HashSet<&str> = remote_rows
+            .iter()
+            .filter(|(k, _)| !k.ends_with(".meta"))
+            .map(|(k, _)| k.as_str())
+            .collect();
         let now = now_ms();
         for (key, size) in &remote_rows {
             if key.ends_with(".meta") {
                 continue;
             }
             remotes_scanned += 1;
-            let base = key.trim_start_matches("remotes/").to_string();
-            if !base.ends_with(".local.bin") {
+            let base = key.strip_prefix("remotes/").unwrap_or(key);
+            let Some(cha_id) = base.strip_suffix(".local.bin") else {
                 continue;
-            }
-            let cha_id = base.trim_end_matches(".local.bin");
+            };
             if character_ids.contains(cha_id) {
                 continue;
             }
@@ -2695,16 +2978,15 @@ fn compute_asset_sweep(state: &AppState, include_assets: bool, asset_grace_ms: u
             }
         }
         for (key, size) in &remote_rows {
-            if !key.ends_with(".meta") {
+            let Some(remote_key) = key.strip_suffix(".meta") else {
                 continue;
-            }
-            let remote_key = key.trim_end_matches(".meta").to_string();
-            if !remote_rows.iter().any(|(k, _)| *k == remote_key) {
+            };
+            if !remote_non_meta_keys.contains(remote_key) {
                 remote_victims.push((key.clone(), *size));
             }
         }
     }
-    let victims: Vec<(String, usize)> = asset_victims.iter().chain(remote_victims.iter()).cloned().collect();
+    let victims: Vec<(String, u64)> = asset_victims.iter().chain(remote_victims.iter()).cloned().collect();
     let now = now_ms();
     for meta_key in &meta_creates {
         let _ = state.db.kv_set(meta_key, format!("{{\"lastUsed\":{now}}}").as_bytes());
@@ -2713,7 +2995,7 @@ fn compute_asset_sweep(state: &AppState, include_assets: bool, asset_grace_ms: u
         let _ = state.db.kv_del(key);
     }
     let deleted = victims.len();
-    let bytes: usize = victims.iter().map(|(_, size)| *size).sum();
+    let bytes: u64 = victims.iter().map(|(_, size)| *size).fold(0u64, u64::saturating_add);
     if deleted > 0 {
         let _ = state.db.checkpoint_wal();
     }
@@ -2735,10 +3017,6 @@ async fn db_stats_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
     let state2 = state.clone();
     let payload = tokio::task::spawn_blocking(move || {
         let state = &state2;
-        if state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).db.is_none() {
-            let _patch_guard = state.patch_lock.blocking_lock();
-            let _ = load_db_cache_if_missing(state);
-        }
         let (page_size, page_count, freelist, auto_vacuum, journal_mode, chunk_stat, kv_rows, kv_total_bytes) = {
             let conn = state.db.conn();
             let pragma = |name: &str| -> i64 {
@@ -2758,7 +3036,9 @@ async fn db_stats_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         };
         let orphan_chunk_bytes = state.db.reclaimable_chunk_bytes().unwrap_or(0) as i64;
         let live_chunked = state.db.is_db_blob_chunked().unwrap_or(false);
+        let db_blob_size = state.db.kv_size(DB_BLOB_KEY).unwrap_or(0);
         let mut prefixes = serde_json::Map::new();
+        prefixes.insert(DB_BLOB_KEY.into(), json!({ "totalSize": db_blob_size, "count": if db_blob_size > 0 { 1 } else { 0 } }));
         let backup_keys = state.db.kv_list(DB_BACKUP_PREFIX).unwrap_or_default();
         let mut backup_total = 0i64;
         let mut backup_oldest: Option<i64> = None;
@@ -2776,11 +3056,22 @@ async fn db_stats_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
             }
         }
         prefixes.insert(DB_BACKUP_PREFIX.into(), json!({ "totalSize": backup_total, "count": backup_keys.len() }));
+        let mut assets_items: Vec<(String, u64)> = Vec::new();
+        let mut assets_bytes = 0u64;
+        let mut inlay_meta_bytes = 0u64;
+        let mut archive_bytes = 0u64;
         for prefix in ["assets/", "remotes/", "inlay/", "inlay_thumb/", "inlay_meta/", "inlay_info/", "coldstorage/", "archive/", "archive-meta/"] {
             let items = state.db.kv_list_with_sizes(prefix).unwrap_or_default();
-            // server.cjs reports logical (reassembled) sizes per kv key.
-            let total: i64 = items.iter().map(|(key, _)| state.db.kv_size(key).unwrap_or(0) as i64).sum();
-            prefixes.insert(prefix.into(), json!({ "totalSize": total, "count": items.len()}));
+            let total: u64 = items.iter().map(|(_, size)| *size).fold(0u64, u64::saturating_add);
+            if prefix == "assets/" {
+                assets_bytes = total;
+                assets_items = items.clone();
+            } else if prefix == "inlay_meta/" {
+                inlay_meta_bytes = total;
+            } else if prefix == "archive/" {
+                archive_bytes = total;
+            }
+            prefixes.insert(prefix.into(), json!({ "totalSize": total, "count": items.len() }));
         }
         let dir = &state.save_dir;
         let files = json!({
@@ -2792,7 +3083,9 @@ async fn db_stats_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         let disk = json!({ "free": free, "total": total });
         let bdir = bdir0;
         let (bfree, btotal) = disk_free_stat(&bdir);
-        let backup_disk = json!({ "free": bfree, "total": btotal, "path": bdir.to_string_lossy(), "sameAsSaveDir": bdir == *dir });
+        let same_as_save_dir = bdir == state.backups_dir
+            || same_device(dir, &bdir).unwrap_or_else(|| bdir == *dir);
+        let backup_disk = json!({ "free": bfree, "total": btotal, "path": bdir.to_string_lossy(), "sameAsSaveDir": same_as_save_dir });
         let mut file_backups = json!({ "count": 0, "totalSize": 0, "oldest": null, "newest": null });
         if let Ok(entries) = std::fs::read_dir(&bdir) {
             let mut count = 0;
@@ -2814,7 +3107,8 @@ async fn db_stats_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
             }
             file_backups = json!({ "count": count, "totalSize": size, "oldest": oldest, "newest": newest });
         }
-        let stripped = db_cache_view(state);
+        // Quick estimates from live in-memory cache only — never cold-decode database.bin for /api/db/stats.
+        let stripped = db_cache_cached(state);
         let mut trashed = json!({ "count": 0, "available": false });
         let mut orphan = json!({ "count": 0, "totalSize": 0, "available": false });
         let mut archive_orphan = json!({ "count": 0, "totalSize": 0, "available": false });
@@ -2827,7 +3121,7 @@ async fn db_stats_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                     if c.get("trashTime").and_then(|v| v.as_i64()).unwrap_or(0) != 0 { trash_count += 1; }
                 }
                 for stub in archived_stubs_of(view) {
-                    if stub.archived_at > 0 { trash_count += 1; }
+                    if stub.trashed_at.is_some() { trash_count += 1; }
                 }
                 trashed = json!({ "count": trash_count, "available": true });
                 // node wraps the whole scan in try/catch: a failing reference scan
@@ -2839,10 +3133,10 @@ async fn db_stats_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                     for bn in collect_plugin_storage_asset_refs(&state.db) { names.push(bn); }
                     let set: HashSet<String> = names.into_iter().collect();
                     let mut count = 0;
-                    let mut size = 0;
-                    for (key, item) in state.db.kv_list_with_sizes("assets/").unwrap_or_default() {
+                    let mut size = 0u64;
+                    for (key, item) in &assets_items {
                         let bn = stats_basename(&json!(key)).unwrap_or_default();
-                        if !set.contains(&bn) { count += 1; size += item; }
+                        if !set.contains(&bn) { count += 1; size = size.saturating_add(*item); }
                     }
                     Ok(json!({ "count": count, "totalSize": size, "available": true }))
                 })();
@@ -2851,7 +3145,15 @@ async fn db_stats_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                 }
             }
         }
-        let inlay_fs_bytes = sum_inlay_fs_bytes(state) as i64;
+        let inlay_fs_bytes = sum_inlay_fs_bytes(state);
+        let estimated_backup_size = estimate_server_backup_size_with(
+            state,
+            db_blob_size,
+            assets_bytes,
+            inlay_meta_bytes,
+            archive_bytes,
+            inlay_fs_bytes,
+        );
         json!({
             "files": files,
             "disk": disk,
@@ -2868,7 +3170,7 @@ async fn db_stats_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
             "prefixes": prefixes,
             "kvRows": kv_rows,
             "kvTotalBytes": kv_total_bytes,
-            "estimatedBackupSize": estimate_server_backup_size(state) as i64,
+            "estimatedBackupSize": estimated_backup_size,
             "inlayFsBytes": inlay_fs_bytes,
             "backups": {
                 "kv": { "count": backup_keys.len(), "totalSize": backup_total, "oldest": backup_oldest, "newest": backup_newest },
@@ -2896,31 +3198,37 @@ async fn db_stats_characters_route(State(state): State<Arc<AppState>>, headers: 
     let res = tokio::task::spawn_blocking(move || {
         let state = &state2;
         ensure_chat_store(state);
-        let raw = state.db.kv_get(DB_BLOB_KEY);
-        let Some(raw) = raw else {
-            return Ok(json!({ "characters": [], "orphan": { "count": 0, "totalSize": 0 }, "chatBytesNote": "estimate" }));
+        let db_obj: Arc<Value> = if let Some(cached) = db_cache_cached(state) {
+            cached
+        } else {
+            let Some(raw) = state.db.kv_get(DB_BLOB_KEY) else {
+                return Ok(json!({ "characters": [], "orphan": { "count": 0, "totalSize": 0 }, "chatBytesNote": "estimate" }));
+            };
+            let Ok(decoded) = decode_risu_save(&raw) else {
+                return Err((StatusCode::INTERNAL_SERVER_ERROR, "Database decode failed".to_string()));
+            };
+            Arc::new(decoded)
         };
-        let Ok(db_obj) = decode_risu_save(&raw) else {
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, "Database decode failed".to_string()));
-        };
-        let mut asset_size: Vec<(String, i64)> = Vec::new();
-        for (key, size) in state.db.kv_list_with_sizes("assets/").unwrap_or_default() {
-            asset_size.push((stats_basename(&json!(key)).unwrap_or_default(), size as i64));
-        }
-        let mut remote_size: Vec<(String, i64)> = Vec::new();
-        for (key, size) in state.db.kv_list_with_sizes("remotes/").unwrap_or_default() {
-            let bn = stats_basename(&json!(key)).unwrap_or_default();
-            let bn = bn.strip_suffix(".meta").unwrap_or(&bn).to_string();
-            let cha_id = bn.strip_suffix(".local.bin").unwrap_or(&bn).to_string();
-            if !cha_id.is_empty() {
-                remote_size.push((cha_id, size as i64));
+        let asset_rows = state.db.kv_list_with_sizes("assets/").unwrap_or_default();
+        let mut asset_size: HashMap<String, u64> = HashMap::with_capacity(asset_rows.len());
+        for (key, size) in &asset_rows {
+            if let Some(bn) = stats_basename(&json!(key)) {
+                asset_size.insert(bn, *size);
             }
         }
-        let remote_get = |id: &str| remote_size.iter().filter(|(k, _)| k == id).map(|(_, v)| *v).sum::<i64>();
+        let mut remote_size: HashMap<String, u64> = HashMap::new();
+        for (key, size) in state.db.kv_list_with_sizes("remotes/").unwrap_or_default() {
+            let bn = stats_basename(&json!(key)).unwrap_or_default();
+            let bn = bn.strip_suffix(".meta").unwrap_or(&bn);
+            let cha_id = bn.strip_suffix(".local.bin").unwrap_or(bn);
+            if !cha_id.is_empty() {
+                *remote_size.entry(cha_id.to_string()).or_insert(0) += size;
+            }
+        }
         let mut claimed: HashSet<String> = HashSet::new();
         let mut characters: Vec<Value> = Vec::new();
-        let chars = db_obj.get("characters").and_then(|c| c.as_array()).cloned().unwrap_or_default();
-        for cha in &chars {
+        let chars = db_obj.get("characters").and_then(|c| c.as_array());
+        for cha in chars.into_iter().flatten() {
             let mut refs: Vec<String> = Vec::new();
             let mut collect = |v: Option<&Value>| { if let Some(v) = v { if let Some(bn) = stats_basename(v) { refs.push(bn); } } };
             collect(cha.get("image"));
@@ -2929,6 +3237,10 @@ async fn db_stats_characters_route(State(state): State<Arc<AppState>>, headers: 
             }
             if let Some(list) = cha.get("additionalAssets").and_then(|e| e.as_array()) {
                 for em in list { collect(em.get(1)); }
+            } else if let Some(mid) = cha.get("additionalAssetManifest").and_then(|d| d.get("id")).and_then(|v| v.as_str()) {
+                if let Some(items) = state.manifests.load_items(mid) {
+                    for em in items.as_array().into_iter().flatten() { collect(em.get(1)); }
+                }
             }
             if let Some(files) = cha.get("vits").and_then(|v| v.get("files")).and_then(|f| f.as_object()) {
                 for value in files.values() { collect(Some(value)); }
@@ -2936,29 +3248,34 @@ async fn db_stats_characters_route(State(state): State<Arc<AppState>>, headers: 
             if let Some(list) = cha.get("ccAssets").and_then(|a| a.as_array()) {
                 for a in list { collect(a.get("uri")); }
             }
-            let mut img_bytes = 0i64;
+            let mut img_bytes = 0u64;
             for bn in &refs {
                 if claimed.contains(bn) { continue; }
-                if let Some((_, sz)) = asset_size.iter().find(|(k, _)| k == bn) {
-                    img_bytes += sz;
+                if let Some(sz) = asset_size.get(bn) {
+                    img_bytes = img_bytes.saturating_add(*sz);
                     claimed.insert(bn.clone());
                 }
             }
-            let remote_bytes = remote_get(cha.get("chaId").and_then(|v| v.as_str()).unwrap_or(""));
-            let char_chats = state.chat_store.chats_of(cha.get("chaId").and_then(|v| v.as_str()).unwrap_or(""));
-            let chat_bytes: i64 = char_chats.map(|m| m.values().map(|c| c.to_string().len() as i64).sum()).unwrap_or(0);
-            let mut card = cha.as_object().cloned().unwrap_or_default();
-            card.remove("chats");
-            let card_bytes = serde_json::to_string(&Value::Object(card)).map(|t| t.len() as i64).unwrap_or(0);
+            let cha_id = cha.get("chaId").and_then(|v| v.as_str()).unwrap_or("");
+            let remote_bytes = remote_size.get(cha_id).copied().unwrap_or(0);
+            let mut chat_bytes = state.chat_store.chats_bytes_of(cha_id);
+            if chat_bytes == 0 && !state.chat_store.is_initialized() {
+                if let Some(list) = cha.get("chats").and_then(|c| c.as_array()) {
+                    chat_bytes = list.iter().map(|c| json_byte_len_without_key(c, None)).fold(0u64, u64::saturating_add);
+                }
+            }
+            let card_bytes = json_byte_len_without_key(cha, Some("chats"));
+            let total_img = img_bytes.saturating_add(remote_bytes);
+            let total_bytes = card_bytes.saturating_add(total_img).saturating_add(chat_bytes);
             characters.push(json!({
-                "chaId": cha.get("chaId").and_then(|v| v.as_str()).unwrap_or(""),
+                "chaId": cha_id,
                 "name": cha.get("name").and_then(|v| v.as_str()).unwrap_or(""),
                 "image": cha.get("image").and_then(|v| v.as_str()).unwrap_or(""),
                 "trashed": cha.get("trashTime").and_then(|v| v.as_i64()).unwrap_or(0) != 0,
                 "cardBytes": card_bytes,
-                "imgBytes": img_bytes + remote_bytes,
+                "imgBytes": total_img,
                 "chatBytes": chat_bytes,
-                "totalBytes": card_bytes + img_bytes + remote_bytes + chat_bytes,
+                "totalBytes": total_bytes,
             }));
         }
         for stub in archived_stubs_of(&db_obj) {
@@ -2967,30 +3284,30 @@ async fn db_stats_characters_route(State(state): State<Arc<AppState>>, headers: 
                 Some(meta) => meta.get("assetRefs").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_else(|| vec![stub.stub.get("image").and_then(|v| v.as_str()).unwrap_or("").to_string()]),
                 None => vec![stub.stub.get("image").and_then(|v| v.as_str()).unwrap_or("").to_string()],
             };
-            let mut img_bytes = remote_get(&stub.cha_id);
+            let mut img_bytes = remote_size.get(&stub.cha_id).copied().unwrap_or(0);
             for reference in &refs {
                 let bn = stats_basename(&json!(reference)).unwrap_or_default();
                 if bn.is_empty() || claimed.contains(&bn) { continue; }
-                if let Some((_, sz)) = asset_size.iter().find(|(k, _)| k == &bn) {
-                    img_bytes += sz;
+                if let Some(sz) = asset_size.get(&bn) {
+                    img_bytes = img_bytes.saturating_add(*sz);
                     claimed.insert(bn);
                 }
             }
-            let card_bytes = meta.as_ref().and_then(|m| m.get("cardBytes")).and_then(|v| v.as_i64()).unwrap_or(0);
-            let chat_bytes = meta.as_ref().and_then(|m| m.get("chatBytes")).and_then(|v| v.as_i64()).unwrap_or(0);
+            let card_bytes = meta.as_ref().and_then(|m| m.get("cardBytes")).and_then(|v| v.as_u64()).unwrap_or(0);
+            let chat_bytes = meta.as_ref().and_then(|m| m.get("chatBytes")).and_then(|v| v.as_u64()).unwrap_or(0);
             let archived_at = stub.archived_at;
             let payload = state.db.kv_size(&archive_key(&stub.cha_id, archived_at)).unwrap_or(0);
             characters.push(json!({
                 "chaId": stub.cha_id,
                 "name": stub.name,
                 "image": stub.stub.get("image").and_then(|v| v.as_str()).unwrap_or(""),
-                "trashed": false,
+                "trashed": stub.trashed_at.is_some(),
                 "archived": true,
                 "archiveMissing": meta.is_none() || payload == 0,
                 "cardBytes": card_bytes,
                 "imgBytes": img_bytes,
                 "chatBytes": chat_bytes,
-                "totalBytes": card_bytes + img_bytes + chat_bytes,
+                "totalBytes": card_bytes.saturating_add(img_bytes).saturating_add(chat_bytes),
             }));
         }
         let mut orphan = json!({ "count": 0, "totalSize": 0, "available": false });
@@ -3002,15 +3319,15 @@ async fn db_stats_characters_route(State(state): State<Arc<AppState>>, headers: 
                 for bn in collect_plugin_storage_asset_refs(&state.db) { names.push(bn); }
                 let set: HashSet<String> = names.into_iter().collect();
                 let mut count = 0;
-                let mut total = 0i64;
-                for (key, size) in state.db.kv_list_with_sizes("assets/").unwrap_or_default() {
+                let mut total = 0u64;
+                for (key, size) in &asset_rows {
                     let bn = stats_basename(&json!(key)).unwrap_or_default();
-                    if !set.contains(&bn) { count += 1; total += size as i64; }
+                    if !set.contains(&bn) { count += 1; total = total.saturating_add(*size); }
                 }
                 orphan = json!({ "count": count, "totalSize": total, "available": true });
             }
         }
-        characters.sort_by(|a, b| b.get("totalBytes").and_then(|v| v.as_i64()).unwrap_or(0).cmp(&a.get("totalBytes").and_then(|v| v.as_i64()).unwrap_or(0)).then_with(|| b.get("archived").is_some().cmp(&a.get("archived").is_some())));
+        characters.sort_by(|a, b| b.get("totalBytes").and_then(|v| v.as_u64()).unwrap_or(0).cmp(&a.get("totalBytes").and_then(|v| v.as_u64()).unwrap_or(0)).then_with(|| b.get("archived").is_some().cmp(&a.get("archived").is_some())));
         let etag = state.db_etag.lock().unwrap_or_else(|e| e.into_inner()).clone();
         Ok(json!({
             "characters": characters,
@@ -3034,41 +3351,56 @@ async fn db_stats_modules_route(State(state): State<Arc<AppState>>, headers: Hea
     let state2 = state.clone();
     let res = tokio::task::spawn_blocking(move || {
         let state = &state2;
-        let Some(raw) = state.db.kv_get(DB_BLOB_KEY) else {
-            return json!({ "modules": [] });
+        let db_obj: Arc<Value> = if let Some(cached) = db_cache_cached(state) {
+            cached
+        } else {
+            let Some(raw) = state.db.kv_get(DB_BLOB_KEY) else {
+                return json!({ "modules": [] });
+            };
+            let Ok(decoded) = decode_risu_save(&raw) else {
+                return json!({ "modules": [] });
+            };
+            Arc::new(decoded)
         };
-        let Ok(db_obj) = decode_risu_save(&raw) else {
-            return json!({ "modules": [] });
-        };
-        let asset_size: HashMap<String, usize> = state
-            .db
-            .kv_list_with_sizes("assets/")
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|(key, size)| stats_basename(&json!(key)).map(|bn| (bn, *size)))
-            .collect();
-        let list = db_obj.get("modules").and_then(|m| m.as_array()).cloned().unwrap_or_default();
+        let mut asset_size: HashMap<String, u64> = HashMap::new();
+        for (key, size) in state.db.kv_list_with_sizes("assets/").unwrap_or_default() {
+            if let Some(bn) = stats_basename(&json!(key)) {
+                asset_size.insert(bn, size);
+            }
+        }
+        let list = db_obj.get("modules").and_then(|m| m.as_array());
         let mut modules: Vec<Value> = Vec::new();
-        for m in &list {
+        for m in list.into_iter().flatten() {
             let id = m.get("id").or_else(|| m.get("namespace")).or_else(|| m.get("name")).and_then(|v| v.as_str()).unwrap_or("");
             let name = m.get("name").or_else(|| m.get("namespace")).and_then(|v| v.as_str()).unwrap_or("");
-            let mut body = m.as_object().unwrap().clone();
-            body.remove("assets");
-            let body_bytes = serde_json::to_string(&Value::Object(body)).map(|s| s.len()).unwrap_or(0);
+            let body_bytes = json_byte_len_without_key(m, Some("assets"));
             let mut seen = HashSet::new();
-            let mut asset_bytes = 0usize;
-            for a in m.get("assets").and_then(|a| a.as_array()).unwrap_or(&Vec::new()) {
-                let Some(bn) = a.get(1).and_then(|v| v.as_str()).and_then(|v| stats_basename(&json!(v))) else { continue };
-                if !seen.insert(bn.clone()) {
-                    continue;
+            let mut asset_bytes = 0u64;
+            if let Some(assets) = m.get("assets").and_then(|a| a.as_array()) {
+                for a in assets {
+                    let Some(bn) = a.get(1).and_then(|v| v.as_str()).and_then(|v| stats_basename(&json!(v))) else { continue };
+                    if seen.insert(bn.clone()) {
+                        if let Some(size) = asset_size.get(&bn) {
+                            asset_bytes = asset_bytes.saturating_add(*size);
+                        }
+                    }
                 }
-                if let Some(size) = asset_size.get(&bn) {
-                    asset_bytes += *size;
+            } else if let Some(mid) = m.get("assetManifest").and_then(|d| d.get("id")).and_then(|v| v.as_str()) {
+                if let Some(items) = state.manifests.load_items(mid) {
+                    for a in items.as_array().into_iter().flatten() {
+                        let Some(bn) = a.get(1).and_then(|v| v.as_str()).and_then(|v| stats_basename(&json!(v))) else { continue };
+                        if seen.insert(bn.clone()) {
+                            if let Some(size) = asset_size.get(&bn) {
+                                asset_bytes = asset_bytes.saturating_add(*size);
+                            }
+                        }
+                    }
                 }
             }
-            modules.push(json!({ "id": id, "name": name, "bodyBytes": body_bytes, "assetBytes": asset_bytes, "totalBytes": body_bytes + asset_bytes }));
+            let total_bytes = body_bytes.saturating_add(asset_bytes);
+            modules.push(json!({ "id": id, "name": name, "bodyBytes": body_bytes, "assetBytes": asset_bytes, "totalBytes": total_bytes }));
         }
-        modules.sort_by(|a, b| b["totalBytes"].as_i64().unwrap().cmp(&a["totalBytes"].as_i64().unwrap()));
+        modules.sort_by(|a, b| b["totalBytes"].as_u64().unwrap_or(0).cmp(&a["totalBytes"].as_u64().unwrap_or(0)));
         json!({ "modules": modules, "etag": state.db_etag.lock().unwrap_or_else(|e| e.into_inner()).clone() })
     })
     .await;
@@ -3562,7 +3894,7 @@ async fn backup_server_save_route(State(state): State<Arc<AppState>>, headers: H
                 let (entries, db_value) = backups::collect_export_entries(&state2, false, false, false)
                     .map_err(|err| format!("Backup collect failed: {err}"))?;
                 let total_entries = entries.len() + usize::from(db_value.is_some());
-                let total_bytes: u64 = entries.iter().map(|entry| entry.size as u64).sum::<u64>()
+                let total_bytes: u64 = entries.iter().map(|entry| entry.size).sum::<u64>()
                     + db_value.as_ref().map(|value| value.len() as u64).unwrap_or(0);
                 let file = std::fs::File::create(&tmp).map_err(|err| format!("Backup write failed: {err}"))?;
                 let mut out = std::io::BufWriter::new(file);
@@ -3609,7 +3941,7 @@ async fn backup_server_save_route(State(state): State<Arc<AppState>>, headers: H
     let body = Body::from_stream(stream);
     let mut res = Response::new(body);
     res.headers_mut().insert("content-type", HeaderValue::from_static("application/x-ndjson"));
-    res.headers_mut().insert("cache-control", HeaderValue::from_static("no-cache"));
+    res.headers_mut().insert("cache-control", HeaderValue::from_static("no-cache, no-transform"));
     res
 }
 
@@ -3684,6 +4016,7 @@ async fn backup_server_restore_route(State(state): State<Arc<AppState>>, headers
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(|line| Ok::<bytes::Bytes, std::io::Error>(line.into()));
     let mut res = Response::new(Body::from_stream(stream));
     res.headers_mut().insert("content-type", HeaderValue::from_static("application/x-ndjson"));
+    res.headers_mut().insert("cache-control", HeaderValue::from_static("no-cache, no-transform"));
     res
 }
 
@@ -3757,8 +4090,15 @@ async fn chat_content_post_route(
     let bytes = drain_body(body).await;
     // content-encoding: gzip — the client compresses big saves.
     let bytes = if headers.get("content-encoding").and_then(|v| v.to_str().ok()) == Some("gzip") {
+        const CHAT_MAX_GUNZIP_BYTES: usize = 256 * 1024 * 1024;
         let mut inflated = Vec::new();
-        match flate2::read::MultiGzDecoder::new(bytes.as_slice()).read_to_end(&mut inflated) {
+        match flate2::read::MultiGzDecoder::new(bytes.as_slice())
+            .take((CHAT_MAX_GUNZIP_BYTES + 1) as u64)
+            .read_to_end(&mut inflated)
+        {
+            Ok(_) if inflated.len() > CHAT_MAX_GUNZIP_BYTES => {
+                return err_json(StatusCode::PAYLOAD_TOO_LARGE, "Compressed chat payload exceeds maximum allowed size");
+            }
             Ok(_) => inflated,
             Err(_) => return err_json(StatusCode::BAD_REQUEST, "Invalid binary chat data"),
         }
@@ -3804,8 +4144,8 @@ async fn chat_content_post_route(
     state.chat_store.set_chat(&cha_id, &expected, chat_data);
     // recordChatPost reads dbCache as it stands — a cold load here would
     // rebuild the store and drop the body just posted.
-    let listed_in = state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).db.clone();
-    state.chat_store.record_chat_post(listed_in.as_ref(), &cha_id, &expected);
+    let listed_in = db_cache_cached(&state);
+    state.chat_store.record_chat_post(listed_in.as_deref(), &cha_id, &expected);
     let _ = chat_index;
     schedule_db_persist(state.clone(), "chat-content");
     Json(json!({ "success": true })).into_response()
@@ -4280,7 +4620,6 @@ fn archive_result_response(result: Result<Value, ArchiveWriteResult>) -> Respons
 }
 
 async fn character_archive_route(State(state): State<Arc<AppState>>, headers: HeaderMap, Path(cha_id): Path<String>, raw: Body) -> Response {
-    let body = lenient_json(raw).await;
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
@@ -4292,6 +4631,7 @@ async fn character_archive_route(State(state): State<Arc<AppState>>, headers: He
     if !is_archivable_cha_id(&cha_id) {
         return err_json_with(StatusCode::BAD_REQUEST, "Invalid character id", json!({ "code": "ARCHIVE_BAD_ID" }));
     }
+    let body = lenient_json(raw).await;
     let _patch_guard = state.patch_lock.lock().await;
     if let Err(fail) = flush_pending_db_unlocked(&state) {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
@@ -4343,7 +4683,7 @@ async fn character_archive_batch_route(State(state): State<Arc<AppState>>, heade
             continue;
         }
         match write_archive_row(&state, &db, cha_id, accept_lost_chats) {
-            Ok(stub) => results.push(json!({ "chaId": cha_id, "ok": true, "stub": stub["stub"] })),
+            Ok(stub) => results.push(json!({ "chaId": cha_id, "ok": true, "stub": stub })),
             Err(err) => results.push(json!({ "chaId": cha_id, "ok": false, "error": err.error, "code": err.code })),
         }
     }
@@ -4351,7 +4691,6 @@ async fn character_archive_batch_route(State(state): State<Arc<AppState>>, heade
 }
 
 async fn character_activate_route(State(state): State<Arc<AppState>>, headers: HeaderMap, Path(cha_id): Path<String>, raw: Body) -> Response {
-    let body = lenient_json(raw).await;
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
@@ -4363,6 +4702,7 @@ async fn character_activate_route(State(state): State<Arc<AppState>>, headers: H
     if !is_archivable_cha_id(&cha_id) {
         return err_json_with(StatusCode::BAD_REQUEST, "Invalid character id", json!({ "code": "ARCHIVE_BAD_ID" }));
     }
+    let body = lenient_json(raw).await;
     let _patch_guard = state.patch_lock.lock().await;
     if let Err(fail) = flush_pending_db_unlocked(&state) {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
@@ -4458,7 +4798,7 @@ async fn character_archived_inline_route(State(state): State<Arc<AppState>>, hea
     let _patch_guard = state.patch_lock.lock().await;
     let _ = flush_pending_db_unlocked(&state);
     let view = db_cache_view(&state);
-    let stubs: Vec<Value> = view.as_ref().map(archived_stubs_of).unwrap_or_default().into_iter().map(|s| json!({ "chaId": s.cha_id, "name": s.name, "archivedAt": s.archived_at, "stub": s.stub })).collect();
+    let stubs: Vec<Value> = view.as_deref().map(archived_stubs_of).unwrap_or_default().into_iter().map(|s| json!({ "chaId": s.cha_id, "name": s.name, "archivedAt": s.archived_at, "stub": s.stub })).collect();
     let mut shell = json!({ "characters": [], "nodeOnlyArchivedCharacters": stubs });
     if let Err(err) = inline_archived_characters(&state, &mut shell) {
         if err.contains("missing") {
@@ -4506,7 +4846,7 @@ async fn character_archive_delete_route(State(state): State<Arc<AppState>>, head
     }
     let payload_keys = list_archive_payload_keys_for(&state.db, &cha_id);
     let meta_keys = state.db.kv_list(&format!("{ARCHIVE_META_PREFIX}{cha_id}/")).unwrap_or_default();
-    let bytes: usize = payload_keys.iter().map(|key| state.db.kv_size(key).unwrap_or(0)).sum();
+    let bytes: u64 = payload_keys.iter().map(|key| state.db.kv_size(key).unwrap_or(0)).fold(0u64, u64::saturating_add);
     for key in &payload_keys {
         let _ = state.db.kv_del(key);
     }
@@ -4959,15 +5299,26 @@ async fn body_limit_middleware(State(state): State<Arc<AppState>>, req: Request,
     }
     let authenticated = !hub && auth::check_auth_quiet(&state, req.headers());
     let limit = if authenticated { httpx::JSON_LIMIT as u64 } else { PUBLIC_LIMIT };
-    let content_length: Option<u64> = req
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse().ok());
-    if let Some(len) = content_length {
+    let drain_ceiling = 3 * httpx::JSON_LIMIT as u64;
+    let mut parsed_content_length: Option<u64> = None;
+    for value in req.headers().get_all(header::CONTENT_LENGTH) {
+        let Ok(raw) = value.to_str() else {
+            return err_json(StatusCode::BAD_REQUEST, "Invalid Content-Length header");
+        };
+        let Ok(len) = raw.trim().parse::<u64>() else {
+            return err_json(StatusCode::BAD_REQUEST, "Invalid Content-Length header");
+        };
+        if let Some(prev) = parsed_content_length {
+            if prev != len {
+                return err_json(StatusCode::BAD_REQUEST, "Conflicting Content-Length headers");
+            }
+        }
+        parsed_content_length = Some(len);
+    }
+    if let Some(len) = parsed_content_length {
         if len > limit {
             // Drain frames without buffering (bounded) so fetch/undici gets 413 cleanly.
-            drain_bounded(req.into_body(), 3 * httpx::JSON_LIMIT as u64).await;
+            drain_bounded(req.into_body(), drain_ceiling).await;
             return payload_too_large_response();
         }
         return next.run(req).await;
@@ -4985,7 +5336,7 @@ async fn body_limit_middleware(State(state): State<Arc<AppState>>, req: Request,
     while let Some(frame) = body.frame().await {
         let Ok(frame) = frame else { break };
         if let Some(data) = frame.data_ref() {
-            if buf.len() as u64 + data.len() as u64 > limit {
+            if (buf.len() as u64).saturating_add(data.len() as u64) > limit {
                 over_limit = true;
                 break;
             }
@@ -4993,7 +5344,7 @@ async fn body_limit_middleware(State(state): State<Arc<AppState>>, req: Request,
         }
     }
     if over_limit {
-        drain_bounded(body, 3 * httpx::JSON_LIMIT as u64).await;
+        drain_bounded(body, drain_ceiling).await;
         return payload_too_large_response();
     }
     next.run(axum::extract::Request::from_parts(parts, Body::from(buf))).await
@@ -5057,7 +5408,6 @@ impl tower_http::compression::Predicate for ShouldCompress {
             .unwrap_or("")
             .to_ascii_lowercase();
         if ct.contains("text/event-stream")
-            || ct.contains("application/x-ndjson")
             || ct.starts_with("image/")
             || ct.starts_with("video/")
             || ct.starts_with("audio/")

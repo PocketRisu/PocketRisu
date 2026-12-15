@@ -24,6 +24,7 @@ fn flat_name_re() -> &'static Regex {
 
 pub fn is_invalid_backup_path_segment(segment: &str) -> bool {
     segment.is_empty()
+        || segment.contains('\0')
         || segment.contains('\\')
         || segment.starts_with('/')
         || segment.contains("../")
@@ -56,23 +57,33 @@ pub struct ParsedEntry {
     pub format: &'static str,
 }
 
+pub struct ColdBackupEntry {
+    pub buffer: Vec<u8>,
+    pub backup_name: String,
+    pub sort_key: String,
+    pub size: usize,
+}
+
 pub fn parse_cold_storage_json_buffer(buffer: &[u8], allow_plain_json: bool) -> Result<ParsedEntry, String> {
-    let mut decoder = GzDecoder::new(buffer);
+    let mut decoder = GzDecoder::new(buffer).take((COLD_STORAGE_MAX_GUNZIP_BYTES + 1) as u64);
     let mut out = Vec::new();
-    match decoder.read_to_end(&mut out) {
-        Ok(_) if out.len() <= COLD_STORAGE_MAX_GUNZIP_BYTES => {
-            let text = String::from_utf8_lossy(&out).into_owned();
-            return serde_json::from_str(&text)
-                .map(|cold_data| ParsedEntry { cold_data, format: "gzip" })
-                .map_err(|e| format!("json: {e}"));
+    if decoder.read_to_end(&mut out).is_ok() {
+        if out.len() > COLD_STORAGE_MAX_GUNZIP_BYTES {
+            return Err("cold storage payload exceeds size limit".into());
         }
-        _ => {}
+        return serde_json::from_slice(&out)
+            .or_else(|_| serde_json::from_str(&String::from_utf8_lossy(&out)))
+            .map(|cold_data| ParsedEntry { cold_data, format: "gzip" })
+            .map_err(|e| format!("json: {e}"));
     }
     if !allow_plain_json {
         return Err("gunzip failed".into());
     }
-    let text = String::from_utf8_lossy(buffer).into_owned();
-    serde_json::from_str(&text)
+    if buffer.len() > COLD_STORAGE_MAX_GUNZIP_BYTES {
+        return Err("cold storage payload exceeds size limit".into());
+    }
+    serde_json::from_slice(buffer)
+        .or_else(|_| serde_json::from_str(&String::from_utf8_lossy(buffer)))
         .map(|cold_data| ParsedEntry { cold_data, format: "plain-json" })
         .map_err(|e| format!("json: {e}"))
 }
@@ -122,11 +133,14 @@ pub fn read_cold_storage_json_entry(
     let Some(value) = value else { return Ok(None) };
     let allow_plain = allow_plain_json_fallback || storage_key != canonical_key;
     let parsed = parse_cold_storage_json_buffer(&value, allow_plain)?;
-    if migrate_legacy && (storage_key != canonical_key || parsed.format != "gzip") {
-        let _ = db.kv_set(&canonical_key, &encode_cold_storage_canonical_buffer(&parsed.cold_data));
-        if storage_key != canonical_key {
-            let _ = db.kv_del(&storage_key);
-        }
+    if migrate_legacy
+        && (storage_key != canonical_key || parsed.format != "gzip")
+        && db
+            .kv_set(&canonical_key, &encode_cold_storage_canonical_buffer(&parsed.cold_data))
+            .is_ok()
+        && storage_key != canonical_key
+    {
+        let _ = db.kv_del(&storage_key);
     }
     Ok(Some(ColdStorageEntry {
         cold_data: parsed.cold_data,
@@ -136,7 +150,7 @@ pub fn read_cold_storage_json_entry(
     }))
 }
 
-pub fn list_cold_storage_backup_entries(db: &Db) -> Result<Vec<Value>, String> {
+pub fn list_cold_storage_backup_entries(db: &Db) -> Result<Vec<ColdBackupEntry>, String> {
     let mut canonical: Vec<String> = db.kv_list("coldstorage/").unwrap_or_default();
     canonical.sort();
     canonical.dedup();
@@ -146,12 +160,14 @@ pub fn list_cold_storage_backup_entries(db: &Db) -> Result<Vec<Value>, String> {
             return Err(format!("[ColdStorage] missing cold storage entry while exporting: {storage_key}"));
         };
         let plain_json = serde_json::to_vec(&entry.cold_data).unwrap();
-        out.push(json!({
-            "buffer": plain_json,
-            "backupName": to_cold_storage_backup_name(&storage_key)?,
-            "sortKey": to_cold_storage_backup_name(&storage_key)?,
-            "size": plain_json.len(),
-        }));
+        let backup_name = to_cold_storage_backup_name(&storage_key)?;
+        let size = plain_json.len();
+        out.push(ColdBackupEntry {
+            buffer: plain_json,
+            sort_key: backup_name.clone(),
+            backup_name,
+            size,
+        });
     }
     Ok(out)
 }
@@ -281,8 +297,8 @@ pub fn restore_cold_storage_characters_in_db(db: &Db, db_obj: &mut Value) -> Col
     result
 }
 
-pub fn read_cold_plugin_item(db: &Db, cold_id: &str) -> Option<Value> {
-    read_cold_storage_json_entry(db, cold_id, true, false).ok().flatten().map(|entry| entry.cold_data)
+pub fn read_cold_plugin_item(db: &Db, cold_id: &str) -> Result<Option<Value>, String> {
+    Ok(read_cold_storage_json_entry(db, cold_id, true, false)?.map(|entry| entry.cold_data))
 }
 
 pub fn append_plugin_storage_recovery(db_obj: &mut Value, record: Value) {
@@ -330,5 +346,10 @@ mod tests {
         let entry = read_cold_storage_json_entry(&db, "k2", true, true).unwrap().unwrap();
         assert_eq!(entry.format, "plain-json");
         assert_eq!(db.kv_get("coldstorage/k2").unwrap(), encode_cold_storage_canonical_buffer(&json!({"a": 1})));
+        assert!(is_invalid_backup_path_segment("bad\0name"));
+        let entries = list_cold_storage_backup_entries(&db).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(read_cold_plugin_item(&db, "k1").unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

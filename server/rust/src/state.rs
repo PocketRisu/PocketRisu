@@ -211,12 +211,16 @@ impl RateLimiter {
         if !buckets.contains_key(key) && buckets.len() >= RATE_LIMITER_PRUNE_THRESHOLD {
             buckets.retain(|_, (_, _, expires_at)| *expires_at > now);
             if buckets.len() >= RATE_LIMITER_HARD_CAP {
-                // Evict the oldest bucket when flooded by distinct peer IPs within one window.
-                if let Some(oldest_key) = buckets
+                // Evict the oldest quarter in O(N) amortized when flooded by distinct peer IPs.
+                let mut entries: Vec<(u64, String)> = buckets
                     .iter()
-                    .min_by_key(|(_, (_, _, expires_at))| *expires_at)
-                    .map(|(k, _)| k.clone())
-                {
+                    .map(|(k, (_, _, exp))| (*exp, k.clone()))
+                    .collect();
+                let evict = entries.len().clamp(1, RATE_LIMITER_HARD_CAP / 4);
+                if evict < entries.len() {
+                    entries.select_nth_unstable_by_key(evict, |(exp, _)| *exp);
+                }
+                for (_, oldest_key) in entries.into_iter().take(evict) {
                     buckets.remove(&oldest_key);
                 }
             }
@@ -259,7 +263,7 @@ impl Default for RateLimiter {
 pub struct DbCache {
     pub loaded: bool,
     pub hash: u32,
-    pub db: Option<Value>,
+    pub db: Option<Arc<Value>>,
     pub updated_at: i64,
     pub etag: String,
     pub chunked: bool,
@@ -279,6 +283,10 @@ pub struct DbCache {
 impl DbCache {
     /// Swap the document and retire the patch cache's per-key state.
     pub fn set_db(&mut self, db: Value) {
+        self.set_db_arc(Arc::new(db));
+    }
+
+    pub fn set_db_arc(&mut self, db: Arc<Value>) {
         self.db = Some(db);
         self.gen = GLOBAL_DB_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -395,6 +403,8 @@ pub struct AppState {
     pub local_origins_cache: Mutex<Option<LocalOriginsCacheEntry>>,
     /// Cached Sionyw hub OAuth access token `(token, expires_at_ms)`.
     pub sionyw_token_cache: TokioMutex<Option<(String, u64)>>,
+    /// Bounds concurrent cold-cache WebP thumbnail decodes/encodes.
+    pub inlay_thumb_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 pub type LocalOriginsCacheEntry = (u64, u16, Arc<std::collections::HashSet<String>>);
@@ -449,14 +459,17 @@ impl AppState {
     pub fn new(db: SharedDb, save_dir: PathBuf, dist_dir: Option<PathBuf>) -> Arc<Self> {
         // server.cjs: default backups dir is <cwd>/backups, overridable by the
         // kv config key written by /api/backup/server/path.
-        let backups_dir = db
+        let default_backups_dir = std::env::current_dir().unwrap_or_else(|_| save_dir.clone()).join("backups");
+        let configured_backup_path = db
             .kv_get("config/server-backup-path")
             .map(|v| String::from_utf8_lossy(&v).trim().to_string())
-            .filter(|v| !v.is_empty())
+            .filter(|v| !v.is_empty());
+        let active_backups_dir = configured_backup_path
+            .as_deref()
             .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| save_dir.clone()).join("backups"));
+            .unwrap_or_else(|| default_backups_dir.clone());
         let logs_dir = save_dir.join("logs");
-        let _ = std::fs::create_dir_all(&backups_dir);
+        let _ = std::fs::create_dir_all(&active_backups_dir);
         let _ = std::fs::create_dir_all(&logs_dir);
         let model_dir = save_dir.join("model-jobs");
         let _ = std::fs::create_dir_all(&model_dir);
@@ -503,7 +516,7 @@ impl AppState {
             db: db.clone(),
             save_dir: save_dir.clone(),
             dist_dir,
-            backups_dir: backups_dir.clone(),
+            backups_dir: default_backups_dir.clone(),
             client_password: Mutex::new(client_password),
             setup_code,
             jwt_secret: Mutex::new(jwt_secret),
@@ -547,7 +560,7 @@ impl AppState {
             snapshot_last_ms: AtomicU64::new(0),
             port: std::sync::atomic::AtomicU16::new(0),
             session_lock: crate::session_lock::SessionLock::new(db.clone()),
-            backups_dir_config: TokioMutex::new(None),
+            backups_dir_config: TokioMutex::new(configured_backup_path),
             patch_cache: TokioMutex::new(crate::patch::PatchCache::new()),
             db_etag: std::sync::Mutex::new(None),
             import_in_progress: AtomicBool::new(false),
@@ -576,6 +589,7 @@ impl AppState {
             bound_host: Mutex::new(None),
             local_origins_cache: Mutex::new(None),
             sionyw_token_cache: TokioMutex::new(None),
+            inlay_thumb_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         });
         // Ensure persistent identifiers.
         if db.kv_get("jwtSecret").is_none() {
@@ -586,7 +600,7 @@ impl AppState {
             let id = state.instance_id.lock().unwrap().clone();
             let _ = db.kv_set("instanceId", id.as_bytes());
         }
-        let _ = backups_dir;
+        let _ = default_backups_dir;
         let _ = logs_dir;
         crate::model_jobs::init(&state);
         state.account_import.set_state(state.clone());
