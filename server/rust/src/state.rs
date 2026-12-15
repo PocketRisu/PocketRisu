@@ -6,7 +6,7 @@ pub use crate::db::{Db, SharedDb};
 use crate::manifests::ManifestStore;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
@@ -28,17 +28,38 @@ struct Inner {
     dirty: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistWarning {
+    pub timestamp: u64,
+    pub message: String,
+    pub attempted_size: Option<usize>,
+    pub source: &'static str,
+}
+
+static NEXT_SESSION_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static GLOBAL_DB_GEN: AtomicU64 = AtomicU64::new(1);
+
+const MAX_PERSISTED_SESSIONS: usize = 256;
+
 impl SessionStore {
     pub fn open(path: PathBuf) -> Arc<Self> {
+        let now = now_ms();
         let sessions = std::fs::read_to_string(&path)
             .ok()
             .and_then(|s| serde_json::from_str::<Vec<(String, u64)>>(&s).ok())
             .map(|list| {
+                let mut valid: Vec<SessionEntry> = list
+                    .into_iter()
+                    .filter(|(t, exp)| !t.is_empty() && *exp > now)
+                    .map(|(token, expires_at)| SessionEntry { token, expires_at })
+                    .collect();
+                if valid.len() > MAX_PERSISTED_SESSIONS {
+                    let drop_count = valid.len() - MAX_PERSISTED_SESSIONS;
+                    valid.drain(0..drop_count);
+                }
                 Inner {
-                    sessions: list
-                        .into_iter()
-                        .map(|(token, expires_at)| SessionEntry { token, expires_at })
-                        .collect(),
+                    sessions: valid,
                     dirty: false,
                 }
             })
@@ -102,17 +123,65 @@ impl SessionStore {
         removed
     }
 
+    pub fn upsert_session(&self, token: String, expires_at: u64, now_ms_val: u64, max_sessions: usize) {
+        let payload = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.sessions.retain(|s| s.expires_at > now_ms_val && s.token != token);
+            while inner.sessions.len() >= max_sessions.max(1) {
+                inner.sessions.remove(0);
+            }
+            inner.sessions.push(SessionEntry { token, expires_at });
+            inner.dirty = false;
+            serde_json::to_string(
+                &inner.sessions.iter().map(|s| (s.token.clone(), s.expires_at)).collect::<Vec<_>>(),
+            )
+            .unwrap_or_else(|_| "[]".into())
+        };
+        Self::write_sessions_atomic(&self.path, payload.as_bytes());
+    }
+
     pub fn persist(&self) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !inner.dirty {
-            return;
+        let payload = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !inner.dirty {
+                return;
+            }
+            inner.dirty = false;
+            serde_json::to_string(
+                &inner.sessions.iter().map(|s| (s.token.clone(), s.expires_at)).collect::<Vec<_>>(),
+            )
+            .unwrap_or_else(|_| "[]".into())
+        };
+        Self::write_sessions_atomic(&self.path, payload.as_bytes());
+    }
+
+    fn write_sessions_atomic(path: &std::path::Path, bytes: &[u8]) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
         }
-        inner.dirty = false;
-        let json = serde_json::to_string(
-            &inner.sessions.iter().map(|s| (s.token.clone(), s.expires_at)).collect::<Vec<_>>(),
-        )
-        .unwrap_or_else(|_| "[]".into());
-        let _ = std::fs::write(&self.path, json);
+        let seq = NEXT_SESSION_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(
+            "{}.{}.{}.tmp",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("__sessions"),
+            std::process::id(),
+            seq
+        ));
+        let write_ok = (|| -> std::io::Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            std::io::Write::write_all(&mut f, bytes)?;
+            std::fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if write_ok.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 
     pub fn path(&self) -> &PathBuf {
@@ -120,7 +189,7 @@ impl SessionStore {
     }
 }
 
-pub const SESSION_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
+pub const SESSION_LIFETIME_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 /// Fixed-window rate limiter with bounded bucket storage.
 pub struct RateLimiter {
@@ -138,7 +207,7 @@ impl RateLimiter {
 
     pub fn hit(&self, key: &str, limit: u32, window_ms: u64) -> (bool, u64) {
         let now = now_ms();
-        let mut buckets = self.buckets.lock().unwrap();
+        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         if !buckets.contains_key(key) && buckets.len() >= RATE_LIMITER_PRUNE_THRESHOLD {
             buckets.retain(|_, (_, _, expires_at)| *expires_at > now);
             if buckets.len() >= RATE_LIMITER_HARD_CAP {
@@ -168,11 +237,11 @@ impl RateLimiter {
     }
 
     pub fn reset(&self, key: &str) {
-        self.buckets.lock().unwrap().remove(key);
+        self.buckets.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
     }
 
     pub fn refund(&self, key: &str) {
-        let mut buckets = self.buckets.lock().unwrap();
+        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((count, _, _)) = buckets.get_mut(key) {
             if *count > 0 {
                 *count -= 1;
@@ -195,9 +264,12 @@ pub struct DbCache {
     pub etag: String,
     pub chunked: bool,
     pub persist_queued: bool,
-    pub persisting: Option<tokio::task::JoinHandle<()>>,
+    pub persisting: Option<tokio::task::AbortHandle>,
+    pub persist_timer_gen: u64,
     pub flushing: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub write_seq: u64,
+    pub persisted_seq: u64,
+    pub last_persist_failure: Option<PersistWarning>,
     /// Patch-cache identity: bumped whenever `db` is swapped for another
     /// document (patch-hash-cache.cjs keys its state on the root object).
     pub gen: u64,
@@ -208,7 +280,7 @@ impl DbCache {
     /// Swap the document and retire the patch cache's per-key state.
     pub fn set_db(&mut self, db: Value) {
         self.db = Some(db);
-        self.gen = self.gen.wrapping_add(1);
+        self.gen = GLOBAL_DB_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn new() -> Self {
@@ -221,8 +293,11 @@ impl DbCache {
             chunked: false,
             persist_queued: false,
             persisting: None,
+            persist_timer_gen: 0,
             flushing: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             write_seq: 0,
+            persisted_seq: 0,
+            last_persist_failure: None,
             gen: 0,
             reported_unlisted: Default::default(),
         }
@@ -290,7 +365,8 @@ pub struct AppState {
     pub client: reqwest::Client,
     pub tunnel_child: TokioMutex<Option<tokio::process::Child>>,
     pub tunnel_url: TokioMutex<Option<String>>,
-    pub patch_lock: TokioMutex<()>,
+    pub patch_lock: Arc<TokioMutex<()>>,
+    pub persist_serialize: Mutex<()>,
     pub snapshot_last_ms: AtomicU64,
     pub port: std::sync::atomic::AtomicU16,
     pub session_lock: Arc<crate::session_lock::SessionLock>,
@@ -441,7 +517,8 @@ impl AppState {
             client: reqwest::Client::new(),
             tunnel_child: TokioMutex::new(None),
             tunnel_url: TokioMutex::new(None),
-            patch_lock: TokioMutex::new(()),
+            patch_lock: Arc::new(TokioMutex::new(())),
+            persist_serialize: Mutex::new(()),
             snapshot_last_ms: AtomicU64::new(0),
             port: std::sync::atomic::AtomicU16::new(0),
             session_lock: crate::session_lock::SessionLock::new(db.clone()),
@@ -495,12 +572,12 @@ impl AppState {
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
+        .unwrap_or_default()
         .as_millis() as u64
 }
 
 /// Lowercase hex of `bytes` random bytes (crypto.randomBytes(n).toString('hex')).
-fn random_hex(bytes: usize) -> String {
+pub fn random_hex(bytes: usize) -> String {
     use rand::RngCore;
     let mut buf = vec![0u8; bytes];
     rand::rngs::OsRng.fill_bytes(&mut buf);
@@ -555,15 +632,18 @@ pub fn write_log(
         3 => "warning",
         _ => "info",
     };
-    state.log_store.add_server_log(level_name, message.trim_matches('\n'));
-    let mut lines = state.logs.lines.lock().unwrap();
-    lines.push_back((now, format!("{:02}", level), message.to_string()));
+    let trimmed = message.trim_matches('\n');
+    state.log_store.add_server_log(level_name, trimmed);
+    let masked = crate::logs::mask_sensitive(message);
+    let mut lines = state.logs.lines.lock().unwrap_or_else(|e| e.into_inner());
+    lines.push_back((now, format!("{:02}", level), masked.clone()));
     while lines.len() > 4000 {
         lines.pop_front();
     }
+    drop(lines);
     state.logs.notify.notify_one();
     if state.log_level.load(std::sync::atomic::Ordering::SeqCst) >= level {
-        println!("[{} {}] {message}", format_level(level), message.lines().next().unwrap_or(""));
+        println!("[{} {}] {masked}", format_level(level), masked.lines().next().unwrap_or(""));
     }
 }
 

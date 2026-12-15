@@ -282,6 +282,35 @@ impl ManifestStore {
         store
     }
 
+    fn cache_insert(&self, manifest_id: &str, items: &Value, raw_bytes: usize) {
+        let mut cache = lock(&self.cache);
+        if cache.max_bytes == 0 || raw_bytes > cache.max_bytes {
+            return;
+        }
+        if let Some(old) = cache.entries.shift_remove(manifest_id) {
+            cache.bytes = cache.bytes.saturating_sub(old.raw_bytes);
+        }
+        cache.bytes += raw_bytes;
+        cache.entries.insert(manifest_id.to_string(), CachedItems { items: items.clone(), raw_bytes });
+        while cache.bytes > cache.max_bytes && !cache.entries.is_empty() {
+            if let Some((_, oldest)) = cache.entries.shift_remove_index(0) {
+                cache.bytes = cache.bytes.saturating_sub(oldest.raw_bytes);
+            }
+        }
+    }
+
+    fn cache_evict(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut cache = lock(&self.cache);
+        for id in ids {
+            if let Some(old) = cache.entries.shift_remove(id) {
+                cache.bytes = cache.bytes.saturating_sub(old.raw_bytes);
+            }
+        }
+    }
+
     fn load_items_shared(&self, manifest_id: &str) -> Option<Value> {
         {
             let mut cache = lock(&self.cache);
@@ -311,19 +340,74 @@ impl ManifestStore {
         }).ok()?;
         let (mid, version, kind, owner, hash, raw_bytes, count, payload) = row;
         let (items, decoded_bytes) = decode_and_validate_row(&mid, version, &kind, &owner, &hash, raw_bytes, count, &payload).ok()?;
-        let mut cache = lock(&self.cache);
-        if cache.max_bytes > 0 && decoded_bytes <= cache.max_bytes {
-            cache.entries.shift_remove(manifest_id);
-            cache.bytes += decoded_bytes;
-            cache.entries.insert(manifest_id.to_string(), CachedItems { items: items.clone(), raw_bytes: decoded_bytes });
-            while cache.bytes > cache.max_bytes && !cache.entries.is_empty() {
-                if let Some((oldest_id, oldest)) = cache.entries.shift_remove_index(0) {
-                    cache.bytes -= oldest.raw_bytes;
-                    let _ = oldest_id;
-                }
+        self.cache_insert(manifest_id, &items, decoded_bytes);
+        Some(items)
+    }
+
+    fn load_verified_descriptor_items(
+        &self,
+        manifest_id: &str,
+        expected_version: Option<i64>,
+        expected_count: Option<i64>,
+        expected_sha256: Option<&str>,
+        expected_kind: Option<&str>,
+        expected_owner_id: Option<&str>,
+    ) -> Result<Value, StoreError> {
+        let row = self.db.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT manifest_id, format_version, owner_kind, owner_id, content_hash, raw_bytes, item_count, payload
+                 FROM asset_manifests WHERE manifest_id = ?",
+            )?;
+            stmt.query_row(params![manifest_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, Vec<u8>>(7)?,
+                ))
+            })
+        }).map_err(|_| StoreError(format!("Asset manifest is unavailable or corrupt: {manifest_id}")))?;
+        let (mid, version, kind, owner, hash, raw_bytes, count, payload) = row;
+        let (items, decoded_bytes) = decode_and_validate_row(&mid, version, &kind, &owner, &hash, raw_bytes, count, &payload)
+            .map_err(|_| StoreError(format!("Asset manifest is unavailable or corrupt: {manifest_id}")))?;
+        if let Some(ev) = expected_version {
+            if ev != version {
+                return Err(format!("Asset manifest version mismatch: {manifest_id}").into());
             }
         }
-        Some(items)
+        if let Some(ek) = expected_kind {
+            if ek != kind {
+                return Err(format!("Asset manifest owner kind mismatch: {manifest_id}").into());
+            }
+        }
+        if let Some(eo) = expected_owner_id {
+            if eo != owner {
+                return Err(format!("Asset manifest owner id mismatch: {manifest_id}").into());
+            }
+        }
+        if let Some(ec) = expected_count {
+            if ec != count {
+                return Err(format!("Asset manifest count mismatch: {manifest_id}").into());
+            }
+        }
+        if let Some(es) = expected_sha256 {
+            if es != hash {
+                return Err(format!("Asset manifest hash mismatch: {manifest_id}").into());
+            }
+        }
+        self.cache_insert(manifest_id, &items, decoded_bytes);
+        Ok(Value::Array(
+            items
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| Value::Array(item.as_array().unwrap().to_vec()))
+                .collect(),
+        ))
     }
 
     pub fn load_items(&self, manifest_id: &str) -> Option<Value> {
@@ -372,99 +456,135 @@ impl ManifestStore {
         let (raw, payload, hash) = manifest_encode_items(items)?;
         let manifest_id = manifest_id_for(kind, owner_id, &hash);
         let now = crate::state::now_ms() as i64;
-        let do_activate = matches!(activate, Activate::Yes)
-            || matches!(activate, Activate::Reconcile);
-        let _ = self.db.with(|c| {
-            c.execute(
+        let (stale_ids, returned_live): (Vec<String>, Option<Descriptor>) = self.db.with(|c| {
+            let tx = c.transaction()?;
+            tx.execute(
                 "INSERT OR IGNORE INTO asset_manifests
                  (manifest_id, owner_kind, owner_id, format_version, item_count, content_hash, raw_bytes, payload, created_at)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![manifest_id, kind, owner_id, MANIFEST_FORMAT_VERSION, count, hash, raw.len() as i64, payload, now],
             )?;
-            Ok(())
-        });
-        // Integrity check of the stored row before it can go live.
-        let stored = self.db.with(|c| {
-            let mut stmt = c.prepare(
+            let found = tx.query_row(
                 "SELECT manifest_id, format_version, owner_kind, owner_id, content_hash, raw_bytes, item_count, payload
                  FROM asset_manifests WHERE manifest_id = ?",
+                params![manifest_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, Vec<u8>>(7)?,
+                    ))
+                },
             )?;
-            let found = stmt.query_row(params![manifest_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5)?, r.get::<_, i64>(6)?, r.get::<_, Vec<u8>>(7)?))
-            })?;
-            Ok(found)
+            let (_, s_version, s_kind, s_owner, s_hash, raw_bytes, s_count, s_payload) = found;
+            decode_and_validate_row(&manifest_id, s_version, &s_kind, &s_owner, &s_hash, raw_bytes, s_count, &s_payload)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e.0))))?;
+            if s_kind != kind || s_owner != owner_id || s_hash != hash {
+                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("Asset manifest owner mismatch: {manifest_id}"),
+                ))));
+            }
+            let mut stale = Vec::new();
+            let mut live_unchanged = None;
+            match activate {
+                Activate::Reconcile => {
+                    let live = tx
+                        .query_row(
+                            "SELECT l.manifest_id, m.format_version, m.item_count, m.content_hash, l.owner_kind, l.owner_id
+                             FROM asset_manifest_live l
+                             JOIN asset_manifests m ON m.manifest_id = l.manifest_id
+                             WHERE l.owner_kind = ?1 AND l.owner_id = ?2",
+                            params![kind, owner_id],
+                            descriptor_from_row,
+                        )
+                        .ok();
+                    if live.as_ref().map(|l| l.id.as_str()) == Some(manifest_id.as_str()) {
+                        live_unchanged = live;
+                    } else {
+                        stale = Self::activate_tx(&tx, kind, owner_id, &manifest_id, now)?;
+                    }
+                }
+                Activate::Yes => {
+                    stale = Self::activate_tx(&tx, kind, owner_id, &manifest_id, now)?;
+                }
+                Activate::No => {}
+            }
+            if live_unchanged.is_none() {
+                tx.execute(
+                    "INSERT INTO asset_manifest_migration
+                     (owner_kind, owner_id, manifest_id, source_hash, item_count, status, error, updated_at)
+                     VALUES (?, ?, ?, ?, ?, 'verified', NULL, ?)
+                     ON CONFLICT(owner_kind, owner_id) DO UPDATE SET
+                       manifest_id = excluded.manifest_id, source_hash = excluded.source_hash,
+                       item_count = excluded.item_count, status = excluded.status,
+                       error = excluded.error, updated_at = excluded.updated_at",
+                    params![kind, owner_id, manifest_id, hash, count, now],
+                )?;
+            }
+            tx.commit()?;
+            Ok((stale, live_unchanged))
         })?;
-        let (_, _, s_kind, s_owner, s_hash, raw_bytes, count, payload) = stored;
-        decode_and_validate_row(&manifest_id, MANIFEST_FORMAT_VERSION, &s_kind, &s_owner, &s_hash, raw_bytes, count, &payload)?;
-        if s_kind != kind || s_owner != owner_id || s_hash != hash {
-            return Err(format!("Asset manifest owner mismatch: {manifest_id}").into());
+        self.cache_evict(&stale_ids);
+        self.cache_insert(&manifest_id, items, raw.len());
+        if let Some(live) = returned_live {
+            return Ok(live);
         }
-        let mut descriptor = Descriptor {
-            id: manifest_id.clone(),
+        Ok(Descriptor {
+            id: manifest_id,
             version: MANIFEST_FORMAT_VERSION,
             count,
-            sha256: hash.clone(),
+            sha256: hash,
             owner_kind: Some(kind.to_string()),
             owner_id: Some(owner_id.to_string()),
-        };
-        if let Activate::Reconcile = activate {
-            let candidate = descriptor.clone();
-            let live = self.get_live_descriptor(kind, owner_id);
-            if live.as_ref().map(|l| l.id.as_str()) == Some(candidate.id.as_str()) {
-                return Ok(live.unwrap());
-            }
-            self.activate(kind, owner_id, &manifest_id, now).map_err(|e| StoreError(e.to_string()))?;
-        } else if do_activate {
-            self.activate(kind, owner_id, &manifest_id, now).map_err(|e| StoreError(e.to_string()))?;
-        }
-        // migration row
-        let _ = self.db.with(|c| {
-            c.execute(
-                "INSERT INTO asset_manifest_migration
-                 (owner_kind, owner_id, manifest_id, source_hash, item_count, status, error, updated_at)
-                 VALUES (?, ?, ?, ?, ?, 'verified', NULL, ?)
-                 ON CONFLICT(owner_kind, owner_id) DO UPDATE SET
-                   manifest_id = excluded.manifest_id, source_hash = excluded.source_hash,
-                   item_count = excluded.item_count, status = excluded.status,
-                   error = excluded.error, updated_at = excluded.updated_at",
-                params![kind, owner_id, manifest_id, hash, count, now],
-            )?;
-            Ok(())
-        });
-        if let Some(items) = items.as_array() {
-            descriptor.count = items.len() as i64;
-        }
-        Ok(descriptor)
+        })
     }
 
-    fn activate(&self, kind: &str, owner_id: &str, manifest_id: &str, now: i64) -> rusqlite::Result<()> {
-        self.db.with(|c| {
-            c.execute(
-                "INSERT INTO asset_manifest_live(owner_kind, owner_id, manifest_id, updated_at)
-                 VALUES (?, ?, ?, ?)
-                 ON CONFLICT(owner_kind, owner_id) DO UPDATE SET
-                   manifest_id = excluded.manifest_id, updated_at = excluded.updated_at",
-                params![kind, owner_id, manifest_id, now],
-            )?;
-            // Drop superseded revisions.
-            let stale: Vec<String> = {
-                let mut stmt = c.prepare(
-                    "SELECT manifest_id FROM asset_manifests
-                     WHERE owner_kind = ?1 AND owner_id = ?2 AND manifest_id != ?3",
-                )?;
-                let rows = stmt.query_map(params![kind, owner_id, manifest_id], |r| r.get(0))?;
-                rows.filter_map(|r| r.ok()).collect()
-            };
-            for id in &stale {
-                lock(&self.cache).entries.shift_remove(id);
-            }
-            c.execute(
-                "DELETE FROM asset_manifests
+    fn activate_tx(
+        tx: &rusqlite::Transaction<'_>,
+        kind: &str,
+        owner_id: &str,
+        manifest_id: &str,
+        now: i64,
+    ) -> rusqlite::Result<Vec<String>> {
+        tx.execute(
+            "INSERT INTO asset_manifest_live(owner_kind, owner_id, manifest_id, updated_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(owner_kind, owner_id) DO UPDATE SET
+               manifest_id = excluded.manifest_id, updated_at = excluded.updated_at",
+            params![kind, owner_id, manifest_id, now],
+        )?;
+        let stale: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT manifest_id FROM asset_manifests
                  WHERE owner_kind = ?1 AND owner_id = ?2 AND manifest_id != ?3",
-                params![kind, owner_id, manifest_id],
             )?;
-            Ok(())
-        })
+            let rows = stmt.query_map(params![kind, owner_id, manifest_id], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        tx.execute(
+            "DELETE FROM asset_manifests
+             WHERE owner_kind = ?1 AND owner_id = ?2 AND manifest_id != ?3",
+            params![kind, owner_id, manifest_id],
+        )?;
+        Ok(stale)
+    }
+
+    #[cfg(test)]
+    fn activate(&self, kind: &str, owner_id: &str, manifest_id: &str, now: i64) -> rusqlite::Result<()> {
+        let stale = self.db.with(|c| {
+            let tx = c.transaction()?;
+            let stale = Self::activate_tx(&tx, kind, owner_id, manifest_id, now)?;
+            tx.commit()?;
+            Ok(stale)
+        })?;
+        self.cache_evict(&stale);
+        Ok(())
     }
 
     pub fn get_page(
@@ -733,7 +853,10 @@ impl ManifestStore {
     }
 
     pub fn stats(&self) -> Value {
-        let cache = lock(&self.cache);
+        let (cache_entries, cache_bytes) = {
+            let cache = lock(&self.cache);
+            (cache.entries.len(), cache.bytes)
+        };
         self.db
             .with(|c| {
                 let (count, items, raw_bytes, stored_bytes): (i64, i64, i64, i64) = c.query_row(
@@ -748,8 +871,8 @@ impl ManifestStore {
                     "items": items,
                     "rawBytes": raw_bytes,
                     "storedBytes": stored_bytes,
-                    "cacheEntries": cache.entries.len(),
-                    "cacheRawBytes": cache.bytes,
+                    "cacheEntries": cache_entries,
+                    "cacheRawBytes": cache_bytes,
                 }))
             })
             .unwrap_or(Value::Null)
@@ -880,35 +1003,19 @@ pub fn strip_asset_manifests(
 
 fn load_descriptor_items(store: &ManifestStore, descriptor: &Value) -> Result<Value, StoreError> {
     let id = descriptor.get("id").and_then(|v| v.as_str()).ok_or("Asset manifest descriptor is missing an id")?;
-    let verified = store.verify_manifest(id);
-    if verified.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-        return Err(format!("Asset manifest is unavailable or corrupt: {id}").into());
-    }
-    if let (Some(version), Some(verified_version)) = (
-        descriptor.get("version").and_then(|v| v.as_i64()),
-        verified.get("version").and_then(|v| v.as_i64()),
-    ) {
-        if version != verified_version {
-            return Err(format!("Asset manifest version mismatch: {id}").into());
-        }
-    }
-    if let (Some(count), Some(verified_count)) = (
-        descriptor.get("count").and_then(|v| v.as_i64()),
-        verified.get("count").and_then(|v| v.as_i64()),
-    ) {
-        if count != verified_count {
-            return Err(format!("Asset manifest count mismatch: {id}").into());
-        }
-    }
-    if let (Some(sha256), Some(verified_sha256)) = (
-        descriptor.get("sha256").and_then(|v| v.as_str()),
-        verified.get("sha256").and_then(|v| v.as_str()),
-    ) {
-        if sha256 != verified_sha256 {
-            return Err(format!("Asset manifest hash mismatch: {id}").into());
-        }
-    }
-    store.load_items(id).ok_or_else(|| StoreError(format!("Asset manifest is unavailable or corrupt: {id}")))
+    let expected_version = descriptor.get("version").and_then(|v| v.as_i64());
+    let expected_count = descriptor.get("count").and_then(|v| v.as_i64());
+    let expected_sha256 = descriptor.get("sha256").and_then(|v| v.as_str());
+    let expected_kind = descriptor.get("ownerKind").and_then(|v| v.as_str());
+    let expected_owner_id = descriptor.get("ownerId").and_then(|v| v.as_str());
+    store.load_verified_descriptor_items(
+        id,
+        expected_version,
+        expected_count,
+        expected_sha256,
+        expected_kind,
+        expected_owner_id,
+    )
 }
 
 pub fn hydrate_asset_manifests(store: &ManifestStore, db_obj: &Value) -> Result<Value, StoreError> {
@@ -1007,10 +1114,13 @@ pub fn find_asset_manifest_loss_owners(prev_db: &Value, next_db: &Value) -> Vec<
                  has_descriptor: fn(&Value) -> bool,
                  has_inline: fn(&Value) -> bool,
                  losses: &mut Vec<LossOwner>| {
-        let (Some(prev), Some(next)) = (prev_list, next_list) else { return };
+        let (Some(prev), Some(next)) = (
+            prev_list.and_then(Value::as_array),
+            next_list.and_then(Value::as_array),
+        ) else {
+            return;
+        };
         let prev_ids: HashSet<String> = prev
-            .as_array()
-            .unwrap()
             .iter()
             .enumerate()
             .filter(|(_, owner)| has_descriptor(owner))
@@ -1019,7 +1129,7 @@ pub fn find_asset_manifest_loss_owners(prev_db: &Value, next_db: &Value) -> Vec<
         if prev_ids.is_empty() {
             return;
         }
-        for (i, owner) in next.as_array().unwrap().iter().enumerate() {
+        for (i, owner) in next.iter().enumerate() {
             if owner.as_object().is_none() {
                 continue;
             }
@@ -1104,5 +1214,54 @@ mod tests {
         assert_eq!(migrated.len(), 1);
         let hydrated = hydrate_asset_manifests(&store, &stripped).unwrap();
         assert_eq!(hydrated["modules"][0]["assets"], serde_json::json!([["a", "b"]]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_activate_and_stats_do_not_deadlock_and_cache_bytes_stay_exact() {
+        let dir = std::env::temp_dir().join(format!("prust-man-conc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(crate::db::open_db(&dir).unwrap());
+        let store = Arc::new(ManifestStore::new(db));
+        let d1 = store
+            .put_manifest("module", "m1", &serde_json::json!([["a", "b"]]), Activate::Yes)
+            .unwrap();
+        let d2 = store
+            .put_manifest("module", "m1", &serde_json::json!([["c", "d"]]), Activate::No)
+            .unwrap();
+
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            let store = store.clone();
+            let id1 = d1.id.clone();
+            let id2 = d2.id.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..50 {
+                    let target = if (t + i) % 2 == 0 { &id1 } else { &id2 };
+                    let _ = store.activate("module", "m1", target, (i + 1) as i64);
+                    let st = store.stats();
+                    assert!(st["manifests"].is_number());
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        // Evicting remaining entry brings cacheRawBytes down cleanly to 0 (no leak).
+        let live = store.get_live_descriptor("module", "m1").unwrap();
+        store.cache_evict(&[live.id.clone(), d1.id.clone(), d2.id.clone()]);
+        assert_eq!(store.stats()["cacheRawBytes"], 0);
+        // Non-array loss check must not panic.
+        assert!(find_asset_manifest_loss_owners(
+            &serde_json::json!({ "modules": Value::Null }),
+            &serde_json::json!({ "modules": {} }),
+        ).is_empty());
+        // Mismatched ownerKind fails descriptor hydration.
+        let bad = serde_json::json!({
+            "id": live.id, "version": 1, "count": 1, "sha256": live.sha256,
+            "ownerKind": "character", "ownerId": "m1"
+        });
+        assert!(load_descriptor_items(&store, &bad).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

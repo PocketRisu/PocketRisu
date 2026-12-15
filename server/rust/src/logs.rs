@@ -4,7 +4,7 @@
 use regex::Regex;
 use rusqlite::params;
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 const MAX_ROWS: i64 = 5000;
@@ -13,9 +13,17 @@ const MAX_BATCH_SIZE: usize = 1000;
 const ROTATE_EVERY_N_ROWS: i64 = 100;
 const BACKGROUND_SOURCES: [&str; 4] = ["console", "uncaught", "promise", "express"];
 
+struct LogStoreInner {
+    conn: rusqlite::Connection,
+    inserted_since_rotate: i64,
+}
+
 pub struct LogStore {
-    conn: Mutex<rusqlite::Connection>,
-    inserted_since_rotate: Mutex<i64>,
+    inner: Mutex<LogStoreInner>,
+}
+
+fn lock_inner(m: &Mutex<LogStoreInner>) -> std::sync::MutexGuard<'_, LogStoreInner> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 struct Pattern {
@@ -118,43 +126,25 @@ impl LogStore {
         )?;
         conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON logs(timestamp DESC)", [])?;
         conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level)", [])?;
-        Ok(Self { conn: Mutex::new(conn), inserted_since_rotate: Mutex::new(0) })
+        Ok(Self {
+            inner: Mutex::new(LogStoreInner {
+                conn,
+                inserted_since_rotate: 0,
+            }),
+        })
     }
 
     pub fn checkpoint_wal(&self) -> rusqlite::Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        let guard = lock_inner(&self.inner);
+        guard.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
     }
 
-    fn insert_entry(&self, entry: &LogEntry) -> rusqlite::Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO logs (timestamp, level, origin, message, description, source, count, platform, client_id, user_agent)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![
-                entry.timestamp as i64,
-                entry.level,
-                entry.origin,
-                entry.message,
-                entry.description,
-                entry.source,
-                entry.count,
-                entry.platform,
-                entry.client_id,
-                entry.user_agent,
-            ],
-        )?;
-        Ok(())
-    }
-
-    fn maybe_rotate(&self) -> rusqlite::Result<()> {
-        let mut since = self.inserted_since_rotate.lock().unwrap();
-        if *since < ROTATE_EVERY_N_ROWS {
+    fn maybe_rotate_locked(inner: &mut LogStoreInner) -> rusqlite::Result<()> {
+        if inner.inserted_since_rotate < ROTATE_EVERY_N_ROWS {
             return Ok(());
         }
-        *since = 0;
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        inner.inserted_since_rotate = 0;
+        inner.conn.execute(
             "DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT ?)",
             params![MAX_ROWS],
         )?;
@@ -162,12 +152,30 @@ impl LogStore {
     }
 
     pub fn add_log(&self, entry: LogEntry) {
-        let _ = self.insert_entry(&entry);
+        let mut inner = lock_inner(&self.inner);
+        if inner
+            .conn
+            .execute(
+                "INSERT INTO logs (timestamp, level, origin, message, description, source, count, platform, client_id, user_agent)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    entry.timestamp as i64,
+                    entry.level,
+                    entry.origin,
+                    entry.message,
+                    entry.description,
+                    entry.source,
+                    entry.count,
+                    entry.platform,
+                    entry.client_id,
+                    entry.user_agent,
+                ],
+            )
+            .is_ok()
         {
-            let mut since = self.inserted_since_rotate.lock().unwrap();
-            *since += 1;
+            inner.inserted_since_rotate += 1;
+            let _ = Self::maybe_rotate_locked(&mut inner);
         }
-        let _ = self.maybe_rotate();
     }
 
     /// Server-side logger entry (state::write_log): masked + truncated via the
@@ -189,39 +197,39 @@ impl LogStore {
         }
         let capped = if entries.len() > MAX_BATCH_SIZE { &entries[entries.len() - MAX_BATCH_SIZE..] } else { entries };
         let prepared: Vec<LogEntry> = capped.iter().map(prepare_entry).collect();
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
-        for entry in &prepared {
-            tx.execute(
-                "INSERT INTO logs (timestamp, level, origin, message, description, source, count, platform, client_id, user_agent)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![
-                    entry.timestamp as i64,
-                    entry.level,
-                    entry.origin,
-                    entry.message,
-                    entry.description,
-                    entry.source,
-                    entry.count,
-                    entry.platform,
-                    entry.client_id,
-                    entry.user_agent,
-                ],
-            )?;
+        let mut inner = lock_inner(&self.inner);
+        {
+            let tx = inner.conn.transaction()?;
+            for entry in &prepared {
+                tx.execute(
+                    "INSERT INTO logs (timestamp, level, origin, message, description, source, count, platform, client_id, user_agent)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    params![
+                        entry.timestamp as i64,
+                        entry.level,
+                        entry.origin,
+                        entry.message,
+                        entry.description,
+                        entry.source,
+                        entry.count,
+                        entry.platform,
+                        entry.client_id,
+                        entry.user_agent,
+                    ],
+                )?;
+            }
+            tx.commit()?;
         }
-        tx.commit()?;
-        let mut since = self.inserted_since_rotate.lock().unwrap();
-        *since += prepared.len() as i64;
         let n = prepared.len();
-        drop(since);
-        let _ = self.maybe_rotate();
+        inner.inserted_since_rotate += n as i64;
+        let _ = Self::maybe_rotate_locked(&mut inner);
         Ok(n)
     }
 
     pub fn clear(&self) -> rusqlite::Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM logs", [])?;
-        *self.inserted_since_rotate.lock().unwrap() = 0;
+        let mut inner = lock_inner(&self.inner);
+        inner.conn.execute("DELETE FROM logs", [])?;
+        inner.inserted_since_rotate = 0;
         Ok(())
     }
 }
@@ -322,14 +330,15 @@ pub fn query_logs(store: &LogStore, filter: &LogFilter) -> Value {
     let where_sql = if conditions.is_empty() { String::new() } else { format!("WHERE {}", conditions.join(" AND ")) };
     let lim = filter.limit.unwrap_or(500).clamp(1, 5000);
     let sql = format!("SELECT * FROM logs {where_sql} ORDER BY id DESC LIMIT ?");
-    let conn = store.conn.lock().unwrap();
-    let mut stmt = match conn.prepare(&sql) {
+    let inner = lock_inner(&store.inner);
+    let mut stmt = match inner.conn.prepare(&sql) {
         Ok(stmt) => stmt,
         Err(_) => return json!([]),
     };
-    let mut rows = stmt
-        .query(rusqlite::params_from_iter(params.iter().cloned().chain(std::iter::once(lim.into()))))
-        .unwrap();
+    let mut rows = match stmt.query(rusqlite::params_from_iter(params.iter().cloned().chain(std::iter::once(lim.into())))) {
+        Ok(rows) => rows,
+        Err(_) => return json!([]),
+    };
     let mut out = Vec::new();
     while let Ok(Some(row)) = rows.next() {
         out.push(json!({
@@ -352,9 +361,9 @@ pub fn query_logs(store: &LogStore, filter: &LogFilter) -> Value {
 pub fn count_logs(store: &LogStore, filter: &LogFilter) -> i64 {
     let (conditions, params) = build_filter_where(filter);
     let where_sql = if conditions.is_empty() { String::new() } else { format!("WHERE {}", conditions.join(" AND ")) };
-    let conn = store.conn.lock().unwrap();
+    let inner = lock_inner(&store.inner);
     let sql = format!("SELECT COUNT(*) FROM logs {where_sql}");
-    conn.query_row(&sql, rusqlite::params_from_iter(params), |r| r.get(0)).unwrap_or(0)
+    inner.conn.query_row(&sql, rusqlite::params_from_iter(params), |r| r.get(0)).unwrap_or(0)
 }
 
 pub fn server_platform_label() -> String {
@@ -386,20 +395,22 @@ impl ServerLogger {
     }
 
     pub fn log(&self, level: &str, message: &str, description: Option<&str>) {
+        let masked_message = mask_sensitive(message);
+        let masked_description = description.map(mask_sensitive);
         self.store.add_log(LogEntry {
             timestamp: crate::state::now_ms(),
             level: level.into(),
             origin: "server".into(),
-            message: mask_sensitive(message),
-            description: description.map(mask_sensitive),
+            message: masked_message.clone(),
+            description: masked_description.clone(),
             source: Some("server".into()),
             count: 1,
             platform: Some(self.platform.clone()),
             client_id: None,
             user_agent: None,
         });
-        println!("[{level}] {message}");
-        if let Some(description) = description {
+        println!("[{level}] {masked_message}");
+        if let Some(description) = masked_description {
             println!("{description}");
         }
     }
@@ -457,5 +468,30 @@ mod tests {
         assert_eq!(rows[0]["message"], "world");
         store.clear().unwrap();
         assert_eq!(count_logs(&store, &filter), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_add_log_batch_and_clear_do_not_deadlock() {
+        let dir = std::env::temp_dir().join(format!("prust-logs-conc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(LogStore::open(&dir).unwrap());
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            let store = store.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..120 {
+                    let batch = vec![json!({ "message": format!("t{t}-{i}"), "level": "info" })];
+                    let _ = store.add_log_batch(&batch);
+                    if i % 35 == 0 {
+                        let _ = store.clear();
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

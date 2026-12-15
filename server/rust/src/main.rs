@@ -94,6 +94,8 @@ async fn async_main(config: pocketrisu_server::routes::Config) {
         save_dir.display()
     );
 
+    let _ = tokio::fs::create_dir_all(&save_dir).await;
+    sweep_stale_backup_tmp(&state.backups_dir);
     let model_gc = tokio::spawn(pocketrisu_server::model_jobs::cleanup_loop(state.clone())).abort_handle();
     let proxy_gc = tokio::spawn(pocketrisu_server::proxy_stream::gc_proxy_stream_jobs(state.clone())).abort_handle();
     let wal_gc = tokio::spawn({
@@ -114,48 +116,44 @@ async fn async_main(config: pocketrisu_server::routes::Config) {
     })
     .abort_handle();
     let bg_handles = vec![model_gc, proxy_gc, wal_gc];
-    let bg_cleanup = bg_handles.clone();
 
-    let shutdown = {
-        let state = state.clone();
-        async move {
-            let sig = wait_for_shutdown_signal().await;
-            println!("Received {sig}, flushing pending data...");
-            for handle in &bg_cleanup {
-                handle.abort();
-            }
-            pocketrisu_server::routes::stop_tunnel_pub(&state).await;
-            // server.cjs: flushPendingDb('shutdown'), then checkpointWal('TRUNCATE').
-            let state_flush = state.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = pocketrisu_server::routes::flush_pending_db_pub(&state_flush);
-                let _ = state_flush.db.checkpoint_wal();
-                let _ = state_flush.log_store.checkpoint_wal();
-                let _ = state_flush.request_log_store.checkpoint_wal();
-            })
-            .await;
-            // Flush the log buffer before exiting.
-            for (ms, level, message) in state.logs.lines.lock().unwrap().drain(..) {
-                println!("[{ms} {}] {message}", level);
-            }
-            let _ = std::io::stdout().flush();
-        }
+    let shutdown = async move {
+        let sig = wait_for_shutdown_signal().await;
+        println!("Received {sig}, flushing pending data...");
     };
 
     match acceptor {
         Some(acceptor) => pocketrisu_server::tls::serve_https(listener, acceptor, app, shutdown).await,
-        None => {
-            // ConnectInfo<SocketAddr> for the pending-send and auth rate limiters
-            // (validate:{xForwardedForHeader:false}); tls.rs already inserts it
-            // on the HTTPS path.
-            axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
-                .with_graceful_shutdown(shutdown)
-                .await
-                .ok();
-        }
+        None => pocketrisu_server::tls::serve_http(listener, app, shutdown).await,
     }
     for handle in &bg_handles {
         handle.abort();
+    }
+    pocketrisu_server::routes::stop_tunnel_pub(&state).await;
+    let _patch_guard = state.patch_lock.lock().await;
+    let state_flush = state.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = pocketrisu_server::routes::flush_pending_db_unlocked_pub(&state_flush);
+        let _ = state_flush.db.checkpoint_wal();
+        let _ = state_flush.log_store.checkpoint_wal();
+        let _ = state_flush.request_log_store.checkpoint_wal();
+    })
+    .await;
+    state.sessions.persist();
+    for (ms, level, message) in state.logs.lines.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+        println!("[{ms} {}] {message}", level);
+    }
+    let _ = std::io::stdout().flush();
+}
+
+fn sweep_stale_backup_tmp(backups_dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(backups_dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_tmp = path.extension().and_then(|e| e.to_str()) == Some("tmp");
+        if is_tmp && entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 

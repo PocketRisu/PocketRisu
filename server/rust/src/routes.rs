@@ -36,7 +36,7 @@ use crate::risu_account;
 use crate::risu_save::{
     decode_risu_save, encode_risu_save_legacy, md5_hex, sha256_hex,
 };
-use crate::state::{now_ms, AppState, SessionEntry, SESSION_LIFETIME_MS};
+use crate::state::{now_ms, AppState, SESSION_LIFETIME_MS};
 use axum::{
     body::Body,
     extract::{Path, RawQuery, Request, State},
@@ -327,28 +327,114 @@ fn load_db_cache_if_missing(state: &AppState) -> Result<bool, String> {
     Ok(true)
 }
 
-fn schedule_db_persist(state: Arc<AppState>, source: &'static str) {
-    {
-        let mut cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.persist_queued = true;
+fn persist_retry_ms() -> u64 {
+    std::env::var("POCKETRISU_PERSIST_RETRY_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(30_000)
+}
+
+fn record_persist_failure(state: &AppState, message: String, attempted_size: Option<usize>, source: &'static str) {
+    let mut cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(prev) = &cache.last_persist_failure {
+        if prev.source == source && prev.message == message && prev.attempted_size == attempted_size {
+            return;
+        }
     }
-    let state2 = state.clone();
-    let handle = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(5000)).await;
-        let _ = persist_db_cache(&state2);
-        state2.db_cache.lock().unwrap_or_else(|e| e.into_inner()).persist_queued = false;
+    cache.last_persist_failure = Some(crate::state::PersistWarning {
+        timestamp: now_ms(),
+        message,
+        attempted_size,
+        source,
     });
-    state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).persisting = Some(handle);
+}
+
+fn clear_persist_failure(state: &AppState) {
+    let mut cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
+    cache.last_persist_failure = None;
+}
+
+struct PersistFail {
+    message: String,
+    attempted_size: Option<usize>,
+}
+
+struct FlushingGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for FlushingGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn schedule_db_persist(state: Arc<AppState>, source: &'static str) {
+    schedule_db_persist_after(state, source, 5000);
+}
+
+fn schedule_db_persist_after(state: Arc<AppState>, source: &'static str, delay_ms: u64) {
+    let my_gen = {
+        let mut cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = cache.persisting.take() {
+            prev.abort();
+        }
+        cache.persist_queued = true;
+        cache.write_seq = cache.write_seq.wrapping_add(1);
+        cache.persist_timer_gen = cache.persist_timer_gen.wrapping_add(1);
+        cache.persist_timer_gen
+    };
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        let state2 = state.clone();
+        let abort = rt
+            .spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                let _patch_guard = state2.patch_lock.lock().await;
+                let still_mine = {
+                    let mut cache = state2.db_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    let matches = cache.persist_timer_gen == my_gen && cache.persist_queued;
+                    if matches {
+                        // Detach own handle before flush_pending_db_unlocked so it cannot self-abort.
+                        cache.persisting = None;
+                    }
+                    matches
+                };
+                if !still_mine {
+                    return;
+                }
+                let state_block = state2.clone();
+                let res = tokio::task::spawn_blocking(move || flush_pending_db_unlocked(&state_block))
+                    .await
+                    .unwrap_or_else(|_| Err("Database persist task panicked".to_string()));
+                if res.is_err() {
+                    let has_work = {
+                        let cache = state2.db_cache.lock().unwrap_or_else(|e| e.into_inner());
+                        cache.db.is_some() || !state2.chat_store.is_empty()
+                    };
+                    if has_work {
+                        schedule_db_persist_after(state2.clone(), source, persist_retry_ms());
+                    }
+                }
+            })
+            .abort_handle();
+        let mut cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.persist_timer_gen == my_gen {
+            cache.persisting = Some(abort);
+        } else {
+            abort.abort();
+        }
+    }
     let _ = source;
 }
 
-fn persist_db_cache(state: &AppState) -> Result<Option<String>, String> {
+fn persist_db_cache_unlocked(state: &AppState) -> Result<Option<String>, PersistFail> {
     // server.cjs persistDbCacheWithChats: the elapsed wall time of a
     // successful write is reported to the next /api/patch as lastPersistMs.
     let persist_started = std::time::Instant::now();
     // The CACHED view only — db_cache_view() would cold-load, and the cold
     // load flushes, which is how a flush used to recurse into itself.
-    let cached = state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).db.clone();
+    let (cached, snap_seq) = {
+        let cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
+        (cache.db.clone(), cache.write_seq)
+    };
     // writePendingDb, cold branch: no stripped cache but the store has bodies.
     // Merge them onto what disk holds and write through without caching.
     if cached.is_none() {
@@ -356,19 +442,25 @@ fn persist_db_cache(state: &AppState) -> Result<Option<String>, String> {
         if state.chat_store.is_empty() {
             return Ok(None);
         }
-        let raw = state.db.kv_get(DB_BLOB_KEY).ok_or("Database blob missing")?;
-        let (db_obj, _) = decode_database_with_persistent_chat_ids(state, &raw).map_err(|e| e.to_string())?;
+        let raw = state
+            .db
+            .kv_get(DB_BLOB_KEY)
+            .ok_or_else(|| PersistFail { message: "Database blob missing".into(), attempted_size: None })?;
+        let (db_obj, _) = decode_database_with_persistent_chat_ids(state, &raw)
+            .map_err(|e| PersistFail { message: e.to_string(), attempted_size: None })?;
         let stripped = normalize_json(&strip_for_client(state, &db_obj, true));
         let full = hydrate_for_disk(state, &stripped);
         let encoded = encode_risu_save_legacy(&full);
-        // writePendingDb: a failed write of database.bin throws — the timer
-        // was the only record that memory is ahead of disk.
-        state.db.kv_set(DB_BLOB_KEY, &encoded).map_err(|e| e.to_string())?;
+        let attempted = encoded.len();
+        state
+            .db
+            .kv_set(DB_BLOB_KEY, &encoded)
+            .map_err(|e| PersistFail { message: e.to_string(), attempted_size: Some(attempted) })?;
         let _ = state.db.create_backup_and_rotate(false);
         state.last_db_persist_ms.store(persist_started.elapsed().as_millis() as i64, Ordering::Relaxed);
         return Ok(Some(String::new()));
     }
-    let view = cached.clone().ok_or("Database cache empty")?;
+    let view = cached.ok_or_else(|| PersistFail { message: "Database cache empty".into(), attempted_size: None })?;
     ensure_chat_store(state);
     let full = hydrate_for_disk(state, &view);
     if !crate::archive::find_stub_flag_loss_chats(&full).is_empty() {
@@ -384,54 +476,100 @@ fn persist_db_cache(state: &AppState) -> Result<Option<String>, String> {
         full
     };
     let encoded = encode_risu_save_legacy(&full);
-    state.db.kv_set(DB_BLOB_KEY, &encoded).map_err(|e| e.to_string())?;
+    let attempted = encoded.len();
+    state
+        .db
+        .kv_set(DB_BLOB_KEY, &encoded)
+        .map_err(|e| PersistFail { message: e.to_string(), attempted_size: Some(attempted) })?;
     // server.cjs persistDbCacheWithChats: rebuild the store from what just
     // landed on disk so characters that left the db (archived, removed) drop out.
-    state.chat_store.init_from_disk(&mut full.clone());
-    let client_view = normalize_json(&strip_for_client(state, &full, true));
-    let etag = compute_db_etag(state, &client_view);
-    {
-        let mut cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.set_db(client_view);
-        cache.etag = etag.clone();
+    let still_current = state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).write_seq == snap_seq;
+    if still_current {
+        state.chat_store.init_from_disk(&mut full.clone());
+        let client_view = normalize_json(&strip_for_client(state, &full, true));
+        let etag = compute_db_etag(state, &client_view);
+        {
+            let mut cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.write_seq == snap_seq {
+                cache.set_db(client_view);
+                cache.etag = etag.clone();
+                cache.persisted_seq = snap_seq;
+            }
+        }
+        *state.db_etag.lock().unwrap_or_else(|e| e.into_inner()) = Some(etag.clone());
+        let _ = state.db.create_backup_and_rotate(false);
+        state.last_db_persist_ms.store(persist_started.elapsed().as_millis() as i64, Ordering::Relaxed);
+        return Ok(Some(etag));
     }
-    *state.db_etag.lock().unwrap_or_else(|e| e.into_inner()) = Some(etag.clone());
     let _ = state.db.create_backup_and_rotate(false);
     state.last_db_persist_ms.store(persist_started.elapsed().as_millis() as i64, Ordering::Relaxed);
-    Ok(Some(etag))
+    Ok(None)
 }
 
-/// server.cjs flushPendingDb: wait for the timer's write, then write whatever
-/// the store holds ahead of disk. A cold cache with a live store still flushes
-/// — that is exactly the "body saved while the cache was cold" case.
+/// For callers already holding `state.patch_lock` (e.g. `main.rs` shutdown).
+pub fn flush_pending_db_unlocked_pub(state: &AppState) -> Result<(), String> {
+    flush_pending_db_unlocked(state)
+}
+
+/// For blocking callers that do NOT already hold `state.patch_lock`
+/// (e.g. `backups::export_backup_route` on `spawn_blocking`).
 pub fn flush_pending_db_pub(state: &AppState) -> Result<(), String> {
-    flush_pending_db(state)
+    let _patch_guard = state.patch_lock.blocking_lock();
+    flush_pending_db_unlocked(state)
 }
 
-fn flush_pending_db(state: &AppState) -> Result<(), String> {
-    let (queued, cold_store) = {
+fn flush_pending_db_unlocked(state: &AppState) -> Result<(), String> {
+    let _persist_guard = state.persist_serialize.lock().unwrap_or_else(|e| e.into_inner());
+    let (queued, cold_store, flushing_flag, snap_seq) = {
         let cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
-        (cache.persist_queued, cache.db.is_none() && !state.chat_store.is_empty())
+        (
+            cache.persist_queued,
+            cache.db.is_none() && !state.chat_store.is_empty(),
+            cache.flushing.clone(),
+            cache.write_seq,
+        )
     };
     if !queued && !cold_store {
         return Ok(());
     }
-    // Re-entrancy guard: the cold load flushes, and the flush decodes.
-    let flushing = state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).flushing.clone();
-    if flushing.swap(true, Ordering::Relaxed) {
+    if flushing_flag.swap(true, Ordering::AcqRel) {
         return Ok(());
     }
+    let _flushing_guard = FlushingGuard(flushing_flag);
     let handle = state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).persisting.take();
     if let Some(handle) = handle {
         handle.abort();
     }
-    let result = persist_db_cache(state);
-    let mut cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
-    // writePendingDb: a failed write keeps the timer — it is the only record
-    // that memory is still ahead of disk.
-    cache.persist_queued = result.is_err();
-    cache.flushing.store(false, Ordering::Relaxed);
-    result.map(|_| ())
+    match persist_db_cache_unlocked(state) {
+        Ok(Some(_)) => {
+            clear_persist_failure(state);
+            let mut cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.write_seq == snap_seq {
+                cache.persist_queued = false;
+                cache.persisted_seq = snap_seq;
+            }
+            Ok(())
+        }
+        Ok(None) => {
+            // Either no-op or invalidated by safety guard.
+            let mut cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.write_seq == snap_seq {
+                cache.persist_queued = false;
+            }
+            Ok(())
+        }
+        Err(fail) => {
+            state.log_store.add_server_log("error", &format!("[persist] Error saving database.bin: {}", fail.message));
+            record_persist_failure(state, fail.message.clone(), fail.attempted_size, "flush");
+            let mut cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.persist_queued = true;
+            Err(fail.message)
+        }
+    }
+}
+
+fn flush_pending_db(state: &AppState) -> Result<(), String> {
+    flush_pending_db_unlocked(state)
 }
 
 fn session_cookie_ok(state: &AppState, headers: &HeaderMap) -> bool {
@@ -954,7 +1092,7 @@ async fn termux_notify(
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    if !auth::is_loopback_remote(remote.0) {
+    if !auth::is_loopback_remote(remote.0) || headers.contains_key("x-forwarded-for") {
         return err_json(StatusCode::FORBIDDEN, "localhost only");
     }
     let prefix = std::env::var("PREFIX").unwrap_or_default();
@@ -987,8 +1125,8 @@ async fn test_auth(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
     let password = password_of(&state);
     let body = if password.is_empty() {
         json!({ "status": "unset", "setupCodeRequired": true })
-    } else if auth::check_auth(&state, &headers, true).is_ok() || session_cookie_ok(&state, &headers) {
-        json!({ "status": "success", "token": auth::create_server_jwt(&state.jwt_secret.lock().unwrap()) })
+    } else if auth::check_auth(&state, &headers, false).is_ok() || session_cookie_ok(&state, &headers) {
+        json!({ "status": "success", "token": auth::create_server_jwt(&state.jwt_secret.lock().unwrap_or_else(|e| e.into_inner())) })
     } else {
         json!({ "status": "incorrect" })
     };
@@ -1057,14 +1195,11 @@ async fn token_refresh_inner(
         return (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "Too many refresh attempts. Please try again later." }))).into_response();
     }
     let session_ok = session_cookie_ok(state, headers);
-    let opts = CheckActiveSessionOpts {
-        allow_expired: true,
-        max_expired_age_ms: Some(if session_ok { 7 * 24 * 60 * 60 * 1000 } else { 15 * 60 * 1000 }), changes_data: true, allow_during_import: false, replaces_data: false, };
-    let _session_guard = match auth::check_active_session(state, headers, opts) {
-        Ok(auth) => auth,
-        Err(fail) => return auth_resp(fail),
-    };
-    Json(json!({ "token": auth::create_server_jwt(&state.jwt_secret.lock().unwrap()) })).into_response()
+    let max_age = if session_ok { 7 * 24 * 60 * 60 * 1000 } else { 15 * 60 * 1000 };
+    if let Err(fail) = auth::check_auth_with(state, headers, true, Some(max_age)) {
+        return auth_resp(fail);
+    }
+    Json(json!({ "token": auth::create_server_jwt(&state.jwt_secret.lock().unwrap_or_else(|e| e.into_inner())) })).into_response()
 }
 
 async fn session_lock_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -1090,17 +1225,22 @@ async fn session_claim(State(state): State<Arc<AppState>>, headers: HeaderMap) -
         return err_json(StatusCode::CONFLICT, "Session id already in use");
     }
     let lock = state.session_lock.clone();
-    let idle = tokio::task::spawn_blocking(move || lock.when_idle(std::time::Duration::from_secs(5)))
+    let idle = tokio::task::spawn_blocking(move || lock.when_idle(std::time::Duration::from_secs(10)))
         .await
         .unwrap_or(false);
     if !idle {
         state.session_lock.unclaim(&id);
         return err_json(StatusCode::SERVICE_UNAVAILABLE, "Earlier writes are still in progress");
     }
+    let _patch_drain = state.patch_lock.lock().await;
     Json(json!({ "ok": true })).into_response()
 }
 
-async fn session_post(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+async fn session_post(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    remote: httpx::MaybeConnectInfo,
+) -> Response {
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
@@ -1110,7 +1250,7 @@ async fn session_post(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
         let id = client_session_id.clone();
         let lock = state.session_lock.clone();
         let idle = tokio::task::spawn_blocking(move || {
-            crate::session_lock::when_session_writes_idle(&lock, || lock.register(&id, false))
+            lock.register_when_idle(&id, std::time::Duration::from_secs(10))
         })
         .await
         .unwrap_or(false);
@@ -1123,20 +1263,21 @@ async fn session_post(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
     let existing = auth::parse_session_cookie(&headers).filter(|token| {
         state.sessions.blocking_entries().into_iter().any(|s| s.token == *token && s.expires_at > now)
     });
-    let token = existing.unwrap_or_else(|| uuid::Uuid::new_v4().to_string().replace('-', ""));
-    let mut sessions = state.sessions.blocking_entries();
-    sessions.retain(|s| s.expires_at > now);
-    sessions.retain(|s| s.token != token);
-    while sessions.len() >= 256 {
-        sessions.remove(0);
-    }
-    sessions.push(SessionEntry { token: token.clone(), expires_at });
-    state.sessions.replace_all(sessions).await;
-    let secure = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.split(',').next().unwrap().trim() == "https")
-        .unwrap_or(false);
+    let token = existing.unwrap_or_else(|| crate::state::random_hex(32));
+    let sessions = state.sessions.clone();
+    let tok_save = token.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        sessions.upsert_session(tok_save, expires_at, now, 256);
+    })
+    .await;
+    let forwarded_https = auth::is_loopback_remote(remote.0)
+        && headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .map(|v| v.trim().eq_ignore_ascii_case("https"))
+            .unwrap_or(false);
+    let secure = state.is_https.load(Ordering::Relaxed) || forwarded_https;
     let mut res = Json(json!({ "ok": true })).into_response();
     auth::set_session_cookie(res.headers_mut(), &token, expires_at, secure);
     res
@@ -1409,8 +1550,8 @@ async fn asset_handler(State(state): State<Arc<AppState>>, headers: HeaderMap, P
 // ── KV read / write / patch / flush / remove / list ──────────────────────────
 
 async fn read_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(_fail) = auth::check_auth(&state, &headers, false) {
-        return err_json(StatusCode::NOT_FOUND, "Not found");
+    if let Err(fail) = auth::check_auth(&state, &headers, false) {
+        return auth_resp(fail);
     }
     let Some(file_path) = httpx::normalize_file_path_header(headers.get("file-path").and_then(|v| v.to_str().ok())) else {
         return err_json(StatusCode::BAD_REQUEST, "File path required");
@@ -1422,21 +1563,31 @@ async fn read_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         return err_json(StatusCode::BAD_REQUEST, "Invaild Path");
     };
     if key == DB_BLOB_KEY {
+        let _patch_guard = state.patch_lock.lock().await;
         // server.cjs read route flushes pending persists before decoding.
-        if let Err(fail) = flush_pending_db(&state) {
+        if let Err(fail) = flush_pending_db_unlocked(&state) {
             return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
         }
         if let Err(fail) = load_db_cache_if_missing(&state) {
             return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
         }
-        if !state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).db.is_some() {
+        let Some(view) = state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).db.clone() else {
             return Response::new(Body::from(""));
+        };
+        let cached_etag = state.db_etag.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(etag) = &cached_etag {
+            if headers.get("if-none-match").and_then(|v| v.to_str().ok()) == Some(etag.as_str()) {
+                return StatusCode::NOT_MODIFIED.into_response();
+            }
         }
-        let view = db_cache_view(&state).unwrap();
         let value = encode_risu_save_legacy(&view);
-        let etag = md5_hex(&value);
+        let etag = cached_etag.unwrap_or_else(|| {
+            let computed = md5_hex(&value);
+            *state.db_etag.lock().unwrap_or_else(|e| e.into_inner()) = Some(computed.clone());
+            computed
+        });
         if headers.get("if-none-match").and_then(|v| v.to_str().ok()) == Some(etag.as_str()) {
-            return StatusCode::NOT_FOUND.into_response();
+            return StatusCode::NOT_MODIFIED.into_response();
         }
         let mut res = Response::new(Body::from(value));
         if let Ok(v) = HeaderValue::from_str(&etag) {
@@ -1447,8 +1598,10 @@ async fn read_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     }
     let value = if key.starts_with("inlay/") {
         inlay::read_inlay_asset_payload(&state.db, &state.save_dir, key.strip_prefix("inlay/").unwrap())
+            .or_else(|| state.db.kv_get(&key))
     } else if key.starts_with("inlay_info/") {
         inlay::read_inlay_info_payload(&state.db, &state.save_dir, key.strip_prefix("inlay_info/").unwrap())
+            .or_else(|| state.db.kv_get(&key))
     } else {
         state.db.kv_get(&key)
     };
@@ -1459,8 +1612,8 @@ async fn read_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
 }
 
 async fn write_route(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Body) -> Response {
-    if let Err(_fail) = auth::check_auth(&state, &headers, false) {
-        return err_json(StatusCode::NOT_FOUND, "Not found");
+    if let Err(fail) = auth::check_auth(&state, &headers, false) {
+        return auth_resp(fail);
     }
     let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: true, allow_during_import: false, replaces_data: false };
     let _session_guard = match auth::check_active_session(&state, &headers, opts) {
@@ -1473,18 +1626,18 @@ async fn write_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
     let Some(file_path) = httpx::normalize_file_path_header(headers.get("file-path").and_then(|v| v.to_str().ok())) else {
         return err_json(StatusCode::BAD_REQUEST, "File path required");
     };
-    let content = drain_body(body).await;
-    if content.is_empty() {
-        return err_json(StatusCode::BAD_REQUEST, "File path required");
-    }
     if !httpx::is_hex(&file_path) {
         return err_json(StatusCode::BAD_REQUEST, "Invaild Path");
     }
     let Some(key) = httpx::hex_to_string(&file_path) else {
         return err_json(StatusCode::BAD_REQUEST, "Invaild Path");
     };
+    let content = drain_body(body).await;
     if key.starts_with("inlay/") {
         let id = key.strip_prefix("inlay/").unwrap().to_string();
+        if !inlay::is_safe_inlay_id(&id) {
+            return err_json(StatusCode::BAD_REQUEST, "Invalid inlay id");
+        }
         let parsed: Value = serde_json::from_slice(&content).unwrap_or(json!({}));
         let info_type = parsed.get("type").and_then(|v| v.as_str()).unwrap_or("image").to_string();
         let ext = inlay::normalize_inlay_ext(parsed.get("ext").and_then(|v| v.as_str()).unwrap_or("bin"));
@@ -1500,7 +1653,9 @@ async fn write_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
             "height": parsed.get("height"),
             "width": parsed.get("width"),
         });
-        let _ = inlay::write_inlay_file(&state.save_dir, &id, &ext, &buffer, Some(&info));
+        if inlay::write_inlay_file(&state.save_dir, &id, &ext, &buffer, Some(&info)).is_err() {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Failed to write inlay file");
+        }
         let _ = state.db.kv_del(&key);
         let _ = state.db.kv_del(&format!("inlay_thumb/{id}"));
         let _ = state.db.kv_del(&format!("inlay_info/{id}"));
@@ -1508,18 +1663,24 @@ async fn write_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
     }
     if key.starts_with("inlay_info/") {
         let id = key.strip_prefix("inlay_info/").unwrap().to_string();
+        if !inlay::is_safe_inlay_id(&id) {
+            return err_json(StatusCode::BAD_REQUEST, "Invalid inlay id");
+        }
         let parsed: Value = serde_json::from_slice(&content).unwrap_or(json!({}));
-        let _ = inlay::write_inlay_sidecar(&state.save_dir, &id, &parsed);
+        if inlay::write_inlay_sidecar(&state.save_dir, &id, &parsed).is_err() {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Failed to write inlay metadata");
+        }
         let _ = state.db.kv_del(&key);
         return Json(json!({ "success": true })).into_response();
     }
     if key == DB_BLOB_KEY {
+        let _patch_guard = state.patch_lock.lock().await;
         let if_match = headers.get("x-if-match").and_then(|v| v.to_str().ok());
         let current_etag = state.db_etag.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if if_match.is_some() && current_etag.is_none() {
             let _ = load_db_cache_if_missing(&state);
             let etag = db_cache_view(&state).map(|view| compute_db_etag(&state, &view));
-            *state.db_etag.lock().unwrap_or_else(|e| e.into_inner()) = etag.clone();
+            *state.db_etag.lock().unwrap_or_else(|e| e.into_inner()) = etag;
         }
         let current_etag = state.db_etag.lock().unwrap_or_else(|e| e.into_inner()).clone().or_else(|| db_cache_view(&state).map(|view| compute_db_etag(&state, &view)));
         if let (Some(if_match), Some(current)) = (if_match, &current_etag) {
@@ -1553,7 +1714,9 @@ async fn write_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
         }
         if let Ok(report) = PluginStorage::migrate_from_db(&state.db, &full_db, true) {
             if report.migrated {
-                full_db.as_object_mut().unwrap().insert("pluginCustomStorage".into(), json!({}));
+                if let Some(obj) = full_db.as_object_mut() {
+                    obj.insert("pluginCustomStorage".into(), json!({}));
+                }
             }
         }
         let merged = encode_risu_save_legacy(&full_db);
@@ -1565,7 +1728,18 @@ async fn write_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
         let persisted_view = normalize_json(&strip_for_client(&state, &full_db, true));
         let persisted_etag = compute_db_etag(&state, &persisted_view);
         *state.db_etag.lock().unwrap_or_else(|e| e.into_inner()) = Some(persisted_etag.clone());
-        state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).set_db(persisted_view.clone());
+        {
+            let mut cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(handle) = cache.persisting.take() {
+                handle.abort();
+            }
+            cache.set_db(persisted_view.clone());
+            cache.etag = persisted_etag.clone();
+            cache.persist_queued = false;
+            cache.last_persist_failure = None;
+            cache.write_seq = cache.write_seq.wrapping_add(1);
+            cache.persisted_seq = cache.write_seq;
+        }
         let _ = state.db.create_backup_and_rotate(false);
         let diagnostics = database_hash_diagnostics(&persisted_view);
         return Json(json!({
@@ -1577,7 +1751,9 @@ async fn write_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
             "serverHash": format!("{:x}", calculate_hash(&persisted_view)),
         })).into_response();
     }
-    let _ = state.db.kv_set(&key, &content);
+    if state.db.kv_set(&key, &content).is_err() {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Failed to write database entry");
+    }
     Json(json!({ "success": true })).into_response()
 }
 
@@ -1776,7 +1952,12 @@ async fn patch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
         if last_persist_ms >= 0 {
             timings["lastPersistMs"] = json!(last_persist_ms);
         }
-        return Json(json!({ "success": true, "appliedOperations": partition.kv_ops.len(), "etag": etag, "timings": timings })).into_response();
+        let persist_warning = state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).last_persist_failure.clone();
+        let mut resp = json!({ "success": true, "appliedOperations": partition.kv_ops.len(), "etag": etag, "timings": timings });
+        if let Some(warning) = persist_warning {
+            resp["persistWarning"] = json!(warning);
+        }
+        return Json(resp).into_response();
     }
     let apply_started = std::time::Instant::now();
     let snapshot = if is_db { clone_patch_snapshot(&current, &rest) } else { current.clone() };
@@ -1844,7 +2025,12 @@ async fn patch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
     if last_persist_ms >= 0 {
         timings["lastPersistMs"] = json!(last_persist_ms);
     }
-    Json(json!({ "success": true, "appliedOperations": applied_count, "etag": etag, "timings": timings })).into_response()
+    let persist_warning = state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).last_persist_failure.clone();
+    let mut resp = json!({ "success": true, "appliedOperations": applied_count, "etag": etag, "timings": timings });
+    if let Some(warning) = persist_warning {
+        resp["persistWarning"] = json!(warning);
+    }
+    Json(resp).into_response()
 }
 
 async fn db_flush_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -1858,7 +2044,8 @@ async fn db_flush_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
     if let Some(resp) = import_gate(&state) {
         return resp;
     }
-    if let Err(fail) = flush_pending_db(&state) {
+    let _patch_guard = state.patch_lock.lock().await;
+    if let Err(fail) = flush_pending_db_unlocked(&state) {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
     }
     Json(json!({ "success": true, "etag": state.db_etag.lock().unwrap_or_else(|e| e.into_inner()).clone() })).into_response()
@@ -1979,6 +2166,10 @@ async fn logs_get_route(State(state): State<Arc<AppState>>, headers: HeaderMap, 
 
 async fn logs_delete_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
+        return auth_resp(fail);
+    }
+    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: false, allow_during_import: false, replaces_data: false };
+    if let Err(fail) = auth::check_active_session(&state, &headers, opts) {
         return auth_resp(fail);
     }
     let _ = state.log_store.clear();
@@ -2177,6 +2368,7 @@ async fn manifests_owner_patch_route(State(state): State<Arc<AppState>>, headers
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
+    let _patch_guard = state.patch_lock.lock().await;
     // ensureDatabaseCache(): the canonical cache loads (and flushes what the
     // store holds ahead of it) before the owner is looked up.
     if let Err(fail) = load_db_cache_if_missing(&state) {
@@ -2232,9 +2424,14 @@ async fn manifests_owner_patch_route(State(state): State<Arc<AppState>>, headers
         );
     };
     let patch = json!([{ "op": "replace", "path": format!("/{collection_key}"), "value": next[&collection_key].clone() }]);
-    let gen = state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).gen;
-    state.patch_cache.lock().await.update(&current, &next, &patch, gen);
-    state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).set_db(next.clone());
+    let prev_gen = state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).gen;
+    state.patch_cache.lock().await.update(&current, &next, &patch, prev_gen);
+    let next_gen = {
+        let mut cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.set_db(next.clone());
+        cache.gen
+    };
+    state.patch_cache.lock().await.adopt_gen(next_gen);
     let etag = compute_db_etag(&state, &next);
     *state.db_etag.lock().unwrap_or_else(|e| e.into_inner()) = Some(etag);
     schedule_db_persist(state.clone(), "asset-manifest");
@@ -2538,6 +2735,10 @@ async fn db_stats_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
     let state2 = state.clone();
     let payload = tokio::task::spawn_blocking(move || {
         let state = &state2;
+        if state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).db.is_none() {
+            let _patch_guard = state.patch_lock.blocking_lock();
+            let _ = load_db_cache_if_missing(state);
+        }
         let (page_size, page_count, freelist, auto_vacuum, journal_mode, chunk_stat, kv_rows, kv_total_bytes) = {
             let conn = state.db.conn();
             let pragma = |name: &str| -> i64 {
@@ -2881,7 +3082,7 @@ async fn db_optimize_route(State(state): State<Arc<AppState>>, headers: HeaderMa
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: false, allow_during_import: false , replaces_data: false};
+    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: true, allow_during_import: false, replaces_data: false };
     let _session_guard = match auth::check_active_session(&state, &headers, opts) {
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
@@ -2892,13 +3093,14 @@ async fn db_optimize_route(State(state): State<Arc<AppState>>, headers: HeaderMa
     let state2 = state.clone();
     let res = tokio::task::spawn_blocking(move || {
         let _guard = _session_guard;
+        let _patch_guard = state2.patch_lock.blocking_lock();
         let state = &state2;
         let pre = stat_size(&state.save_dir.join("risuai.db"));
         let (free, _) = disk_free_stat(&state.save_dir);
         if pre > 0 && free.unwrap_or(i64::MAX) < (pre as f64 * 2.2) as i64 {
             return err_json_with(StatusCode::BAD_REQUEST, "Insufficient disk space for VACUUM", json!({ "required": (pre as f64 * 2.2) as i64, "free": free }));
         }
-        if let Err(fail) = flush_pending_db(state) {
+        if let Err(fail) = flush_pending_db_unlocked(state) {
             return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
         }
         let chunks_reclaimed = state.db.gc_chunks().unwrap_or(0);
@@ -2918,7 +3120,7 @@ async fn db_wal_checkpoint_route(State(state): State<Arc<AppState>>, headers: He
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: false, allow_during_import: false , replaces_data: false};
+    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: true, allow_during_import: false, replaces_data: false };
     let _session_guard = match auth::check_active_session(&state, &headers, opts) {
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
@@ -2926,10 +3128,11 @@ async fn db_wal_checkpoint_route(State(state): State<Arc<AppState>>, headers: He
     let state2 = state.clone();
     let res = tokio::task::spawn_blocking(move || {
         let _guard = _session_guard;
+        let _patch_guard = state2.patch_lock.blocking_lock();
         let state = &state2;
         let wal = state.save_dir.join("risuai.db-wal");
         let pre = stat_size(&wal);
-        if let Err(fail) = flush_pending_db(state) {
+        if let Err(fail) = flush_pending_db_unlocked(state) {
             return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
         }
         let _ = state.db.checkpoint_wal();
@@ -2964,7 +3167,7 @@ async fn db_snapshot_delete_route(State(state): State<Arc<AppState>>, headers: H
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: false, allow_during_import: false , replaces_data: false};
+    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: true, allow_during_import: false, replaces_data: false };
     let _session_guard = match auth::check_active_session(&state, &headers, opts) {
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
@@ -3010,7 +3213,7 @@ async fn db_snapshot_limits_put_route(State(state): State<Arc<AppState>>, header
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: false, allow_during_import: false , replaces_data: false};
+    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: true, allow_during_import: false, replaces_data: false };
     let _session_guard = match auth::check_active_session(&state, &headers, opts) {
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
@@ -3039,7 +3242,7 @@ async fn db_snapshot_restore_route(State(state): State<Arc<AppState>>, headers: 
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: false, allow_during_import: false , replaces_data: false};
+    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: true, allow_during_import: false, replaces_data: true };
     let _session_guard = match auth::check_active_session(&state, &headers, opts) {
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
@@ -3051,13 +3254,14 @@ async fn db_snapshot_restore_route(State(state): State<Arc<AppState>>, headers: 
     if !is_snapshot_key(key) {
         return err_json(StatusCode::BAD_REQUEST, "Invalid snapshot key");
     }
+    let _patch_guard = state.patch_lock.lock().await;
     let Some(blob) = state.db.kv_get(key) else {
         return err_json(StatusCode::NOT_FOUND, "Snapshot not found");
     };
     // The flush below can take a new snapshot and trim the oldest — which may be
     // this very snapshot. Protect it while the flush runs.
     state.db.set_restoring_snapshot(Some(key.to_string()));
-    let flushed = flush_pending_db(&state);
+    let flushed = flush_pending_db_unlocked(&state);
     state.db.set_restoring_snapshot(None);
     if let Err(fail) = flushed {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
@@ -3085,7 +3289,7 @@ async fn db_assets_purge_route(State(state): State<Arc<AppState>>, headers: Head
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: false, allow_during_import: false , replaces_data: false};
+    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: true, allow_during_import: false, replaces_data: false };
     let _session_guard = match auth::check_active_session(&state, &headers, opts) {
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
@@ -3093,6 +3297,7 @@ async fn db_assets_purge_route(State(state): State<Arc<AppState>>, headers: Head
     let state2 = state.clone();
     let res = tokio::task::spawn_blocking(move || {
         let _guard = _session_guard;
+        let _patch_guard = state2.patch_lock.blocking_lock();
         let sweep = compute_asset_sweep(&state2, true, 0, false);
         if sweep.get("error").is_some() {
             return (StatusCode::BAD_REQUEST, Json(sweep)).into_response();
@@ -3107,7 +3312,7 @@ async fn db_assets_auto_sweep_route(State(state): State<Arc<AppState>>, headers:
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: false, allow_during_import: false , replaces_data: false};
+    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: true, allow_during_import: false, replaces_data: false };
     let _session_guard = match auth::check_active_session(&state, &headers, opts) {
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
@@ -3116,6 +3321,7 @@ async fn db_assets_auto_sweep_route(State(state): State<Arc<AppState>>, headers:
     let state2 = state.clone();
     let res = tokio::task::spawn_blocking(move || {
         let _guard = _session_guard;
+        let _patch_guard = state2.patch_lock.blocking_lock();
         let sweep = compute_asset_sweep(&state2, include_assets, AUTO_SWEEP_GRACE_MS, true);
         if sweep.get("error").is_some() {
             return (StatusCode::BAD_REQUEST, Json(sweep)).into_response();
@@ -3130,7 +3336,7 @@ async fn db_archive_purge_route(State(state): State<Arc<AppState>>, headers: Hea
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: false, allow_during_import: false , replaces_data: false};
+    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: true, allow_during_import: false, replaces_data: false };
     let _session_guard = match auth::check_active_session(&state, &headers, opts) {
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
@@ -3138,8 +3344,9 @@ async fn db_archive_purge_route(State(state): State<Arc<AppState>>, headers: Hea
     let state2 = state.clone();
     let res = tokio::task::spawn_blocking(move || {
         let _guard = _session_guard;
+        let _patch_guard = state2.patch_lock.blocking_lock();
         let state = &state2;
-        let _ = flush_pending_db(state);
+        let _ = flush_pending_db_unlocked(state);
         let Some(view) = db_cache_view(state) else {
             return err_json(StatusCode::BAD_REQUEST, "Database unavailable — refusing to purge");
         };
@@ -3312,7 +3519,7 @@ async fn backup_server_save_route(State(state): State<Arc<AppState>>, headers: H
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: true, allow_during_import: false, replaces_data: false };
+    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: false, allow_during_import: false, replaces_data: false };
     let session_guard = match auth::check_active_session(&state, &headers, opts) {
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
@@ -3321,7 +3528,8 @@ async fn backup_server_save_route(State(state): State<Arc<AppState>>, headers: H
     let state_preflight = state.clone();
     let dir_preflight = dir.clone();
     let preflight = tokio::task::spawn_blocking(move || {
-        let _ = flush_pending_db(&state_preflight);
+        let _patch_guard = state_preflight.patch_lock.blocking_lock();
+        let _ = flush_pending_db_unlocked(&state_preflight);
         let estimate = estimate_server_backup_size(&state_preflight) as i64;
         let (free, _) = disk_free_stat(&dir_preflight);
         let required = (estimate as f64 * 1.05) as i64;
@@ -3570,6 +3778,7 @@ async fn chat_content_post_route(
     if chat_data.get("message").and_then(|m| m.as_array()).is_none() && chat_data.get("name").is_none() {
         return err_json(StatusCode::BAD_REQUEST, "Chat data and x-chat-id required");
     }
+    let _patch_guard = state.patch_lock.lock().await;
     ensure_chat_store(&state);
     if let Some((count, fp)) = read_chat_delta_base(&headers) {
         let stored = state.chat_store.get_chat(&cha_id, &expected);
@@ -3643,7 +3852,8 @@ fn import_hex_entries(state: &AppState, entries: &[(String, Vec<u8>)]) -> Result
     if !entries.iter().any(|(k, _)| k == DB_BLOB_KEY) {
         return Err("Data does not contain database/database.bin".to_string());
     }
-    let _ = flush_pending_db(state);
+    let _patch_guard = state.patch_lock.blocking_lock();
+    let _ = flush_pending_db_unlocked(state);
     // server.cjs importHexEntries snapshots the PRE-import database first.
     let _ = state.db.create_backup_and_rotate(false);
     invalidate_db_cache(state);
@@ -3839,6 +4049,10 @@ async fn migrate_cleanup_scan_route(State(state): State<Arc<AppState>>, headers:
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
+    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: false, allow_during_import: false, replaces_data: false };
+    if let Err(fail) = auth::check_active_session(&state, &headers, opts) {
+        return auth_resp(fail);
+    }
     let save_dir = state.save_dir.clone();
     let res = tokio::task::spawn_blocking(move || {
         let marker = save_dir.join(".migrated_to_sqlite");
@@ -3856,8 +4070,14 @@ async fn migrate_cleanup_execute_route(State(state): State<Arc<AppState>>, heade
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
+    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: true, allow_during_import: false, replaces_data: false };
+    let _session_guard = match auth::check_active_session(&state, &headers, opts) {
+        Ok(auth) => auth,
+        Err(fail) => return auth_resp(fail),
+    };
     let save_dir = state.save_dir.clone();
     let res = tokio::task::spawn_blocking(move || {
+        let _guard = _session_guard;
         let marker = save_dir.join(".migrated_to_sqlite");
         if !marker.exists() {
             return err_json(StatusCode::BAD_REQUEST, "Migration has not been completed yet");
@@ -3956,15 +4176,14 @@ async fn inlay_references_route(State(state): State<Arc<AppState>>, headers: Hea
 }
 
 async fn inlays_compress_route(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Json<Value>) -> Response {
-    if let Err(fail) = auth::check_auth(&state, &headers, false) {
-        return auth_resp(fail);
+    if !session_cookie_ok(&state, &headers) && auth::check_auth(&state, &headers, false).is_err() {
+        return err_json(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
     if !auth::is_same_host_browser_request(&headers, headers.get("host").and_then(|v| v.to_str().ok())) {
         return err_json(StatusCode::FORBIDDEN, "Cross-origin request rejected");
     }
-    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: true, allow_during_import: false, replaces_data: false };
-    let session_guard = match auth::check_active_session(&state, &headers, opts) {
-        Ok(auth) => auth,
+    let session_guard = match auth::check_session_lock_only(&state, &headers, true, false, false) {
+        Ok(guard) => guard,
         Err(fail) => return auth_resp(fail),
     };
     let compress_guard = match try_acquire_inlay_compress(&state) {
@@ -4073,7 +4292,8 @@ async fn character_archive_route(State(state): State<Arc<AppState>>, headers: He
     if !is_archivable_cha_id(&cha_id) {
         return err_json_with(StatusCode::BAD_REQUEST, "Invalid character id", json!({ "code": "ARCHIVE_BAD_ID" }));
     }
-    if let Err(fail) = flush_pending_db(&state) {
+    let _patch_guard = state.patch_lock.lock().await;
+    if let Err(fail) = flush_pending_db_unlocked(&state) {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
     }
     if let Err(fail) = load_db_cache_if_missing(&state) {
@@ -4105,7 +4325,8 @@ async fn character_archive_batch_route(State(state): State<Arc<AppState>>, heade
         return err_json_with(StatusCode::BAD_REQUEST, &format!("chaIds must be 1-{ARCHIVE_BATCH_MAX} distinct character ids"), json!({ "code": "ARCHIVE_BAD_BATCH" }));
     }
     let accept_lost_chats = body.get("acceptLostChats").and_then(|v| v.as_bool()) == Some(true);
-    if let Err(fail) = flush_pending_db(&state) {
+    let _patch_guard = state.patch_lock.lock().await;
+    if let Err(fail) = flush_pending_db_unlocked(&state) {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
     }
     if let Err(fail) = load_db_cache_if_missing(&state) {
@@ -4142,7 +4363,8 @@ async fn character_activate_route(State(state): State<Arc<AppState>>, headers: H
     if !is_archivable_cha_id(&cha_id) {
         return err_json_with(StatusCode::BAD_REQUEST, "Invalid character id", json!({ "code": "ARCHIVE_BAD_ID" }));
     }
-    if let Err(fail) = flush_pending_db(&state) {
+    let _patch_guard = state.patch_lock.lock().await;
+    if let Err(fail) = flush_pending_db_unlocked(&state) {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
     }
     if let Err(fail) = load_db_cache_if_missing(&state) {
@@ -4233,7 +4455,8 @@ async fn character_archived_inline_route(State(state): State<Arc<AppState>>, hea
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let _ = flush_pending_db(&state);
+    let _patch_guard = state.patch_lock.lock().await;
+    let _ = flush_pending_db_unlocked(&state);
     let view = db_cache_view(&state);
     let stubs: Vec<Value> = view.as_ref().map(archived_stubs_of).unwrap_or_default().into_iter().map(|s| json!({ "chaId": s.cha_id, "name": s.name, "archivedAt": s.archived_at, "stub": s.stub })).collect();
     let mut shell = json!({ "characters": [], "nodeOnlyArchivedCharacters": stubs });
@@ -4262,7 +4485,8 @@ async fn character_archive_delete_route(State(state): State<Arc<AppState>>, head
     if !is_archivable_cha_id(&cha_id) {
         return err_json_with(StatusCode::BAD_REQUEST, "Invalid character id", json!({ "code": "ARCHIVE_BAD_ID" }));
     }
-    if let Err(fail) = flush_pending_db(&state) {
+    let _patch_guard = state.patch_lock.lock().await;
+    if let Err(fail) = flush_pending_db_unlocked(&state) {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
     }
     if let Err(fail) = load_db_cache_if_missing(&state) {

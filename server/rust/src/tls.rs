@@ -11,10 +11,11 @@ use axum::extract::ConnectInfo;
 use axum::Router;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use std::net::SocketAddr;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt as _;
@@ -65,9 +66,39 @@ pub fn load_acceptor(crt_path: &Path, key_path: &Path) -> Result<TlsAcceptor, St
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
-pub async fn serve_https(
+async fn serve_io<I>(
+    io: I,
+    remote_addr: SocketAddr,
+    app: Router,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+    _drain: tokio::sync::mpsc::Sender<()>,
+) where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let service = tower::service_fn(move |mut req: axum::http::Request<Incoming>| {
+        let svc = app.clone();
+        req.extensions_mut().insert(ConnectInfo(remote_addr));
+        let req = req.map(axum::body::Body::new);
+        async move { svc.oneshot(req).await }
+    });
+    let conn = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(60))
+        .serve_connection(TokioIo::new(io), TowerToHyperService::new(service))
+        .with_upgrades();
+    tokio::pin!(conn);
+    tokio::select! {
+        res = conn.as_mut() => { let _ = res; }
+        _ = stop.changed() => {
+            conn.as_mut().graceful_shutdown();
+            let _ = conn.await;
+        }
+    }
+}
+
+async fn serve_listener(
     listener: TcpListener,
-    acceptor: TlsAcceptor,
+    acceptor: Option<TlsAcceptor>,
     app: Router,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) {
@@ -86,7 +117,8 @@ pub async fn serve_https(
                 let (tcp_stream, remote_addr) = match accepted {
                     Ok(pair) => pair,
                     Err(err) => {
-                        eprintln!("[Server] HTTPS accept error: {err}");
+                        eprintln!("[Server] accept error: {err}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                         continue;
                     }
                 };
@@ -97,28 +129,16 @@ pub async fn serve_https(
                 let drain = drain_tx.clone();
 
                 tokio::spawn(async move {
-                    // Keeps the drain channel open while this connection lives.
-                    let _drain = drain;
-                    let Ok(tls_stream) = acceptor.accept(tcp_stream).await else {
-                        return;
-                    };
-                    let service = tower::service_fn(move |mut req: axum::http::Request<Incoming>| {
-                        let svc = app.clone();
-                        req.extensions_mut().insert(ConnectInfo(remote_addr));
-                        let req = req.map(axum::body::Body::new);
-                        async move { svc.oneshot(req).await }
-                    });
-                    let io = TokioIo::new(tls_stream);
-                    let conn = http1::Builder::new()
-                        .serve_connection(io, TowerToHyperService::new(service))
-                        .with_upgrades();
-                    tokio::pin!(conn);
-                    tokio::select! {
-                        res = conn.as_mut() => { let _ = res; }
-                        _ = stop.changed() => {
-                            conn.as_mut().graceful_shutdown();
-                            let _ = conn.await;
-                        }
+                    if let Some(acceptor) = acceptor {
+                        let hs = tokio::select! {
+                            biased;
+                            _ = stop.changed() => return,
+                            res = tokio::time::timeout(Duration::from_secs(15), acceptor.accept(tcp_stream)) => res,
+                        };
+                        let Ok(Ok(tls_stream)) = hs else { return };
+                        serve_io(tls_stream, remote_addr, app, stop, drain).await;
+                    } else {
+                        serve_io(tcp_stream, remote_addr, app, stop, drain).await;
                     }
                 });
             }
@@ -126,5 +146,22 @@ pub async fn serve_https(
     }
 
     drop(drain_tx);
-    let _ = tokio::time::timeout(Duration::from_secs(2), drain_rx.recv()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), drain_rx.recv()).await;
+}
+
+pub async fn serve_http(
+    listener: TcpListener,
+    app: Router,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) {
+    serve_listener(listener, None, app, shutdown).await;
+}
+
+pub async fn serve_https(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    app: Router,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) {
+    serve_listener(listener, Some(acceptor), app, shutdown).await;
 }

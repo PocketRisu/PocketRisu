@@ -7,15 +7,22 @@
 use crate::db::SharedDb;
 use indexmap::IndexMap;
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
+
+const CAP_RUNNING: u8 = 0;
+const CAP_RELEASED: u8 = 1;
+const CAP_ENDED: u8 = 2;
 
 pub const SESSION_LOCK_KEY: &str = "config/session-lock";
 const MAX_TRACKED_BOOTS: usize = 1024;
 
 pub struct SessionLock {
     inner: Arc<Mutex<Inner>>,
+    /// Serializes SQLite writes of `SESSION_LOCK_KEY` so newer active holders
+    /// are never overwritten by a slower concurrent caller.
+    persist_lock: Mutex<()>,
     /// Incremented whenever the lock goes idle; a waiter records it before
     /// waiting so an earlier idle never releases it early.
     wake: Arc<(Mutex<u64>, Condvar)>,
@@ -44,7 +51,7 @@ pub struct WriteCheck {
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
+        .unwrap_or_default()
         .as_millis() as u64
 }
 
@@ -72,40 +79,51 @@ impl SessionLock {
                 claimed_from: IndexMap::new(),
                 running: 0,
             })),
+            persist_lock: Mutex::new(()),
             wake: Arc::new((Mutex::new(0u64), Condvar::new())),
             db,
         })
     }
 
-    fn set_active(&self, next: Option<Holder>) {
-        let holder = {
-            let mut inner = lock(&self.inner);
-            inner.active = next.clone();
-            next
-        };
-        let value = match &holder {
-            Some(h) => json!({ "id": h.id, "lastWriteAt": h.last_write_at }),
-            None => json!({ "id": null, "lastWriteAt": holder_last(self) }),
-        };
+    fn persist_active(&self) {
+        let _persist = lock(&self.persist_lock);
+        let holder = lock(&self.inner).active.clone();
         let holder_value = match &holder {
             Some(h) => json!({ "id": h.id, "lastWriteAt": h.last_write_at }),
             None => json!({ "id": null }),
         };
-        let _ = self.db.kv_set(SESSION_LOCK_KEY, &serde_json::to_vec(&holder_value).unwrap());
-        let _ = value;
+        if let Ok(bytes) = serde_json::to_vec(&holder_value) {
+            let _ = self.db.kv_set(SESSION_LOCK_KEY, &bytes);
+        }
     }
 
-    fn touch_active(&self) {
-        let holder = {
+    fn set_active(&self, next: Option<Holder>) {
+        {
             let mut inner = lock(&self.inner);
-            if let Some(active) = &mut inner.active {
-                active.last_write_at = now_ms();
+            inner.active = next;
+        }
+        self.persist_active();
+    }
+
+    fn register_locked(inner: &mut Inner, id: &str, missed_writes: bool) -> (bool, bool) {
+        inner.boots.shift_remove(id);
+        inner.claimed_from.shift_remove(id);
+        inner.boots.insert(id.to_string(), if missed_writes { 0 } else { now_ms() });
+        while inner.boots.len() > MAX_TRACKED_BOOTS {
+            inner.boots.shift_remove_index(0);
+        }
+        if missed_writes {
+            let revoke = inner.active.as_ref().and_then(|a| a.id.as_deref()) == Some(id);
+            if revoke {
+                inner.active = Some(Holder { id: None, last_write_at: now_ms() });
+                return (true, true);
             }
-            inner.active.clone()
-        };
-        if let Some(h) = holder {
-            let value = json!({ "id": h.id, "lastWriteAt": h.last_write_at });
-            let _ = self.db.kv_set(SESSION_LOCK_KEY, &serde_json::to_vec(&value).unwrap());
+            (false, false)
+        } else if inner.active.is_none() {
+            inner.active = Some(Holder { id: Some(id.to_string()), last_write_at: now_ms() });
+            (false, true)
+        } else {
+            (false, false)
         }
     }
 
@@ -113,28 +131,51 @@ impl SessionLock {
         if id.is_empty() {
             return;
         }
-        let adopt = {
+        let (_, should_persist) = {
             let mut inner = lock(&self.inner);
-            inner.boots.shift_remove(id);
-            inner.claimed_from.shift_remove(id);
-            inner.boots.insert(id.to_string(), if missed_writes { 0 } else { now_ms() });
-            while inner.boots.len() > MAX_TRACKED_BOOTS {
-                inner.boots.shift_remove_index(0);
-            }
-            if missed_writes {
-                let revoke = inner.active.as_ref().and_then(|a| a.id.as_deref()) == Some(id);
-                if revoke {
-                    drop(inner);
-                    self.revoke_all();
-                    return;
-                }
-                false
-            } else {
-                inner.active.is_none()
-            }
+            Self::register_locked(&mut inner, id, missed_writes)
         };
-        if adopt {
-            self.set_active(Some(Holder { id: Some(id.to_string()), last_write_at: now_ms() }));
+        if should_persist {
+            self.persist_active();
+        }
+    }
+
+    /// Wait up to `timeout` for all in-flight writes to finish and atomically
+    /// register `id` under the `inner` lock while `running == 0`.
+    pub fn register_when_idle(&self, id: &str, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let (mutex, condvar) = &*self.wake;
+        let mut seen = *lock(mutex);
+        loop {
+            {
+                let mut inner = lock(&self.inner);
+                if inner.running == 0 {
+                    let should_persist = if id.is_empty() {
+                        false
+                    } else {
+                        Self::register_locked(&mut inner, id, false).1
+                    };
+                    drop(inner);
+                    if should_persist {
+                        self.persist_active();
+                    }
+                    return true;
+                }
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            let guard = lock(mutex);
+            if self.is_idle() {
+                continue;
+            }
+            if *guard != seen {
+                seen = *guard;
+                continue;
+            }
+            let (woken, _) = condvar.wait_timeout(guard, left).unwrap_or_else(PoisonError::into_inner);
+            seen = *woken;
         }
     }
 
@@ -142,35 +183,41 @@ impl SessionLock {
         if id.is_empty() {
             return WriteCheck { ok: true, took_over: false, passive: false };
         }
-        let mut inner = lock(&self.inner);
-        let Some(active) = &inner.active else {
-            if inner.boots.get(id) == Some(&0) {
-                return WriteCheck { ok: false, took_over: false, passive: false };
+        let (result, persist) = {
+            let mut inner = lock(&self.inner);
+            if inner.active.is_none() {
+                if inner.boots.get(id) == Some(&0) {
+                    (WriteCheck { ok: false, took_over: false, passive: false }, false)
+                } else {
+                    inner.active = Some(Holder { id: Some(id.to_string()), last_write_at: now_ms() });
+                    (WriteCheck { ok: true, took_over: false, passive: false }, true)
+                }
+            } else {
+                let active_id_matches = inner.active.as_ref().and_then(|a| a.id.as_deref()) == Some(id);
+                let active_last = inner.active.as_ref().map(|a| a.last_write_at).unwrap_or(0);
+                if active_id_matches {
+                    if let Some(active) = &mut inner.active {
+                        active.last_write_at = now_ms();
+                    }
+                    (WriteCheck { ok: true, took_over: false, passive: false }, true)
+                } else {
+                    let boot = inner.boots.get(id).copied();
+                    let fresh = boot.map(|b| b > active_last).unwrap_or(false);
+                    if fresh && user_active {
+                        inner.active = Some(Holder { id: Some(id.to_string()), last_write_at: now_ms() });
+                        (WriteCheck { ok: true, took_over: true, passive: false }, true)
+                    } else if fresh {
+                        (WriteCheck { ok: true, took_over: false, passive: true }, false)
+                    } else {
+                        (WriteCheck { ok: false, took_over: false, passive: false }, false)
+                    }
+                }
             }
-            inner.active = Some(Holder { id: Some(id.to_string()), last_write_at: now_ms() });
-            drop(inner);
-            self.set_active(Some(Holder { id: Some(id.to_string()), last_write_at: now_ms() }));
-            return WriteCheck { ok: true, took_over: false, passive: false };
         };
-        if active.id.as_deref() == Some(id) {
-            let at = now_ms();
-            inner.active.as_mut().unwrap().last_write_at = at;
-            drop(inner);
-            self.touch_active();
-            return WriteCheck { ok: true, took_over: false, passive: false };
+        if persist {
+            self.persist_active();
         }
-        let boot = inner.boots.get(id).copied();
-        let fresh = boot.map(|b| b > active.last_write_at).unwrap_or(false);
-        if fresh && user_active {
-            inner.active = Some(Holder { id: Some(id.to_string()), last_write_at: now_ms() });
-            drop(inner);
-            self.set_active(Some(Holder { id: Some(id.to_string()), last_write_at: now_ms() }));
-            return WriteCheck { ok: true, took_over: true, passive: false };
-        }
-        if fresh {
-            return WriteCheck { ok: true, took_over: false, passive: true };
-        }
-        WriteCheck { ok: false, took_over: false, passive: false }
+        result
     }
 
     pub fn revoke_all(&self) {
@@ -181,46 +228,43 @@ impl SessionLock {
         if id.is_empty() {
             return false;
         }
-        let mut inner = lock(&self.inner);
-        if inner.boots.contains_key(id) {
-            return false;
+        {
+            let mut inner = lock(&self.inner);
+            if inner.boots.contains_key(id) {
+                return false;
+            }
+            let replaced = inner.active.clone();
+            inner.claimed_from.insert(id.to_string(), replaced);
+            while inner.claimed_from.len() > MAX_TRACKED_BOOTS {
+                inner.claimed_from.shift_remove_index(0);
+            }
+            inner.active = Some(Holder { id: Some(id.to_string()), last_write_at: now_ms() });
         }
-        let replaced = inner.active.clone();
-        inner.claimed_from.insert(id.to_string(), replaced);
-        while inner.claimed_from.len() > MAX_TRACKED_BOOTS {
-            inner.claimed_from.shift_remove_index(0);
-        }
-        drop(inner);
-        self.set_active(Some(Holder { id: Some(id.to_string()), last_write_at: now_ms() }));
+        self.persist_active();
         true
     }
 
     pub fn unclaim(&self, id: &str) {
-        let replaced = {
+        {
             let mut inner = lock(&self.inner);
             let Some(replaced) = inner.claimed_from.shift_remove(id) else { return };
             let still = inner.active.as_ref().and_then(|a| a.id.as_deref()) == Some(id);
             if still {
-                inner.active = replaced.clone();
+                inner.active = replaced;
             } else {
                 // A later claim replaced this one: it hands back further.
-                let later: Vec<(String, Option<Holder>)> = inner
+                let later: Vec<String> = inner
                     .claimed_from
                     .iter()
                     .filter(|(_, holder)| holder.as_ref().and_then(|h| h.id.as_deref()) == Some(id))
-                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .map(|(k, _)| k.clone())
                     .collect();
-                for (k, _) in later {
+                for k in later {
                     inner.claimed_from.insert(k, replaced.clone());
                 }
             }
-            inner.active.clone()
-        };
-        let value = match &replaced {
-            Some(h) => json!({ "id": h.id, "lastWriteAt": h.last_write_at }),
-            None => json!({ "id": null }),
-        };
-        let _ = self.db.kv_set(SESSION_LOCK_KEY, &serde_json::to_vec(&value).unwrap());
+        }
+        self.persist_active();
     }
 
     pub fn write_started(&self) {
@@ -237,8 +281,8 @@ impl SessionLock {
         };
         if idle_now {
             let (mutex, condvar) = &*self.wake;
-            let mut gen = mutex.lock().unwrap();
-            *gen += 1;
+            let mut gen = lock(mutex);
+            *gen = gen.wrapping_add(1);
             condvar.notify_all();
         }
     }
@@ -250,7 +294,7 @@ impl SessionLock {
     pub fn when_idle(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let (mutex, condvar) = &*self.wake;
-        let mut seen = *mutex.lock().unwrap();
+        let mut seen = *lock(mutex);
         loop {
             if self.is_idle() {
                 return true;
@@ -259,7 +303,7 @@ impl SessionLock {
             if left.is_zero() {
                 return false;
             }
-            let guard = mutex.lock().unwrap();
+            let guard = lock(mutex);
             if self.is_idle() {
                 return true;
             }
@@ -267,7 +311,7 @@ impl SessionLock {
                 seen = *guard;
                 continue;
             }
-            let (woken, _) = condvar.wait_timeout(guard, left).unwrap();
+            let (woken, _) = condvar.wait_timeout(guard, left).unwrap_or_else(PoisonError::into_inner);
             seen = *woken;
         }
     }
@@ -301,10 +345,6 @@ impl SessionLock {
     }
 }
 
-fn holder_last(_lock: &SessionLock) -> u64 {
-    now_ms()
-}
-
 pub fn session_write_max_ms() -> u64 {
     std::env::var("POCKETRISU_SESSION_WRITE_MAX_MS")
         .ok()
@@ -317,8 +357,9 @@ pub fn session_write_max_ms() -> u64 {
 /// good and, when the cap had released it, revokes the sessions.
 pub struct WriteCap {
     lock: Arc<SessionLock>,
-    released: Arc<AtomicU64>,
-    ended: Arc<AtomicU64>,
+    state: Arc<AtomicU8>,
+    timer_abort: Option<tokio::task::AbortHandle>,
+    sync_cancel: Option<Arc<(Mutex<bool>, Condvar)>>,
 }
 
 impl WriteCap {
@@ -326,37 +367,105 @@ impl WriteCap {
     /// replace the data outside the storage queue, so a release would let
     /// pages boot fresh and save right before the import overwrites them.
     pub fn start(lock: Arc<SessionLock>, replaces_data: bool) -> WriteCap {
-        let released = Arc::new(AtomicU64::new(0));
-        let ended = Arc::new(AtomicU64::new(0));
-        let cap = WriteCap {
-            lock: lock.clone(),
-            released: released.clone(),
-            ended: ended.clone(),
-        };
+        Self::start_with_patch_lock(lock, None, replaces_data)
+    }
+
+    pub fn start_with_patch_lock(
+        lock: Arc<SessionLock>,
+        patch_lock: Option<Arc<tokio::sync::Mutex<()>>>,
+        replaces_data: bool,
+    ) -> WriteCap {
+        Self::start_inner(lock, patch_lock, replaces_data, session_write_max_ms())
+    }
+
+    fn start_inner(
+        lock: Arc<SessionLock>,
+        patch_lock: Option<Arc<tokio::sync::Mutex<()>>>,
+        replaces_data: bool,
+        max_ms: u64,
+    ) -> WriteCap {
+        let state = Arc::new(AtomicU8::new(CAP_RUNNING));
+        let mut timer_abort = None;
+        let mut sync_cancel = None;
         if !replaces_data {
-            // Only share the inner Arcs with the timer thread; never clone
-            // WriteCap itself or its Drop would revoke_all() when the timer exits.
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(session_write_max_ms()));
-                if ended.load(Ordering::Relaxed) != 0 || released.swap(1, Ordering::Relaxed) != 0 {
-                    return;
-                }
-                lock.write_ended();
-            });
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let state_c = state.clone();
+                let lock_c = lock.clone();
+                let handle = rt.spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(max_ms)).await;
+                    if let Some(pl) = patch_lock {
+                        let _guard = pl.lock().await;
+                        if state_c
+                            .compare_exchange(CAP_RUNNING, CAP_RELEASED, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                        {
+                            lock_c.write_ended();
+                        }
+                    } else if state_c
+                        .compare_exchange(CAP_RUNNING, CAP_RELEASED, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        lock_c.write_ended();
+                    }
+                });
+                timer_abort = Some(handle.abort_handle());
+            } else {
+                let cancel = Arc::new((Mutex::new(false), Condvar::new()));
+                sync_cancel = Some(cancel.clone());
+                let state_c = state.clone();
+                let lock_c = lock.clone();
+                std::thread::spawn(move || {
+                    let (mtx, cvar) = &*cancel;
+                    let mut cancelled = self::lock(mtx);
+                    let deadline = Instant::now() + Duration::from_millis(max_ms);
+                    while !*cancelled {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            break;
+                        }
+                        let (next, _) = cvar.wait_timeout(cancelled, left).unwrap_or_else(PoisonError::into_inner);
+                        cancelled = next;
+                    }
+                    if *cancelled {
+                        return;
+                    }
+                    drop(cancelled);
+                    if let Some(pl) = patch_lock {
+                        let _guard = pl.blocking_lock();
+                        if state_c
+                            .compare_exchange(CAP_RUNNING, CAP_RELEASED, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                        {
+                            lock_c.write_ended();
+                        }
+                    } else if state_c
+                        .compare_exchange(CAP_RUNNING, CAP_RELEASED, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        lock_c.write_ended();
+                    }
+                });
+            }
         }
-        cap
+        WriteCap { lock, state, timer_abort, sync_cancel }
     }
 }
 
 impl Drop for WriteCap {
     fn drop(&mut self) {
-        if self.ended.swap(1, Ordering::Relaxed) != 0 {
-            return;
+        if let Some(handle) = self.timer_abort.take() {
+            handle.abort();
         }
-        if self.released.load(Ordering::Relaxed) != 0 {
-            self.lock.revoke_all();
-        } else {
-            self.lock.write_ended();
+        if let Some(cancel) = self.sync_cancel.take() {
+            let (mtx, cvar) = &*cancel;
+            *lock(mtx) = true;
+            cvar.notify_all();
+        }
+        let prev = self.state.swap(CAP_ENDED, Ordering::AcqRel);
+        match prev {
+            CAP_RELEASED => self.lock.revoke_all(),
+            CAP_RUNNING => self.lock.write_ended(),
+            _ => {}
         }
     }
 }
@@ -457,5 +566,39 @@ mod tests {
         lock.write_ended();
         assert!(lock.is_idle());
         assert!(lock.when_idle(Duration::from_millis(10)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_cap_cancels_timer_on_drop_and_releases_on_timeout() {
+        let dir = std::env::temp_dir().join(format!("prust-cap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(crate::db::open_db(&dir).unwrap());
+        let lock = SessionLock::new(db);
+        lock.register("tab-1", false);
+        assert_eq!(lock.peek("tab-1"), "active");
+
+        // Rapid create/drop inside Tokio runtime must not spawn OS threads or leak timers.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            for _ in 0..100 {
+                lock.write_started();
+                let _cap = WriteCap::start(lock.clone(), false);
+            }
+            assert!(lock.is_idle());
+        });
+
+        // Short timeout releases write while cap lives, then revokes holder on drop.
+        rt.block_on(async {
+            lock.write_started();
+            let cap = WriteCap::start_inner(lock.clone(), None, false, 30);
+            assert!(!lock.is_idle());
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            assert!(lock.is_idle(), "cap timer must release the write on expiry");
+            assert_eq!(lock.peek("tab-1"), "active");
+            drop(cap);
+            assert_ne!(lock.peek("tab-1"), "active", "dropping released cap must revoke holder");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

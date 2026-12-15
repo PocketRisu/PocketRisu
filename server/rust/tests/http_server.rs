@@ -392,12 +392,16 @@ fn healthz_and_missing_routes_without_explicit_dist() {
     assert_eq!(api_slash.status, 404);
     api_slash.assert_not_html();
 
+    let api_unported = server.request("GET", "/api/unported");
+    assert_eq!(api_unported.status, 404);
+    api_unported.assert_not_html();
+
     let api_get = server.request("GET", "/api/read");
-    assert_eq!(api_get.status, 404);
+    assert_eq!(api_get.status, 400);
     api_get.assert_not_html();
 
     let api_post = server.request("POST", "/api/write");
-    assert_eq!(api_post.status, 404);
+    assert_eq!(api_post.status, 400);
     api_post.assert_not_html();
 }
 
@@ -464,11 +468,11 @@ fn serves_explicit_dist_with_node_injection_and_fails_honestly() {
     missing_route.assert_not_html();
 
     let api_get = server.request("GET", "/api/read");
-    assert_eq!(api_get.status, 404);
+    assert_eq!(api_get.status, 400);
     api_get.assert_not_html();
 
     let api_post = server.request("POST", "/api/write");
-    assert_eq!(api_post.status, 404);
+    assert_eq!(api_post.status, 400);
     api_post.assert_not_html();
 
     let api_static_shadow = server.request("GET", "/api/leak.txt");
@@ -1996,4 +2000,79 @@ fn ws_streams_model_job_bytes_and_performs_clean_close_handshake() {
 
     stop.store(true, Ordering::SeqCst);
     let _ = worker.join();
+}
+
+#[test]
+fn inlay_compress_accepts_same_host_session_cookie_without_jwt() {
+    use base64::Engine as _;
+
+    let temp = TempDir::new("inlay-cookie-only");
+    let save = temp.path().join("save");
+    fs::create_dir_all(&save).expect("create save");
+    let jwt = jwt_for(&save);
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+
+    let session = http_exchange(&server.addr, "POST", "/api/session", &[("risu-auth", jwt.as_str())], b"");
+    assert_eq!(session.status, 200);
+    let cookie = session
+        .header("set-cookie")
+        .expect("set-cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let mut bmp_bytes = Vec::new();
+    make_textured_image(64, 64)
+        .write_to(&mut std::io::Cursor::new(&mut bmp_bytes), image::ImageFormat::Bmp)
+        .expect("encode bmp");
+    let data_uri = format!("data:image/bmp;base64,{}", base64::engine::general_purpose::STANDARD.encode(&bmp_bytes));
+    let payload = serde_json::json!({ "data": data_uri, "ext": "bmp", "type": "image", "name": "cookie_bmp" });
+    let w = http_exchange(
+        &server.addr,
+        "POST",
+        "/api/write",
+        &[
+            ("risu-auth", jwt.as_str()),
+            ("content-type", "application/octet-stream"),
+            ("file-path", hex_str("inlay/cookie_bmp").as_str()),
+        ],
+        payload.to_string().as_bytes(),
+    );
+    assert_eq!(w.status, 200);
+
+    let same_origin = format!("http://{}", server.addr);
+    let compress = http_exchange(
+        &server.addr,
+        "POST",
+        "/api/inlays/compress",
+        &[
+            ("cookie", cookie.as_str()),
+            ("origin", same_origin.as_str()),
+            ("content-type", "application/json"),
+        ],
+        br#"{"quality":70}"#,
+    );
+    assert_eq!(compress.status, 200, "cookie + same-host origin must succeed: {}", String::from_utf8_lossy(&compress.body));
+    let sse = String::from_utf8_lossy(&compress.body);
+    let done = sse
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .find(|v| v["type"] == "done")
+        .unwrap_or_else(|| panic!("missing done SSE frame: {sse}"));
+    assert_eq!(done["total"], 1);
+
+    let cross_origin = http_exchange(
+        &server.addr,
+        "POST",
+        "/api/inlays/compress",
+        &[
+            ("cookie", cookie.as_str()),
+            ("origin", "http://evil.example"),
+            ("content-type", "application/json"),
+        ],
+        br#"{"quality":70}"#,
+    );
+    assert_eq!(cross_origin.status, 403, "cross-origin cookie request must be rejected");
 }

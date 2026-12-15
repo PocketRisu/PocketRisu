@@ -297,8 +297,14 @@ pub fn migrate_remote_blocks_if_needed(state: &AppState) -> (bool, usize, Option
 }
 
 pub fn invalidate_db_cache(state: &AppState) {
-    let mut cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
-    *cache = crate::state::DbCache::new();
+    {
+        let mut cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(handle) = cache.persisting.take() {
+            handle.abort();
+        }
+        *cache = crate::state::DbCache::new();
+    }
+    *state.db_etag.lock().unwrap_or_else(|e| e.into_inner()) = None;
     state.chat_store.clear();
 }
 

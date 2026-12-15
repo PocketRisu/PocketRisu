@@ -1,16 +1,19 @@
 //! JWT HS256 auth, session cookies, rate limiting and the checkAuth flows
 //! (server.cjs auth section).
 
-use crate::state::{now_ms, AppState, RateLimiter, SESSION_LIFETIME_MS};
+use crate::state::{now_ms, AppState, RateLimiter};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use hmac::{Hmac, Mac};
 use serde_json::json;
-use sha2::Sha256;
-use std::sync::{Mutex, PoisonError};
+use sha2::{Digest, Sha256};
+use std::sync::{Arc, Mutex, PoisonError};
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// JWT access token lifetime (5 minutes, matching server.cjs `createServerJwt`).
+pub const JWT_LIFETIME_SECS: u64 = 5 * 60;
 
 fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -25,7 +28,7 @@ fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
 
 pub fn create_server_jwt(secret: &str) -> String {
     let now = now_ms() / 1000;
-    let exp = now + SESSION_LIFETIME_MS / 1000;
+    let exp = now + JWT_LIFETIME_SECS;
     let header = serde_json::json!({ "typ": "JWT", "alg": "HS256" }).to_string();
     let payload = serde_json::json!({ "exp": exp, "iat": now, "token": uuid::Uuid::new_v4().to_string() }).to_string();
     let mut signer = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
@@ -75,7 +78,9 @@ pub fn b64url_decode(data: &str) -> Option<Vec<u8>> {
 }
 
 pub fn timing_safe_string_equal(a: &str, b: &str) -> bool {
-    ct_eq_bytes(a.as_bytes(), b.as_bytes())
+    let ha = Sha256::digest(a.as_bytes());
+    let hb = Sha256::digest(b.as_bytes());
+    ct_eq_bytes(&ha, &hb)
 }
 
 pub fn parse_session_cookie(req_headers: &HeaderMap) -> Option<String> {
@@ -85,7 +90,7 @@ pub fn parse_session_cookie(req_headers: &HeaderMap) -> Option<String> {
         for cookie in text.split(';') {
             let cookie = cookie.trim();
             if let Some((name, value)) = cookie.split_once('=') {
-                if name.trim() == "risu-session" || name.trim().ends_with("-risu-session") {
+                if name.trim() == "risu-session" {
                     return Some(value.trim().to_string());
                 }
             }
@@ -97,9 +102,9 @@ pub fn parse_session_cookie(req_headers: &HeaderMap) -> Option<String> {
 pub fn auth_header(req_headers: &HeaderMap) -> Option<String> {
     req_headers
         .get("risu-auth")
-        .or_else(|| req_headers.get("authorization"))
         .and_then(|v| v.to_str().ok())
         .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 #[derive(Debug, Clone)]
@@ -167,23 +172,26 @@ pub fn check_auth_with(
     allow_expired: bool,
     max_expired_age_ms: Option<u64>,
 ) -> Result<AuthResult, AuthFail> {
-    let header = auth_header(headers).ok_or_else(|| fail(StatusCode::BAD_REQUEST, serde_json::json!({ "error": "Missing Authorization Header" })))?;
+    let header = auth_header(headers)
+        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, serde_json::json!({ "error": "No auth header" })))?;
     let secret = lock(&state.jwt_secret).clone();
     let segments: Vec<&str> = header.split('.').collect();
-    if segments.len() != 3 {
-        return Err(fail(StatusCode::BAD_REQUEST, serde_json::json!({ "error": "Invalid Authorization Header" })));
+    if segments.len() != 3 || segments.iter().any(|s| s.is_empty()) {
+        return Err(fail(StatusCode::BAD_REQUEST, serde_json::json!({ "error": "Invalid Token" })));
     }
     let (payload, _signature) = jwt_verify(&header, &secret)
-        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, serde_json::json!({ "error": "Invalid Authorization Signature" })))?;
-    let expires_at = payload.get("exp").and_then(|e| e.as_u64()).unwrap_or(0) * 1000;
+        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, serde_json::json!({ "error": "Invalid Signature" })))?;
+    let Some(expires_at) = payload.get("exp").and_then(|e| e.as_u64()).map(|s| s.saturating_mul(1000)) else {
+        return Err(fail(StatusCode::BAD_REQUEST, serde_json::json!({ "error": "Invalid Token" })));
+    };
     let now = now_ms();
     if expires_at < now {
         if !allow_expired {
-            return Err(fail(StatusCode::UNAUTHORIZED, serde_json::json!({ "error": "Authorization Header Expired" })));
+            return Err(fail(StatusCode::UNAUTHORIZED, serde_json::json!({ "error": "Token Expired" })));
         }
         if let Some(max_age) = max_expired_age_ms {
             if now.saturating_sub(expires_at) > max_age {
-                return Err(fail(StatusCode::UNAUTHORIZED, serde_json::json!({ "error": "Authorization Header Expired" })));
+                return Err(fail(StatusCode::UNAUTHORIZED, serde_json::json!({ "error": "Token Expired" })));
             }
         }
     }
@@ -198,6 +206,41 @@ pub fn session_age_ms(state: &AppState, headers: &HeaderMap, token: &str) -> u64
     now_ms()
 }
 
+/// Session-lock enforcement + `WriteCap` acquisition without requiring `risu-auth` JWT
+/// (for session-cookie-authenticated routes like `POST /api/inlays/compress`).
+pub fn check_session_lock_only(
+    state: &AppState,
+    headers: &HeaderMap,
+    changes_data: bool,
+    allow_during_import: bool,
+    replaces_data: bool,
+) -> Result<Option<WriteEndGuard>, AuthFail> {
+    if state.account_import.is_blocking() && !allow_during_import {
+        return Err(fail(
+            StatusCode::LOCKED,
+            json!({ "error": "A RisuAI account import is in progress", "code": "ACCOUNT_IMPORT_ACTIVE" }),
+        ));
+    }
+    let sid = headers.get("x-session-id").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let user_active = headers.get("x-user-active").and_then(|v| v.to_str().ok()) == Some("1");
+    let check = state.session_lock.check_write(sid, user_active);
+    if !check.ok {
+        return Err(fail(StatusCode::LOCKED, json!({ "error": "Session deactivated" })));
+    }
+    if changes_data {
+        state.session_lock.write_started();
+        Ok(Some(WriteEndGuard {
+            _cap: crate::session_lock::WriteCap::start_with_patch_lock(
+                state.session_lock.clone(),
+                Some(Arc::clone(&state.patch_lock)),
+                replaces_data,
+            ),
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
 /// checkActiveSession: auth + live session with expired-grace handling.
 pub fn check_active_session(
     state: &AppState,
@@ -209,17 +252,13 @@ pub fn check_active_session(
         return Err(fail(StatusCode::LOCKED, json!({ "error": "A RisuAI account import is in progress", "code": "ACCOUNT_IMPORT_ACTIVE" })));
     }
     let mut auth = check_auth_with(state, headers, opts.allow_expired, opts.max_expired_age_ms)?;
-    let sid = headers.get("x-session-id").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let user_active = headers.get("x-user-active").and_then(|v| v.to_str().ok()) == Some("1");
-    let check = state.session_lock.check_write(&sid, user_active);
-    if !check.ok {
-        return Err(fail(StatusCode::LOCKED, json!({ "error": "Session deactivated" })));
-    }
-    if opts.changes_data {
-        state.session_lock.write_started();
-        auth.end =
-            Some(WriteEndGuard { _cap: crate::session_lock::WriteCap::start(state.session_lock.clone(), opts.replaces_data) });
-    }
+    auth.end = check_session_lock_only(
+        state,
+        headers,
+        opts.changes_data,
+        opts.allow_during_import,
+        opts.replaces_data,
+    )?;
     Ok(auth)
 }
 
@@ -327,7 +366,18 @@ mod tests {
     #[test]
     fn cookie_parse() {
         let mut headers = HeaderMap::new();
-        headers.insert("cookie", HeaderValue::from_str("__Host-risu-session=abc; other=1").unwrap());
+        headers.insert("cookie", HeaderValue::from_str("__Host-risu-session=spoof; other=1").unwrap());
+        assert!(parse_session_cookie(&headers).is_none(), "prefixed cookie must not shadow risu-session");
+        headers.insert("cookie", HeaderValue::from_str("other=1; risu-session=abc").unwrap());
         assert_eq!(parse_session_cookie(&headers).unwrap(), "abc");
+    }
+
+    #[test]
+    fn jwt_lifetime_is_five_minutes() {
+        let token = create_server_jwt("secret");
+        let (payload, _) = jwt_verify(&token, "secret").unwrap();
+        let iat = payload["iat"].as_u64().unwrap();
+        let exp = payload["exp"].as_u64().unwrap();
+        assert_eq!(exp - iat, 5 * 60);
     }
 }

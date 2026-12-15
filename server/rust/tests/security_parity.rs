@@ -638,3 +638,165 @@ fn delete_proxy_stream_job_requires_auth_and_ws_rejects_bad_auth_header() {
     let health = server.request("GET", "/healthz", &[], None);
     assert_eq!(health.status, 200);
 }
+
+#[test]
+fn test_auth_rejects_expired_jwt_and_auth_errors_match_node_strings() {
+    let server = Server::start("auth-errors", Some("parity-pass"));
+    let secret = server.jwt_secret();
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let expired = make_jwt(&secret, now_secs - 60);
+
+    let ta = server.request("GET", "/api/test_auth", &[("risu-auth", expired.as_str())], None);
+    assert_eq!(ta.status, 200);
+    assert_eq!(ta.json()["status"], "incorrect", "expired JWT must not pass test_auth");
+
+    let missing = server.request("GET", "/api/read", &[], None);
+    assert_eq!(missing.status, 400);
+    assert_eq!(missing.json()["error"], "No auth header");
+
+    let bad_sig = make_jwt("wrong-secret-for-invalid-signature-parity-test", now_secs + 60);
+    let sig_res = server.request("GET", "/api/read", &[("risu-auth", bad_sig.as_str())], None);
+    assert_eq!(sig_res.status, 400);
+    assert_eq!(sig_res.json()["error"], "Invalid Signature");
+
+    let exp_res = server.request("GET", "/api/read", &[("risu-auth", expired.as_str())], None);
+    assert_eq!(exp_res.status, 401);
+    assert_eq!(exp_res.json()["error"], "Token Expired");
+}
+
+#[test]
+fn read_db_returns_etag_and_304_on_matching_if_none_match() {
+    let server = Server::start("read-etag", Some("parity-pass"));
+    let tok = login(&server, "parity-pass", "10.50.0.1")
+        .json()["token"]
+        .as_str()
+        .expect("token")
+        .to_string();
+
+    let sess = server.request(
+        "POST",
+        "/api/session",
+        &[("risu-auth", tok.as_str()), ("x-session-id", "sess-etag")],
+        None,
+    );
+    assert_eq!(sess.status, 200);
+
+    let db_bytes = pocketrisu_server::risu_save::encode_risu_save_legacy(&serde_json::json!({ "characters": [] }));
+    let db_hex = hex("database/database.bin");
+    let w = server.request(
+        "POST",
+        "/api/write",
+        &[
+            ("risu-auth", tok.as_str()),
+            ("x-session-id", "sess-etag"),
+            ("content-type", "application/octet-stream"),
+            ("file-path", db_hex.as_str()),
+        ],
+        Some(&db_bytes),
+    );
+    assert_eq!(w.status, 200);
+
+    let r1 = server.request(
+        "GET",
+        "/api/read",
+        &[("risu-auth", tok.as_str()), ("file-path", db_hex.as_str())],
+        None,
+    );
+    assert_eq!(r1.status, 200);
+    let etag = r1.header("x-db-etag").expect("x-db-etag header").to_string();
+    assert!(!etag.is_empty());
+
+    let r2 = server.request(
+        "GET",
+        "/api/read",
+        &[
+            ("risu-auth", tok.as_str()),
+            ("file-path", db_hex.as_str()),
+            ("if-none-match", etag.as_str()),
+        ],
+        None,
+    );
+    assert_eq!(r2.status, 304, "matching If-None-Match must return 304 Not Modified");
+    assert!(r2.body.is_empty());
+}
+
+#[test]
+fn token_refresh_allows_stale_session_without_stealing_active_lock() {
+    let server = Server::start("refresh-stale", Some("parity-pass"));
+    let secret = server.jwt_secret();
+    let tok = login(&server, "parity-pass", "10.51.0.1")
+        .json()["token"]
+        .as_str()
+        .expect("token")
+        .to_string();
+
+    assert_eq!(
+        server.request("POST", "/api/session", &[("risu-auth", tok.as_str()), ("x-session-id", "s1")], None).status,
+        200
+    );
+    assert_eq!(
+        server.request("POST", "/api/session/claim", &[("risu-auth", tok.as_str()), ("x-session-id", "s2")], None).status,
+        200
+    );
+
+    let s1_before = server.request("GET", "/api/session/lock-status", &[("risu-auth", tok.as_str()), ("x-session-id", "s1")], None);
+    let s2_before = server.request("GET", "/api/session/lock-status", &[("risu-auth", tok.as_str()), ("x-session-id", "s2")], None);
+    assert_eq!(s1_before.json()["state"], "stale");
+    assert_eq!(s2_before.json()["state"], "active");
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let grace_jwt = make_jwt(&secret, now_secs - 60);
+    let refreshed = server.request(
+        "POST",
+        "/api/token/refresh",
+        &[("risu-auth", grace_jwt.as_str()), ("x-session-id", "s1")],
+        None,
+    );
+    assert_eq!(refreshed.status, 200, "token refresh must succeed even for stale session");
+    assert!(refreshed.json()["token"].as_str().is_some());
+
+    let s1_after = server.request("GET", "/api/session/lock-status", &[("risu-auth", tok.as_str()), ("x-session-id", "s1")], None);
+    let s2_after = server.request("GET", "/api/session/lock-status", &[("risu-auth", tok.as_str()), ("x-session-id", "s2")], None);
+    assert_eq!(s1_after.json()["state"], "stale");
+    assert_eq!(s2_after.json()["state"], "active");
+}
+
+#[test]
+fn termux_notify_rejects_loopback_peer_when_xff_present() {
+    use axum::extract::ConnectInfo;
+    use axum::http::Request;
+    use tower::ServiceExt as _;
+
+    let save = TempDir::new("termux-loopback-xff");
+    fs::write(save.path().join("__password"), "parity-pass").unwrap();
+    let db = pocketrisu_server::db::open_db(save.path()).expect("open db");
+    let state = pocketrisu_server::state::AppState::new(std::sync::Arc::new(db), save.path().to_path_buf(), None);
+    let secret = fs::read_to_string(save.path().join("__jwt_secret")).unwrap().trim().to_string();
+    let token = pocketrisu_server::auth::create_server_jwt(&secret);
+    let app = pocketrisu_server::routes::build_app(state);
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (status, body) = rt.block_on(async move {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/api/termux-notify")
+            .header("content-type", "application/json")
+            .header("risu-auth", token)
+            .header("x-forwarded-for", "127.0.0.1")
+            .body(axum::body::Body::from(r#"{"elapsedMs":500}"#))
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo("127.0.0.1:12345".parse::<SocketAddr>().unwrap()));
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status().as_u16();
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    });
+    assert_eq!(status, 403, "body: {body}");
+    assert!(body.contains("localhost only"), "body: {body}");
+}
