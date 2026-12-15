@@ -14,11 +14,16 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use percent_encoding::percent_decode_str;
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
 pub const HUB_URL: &str = "https://sv.risuai.xyz";
 pub const PROXY_IDLE_TIMEOUT_MS: u64 = 600_000;
+pub const PROXY_MAX_REDIRECTS: usize = 5;
 pub const PROXY_STREAM_DEFAULT_TIMEOUT_MS: u64 = 600_000;
 pub const PROXY_STREAM_MAX_TIMEOUT_MS: u64 = 3_600_000;
 pub const PROXY_STREAM_DEFAULT_HEARTBEAT_SEC: u64 = 15;
@@ -28,9 +33,20 @@ pub const PROXY_STREAM_MAX_ACTIVE_JOBS: usize = 64;
 pub const PROXY_STREAM_MAX_BODY_BASE64_BYTES: usize = 8 * 1024 * 1024;
 
 const FORWARD_HEADER_STRIP_LIST: &[&str] = &[
-    "risu-auth", "risu-timeout-ms", "risu-url", "risu-header", "risu-location", "cookie", "host",
-    "connection", "content-length", "transfer-encoding", "keep-alive", "proxy-connection", "te",
-    "trailer", "upgrade", "proxy-authenticate", "proxy-authorization",
+    "risu-auth", "risu-timeout-ms", "risu-url", "risu-header", "risu-location", "risu-redirect",
+    "cookie", "host", "connection", "content-length", "transfer-encoding", "keep-alive",
+    "proxy-connection", "te", "trailer", "upgrade", "proxy-authenticate", "proxy-authorization",
+];
+
+/// Only representation and negotiation headers carry over across cross-origin redirects.
+/// Providers can name their credential headers arbitrarily.
+const CROSS_ORIGIN_FORWARD_HEADERS: &[&str] = &[
+    "accept", "accept-encoding", "accept-language", "user-agent", "range",
+    "content-type", "content-encoding", "content-language",
+];
+
+const BODY_RELATED_HEADERS: &[&str] = &[
+    "content-length", "content-type", "content-encoding", "content-language", "content-location",
 ];
 
 const FALLBACK_REQ_HEADER_STRIP_LIST: &[&str] =
@@ -48,46 +64,37 @@ fn bad_request(error: &str) -> Response {
 /// upgrades (`sec-fetch-site: cross-site` or `origin` host:port != `Host`),
 /// while allowing non-browser clients that omit `Origin`.
 pub fn is_same_host_ws_request(headers: &HeaderMap) -> bool {
-    if headers
-        .get("sec-fetch-site")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.eq_ignore_ascii_case("cross-site"))
-    {
-        return false;
-    }
-    let Some(origin) = headers
-        .get("origin")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return true;
-    };
-    let req_host = headers
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .map(|h| h.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    if req_host.is_empty() {
-        return false;
-    }
-    let Ok(parsed) = url::Url::parse(origin) else { return false };
-    let Some(origin_host) = parsed.host_str() else { return false };
-    let origin_authority = match parsed.port() {
-        Some(port) => format!("{}:{}", origin_host.to_ascii_lowercase(), port),
-        None => origin_host.to_ascii_lowercase(),
-    };
-    origin_authority == req_host
+    crate::auth::is_same_host_browser_request(headers, None)
 }
 
 // ── Forward headers ──────────────────────────────────────────────────────────
 
-pub fn normalize_forward_headers(input: &Value) -> Vec<(String, String)> {
+pub fn normalize_forward_headers_opts(input: &Value, cross_origin: bool) -> Vec<(String, String)> {
     let Some(map) = input.as_object() else { return Vec::new() };
     map.iter()
         .filter(|(_, v)| v.is_string())
-        .filter(|(k, _)| !FORWARD_HEADER_STRIP_LIST.contains(&k.to_lowercase().as_str()))
+        .filter(|(k, _)| {
+            let lower = k.to_ascii_lowercase();
+            !FORWARD_HEADER_STRIP_LIST.contains(&lower.as_str())
+                && (!cross_origin || CROSS_ORIGIN_FORWARD_HEADERS.contains(&lower.as_str()))
+        })
         .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string()))
+        .collect()
+}
+
+pub fn normalize_forward_headers(input: &Value) -> Vec<(String, String)> {
+    normalize_forward_headers_opts(input, false)
+}
+
+fn filter_headers_cross_origin(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(k, _)| {
+            let lower = k.to_ascii_lowercase();
+            !FORWARD_HEADER_STRIP_LIST.contains(&lower.as_str())
+                && CROSS_ORIGIN_FORWARD_HEADERS.contains(&lower.as_str())
+        })
+        .cloned()
         .collect()
 }
 
@@ -135,71 +142,257 @@ pub fn get_request_timeout_ms(timeout_header: Option<&str>) -> Option<u64> {
     if parsed > 0 { Some(parsed as u64) } else { None }
 }
 
-// ── Target URL rules ─────────────────────────────────────────────────────────
+// ── Target URL & SSRF IP/DNS rules ───────────────────────────────────────────
 
-pub fn is_private_ipv4_host(hostname: &str) -> bool {
-    let parts: Vec<&str> = hostname.split('.').collect();
-    if parts.len() != 4 {
-        return false;
-    }
-    let octets: Vec<u16> = parts.iter().filter_map(|p| p.parse().ok()).collect();
-    if octets.len() != 4 || octets.iter().any(|o| *o > 255) {
-        return false;
-    }
-    let [a, b, c, d] = [octets[0], octets[1], octets[2], octets[3]];
-    if a == 10 || a == 127 || a == 0 {
-        return true;
-    }
-    if a == 192 && b == 168 {
-        return true;
-    }
-    if a == 172 && (16..=31).contains(&b) {
-        return true;
-    }
-    if a == 169 && b == 254 {
-        return !(c == 169 && d == 254);
-    }
-    false
+pub fn normalize_target_host(hostname: &str) -> String {
+    hostname
+        .trim()
+        .to_ascii_lowercase()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split('%')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_string()
 }
 
+/// Parse an IP literal (standard IPv4/IPv6 as well as WHATWG obfuscated IPv4
+/// forms such as decimal `2130706433`, hex `0x7f000001`, octal `0177.0.0.1`,
+/// or shorthand `127.1`).
+pub fn parse_ip_literal(hostname: &str) -> Option<IpAddr> {
+    let normalized = normalize_target_host(hostname);
+    if normalized.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = normalized.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    if normalized.contains(':') {
+        if let Ok(url::Host::Ipv6(v6)) = url::Host::parse(&format!("[{normalized}]")) {
+            return Some(IpAddr::V6(v6));
+        }
+    } else if let Ok(url::Host::Ipv4(v4)) = url::Host::parse(&normalized) {
+        return Some(IpAddr::V4(v4));
+    }
+    None
+}
+
+/// Extract an embedded IPv4 address from IPv6 translation/mapping prefixes
+/// (mirrors server/node/utils.cjs `extractEmbeddedIpv4FromIpv6`).
+pub fn extract_embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    let s = v6.segments();
+    let tail = Ipv4Addr::new(
+        (s[6] >> 8) as u8,
+        (s[6] & 0xff) as u8,
+        (s[7] >> 8) as u8,
+        (s[7] & 0xff) as u8,
+    );
+    // ::ffff:0:0/96 (IPv4-mapped)
+    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0xffff {
+        return Some(tail);
+    }
+    // ::ffff:0:0:0/96 (IPv4-translated, RFC 2765)
+    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0 {
+        return Some(tail);
+    }
+    // ::/96 (deprecated IPv4-compatible, excluding :: and ::1)
+    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 && !(s[6] == 0 && (s[7] == 0 || s[7] == 1)) {
+        return Some(tail);
+    }
+    // 64:ff9b::/96 (RFC 6052 NAT64 well-known prefix)
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+        return Some(tail);
+    }
+    // 64:ff9b:1::/48 (RFC 8215 local-use NAT64)
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001 {
+        return Some(tail);
+    }
+    // 2002::/16 (6to4)
+    if s[0] == 0x2002 {
+        return Some(Ipv4Addr::new(
+            (s[1] >> 8) as u8,
+            (s[1] & 0xff) as u8,
+            (s[2] >> 8) as u8,
+            (s[2] & 0xff) as u8,
+        ));
+    }
+    None
+}
+
+fn is_always_blocked_v4(v4: Ipv4Addr) -> bool {
+    let [a, b, c, d] = v4.octets();
+    // 169.254.0.0/16 (link-local & AWS/GCP/Azure/Oracle IMDS 169.254.169.254, ECS 169.254.170.2)
+    if a == 169 && b == 254 {
+        return true;
+    }
+    // 100.100.100.200 (Alibaba Cloud IMDS)
+    a == 100 && b == 100 && c == 100 && d == 200
+}
+
+/// Cloud metadata and link-local IPs that are ALWAYS blocked, regardless of
+/// `localNetworkMode` or `allow_private_origins`.
+pub fn is_always_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_always_blocked_v4(v4),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            // fe80::/10 (IPv6 link-local)
+            if (s[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            // fd00:ec2::/32 (AWS EC2 IPv6 IMDS fd00:ec2::254 & EC2 internal services)
+            if s[0] == 0xfd00 && s[1] == 0x0ec2 {
+                return true;
+            }
+            extract_embedded_ipv4(v6).is_some_and(is_always_blocked_v4)
+        }
+    }
+}
+
+pub fn is_blocked_proxy_metadata_host(hostname: &str) -> bool {
+    let h = normalize_target_host(hostname);
+    if h.is_empty() {
+        return true;
+    }
+    if h == "metadata.google.internal"
+        || h.ends_with(".metadata.google.internal")
+        || h == "metadata.goog"
+        || h.ends_with(".metadata.goog")
+        || h == "instance-data"
+        || h == "instance-data.ec2.internal"
+        || h.ends_with(".instance-data.ec2.internal")
+    {
+        return true;
+    }
+    parse_ip_literal(&h).is_some_and(is_always_blocked_ip)
+}
+
+fn is_private_or_loopback_v4(v4: Ipv4Addr) -> bool {
+    let [a, b, c, _d] = v4.octets();
+    a == 0                                      // 0.0.0.0/8 (unspecified / "this network")
+        || a == 10                              // 10.0.0.0/8 (RFC 1918)
+        || (a == 100 && (64..=127).contains(&b)) // 100.64.0.0/10 (CGNAT)
+        || a == 127                             // 127.0.0.0/8 (loopback)
+        || (a == 169 && b == 254)               // 169.254.0.0/16 (link-local)
+        || (a == 172 && (16..=31).contains(&b)) // 172.16.0.0/12 (RFC 1918)
+        || (a == 192 && b == 0 && c == 0)       // 192.0.0.0/24 (IETF protocol assignments)
+        || (a == 192 && b == 168)               // 192.168.0.0/16 (RFC 1918)
+        || (a == 198 && (b == 18 || b == 19))   // 198.18.0.0/15 (benchmarking)
+        || a >= 224                             // 224.0.0.0/4 multicast, 240.0.0.0/4 reserved, 255.255.255.255
+}
+
+/// Returns true for loopback, RFC1918 private, CGNAT, link-local, ULA,
+/// unspecified, multicast/reserved, and IPv6 addresses embedding those ranges.
+pub fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_private_or_loopback_v4(v4),
+        IpAddr::V6(v6) => {
+            if v6.is_unspecified() || v6.is_loopback() {
+                return true;
+            }
+            let s = v6.segments();
+            // fc00::/7 (ULA)
+            if (s[0] & 0xfe00) == 0xfc00 {
+                return true;
+            }
+            // fe80::/10 (link-local)
+            if (s[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            // fec0::/10 (deprecated site-local)
+            if (s[0] & 0xffc0) == 0xfec0 {
+                return true;
+            }
+            // ff00::/8 (multicast)
+            if (s[0] & 0xff00) == 0xff00 {
+                return true;
+            }
+            // 100::/64 (discard-only, RFC 6666)
+            if s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0 {
+                return true;
+            }
+            extract_embedded_ipv4(v6).is_some_and(is_private_or_loopback_v4)
+        }
+    }
+}
+
+pub fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || extract_embedded_ipv4(v6).is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+        }
+    }
+}
+
+pub fn is_loopback_hostname(hostname: &str) -> bool {
+    let h = normalize_target_host(hostname);
+    h == "localhost" || h.ends_with(".localhost")
+}
+
+pub fn is_local_hostname(hostname: &str) -> bool {
+    let h = normalize_target_host(hostname);
+    h.is_empty()
+        || h == "localhost"
+        || h.ends_with(".localhost")
+        || h == "local"
+        || h.ends_with(".local")
+        || !h.contains('.')
+}
+
+fn is_local_private_ipv4_addr(v4: Ipv4Addr) -> bool {
+    let [a, b, _c, _d] = v4.octets();
+    if is_always_blocked_v4(v4) {
+        return false;
+    }
+    a == 10
+        || a == 127
+        || a == 0
+        || (a == 192 && b == 168)
+        || (a == 172 && (16..=31).contains(&b))
+}
+
+pub fn is_private_ipv4_host(hostname: &str) -> bool {
+    matches!(parse_ip_literal(hostname), Some(IpAddr::V4(v4)) if is_local_private_ipv4_addr(v4))
+}
+
+/// Used for `/proxy-stream-jobs` which is strictly for local/private LAN or
+/// loopback endpoints. Always rejects cloud metadata & link-local addresses.
 pub fn is_local_network_host(hostname: &str) -> bool {
-    let bare = hostname.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(hostname);
-    let host = bare.to_lowercase().trim_end_matches('.').split('%').next().unwrap().to_string();
-    if host == "localhost" || host == "::1" || host.ends_with(".local") {
+    if hostname.trim().is_empty() || is_blocked_proxy_metadata_host(hostname) {
+        return false;
+    }
+    let host = normalize_target_host(hostname);
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
         return true;
     }
-    if !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') && !host.contains('.') {
-        return true;
-    }
-    if host.contains(':') {
-        if let Some(mapped) = host.strip_prefix("::ffff:") {
-            if mapped.chars().all(|c| c.is_ascii_digit() || c == '.') {
-                return is_private_ipv4_host(mapped);
-            }
-            let parts: Vec<&str> = mapped.split(':').collect();
-            if parts.len() == 2 {
-                if let (Ok(hi), Ok(lo)) = (u16::from_str_radix(parts[0], 16), u16::from_str_radix(parts[1], 16)) {
-                    return is_private_ipv4_host(&format!("{}.{}.{}.{}", (hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff));
+    if let Some(ip) = parse_ip_literal(&host) {
+        return match ip {
+            IpAddr::V4(v4) => is_local_private_ipv4_addr(v4),
+            IpAddr::V6(v6) => {
+                if is_always_blocked_ip(IpAddr::V6(v6)) {
+                    return false;
                 }
+                let s = v6.segments();
+                v6.is_loopback()
+                    || (s[0] & 0xfe00) == 0xfc00
+                    || extract_embedded_ipv4(v6).is_some_and(is_local_private_ipv4_addr)
             }
-            return false;
-        }
-        if host.starts_with("fc") || host.starts_with("fd") {
-            return true;
-        }
-        if host.starts_with("fe8") || host.starts_with("fe9") || host.starts_with("fea") || host.starts_with("feb") {
-            return true;
-        }
-        return host == "::1";
+        };
     }
-    is_private_ipv4_host(&host)
+    !host.is_empty()
+        && !host.contains('.')
+        && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 pub fn sanitize_target_url(raw: &str) -> Option<String> {
     if raw.trim().is_empty() {
         return None;
     }
-    let parsed = url::Url::parse(raw).ok()?;
+    let parsed = url::Url::parse(raw.trim()).ok()?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return None;
     }
@@ -212,31 +405,22 @@ pub fn sanitize_target_url(raw: &str) -> Option<String> {
     Some(out.to_string())
 }
 
-pub fn normalize_target_host(hostname: &str) -> String {
-    hostname.to_lowercase().trim_matches(|c| c == '[' || c == ']').split('%').next().unwrap().to_string()
-}
-
-pub fn is_blocked_proxy_metadata_host(hostname: &str) -> bool {
-    matches!(
-        normalize_target_host(hostname).as_str(),
-        "169.254.169.254"
-            | "::ffff:169.254.169.254"
-            | "::ffff:a9fe:a9fe"
-            | "169.254.170.2"
-            | "::ffff:169.254.170.2"
-            | "::ffff:a9fe:aa02"
-            | "fd00:ec2::254"
-            | "metadata.google.internal"
-            | "metadata.goog"
-            | "100.100.100.200"
-            | "::ffff:100.100.100.200"
-            | "::ffff:6464:64c8"
-    )
-}
-
 pub fn is_allowed_server_register_host(hostname: &str) -> bool {
-    let h = hostname.to_lowercase().trim_end_matches('.').to_string();
+    let h = normalize_target_host(hostname);
     h == "sv.risuai.xyz" || h == "risuai.xyz" || h == "sionyw.com" || h.ends_with(".risuai.xyz") || h.ends_with(".sionyw.com")
+}
+
+fn canonical_local_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+fn collect_local_interface_ips() -> HashSet<IpAddr> {
+    if_addrs::get_if_addrs()
+        .map(|addrs| addrs.into_iter().map(|a| canonical_local_ip(a.ip())).collect())
+        .unwrap_or_default()
 }
 
 pub fn is_self_server_target_url(port: u16, parsed: &url::Url) -> bool {
@@ -244,13 +428,423 @@ pub fn is_self_server_target_url(port: u16, parsed: &url::Url) -> bool {
     if port == 0 || target_port != port {
         return false;
     }
-    let h = normalize_target_host(parsed.host_str().unwrap_or(""));
-    if h == "localhost" || h == "::1" || h == "0.0.0.0" || h == "::" || h == "::ffff:127.0.0.1" || is_private_ipv4_host(&h) {
+    let raw_host = parsed.host_str().unwrap_or("");
+    if is_loopback_hostname(raw_host) {
         return true;
     }
-    if_addrs::get_if_addrs()
-        .map(|addrs| addrs.iter().any(|addr| normalize_target_host(&addr.ip().to_string()) == h))
-        .unwrap_or(false)
+    if let Some(ip) = parse_ip_literal(raw_host) {
+        if is_loopback_ip(ip) {
+            return true;
+        }
+        return collect_local_interface_ips().contains(&canonical_local_ip(ip));
+    }
+    false
+}
+
+/// Canonical `scheme://host:port` origin matching server/node/utils.cjs
+/// `canonicalOriginFromUrl`. Rejects trailing-dot hostnames unless
+/// `allow_trailing_dot` is true.
+pub fn canonical_origin_from_url(parsed: &url::Url, allow_trailing_dot: bool) -> Option<String> {
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let raw_host = parsed.host_str()?;
+    let raw_no_brackets = raw_host
+        .trim()
+        .to_ascii_lowercase()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    if !allow_trailing_dot && raw_no_brackets.ends_with('.') {
+        return None;
+    }
+    let norm = normalize_target_host(raw_host);
+    if norm.is_empty() {
+        return None;
+    }
+    let host_canon = match parse_ip_literal(&norm) {
+        Some(ip) => ip.to_string(),
+        None => norm,
+    };
+    let port = parsed.port_or_known_default()?;
+    let host_part = if host_canon.contains(':') {
+        format!("[{host_canon}]")
+    } else {
+        host_canon
+    };
+    Some(format!("{scheme}://{host_part}:{port}"))
+}
+
+/// Extract trusted local/private origins from a persisted database document
+/// when `localNetworkMode === true` (mirrors server/node/utils.cjs
+/// `extractConfiguredLocalOrigins`).
+pub fn extract_configured_local_origins(db: &Value, exclude_port: u16) -> HashSet<String> {
+    fn push_str<'a>(out: &mut Vec<&'a str>, v: Option<&'a Value>) {
+        if let Some(s) = v.and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            out.push(s);
+        }
+    }
+
+    let mut origins = HashSet::new();
+    if db.get("localNetworkMode") != Some(&Value::Bool(true)) {
+        return origins;
+    }
+    let mut candidates: Vec<&str> = Vec::new();
+
+    for key in [
+        "forceReplaceUrl",
+        "forceReplaceUrl2",
+        "ollamaURL",
+        "koboldURL",
+        "textgenWebUIBlockingURL",
+        "webUiUrl",
+        "comfyUiUrl",
+        "voicevoxUrl",
+    ] {
+        push_str(&mut candidates, db.get(key));
+    }
+    push_str(&mut candidates, db.get("hypaCustomSettings").and_then(|o| o.get("url")));
+    push_str(&mut candidates, db.get("openaiCompatImage").and_then(|o| o.get("url")));
+    push_str(&mut candidates, db.get("deeplXOptions").and_then(|o| o.get("url")));
+    push_str(&mut candidates, db.get("oaiTTSConfig").and_then(|o| o.get("baseURL")));
+
+    if let Some(arr) = db.get("customModels").and_then(|v| v.as_array()) {
+        for model in arr {
+            push_str(&mut candidates, model.get("url"));
+        }
+    }
+    if let Some(arr) = db.get("modelPresets").and_then(|v| v.as_array()) {
+        for preset in arr {
+            push_str(&mut candidates, preset.get("profileSnapshot").and_then(|s| s.get("endpoint")).and_then(|e| e.get("url")));
+            push_str(&mut candidates, preset.get("userValues").and_then(|u| u.get("endpointUrl")));
+            if let (Some(schema), Some(user_values)) = (
+                preset.get("profileSnapshot").and_then(|s| s.get("schema")).and_then(|s| s.as_array()),
+                preset.get("userValues").and_then(|u| u.as_object()),
+            ) {
+                for field in schema {
+                    let is_endpoint = field.get("mapsTo").and_then(|m| m.get("target")).and_then(|v| v.as_str()) == Some("custom")
+                        && field.get("mapsTo").and_then(|m| m.get("path")).and_then(|v| v.as_str()) == Some("endpointUrl");
+                    if is_endpoint {
+                        if let Some(key) = field.get("key").and_then(|v| v.as_str()) {
+                            push_str(&mut candidates, user_values.get(key));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(arr) = db.get("botPresets").and_then(|v| v.as_array()) {
+        for preset in arr {
+            for key in ["forceReplaceUrl", "forceReplaceUrl2", "koboldURL", "textgenWebUIBlockingURL"] {
+                push_str(&mut candidates, preset.get(key));
+            }
+        }
+    }
+
+    for candidate in candidates {
+        let Ok(parsed) = url::Url::parse(candidate) else { continue };
+        if parsed.scheme() != "http" && parsed.scheme() != "https" {
+            continue;
+        }
+        let Some(host) = parsed.host_str() else { continue };
+        if is_blocked_proxy_metadata_host(host) {
+            continue;
+        }
+        let Some(origin) = canonical_origin_from_url(&parsed, false) else { continue };
+        if exclude_port != 0
+            && parsed.port_or_known_default() == Some(exclude_port)
+            && (is_loopback_hostname(host) || parse_ip_literal(host).is_some_and(is_loopback_ip))
+        {
+            continue;
+        }
+        origins.insert(origin);
+    }
+
+    origins
+}
+
+pub fn get_trusted_local_network_origins(state: &AppState) -> HashSet<String> {
+    let Some(db) = crate::routes::db_cache_view(state) else {
+        return HashSet::new();
+    };
+    extract_configured_local_origins(&db, state.port.load(Ordering::Relaxed))
+}
+
+#[derive(Debug, Clone)]
+pub struct ValidatedOutboundTarget {
+    pub url: url::Url,
+    pub host_for_resolve: String,
+    pub normalized_host: String,
+    pub port: u16,
+    pub addrs: Vec<SocketAddr>,
+    pub is_literal_ip: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SsrfError {
+    pub status: StatusCode,
+    pub message: String,
+}
+
+impl SsrfError {
+    pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self { status, message: message.into() }
+    }
+}
+
+#[derive(Debug)]
+pub enum SafeUpstreamError {
+    Ssrf(SsrfError),
+    Request(reqwest::Error),
+}
+
+pub struct SafeUpstreamRequest<'a> {
+    pub target: ValidatedOutboundTarget,
+    pub method: Method,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<bytes::Bytes>,
+    pub timeout: std::time::Duration,
+    pub max_redirects: usize,
+    pub reject_redirects: bool,
+    pub allow_private_origins: Option<&'a HashSet<String>>,
+    pub exclude_port: u16,
+}
+
+async fn default_dns_lookup(host: String, port: u16) -> Result<Vec<IpAddr>, std::io::Error> {
+    let addrs = tokio::net::lookup_host((host.as_str(), port)).await?;
+    Ok(addrs.map(|sa| sa.ip()).collect())
+}
+
+pub async fn validate_outbound_target_url_with<F, Fut, L>(
+    raw_url: &str,
+    allow_private_origins: Option<&HashSet<String>>,
+    exclude_port: u16,
+    status_code: StatusCode,
+    error_message: &str,
+    lookup: F,
+    local_addrs_fn: L,
+) -> Result<ValidatedOutboundTarget, SsrfError>
+where
+    F: FnOnce(String, u16) -> Fut,
+    Fut: Future<Output = Result<Vec<IpAddr>, std::io::Error>>,
+    L: FnOnce() -> HashSet<IpAddr>,
+{
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err(SsrfError::new(status_code, "Invalid target URL"));
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| SsrfError::new(status_code, "Invalid target URL"))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(SsrfError::new(status_code, "Invalid target URL"));
+    }
+    let raw_host = parsed.host_str().unwrap_or("");
+    let normalized_host = normalize_target_host(raw_host);
+    if normalized_host.is_empty() {
+        return Err(SsrfError::new(status_code, "Invalid target URL"));
+    }
+    // Cloud metadata hosts/IPs and link-local addresses are ALWAYS blocked.
+    if is_blocked_proxy_metadata_host(raw_host) {
+        return Err(SsrfError::new(status_code, error_message));
+    }
+
+    let origin = canonical_origin_from_url(&parsed, false);
+    let allow_private = origin
+        .as_ref()
+        .is_some_and(|o| allow_private_origins.is_some_and(|set| set.contains(o)));
+    let port = parsed
+        .port_or_known_default()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| SsrfError::new(status_code, "Invalid target URL"))?;
+
+    let mut local_ips_cache: Option<HashSet<IpAddr>> = None;
+    let mut local_addrs_provider = Some(local_addrs_fn);
+    let mut is_self_ip = |ip: IpAddr| -> bool {
+        if exclude_port == 0 || port != exclude_port {
+            return false;
+        }
+        if is_loopback_ip(ip) {
+            return true;
+        }
+        let ips = local_ips_cache.get_or_insert_with(|| {
+            local_addrs_provider
+                .take()
+                .map(|f| f())
+                .unwrap_or_default()
+                .into_iter()
+                .map(canonical_local_ip)
+                .collect()
+        });
+        ips.contains(&canonical_local_ip(ip))
+    };
+
+    let host_for_resolve = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let is_url_literal_ip = matches!(parsed.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)));
+
+    if let Some(ip) = parse_ip_literal(raw_host) {
+        if is_always_blocked_ip(ip) || is_self_ip(ip) || (!allow_private && is_private_or_loopback_ip(ip)) {
+            return Err(SsrfError::new(status_code, error_message));
+        }
+        return Ok(ValidatedOutboundTarget {
+            url: parsed,
+            host_for_resolve,
+            normalized_host,
+            port,
+            addrs: vec![SocketAddr::new(ip, port)],
+            is_literal_ip: is_url_literal_ip,
+        });
+    }
+
+    if !allow_private && is_local_hostname(raw_host) {
+        return Err(SsrfError::new(status_code, error_message));
+    }
+
+    let resolved = lookup(normalized_host.clone(), port)
+        .await
+        .map_err(|_| SsrfError::new(StatusCode::BAD_GATEWAY, "Failed to resolve target host"))?;
+    if resolved.is_empty() {
+        return Err(SsrfError::new(status_code, error_message));
+    }
+
+    let mut validated_addrs = Vec::with_capacity(resolved.len());
+    for ip in resolved {
+        if is_always_blocked_ip(ip) || is_self_ip(ip) || (!allow_private && is_private_or_loopback_ip(ip)) {
+            return Err(SsrfError::new(status_code, error_message));
+        }
+        validated_addrs.push(SocketAddr::new(ip, port));
+    }
+
+    Ok(ValidatedOutboundTarget {
+        url: parsed,
+        host_for_resolve,
+        normalized_host,
+        port,
+        addrs: validated_addrs,
+        is_literal_ip: false,
+    })
+}
+
+pub async fn validate_outbound_target_url(
+    raw_url: &str,
+    allow_private_origins: Option<&HashSet<String>>,
+    exclude_port: u16,
+    status_code: StatusCode,
+    error_message: &str,
+) -> Result<ValidatedOutboundTarget, SsrfError> {
+    validate_outbound_target_url_with(
+        raw_url,
+        allow_private_origins,
+        exclude_port,
+        status_code,
+        error_message,
+        default_dns_lookup,
+        collect_local_interface_ips,
+    )
+    .await
+}
+
+fn build_pinned_client(state: &AppState, target: &ValidatedOutboundTarget) -> Result<reqwest::Client, reqwest::Error> {
+    if target.is_literal_ip {
+        return Ok(state.proxy_http.clone());
+    }
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(&target.host_for_resolve, &target.addrs);
+    if target.normalized_host != target.host_for_resolve {
+        builder = builder.resolve_to_addrs(&target.normalized_host, &target.addrs);
+    }
+    builder.build()
+}
+
+/// Send an outbound HTTP/HTTPS request using pre-validated, DNS-pinned IPs with
+/// optional bounded, per-hop SSRF-validated redirect handling.
+pub async fn send_safe_upstream_request(
+    state: &AppState,
+    req_spec: SafeUpstreamRequest<'_>,
+) -> Result<reqwest::Response, SafeUpstreamError> {
+    let mut current_target = req_spec.target;
+    let mut current_method = req_spec.method;
+    let mut current_headers = req_spec.headers;
+    let mut current_body = req_spec.body;
+
+    for hop in 0.. {
+        let client = build_pinned_client(state, &current_target).map_err(SafeUpstreamError::Request)?;
+        let mut req = client
+            .request(current_method.clone(), current_target.url.as_str())
+            .timeout(req_spec.timeout);
+        for (k, v) in &current_headers {
+            if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
+                req = req.header(name, val);
+            }
+        }
+        if current_method != Method::GET && current_method != Method::HEAD {
+            if let Some(body) = current_body.clone() {
+                req = req.body(body);
+            }
+        }
+        let resp = req.send().await.map_err(SafeUpstreamError::Request)?;
+        let status_u16 = resp.status().as_u16();
+        let is_redirect = matches!(status_u16, 301 | 302 | 303 | 307 | 308);
+
+        if req_spec.reject_redirects && is_redirect {
+            return Err(SafeUpstreamError::Ssrf(SsrfError::new(
+                StatusCode::BAD_GATEWAY,
+                "Upstream redirects are disabled for this request",
+            )));
+        }
+
+        if req_spec.max_redirects > 0 && is_redirect {
+            if let Some(location) = resp
+                .headers()
+                .get(axum::http::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if hop >= req_spec.max_redirects {
+                    return Err(SafeUpstreamError::Ssrf(SsrfError::new(
+                        StatusCode::BAD_GATEWAY,
+                        format!("Too many redirects (limit: {})", req_spec.max_redirects),
+                    )));
+                }
+                let next_url = current_target.url.join(location).map_err(|_| {
+                    SafeUpstreamError::Ssrf(SsrfError::new(StatusCode::BAD_GATEWAY, "Invalid redirect location"))
+                })?;
+
+                if next_url.origin() != current_target.url.origin() {
+                    current_headers = filter_headers_cross_origin(&current_headers);
+                }
+                current_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("host"));
+
+                if (status_u16 == 303 && current_method != Method::GET && current_method != Method::HEAD)
+                    || ((status_u16 == 301 || status_u16 == 302) && current_method == Method::POST)
+                {
+                    current_method = Method::GET;
+                    current_body = None;
+                    current_headers.retain(|(k, _)| !BODY_RELATED_HEADERS.contains(&k.to_ascii_lowercase().as_str()));
+                }
+
+                drop(resp);
+                current_target = validate_outbound_target_url(
+                    next_url.as_str(),
+                    req_spec.allow_private_origins,
+                    req_spec.exclude_port,
+                    StatusCode::BAD_GATEWAY,
+                    "Disallowed redirect target",
+                )
+                .await
+                .map_err(SafeUpstreamError::Ssrf)?;
+                continue;
+            }
+        }
+
+        return Ok(resp);
+    }
+
+    unreachable!("redirect loop exits via return or Err")
 }
 
 // ── Reverse proxy ────────────────────────────────────────────────────────────
@@ -300,6 +894,7 @@ fn relay_response(resp: reqwest::Response, strip: &[&str], extra: &[(&'static st
 pub async fn reverse_proxy(
     State(state): State<Arc<AppState>>,
     method: Method,
+    uri: Uri,
     headers: HeaderMap,
     query: axum::extract::RawQuery,
     body: Body,
@@ -312,11 +907,21 @@ pub async fn reverse_proxy(
         Ok(parsed) => parsed,
         Err(err) => return bad_request(&err),
     };
-    if is_blocked_proxy_metadata_host(parsed.host_str().unwrap_or(""))
-        || is_self_server_target_url(state.port.load(std::sync::atomic::Ordering::Relaxed), &parsed)
+    let is_proxy2 = uri.path() == "/proxy2";
+    let allow_private = is_proxy2.then(|| get_trusted_local_network_origins(&state));
+    let exclude_port = state.port.load(Ordering::Relaxed);
+    let validated = match validate_outbound_target_url(
+        parsed.as_str(),
+        allow_private.as_ref(),
+        exclude_port,
+        StatusCode::BAD_REQUEST,
+        "Disallowed target URL",
+    )
+    .await
     {
-        return bad_request("Disallowed target URL");
-    }
+        Ok(v) => v,
+        Err(err) => return (err.status, Json(json!({ "error": err.message }))).into_response(),
+    };
     let client_ip = crate::httpx::header_remote_addr(&headers);
     let risu_header_raw = headers.get("risu-header").and_then(|v| v.to_str().ok()).map(str::to_string);
     let req_headers: Vec<(String, String)> = headers
@@ -329,23 +934,36 @@ pub async fn reverse_proxy(
     };
     let timeout_ms = get_request_timeout_ms(headers.get("risu-timeout-ms").and_then(|v| v.to_str().ok()));
     let idle_ms = std::cmp::max(PROXY_IDLE_TIMEOUT_MS, timeout_ms.unwrap_or(0));
-    let mut req = state
-        .client
-        .request(method.clone(), parsed.as_str())
-        .timeout(std::time::Duration::from_millis(idle_ms.max(timeout_ms.unwrap_or(idle_ms))));
-    for (k, v) in &header {
-        if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
-            req = req.header(name, val);
-        }
-    }
-    if method != Method::GET && method != Method::HEAD {
-        if let Ok(bytes) = axum::body::to_bytes(body, 2 * 1024 * 1024 * 1024).await {
-            req = req.body(bytes);
-        }
-    }
-    let resp = match req.send().await {
+    let body_bytes = if method != Method::GET && method != Method::HEAD {
+        axum::body::to_bytes(body, 2 * 1024 * 1024 * 1024).await.ok()
+    } else {
+        None
+    };
+    let reject_redirects = headers
+        .get("risu-redirect")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("manual"));
+    let resp = match send_safe_upstream_request(
+        &state,
+        SafeUpstreamRequest {
+            target: validated,
+            method,
+            headers: header,
+            body: body_bytes,
+            timeout: std::time::Duration::from_millis(idle_ms.max(timeout_ms.unwrap_or(idle_ms))),
+            max_redirects: PROXY_MAX_REDIRECTS,
+            reject_redirects,
+            allow_private_origins: allow_private.as_ref(),
+            exclude_port,
+        },
+    )
+    .await
+    {
         Ok(resp) => resp,
-        Err(err) => {
+        Err(SafeUpstreamError::Ssrf(err)) => {
+            return (err.status, Json(json!({ "error": err.message }))).into_response();
+        }
+        Err(SafeUpstreamError::Request(err)) => {
             let message = if let (true, Some(ms)) = (err.is_timeout(), timeout_ms) {
                 format!("Proxy request timed out after {ms}ms")
             } else if err.is_timeout() {
@@ -382,7 +1000,7 @@ pub async fn hub_proxy(State(state): State<Arc<AppState>>, method: Method, heade
             return auth_fail_response(fail);
         }
     }
-    let mut req = state.proxy_http.request(method.clone(), external.as_str()).timeout(std::time::Duration::from_secs(60));
+    let mut forwarded_headers: Vec<(HeaderName, HeaderValue)> = Vec::new();
     for (k, v) in headers.iter() {
         let lower = k.as_str().to_lowercase();
         if matches!(
@@ -392,24 +1010,49 @@ pub async fn hub_proxy(State(state): State<Arc<AppState>>, method: Method, heade
             continue;
         }
         if let Ok(name) = HeaderName::from_bytes(k.as_str().as_bytes()) {
-            req = req.header(name, v.clone());
+            forwarded_headers.push((name, v.clone()));
         }
     }
-    req = req.header("origin", hub.origin().ascii_serialization());
+    if let Ok(origin_val) = HeaderValue::from_str(&hub.origin().ascii_serialization()) {
+        forwarded_headers.push((HeaderName::from_static("origin"), origin_val));
+    }
     if needs_password {
         let token = match sionyw_access_token(&state).await {
             Ok(token) => token,
             Err(err) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": err }))).into_response(),
         };
-        req = req.header("authorization", format!("Bearer {token}"));
+        if let Ok(auth_val) = HeaderValue::from_str(&format!("Bearer {token}")) {
+            forwarded_headers.push((HeaderName::from_static("authorization"), auth_val));
+        }
     }
-    if let Ok(bytes) = axum::body::to_bytes(body, 2 * 1024 * 1024 * 1024).await {
-        req = req.body(bytes);
-    }
-    let resp = match req.send().await {
+    let body_bytes = axum::body::to_bytes(body, 2 * 1024 * 1024 * 1024).await.ok();
+    let send_hub = |url_str: &str| {
+        let mut req = state.proxy_http.request(method.clone(), url_str).timeout(std::time::Duration::from_secs(60));
+        for (name, val) in &forwarded_headers {
+            req = req.header(name.clone(), val.clone());
+        }
+        if let Some(bytes) = body_bytes.clone() {
+            req = req.body(bytes);
+        }
+        req.send()
+    };
+    let mut resp = match send_hub(external.as_str()).await {
         Ok(resp) => resp,
         Err(err) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": format!("Proxy request failed: {err}") }))).into_response(),
     };
+    if resp.status().is_redirection() {
+        if let Some(loc) = resp.headers().get(axum::http::header::LOCATION).and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()) {
+            let redirect_url = match external.join(loc) {
+                Ok(u) if u.origin() == hub.origin() => u,
+                _ => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "Hub redirected to a different origin" }))).into_response(),
+            };
+            drop(resp);
+            resp = match send_hub(redirect_url.as_str()).await {
+                Ok(resp) => resp,
+                Err(err) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": format!("Proxy request failed: {err}") }))).into_response(),
+            };
+        }
+    }
     relay_response(
         resp,
         &[
@@ -470,7 +1113,18 @@ pub fn normalize_heartbeat_sec(heartbeat_sec: Option<f64>) -> u64 {
     }
 }
 
-async fn fanout_job(state: &AppState, job_id: &str, target: String, headers: Value, method: Method, body_base64: String, timeout_ms: u64) {
+#[allow(clippy::too_many_arguments)]
+async fn fanout_job(
+    state: &AppState,
+    job_id: &str,
+    target: ValidatedOutboundTarget,
+    headers: Value,
+    method: Method,
+    body_base64: String,
+    timeout_ms: u64,
+    allow_private_origins: HashSet<String>,
+    exclude_port: u16,
+) {
     use base64::Engine;
     let job = state.proxy_jobs.jobs.lock().await.iter().find(|j| j.id == job_id).cloned();
     let Some(job) = job else { return };
@@ -492,21 +1146,34 @@ async fn fanout_job(state: &AppState, job_id: &str, target: String, headers: Val
         }
     };
     let header_pairs = normalize_forward_headers(&headers);
-    let mut req = state.proxy_http.request(method, &target).timeout(std::time::Duration::from_millis(timeout_ms));
-    for (k, v) in &header_pairs {
-        if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
-            req = req.header(name, val);
-        }
-    }
-    if !body_base64.is_empty() {
-        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&body_base64) {
-            req = req.body(bytes);
-        }
-    }
-    let resp = req.send().await;
+    let body_bytes = if !body_base64.is_empty() {
+        base64::engine::general_purpose::STANDARD.decode(&body_base64).ok().map(bytes::Bytes::from)
+    } else {
+        None
+    };
+    let resp = send_safe_upstream_request(
+        state,
+        SafeUpstreamRequest {
+            target,
+            method,
+            headers: header_pairs,
+            body: body_bytes,
+            timeout: std::time::Duration::from_millis(timeout_ms),
+            max_redirects: 0,
+            reject_redirects: false,
+            allow_private_origins: Some(&allow_private_origins),
+            exclude_port,
+        },
+    )
+    .await;
     let resp = match resp {
         Ok(resp) => resp,
-        Err(err) => {
+        Err(SafeUpstreamError::Ssrf(err)) => {
+            emit(json!({ "type": "error", "status": err.status.as_u16(), "message": err.message })).await;
+            finish_job(state, &job).await;
+            return;
+        }
+        Err(SafeUpstreamError::Request(err)) => {
             let aborted = state.proxy_jobs.clients.lock().await.get(job_id).map(|s| s.is_empty()).unwrap_or(true);
             let message = if err.is_timeout() && aborted { "Proxy stream job aborted".to_string() } else { format!("{err}") };
             emit(json!({ "type": "error", "status": 504, "message": message })).await;
@@ -569,6 +1236,20 @@ pub async fn create_proxy_stream_job_route(
     let Some(url) = sanitize_target_url(raw_url) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid target URL. Only local/private network http(s) endpoints are allowed." }))).into_response();
     };
+    let allow_private = get_trusted_local_network_origins(&state);
+    let exclude_port = state.port.load(Ordering::Relaxed);
+    let validated = match validate_outbound_target_url(
+        &url,
+        Some(&allow_private),
+        exclude_port,
+        StatusCode::BAD_REQUEST,
+        "Disallowed target URL",
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(err) => return (err.status, Json(json!({ "error": err.message }))).into_response(),
+    };
     let method = body.get("method").and_then(|m| m.as_str()).unwrap_or("POST").to_uppercase();
     if !["POST", "GET", "PUT", "DELETE", "PATCH"].contains(&method.as_str()) {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid method" }))).into_response();
@@ -589,10 +1270,20 @@ pub async fn create_proxy_stream_job_route(
         let job_id_for_run = job_id.clone();
         let state_for_run = state.clone();
         let fwd_headers = body.get("headers").cloned().unwrap_or(json!({}));
-        let url_for_run = url.clone();
         let method_for_run = method.clone();
         let handle = tokio::spawn(async move {
-            fanout_job(&state_for_run, &job_id_for_run, url_for_run, fwd_headers, Method::from_bytes(method_for_run.as_bytes()).unwrap_or(Method::POST), body_base64, timeout_ms).await;
+            fanout_job(
+                &state_for_run,
+                &job_id_for_run,
+                validated,
+                fwd_headers,
+                Method::from_bytes(method_for_run.as_bytes()).unwrap_or(Method::POST),
+                body_base64,
+                timeout_ms,
+                allow_private,
+                exclude_port,
+            )
+            .await;
         });
         let job = Arc::new(ProxyJob {
             id: job_id,
@@ -612,15 +1303,26 @@ pub async fn create_proxy_stream_job_route(
     Json(json!({ "jobId": job.0.id, "heartbeatSec": job.1 })).into_response()
 }
 
-pub async fn delete_proxy_stream_job(State(state): State<Arc<AppState>>, axum::extract::Path(job_id): axum::extract::Path<String>) -> Json<Value> {
+pub async fn delete_proxy_stream_job(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::Path(job_id): axum::extract::Path<String>,
+) -> Response {
+    if let Err(fail) = check_auth(&state, &headers, false) {
+        return auth_fail_response(fail);
+    }
     let job = state.proxy_jobs.jobs.lock().await.iter().find(|j| j.id == job_id).cloned();
     if let Some(job) = job {
+        job.state.store(1, Ordering::Relaxed);
         if let Some(handle) = job.abort.lock().await.as_ref() {
             handle.abort();
         }
+        job.notify.notify_waiters();
+        job.done.notify_waiters();
         state.proxy_jobs.jobs.lock().await.retain(|j| j.id != job_id);
+        state.proxy_jobs.clients.lock().await.remove(&job_id);
     }
-    Json(json!({ "success": true }))
+    Json(json!({ "success": true })).into_response()
 }
 
 pub async fn proxy_stream_ws(State(state): State<Arc<AppState>>, ws: WebSocketUpgrade, headers: HeaderMap, query: axum::extract::RawQuery, axum::extract::Path(job_id): axum::extract::Path<String>) -> Response {
@@ -629,8 +1331,10 @@ pub async fn proxy_stream_ws(State(state): State<Arc<AppState>>, ws: WebSocketUp
     }
     let auth = auth_header(&headers).unwrap_or_else(|| crate::httpx::query_param_of(&query, "risu-auth").unwrap_or_default());
     let mut auth_headers = headers.clone();
-    if let Some(auth) = auth_header(&auth_headers).or_else(|| (auth.as_str() != "").then_some(auth)) {
-        auth_headers.insert("risu-auth", HeaderValue::from_str(&auth).unwrap());
+    if let Some(auth) = auth_header(&auth_headers).or_else(|| (!auth.is_empty()).then_some(auth)) {
+        if let Ok(val) = HeaderValue::from_str(&auth) {
+            auth_headers.insert("risu-auth", val);
+        }
     }
     if let Err(fail) = check_auth(&state, &auth_headers, false) {
         return auth_fail_response(fail);
@@ -705,24 +1409,259 @@ mod tests {
         assert!(is_private_ipv4_host("172.31.0.1"));
         assert!(!is_private_ipv4_host("172.32.0.1"));
         assert!(!is_private_ipv4_host("169.254.169.254"));
+        assert!(!is_private_ipv4_host("169.254.1.1"));
         assert!(is_local_network_host("localhost"));
         assert!(is_local_network_host("litellm"));
         assert!(is_local_network_host("192.168.1.5"));
         assert!(is_local_network_host("fd00::1"));
+        assert!(is_local_network_host("fc00::1"));
         assert!(!is_local_network_host("example.com"));
+        assert!(!is_local_network_host("fe80::1"));
+        assert!(!is_local_network_host("fd00:ec2::254"));
+        assert!(!is_local_network_host("169.254.169.254"));
+        assert!(!is_local_network_host("100.100.100.200"));
+        assert!(!is_local_network_host("2852039166")); // decimal 169.254.169.254
+        assert!(!is_local_network_host("134744072")); // decimal 8.8.8.8
         assert!(sanitize_target_url("http://192.168.1.2:1234/x").is_some());
         assert!(sanitize_target_url("https://example.com").is_none());
+        assert!(sanitize_target_url("http://[fe80::1]:8080/x").is_none());
+        assert!(sanitize_target_url("http://[fd00:ec2::254]/latest").is_none());
         assert!(is_blocked_proxy_metadata_host("169.254.169.254"));
+        assert!(is_blocked_proxy_metadata_host("169.254.169.254."));
+        assert!(is_blocked_proxy_metadata_host("metadata.google.internal."));
+        assert!(is_blocked_proxy_metadata_host("metadata.google.internal.."));
+        assert!(is_blocked_proxy_metadata_host("fd00:ec2::254"));
+        assert!(is_blocked_proxy_metadata_host("[fd00:0ec2:0:0:0:0:0:0254]"));
+        assert!(is_blocked_proxy_metadata_host("::ffff:169.254.169.254"));
+        assert!(is_blocked_proxy_metadata_host("::ffff:a9fe:a9fe"));
+        assert!(is_blocked_proxy_metadata_host("fe80::1%eth0"));
+        assert!(is_blocked_proxy_metadata_host("0xa9fea9fe"));
+        assert!(is_blocked_proxy_metadata_host("2852039166"));
+        assert!(!is_blocked_proxy_metadata_host("fd-api.example.com"));
         assert!(is_allowed_server_register_host("a.risuai.xyz"));
         assert!(is_self_server_target_url(16177, &url::Url::parse("http://localhost:16177").unwrap()));
+        assert!(is_self_server_target_url(16177, &url::Url::parse("http://localhost.:16177").unwrap()));
+        assert!(is_self_server_target_url(16177, &url::Url::parse("http://[::ffff:127.0.0.1]:16177").unwrap()));
+    }
+
+    #[test]
+    fn trailing_dots_and_parsed_ip_classification() {
+        assert_eq!(normalize_target_host("Metadata.Google.Internal.."), "metadata.google.internal");
+        assert_eq!(normalize_target_host("localhost."), "localhost");
+        assert_eq!(normalize_target_host("[FD00:EC2::254]"), "fd00:ec2::254");
+        assert_eq!(normalize_target_host("[fe80::1%eth0]"), "fe80::1");
+
+        // Trailing-dot origins are never accepted into canonical origin allowlist.
+        assert!(canonical_origin_from_url(&url::Url::parse("http://localhost.:8080/api").unwrap(), false).is_none());
+        assert!(canonical_origin_from_url(&url::Url::parse("http://127.0.0.1.:8080/api").unwrap(), false).is_some()); // WHATWG canonicalizes single trailing dot on IPv4
+        assert!(canonical_origin_from_url(&url::Url::parse("http://example.com.:443/").unwrap(), false).is_none());
+
+        // Parsed IpAddr checks: loopback, RFC1918, link-local, metadata, ULA, unspecified, CGNAT, multicast/reserved, IPv4-mapped IPv6.
+        for blocked in [
+            "127.0.0.1", "127.255.255.254", "0.0.0.0", "0.1.2.3",
+            "10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.1.1",
+            "169.254.0.1", "169.254.169.254", "100.64.0.1", "100.127.255.254",
+            "192.0.0.1", "198.18.0.1", "224.0.0.1", "240.0.0.1", "255.255.255.255",
+            "::", "::1", "fc00::1", "fd12:3456:789a::1", "fe80::1", "febf::1", "fec0::1", "ff02::1", "100::1",
+            "::ffff:127.0.0.1", "::ffff:7f00:1", "::ffff:10.0.0.1", "::ffff:169.254.169.254",
+            "::ffff:0:127.0.0.1", "64:ff9b::127.0.0.1", "2002:7f00:0001::1",
+            "0x7f000001", "2130706433", "0177.0.0.1", "127.1",
+        ] {
+            let ip = parse_ip_literal(blocked).unwrap_or_else(|| panic!("should parse as IP: {blocked}"));
+            assert!(is_private_or_loopback_ip(ip), "should block non-global IP: {blocked} ({ip})");
+        }
+
+        // Public IPs are allowed, and hostnames starting with fc/fd are NOT misclassified as IPv6 ULA.
+        for public in ["93.184.216.34", "1.1.1.1", "203.0.113.8", "2606:2800:220:1:248:1893:25c8:1946"] {
+            let ip = parse_ip_literal(public).unwrap();
+            assert!(!is_private_or_loopback_ip(ip), "public IP must not be blocked: {public}");
+            assert!(!is_always_blocked_ip(ip), "public IP must not be always-blocked: {public}");
+        }
+        assert!(parse_ip_literal("fc-api.example.com").is_none());
+        assert!(parse_ip_literal("fd.example.com").is_none());
+    }
+
+    #[test]
+    fn configured_local_origins_respect_local_network_mode() {
+        let off = json!({
+            "localNetworkMode": false,
+            "forceReplaceUrl": "http://127.0.0.1:11434/v1"
+        });
+        assert!(extract_configured_local_origins(&off, 6001).is_empty());
+
+        let on = json!({
+            "localNetworkMode": true,
+            "forceReplaceUrl": "http://127.0.0.1:11434/v1",
+            "ollamaURL": "http://127.0.0.1:6001/self-must-exclude",
+            "customModels": [
+                { "url": "http://169.254.169.254/latest/meta-data/" },
+                { "url": "http://[fd00:ec2::254]/latest/meta-data/" },
+                { "url": "http://metadata.google.internal./computeMetadata/v1/" },
+                { "url": "http://192.168.1.50:8080/v1" }
+            ],
+            "modelPresets": [
+                {
+                    "profileSnapshot": {
+                        "endpoint": { "url": "http://[::1]:9090/v1" },
+                        "schema": [
+                            { "key": "ep", "mapsTo": { "target": "custom", "path": "endpointUrl" } }
+                        ]
+                    },
+                    "userValues": { "ep": "http://local-llm.local:8000/chat" }
+                }
+            ]
+        });
+        let origins = extract_configured_local_origins(&on, 6001);
+        assert!(origins.contains("http://127.0.0.1:11434"));
+        assert!(origins.contains("http://192.168.1.50:8080"));
+        assert!(origins.contains("http://[::1]:9090"));
+        assert!(origins.contains("http://local-llm.local:8000"));
+        assert!(!origins.contains("http://127.0.0.1:6001"));
+        assert!(!origins.iter().any(|o| o.contains("169.254.169.254") || o.contains("ec2") || o.contains("metadata")));
+    }
+
+    #[tokio::test]
+    async fn dns_resolution_and_self_target_ssrf_guards() {
+        let local_ifaces = || -> HashSet<IpAddr> {
+            [
+                "10.1.2.3".parse::<IpAddr>().unwrap(),
+                "2001:db8::1234".parse::<IpAddr>().unwrap(),
+            ]
+            .into_iter()
+            .collect()
+        };
+
+        // DNS resolving to any private/loopback/link-local/metadata/ULA/mapped IP is blocked.
+        for addr_str in [
+            "127.0.0.1", "10.0.0.5", "172.16.0.10", "192.168.1.25",
+            "169.254.169.254", "100.100.100.200", "100.64.0.5", "0.0.0.0",
+            "::1", "::", "fc00::1", "fe80::1", "fd00:ec2::254",
+            "::ffff:127.0.0.1", "::ffff:169.254.169.254",
+        ] {
+            let ip: IpAddr = addr_str.parse().unwrap();
+            let res = validate_outbound_target_url_with(
+                "https://rebind.example/v1/chat",
+                None,
+                6001,
+                StatusCode::BAD_REQUEST,
+                "Disallowed target URL",
+                move |_, _| async move { Ok(vec![ip]) },
+                local_ifaces,
+            )
+            .await;
+            assert!(res.is_err(), "DNS -> {addr_str} must be blocked");
+        }
+
+        // Mixed DNS response with one public IP and one private IP must be rejected.
+        let mixed = validate_outbound_target_url_with(
+            "https://rebind.example/v1/chat",
+            None,
+            6001,
+            StatusCode::BAD_REQUEST,
+            "Disallowed target URL",
+            |_, _| async {
+                Ok(vec![
+                    "203.0.113.8".parse().unwrap(),
+                    "127.0.0.1".parse().unwrap(),
+                ])
+            },
+            local_ifaces,
+        )
+        .await;
+        assert!(mixed.is_err());
+
+        // Self-target on listening port (including IPv4-mapped IPv6 via DNS) is blocked even when allowPrivateOrigins permits it.
+        let allowed_self: HashSet<String> = ["http://model.example:6001".to_string()].into_iter().collect();
+        let self_dns = validate_outbound_target_url_with(
+            "http://model.example:6001/",
+            Some(&allowed_self),
+            6001,
+            StatusCode::BAD_REQUEST,
+            "Disallowed target URL",
+            |_, _| async {
+                Ok(vec![
+                    "203.0.113.8".parse().unwrap(),
+                    "::ffff:10.1.2.3".parse().unwrap(),
+                ])
+            },
+            local_ifaces,
+        )
+        .await;
+        assert!(self_dns.is_err());
+
+        // Even with allowPrivateOrigins, DNS resolving to cloud metadata or link-local is STILL blocked.
+        let allowed_local: HashSet<String> = ["http://local-llm.example:11434".to_string()].into_iter().collect();
+        for meta in ["169.254.169.254", "fd00:ec2::254", "fe80::1", "100.100.100.200"] {
+            let ip: IpAddr = meta.parse().unwrap();
+            let res = validate_outbound_target_url_with(
+                "http://local-llm.example:11434/api/chat",
+                Some(&allowed_local),
+                6001,
+                StatusCode::BAD_REQUEST,
+                "Disallowed target URL",
+                move |_, _| async move { Ok(vec![ip]) },
+                local_ifaces,
+            )
+            .await;
+            assert!(res.is_err(), "allowPrivate DNS -> {meta} must still be blocked");
+        }
+
+        // Allowed external target (including hostname starting with "fd") succeeds and pins resolved IP.
+        let ok_ext = validate_outbound_target_url_with(
+            "https://fd-api.example.com/v1/chat",
+            None,
+            6001,
+            StatusCode::BAD_REQUEST,
+            "Disallowed target URL",
+            |_, _| async { Ok(vec!["93.184.216.34".parse().unwrap()]) },
+            local_ifaces,
+        )
+        .await
+        .expect("public external target must succeed");
+        assert_eq!(ok_ext.addrs, vec![SocketAddr::new("93.184.216.34".parse().unwrap(), 443)]);
+
+        // External target on listening port is allowed when resolved IP is external.
+        let ok_port = validate_outbound_target_url_with(
+            "http://model.example:6001/",
+            None,
+            6001,
+            StatusCode::BAD_REQUEST,
+            "Disallowed target URL",
+            |_, _| async { Ok(vec!["203.0.113.8".parse().unwrap()]) },
+            local_ifaces,
+        )
+        .await;
+        assert!(ok_port.is_ok());
+
+        // Allowed configured local provider on another port succeeds.
+        let allowed_lan: HashSet<String> = ["http://10.1.2.3:6002".to_string()].into_iter().collect();
+        let ok_lan = validate_outbound_target_url_with(
+            "http://10.1.2.3:6002/v1",
+            Some(&allowed_lan),
+            6001,
+            StatusCode::BAD_REQUEST,
+            "Disallowed target URL",
+            |_, _| async { unreachable!("literal IP must not perform DNS lookup") },
+            local_ifaces,
+        )
+        .await;
+        assert!(ok_lan.is_ok());
     }
 
     #[test]
     fn forward_headers_strip() {
-        let input = json!({ "risu-auth": "x", "accept": "*/*", "Content-Type": "t" });
+        let input = json!({ "risu-auth": "x", "risu-redirect": "manual", "accept": "*/*", "Content-Type": "t", "Authorization": "Bearer secret", "X-Provider-Token": "tok" });
         let out = normalize_forward_headers(&input);
-        assert_eq!(out.len(), 2);
+        assert_eq!(out.len(), 4);
         assert!(out.iter().any(|(k, v)| k == "accept" && v == "*/*"));
+        assert!(!out.iter().any(|(k, _)| k.eq_ignore_ascii_case("risu-redirect")));
+
+        let cross = normalize_forward_headers_opts(&input, true);
+        assert_eq!(cross.len(), 2);
+        assert!(cross.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept")));
+        assert!(cross.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")));
+        assert!(!cross.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")));
+        assert!(!cross.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-provider-token")));
     }
 
     #[test]

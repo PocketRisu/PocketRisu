@@ -225,31 +225,35 @@ pub fn is_loopback_remote(addr: Option<std::net::SocketAddr>) -> bool {
 }
 
 pub fn is_same_host_browser_request(headers: &HeaderMap, host: Option<&str>) -> bool {
-    let Some(host) = host else { return false };
-    let host_only = host.split(':').next().unwrap_or(host);
-    let origin = headers
-        .get("origin")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| url::Url::parse(v).ok())
-        .and_then(|u| u.host_str().map(|h| h.to_string()));
-    let referer = headers
-        .get("referer")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| url::Url::parse(v).ok())
-        .and_then(|u| u.host_str().map(|h| h.to_string()));
-    let sec_fetch_site = headers
+    if headers
         .get("sec-fetch-site")
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-    if let Some(fetch) = &sec_fetch_site {
-        if fetch == "same-origin" {
-            return true;
-        }
-        if fetch == "same-site" {
-            return true;
-        }
+        .is_some_and(|s| s.eq_ignore_ascii_case("cross-site"))
+    {
+        return false;
     }
-    origin.as_deref() == Some(host_only) || referer.as_deref() == Some(host_only)
+    let Some(origin) = headers
+        .get("origin")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return true;
+    };
+    let req_host = host
+        .or_else(|| headers.get("host").and_then(|v| v.to_str().ok()))
+        .map(|h| h.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if req_host.is_empty() {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(origin) else { return false };
+    let Some(origin_host) = parsed.host_str() else { return false };
+    let origin_authority = match parsed.port() {
+        Some(port) => format!("{}:{}", origin_host.to_ascii_lowercase(), port),
+        None => origin_host.to_ascii_lowercase(),
+    };
+    origin_authority == req_host
 }
 
 pub fn set_session_cookie(headers: &mut HeaderMap, token: &str, expires_at: u64, secure: bool) {

@@ -389,7 +389,10 @@ impl AppState {
             },
             log_level: AtomicU8::new(2),
             started_at_ms: now_ms(),
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("failed to build reqwest client"),
             tunnel_child: TokioMutex::new(None),
             tunnel_url: TokioMutex::new(None),
             self_update: TokioMutex::new(None),

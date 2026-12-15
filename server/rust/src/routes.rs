@@ -204,7 +204,7 @@ fn import_gate(state: &AppState) -> Option<Response> {
     None
 }
 
-fn db_cache_view(state: &AppState) -> Option<Value> {
+pub(crate) fn db_cache_view(state: &AppState) -> Option<Value> {
     let cached = state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).db.clone();
     if cached.is_some() {
         return cached;
@@ -828,7 +828,14 @@ async fn session_post(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
     res
 }
 
-async fn set_password(State(state): State<Arc<AppState>>, body: Json<Value>) -> Response {
+async fn set_password(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Json<Value>) -> Response {
+    if let Some((_, limit)) = auth::rate_limit(&state, "login", &headers, 10, 30_000) {
+        return err_json_with(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many attempts. Please wait and try again later.",
+            json!({ "ratelimitLimit": limit }),
+        );
+    }
     let password = password_of(&state);
     if password.is_empty() {
         let raw = body.get("password").and_then(|v| v.as_str()).unwrap_or("");
@@ -1071,7 +1078,7 @@ async fn read_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         if let Err(fail) = load_db_cache_if_missing(&state) {
             return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
         }
-        if !state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).db.is_some() {
+        if state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).db.is_none() {
             return Response::new(Body::from(""));
         }
         let view = db_cache_view(&state).unwrap();
@@ -1459,6 +1466,9 @@ async fn patch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
 async fn db_flush_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if !session_cookie_ok(&state, &headers) && auth::check_auth(&state, &headers, false).is_err() {
         return err_json(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    if !auth::is_same_host_browser_request(&headers, headers.get("host").and_then(|v| v.to_str().ok())) {
+        return err_json(StatusCode::FORBIDDEN, "Cross-origin request rejected");
     }
     if let Some(resp) = import_gate(&state) {
         return resp;
@@ -3307,6 +3317,11 @@ async fn migrate_cleanup_scan_route(State(state): State<Arc<AppState>>, headers:
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
+    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: false, allow_during_import: false, replaces_data: false };
+    let _session_guard = match auth::check_active_session(&state, &headers, opts) {
+        Ok(auth) => auth,
+        Err(fail) => return auth_resp(fail),
+    };
     let marker = state.save_dir.join(".migrated_to_sqlite");
     if !marker.exists() {
         return err_json(StatusCode::BAD_REQUEST, "Migration has not been completed yet");
@@ -3319,6 +3334,11 @@ async fn migrate_cleanup_execute_route(State(state): State<Arc<AppState>>, heade
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
+    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: true, allow_during_import: false, replaces_data: false };
+    let _session_guard = match auth::check_active_session(&state, &headers, opts) {
+        Ok(auth) => auth,
+        Err(fail) => return auth_resp(fail),
+    };
     let marker = state.save_dir.join(".migrated_to_sqlite");
     if !marker.exists() {
         return err_json(StatusCode::BAD_REQUEST, "Migration has not been completed yet");
