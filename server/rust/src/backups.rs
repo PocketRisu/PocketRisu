@@ -131,6 +131,55 @@ pub fn resolve_backup_storage_key(name: &str) -> Result<String, String> {
 
 type ParsedBackupChunk = (Vec<(String, Vec<u8>)>, Vec<u8>);
 
+fn drain_backup_frames(
+    buf: &mut Vec<u8>,
+    max_entry_bytes: u64,
+    on_frame: &mut impl FnMut(String, Vec<u8>) -> Result<(), ImportError>,
+) -> Result<(), ImportError> {
+    let mut offset = 0usize;
+    while offset + 4 <= buf.len() {
+        let name_length = u32::from_le_bytes([buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]]) as usize;
+        if !is_valid_backup_entry_name_length(name_length as u32, BACKUP_ENTRY_NAME_MAX_BYTES) {
+            return Err(ImportError {
+                status: StatusCode::BAD_REQUEST,
+                message: format!("Invalid backup entry name length: {name_length}"),
+                code: "BACKUP_PARSE".into(),
+            });
+        }
+        if offset + 4 + name_length + 4 > buf.len() {
+            break;
+        }
+        let name_end = offset + 4 + name_length;
+        let data_length = u32::from_le_bytes([buf[name_end], buf[name_end + 1], buf[name_end + 2], buf[name_end + 3]]) as usize;
+        if max_entry_bytes > 0 && (data_length as u64) > max_entry_bytes {
+            return Err(ImportError {
+                status: StatusCode::PAYLOAD_TOO_LARGE,
+                message: format!("Backup exceeds max allowed size ({max_entry_bytes} bytes)"),
+                code: "BACKUP_MAX".into(),
+            });
+        }
+        let data_start = name_end + 4;
+        let Some(data_end) = data_start.checked_add(data_length) else {
+            return Err(ImportError {
+                status: StatusCode::BAD_REQUEST,
+                message: "Backup entry length overflow".into(),
+                code: "BACKUP_PARSE".into(),
+            });
+        };
+        if data_end > buf.len() {
+            break;
+        }
+        let name = String::from_utf8_lossy(&buf[offset + 4..name_end]).into_owned();
+        let data = buf[data_start..data_end].to_vec();
+        on_frame(name, data)?;
+        offset = data_end;
+    }
+    if offset > 0 {
+        buf.drain(..offset);
+    }
+    Ok(())
+}
+
 /// parseBackupChunk: walk framed entries, returning consumed length and
 /// calling out per entry. Returns (entries, leftover).
 pub fn parse_backup_chunk(buffer: &[u8], on_entry: &mut impl FnMut(String, &[u8]) -> Result<(), String>) -> Result<ParsedBackupChunk, String> {
@@ -674,27 +723,22 @@ pub async fn export_backup_route(State(state): State<Arc<AppState>>, headers: He
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(32);
     let entries2 = entries.clone();
     let state_stream = state.clone();
-    tokio::spawn(async move {
+    tokio::task::spawn_blocking(move || {
         for entry in entries2 {
-            let state_read = state_stream.clone();
-            let kind = entry.kind.clone();
-            let value = tokio::task::spawn_blocking(move || match kind {
-                EntryKind::Kv(key) => state_read.db.kv_get(key.as_str()),
+            let value = match entry.kind {
+                EntryKind::Kv(key) => state_stream.db.kv_get(key.as_str()),
                 EntryKind::Buffer(buffer) => Some(buffer),
                 EntryKind::File(path) => std::fs::read(path).ok(),
-            })
-            .await
-            .ok()
-            .flatten();
+            };
             let Some(value) = value else { continue };
             let chunk = encode_backup_entry(&entry.backup_name, &value);
-            if tx.send(Ok(bytes::Bytes::from(chunk))).await.is_err() {
+            if tx.blocking_send(Ok(bytes::Bytes::from(chunk))).is_err() {
                 return;
             }
         }
         if let Some(db_value) = db_value {
             let chunk = encode_backup_entry("database.risudat", &db_value);
-            let _ = tx.send(Ok(bytes::Bytes::from(chunk))).await;
+            let _ = tx.blocking_send(Ok(bytes::Bytes::from(chunk)));
         }
     });
     let mut res = Response::new(Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)));
@@ -718,9 +762,11 @@ pub async fn settings_estimate_route(
     }
     let q = crate::httpx::query_json(&query);
     let include_module_assets = q.get("moduleAssets").and_then(|t| t.as_str()) != Some("0");
-    match build_settings_only_plan(&state, include_module_assets) {
-        Some(plan) => Json(plan.breakdown).into_response(),
-        None => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "database.bin missing" }))).into_response(),
+    let state2 = state.clone();
+    match tokio::task::spawn_blocking(move || build_settings_only_plan(&state2, include_module_assets)).await {
+        Ok(Some(plan)) => Json(plan.breakdown).into_response(),
+        Ok(None) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "database.bin missing" }))).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": err.to_string() }))).into_response(),
     }
 }
 
@@ -733,6 +779,7 @@ pub struct ImportSummary {
     pub plugin_storage_cold_failed: usize,
 }
 
+#[derive(Debug)]
 pub struct ImportError {
     pub status: StatusCode,
     pub message: String,
@@ -808,197 +855,424 @@ pub async fn read_upload(mut body: Body, max_bytes: u64) -> Result<bytes::Bytes,
     Ok(bytes::Bytes::from(chunks.concat()))
 }
 
+struct PreImportSnapshotGuard(Arc<crate::db::Db>);
+impl Drop for PreImportSnapshotGuard {
+    fn drop(&mut self) {
+        self.0.set_pre_import_snapshot(None);
+    }
+}
+
+struct StagingDirGuard(PathBuf);
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+enum IngestItem {
+    Entry(String, Vec<u8>),
+    Commit { bytes_received: u64, has_trailing_bytes: bool },
+}
+
 pub async fn import_backup_from_source(
-    state: &AppState,
+    state: &Arc<AppState>,
     body: Body,
     max_bytes: u64,
 ) -> Result<ImportSummary, ImportError> {
+    import_backup_from_source_with_options(state, body, max_bytes, None, None).await
+}
+
+pub async fn import_backup_from_source_with_options(
+    state: &Arc<AppState>,
+    mut body: Body,
+    max_bytes: u64,
+    expected_content_length: Option<u64>,
+    on_progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+) -> Result<ImportSummary, ImportError> {
     let _import_lock = state.patch_lock.lock().await;
-    // Kept until the import is done: the plugin-storage split near its end
-    // forces another snapshot, and a small limit could trim this one away.
-    let pre_import_snapshot = state.db.create_backup_and_rotate(true).ok().flatten();
-    state.db.set_pre_import_snapshot(pre_import_snapshot.clone());
-    let inlay_dir = inlay::inlay_dir(&state.save_dir);
-    let _ = std::fs::create_dir_all(&inlay_dir);
-    let old_inlay_ids: Vec<String> = inlay::list_inlay_files(&state.save_dir).into_iter().map(|f| f.id).collect();
-
-    let whole = read_upload(body, max_bytes).await?;
-    let bytes_received = whole.len() as u64;
-    if max_bytes > 0 && bytes_received > max_bytes {
-        return Err(ImportError { status: StatusCode::PAYLOAD_TOO_LARGE, message: format!("Backup exceeds max allowed size ({max_bytes} bytes)"), code: "BACKUP_MAX".into() });
-    }
-    let mut encrypted_marker = false;
-    let mut assets_restored: usize = 0;
-    let mut imported_keys: HashSet<String> = HashSet::new();
-    let mut created_keys: Vec<String> = Vec::new();
-    let mut imported_inlay_ids: HashSet<String> = HashSet::new();
-    let mut imported_sidecar_ids: HashSet<String> = HashSet::new();
-    let mut explicit_sidecars: HashMap<String, Value> = HashMap::new();
-    let mut legacy_inlay_info: HashMap<String, Value> = HashMap::new();
-    let mut pending_database: Option<Vec<u8>> = None;
-    let mut seen_names: HashSet<String> = HashSet::new();
     let fail = |status: StatusCode, message: String, code: &str| ImportError { status, message, code: code.into() };
+    let inlay_dir = inlay::inlay_dir(&state.save_dir);
+    let staging_root = inlay_dir.join(format!(".import-staging-{}", uuid::Uuid::new_v4()));
+    let state_worker = state.clone();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<IngestItem>(16);
 
-    let parse_result = parse_backup_chunk(&whole, &mut |name, data| {
-        if encrypted_marker {
-            return Ok(());
-        }
-        if !seen_names.insert(name.to_string()) {
-            return Err(fail(StatusCode::BAD_REQUEST, format!("Duplicate backup entry: {name}"), "BACKUP_DUPLICATE").message);
-        }
-        if let Some(parsed) = parse_inlay_backup_name(&name) {
-            if !inlay::is_safe_inlay_id(&parsed.0) {
-                return Err(fail(StatusCode::BAD_REQUEST, format!("Invalid inlay backup entry name: {name}"), "BACKUP_BAD_NAME").message);
+    let worker = tokio::task::spawn_blocking(move || -> Result<ImportSummary, ImportError> {
+        let _staging_guard = StagingDirGuard(staging_root.clone());
+        let _snapshot_guard = PreImportSnapshotGuard(state_worker.db.clone());
+        // Kept until the import is done: the plugin-storage split near its end
+        // forces another snapshot, and a small limit could trim this one away.
+        let pre_import_snapshot = state_worker.db.create_backup_and_rotate(true).ok().flatten();
+        state_worker.db.set_pre_import_snapshot(pre_import_snapshot);
+        let _ = std::fs::create_dir_all(&inlay_dir);
+        let old_inlay_ids: Vec<String> = inlay::list_inlay_files(&state_worker.save_dir).into_iter().map(|f| f.id).collect();
+
+        let mut encrypted_marker = false;
+        let mut assets_restored: usize = 0;
+        let mut imported_keys: HashSet<String> = HashSet::new();
+        let mut created_keys: Vec<String> = Vec::new();
+        let mut imported_inlay_ids: HashSet<String> = HashSet::new();
+        let mut imported_sidecar_ids: HashSet<String> = HashSet::new();
+        let mut explicit_sidecars: HashMap<String, Value> = HashMap::new();
+        let mut legacy_inlay_info: HashMap<String, Value> = HashMap::new();
+        let mut pending_database: Option<Vec<u8>> = None;
+        let mut seen_names: HashSet<String> = HashSet::new();
+        let mut db_committed = false;
+
+        let process_entry = |name: String,
+                             data: Vec<u8>,
+                             encrypted_marker: &mut bool,
+                             assets_restored: &mut usize,
+                             imported_keys: &mut HashSet<String>,
+                             created_keys: &mut Vec<String>,
+                             imported_inlay_ids: &mut HashSet<String>,
+                             imported_sidecar_ids: &mut HashSet<String>,
+                             explicit_sidecars: &mut HashMap<String, Value>,
+                             legacy_inlay_info: &mut HashMap<String, Value>,
+                             pending_database: &mut Option<Vec<u8>>,
+                             seen_names: &mut HashSet<String>|
+         -> Result<(), ImportError> {
+            if *encrypted_marker {
+                return Ok(());
             }
-            imported_inlay_ids.insert(parsed.0.clone());
-            let id = parsed.0;
-            let write = |ext: &str, buffer: &[u8], info: Value| {
-                let _ = inlay::write_inlay_file(&state.save_dir, &id, ext, buffer, Some(&info));
-            };
-            if let Some(ext) = parsed.1 {
-                let info = legacy_inlay_info.get(&id).cloned().unwrap_or_else(|| json!({ "ext": ext, "name": id, "type": "image" }));
-                write(&ext, data, info);
-            } else if !data.is_empty() && data[0] == 0x7b {
-                let meta: Value = serde_json::from_slice(data).unwrap_or(json!({}));
-                let info_type = meta.get("type").and_then(|v| v.as_str()).unwrap_or("image").to_string();
-                let ext = inlay::normalize_inlay_ext(meta.get("ext").and_then(|v| v.as_str()).unwrap_or("bin"));
-                let buffer = if info_type == "signature" {
-                    meta.get("data").and_then(|v| v.as_str()).unwrap_or("").as_bytes().to_vec()
+            if !seen_names.insert(name.clone()) {
+                return Err(fail(StatusCode::BAD_REQUEST, format!("Duplicate backup entry: {name}"), "BACKUP_DUPLICATE"));
+            }
+            if let Some(parsed) = parse_inlay_backup_name(&name) {
+                if !inlay::is_safe_inlay_id(&parsed.0) {
+                    return Err(fail(StatusCode::BAD_REQUEST, format!("Invalid inlay backup entry name: {name}"), "BACKUP_BAD_NAME"));
+                }
+                let id = parsed.0;
+                imported_inlay_ids.insert(id.clone());
+                if let Some(ext) = parsed.1 {
+                    let info = legacy_inlay_info.get(&id).cloned().unwrap_or_else(|| json!({ "ext": ext, "name": id, "type": "image" }));
+                    inlay::write_inlay_file(&staging_root, &id, &ext, &data, Some(&info))
+                        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to stage inlay {id}: {e}"), "BACKUP_IO"))?;
+                } else if !data.is_empty() && data[0] == 0x7b {
+                    let meta: Value = serde_json::from_slice(&data)
+                        .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("Invalid inlay metadata in {name}: {e}"), "BACKUP_BAD_INLAY"))?;
+                    let info_type = meta.get("type").and_then(|v| v.as_str()).unwrap_or("image").to_string();
+                    let ext = inlay::normalize_inlay_ext(meta.get("ext").and_then(|v| v.as_str()).unwrap_or("bin"));
+                    let buffer = if info_type == "signature" {
+                        meta.get("data").and_then(|v| v.as_str()).unwrap_or("").as_bytes().to_vec()
+                    } else {
+                        let raw_data = meta.get("data").and_then(|v| v.as_str()).unwrap_or("");
+                        if raw_data.is_empty() {
+                            Vec::new()
+                        } else {
+                            let Some((b, _)) = inlay::decode_data_uri(raw_data) else {
+                                return Err(fail(StatusCode::BAD_REQUEST, format!("Invalid inlay data URI in {name}"), "BACKUP_BAD_INLAY"));
+                            };
+                            b
+                        }
+                    };
+                    let info = legacy_inlay_info.get(&id).cloned().unwrap_or_else(|| json!({
+                        "ext": ext,
+                        "name": meta.get("name").and_then(|v| v.as_str()).unwrap_or(&id),
+                        "type": info_type,
+                        "height": meta.get("height"),
+                        "width": meta.get("width"),
+                    }));
+                    inlay::write_inlay_file(&staging_root, &id, &ext, &buffer, Some(&info))
+                        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to stage inlay {id}: {e}"), "BACKUP_IO"))?;
                 } else {
-                    inlay::decode_data_uri(meta.get("data").and_then(|v| v.as_str()).unwrap_or("")).map(|(b, _)| b).unwrap_or_default()
-                };
-                let info = legacy_inlay_info.get(&id).cloned().unwrap_or_else(|| json!({
-                    "ext": ext, "name": meta.get("name").and_then(|v| v.as_str()).unwrap_or(&id.to_string()), "type": info_type,
-                    "height": meta.get("height"), "width": meta.get("width"),
-                }));
-                write(&ext, &buffer, info);
-            } else {
-                let info = legacy_inlay_info.get(&id).cloned().unwrap_or_else(|| json!({ "ext": "bin", "name": id, "type": "image" }));
-                write("bin", data, info);
+                    let info = legacy_inlay_info.get(&id).cloned().unwrap_or_else(|| json!({ "ext": "bin", "name": id, "type": "image" }));
+                    inlay::write_inlay_file(&staging_root, &id, "bin", &data, Some(&info))
+                        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to stage inlay {id}: {e}"), "BACKUP_IO"))?;
+                }
+                if let Some(sidecar) = explicit_sidecars.get(&id) {
+                    inlay::write_inlay_sidecar(&staging_root, &id, sidecar)
+                        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to stage inlay sidecar {id}: {e}"), "BACKUP_IO"))?;
+                } else if !imported_sidecar_ids.contains(&id) {
+                    if let Some(info) = legacy_inlay_info.get(&id) {
+                        inlay::write_inlay_sidecar(&staging_root, &id, info)
+                            .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to stage inlay sidecar {id}: {e}"), "BACKUP_IO"))?;
+                    }
+                }
+                *assets_restored += 1;
+                return Ok(());
             }
-            if let Some(sidecar) = explicit_sidecars.get(&id) {
-                let _ = inlay::write_inlay_sidecar(&state.save_dir, &id, sidecar);
-            } else if !imported_sidecar_ids.contains(&id) {
-                if let Some(info) = legacy_inlay_info.get(&id) {
-                    let _ = inlay::write_inlay_sidecar(&state.save_dir, &id, info);
+            if let Some(id) = parse_inlay_sidecar_backup_name(&name) {
+                let parsed: Value = serde_json::from_slice(&data).unwrap_or(json!({}));
+                explicit_sidecars.insert(id.clone(), parsed.clone());
+                inlay::write_inlay_sidecar(&staging_root, &id, &parsed)
+                    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to stage inlay sidecar {id}: {e}"), "BACKUP_IO"))?;
+                imported_sidecar_ids.insert(id);
+                return Ok(());
+            }
+            if let Some(id) = name.strip_prefix("inlay_info/") {
+                if !inlay::is_safe_inlay_id(id) {
+                    return Err(fail(StatusCode::BAD_REQUEST, format!("Invalid legacy inlay info entry name: {name}"), "BACKUP_BAD_NAME"));
+                }
+                let parsed: Value = serde_json::from_slice(&data).unwrap_or(json!({}));
+                legacy_inlay_info.insert(id.to_string(), parsed.clone());
+                if imported_inlay_ids.contains(id) && !imported_sidecar_ids.contains(id) {
+                    inlay::write_inlay_sidecar(&staging_root, id, &parsed)
+                        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to stage inlay sidecar {id}: {e}"), "BACKUP_IO"))?;
+                }
+                return Ok(());
+            }
+            if name.starts_with("inlay_thumb/") {
+                return Ok(());
+            }
+            if name == "encryption.risudat" {
+                let meta: Value = serde_json::from_slice(&data).unwrap_or(json!({}));
+                if meta.get("type").and_then(|v| v.as_str()) == Some("account") {
+                    *encrypted_marker = true;
+                }
+                return Ok(());
+            }
+            let storage_key = resolve_backup_storage_key(&name)
+                .map_err(|err| fail(StatusCode::BAD_REQUEST, err, "BACKUP_BAD_NAME"))?;
+            if storage_key == "database/database.bin" {
+                *pending_database = Some(data);
+                return Ok(());
+            }
+            let value = if storage_key.starts_with("coldstorage/") {
+                let cold_data = crate::cold_storage::parse_cold_storage_json_buffer(&data, true)
+                    .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("Invalid cold storage entry {name}: {err}"), "BACKUP_BAD_COLD"))?
+                    .cold_data;
+                encode_cold_storage_canonical_buffer(&cold_data)
+            } else {
+                data
+            };
+            imported_keys.insert(storage_key.clone());
+            if state_worker.db.kv_get_updated_at(&storage_key).is_none() {
+                created_keys.push(storage_key.clone());
+            }
+            state_worker
+                .db
+                .kv_set(&storage_key, &value)
+                .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to write backup entry {storage_key}: {err}"), "BACKUP_DB"))?;
+            *assets_restored += 1;
+            Ok(())
+        };
+
+        let mut ingest_res: Result<u64, ImportError> = loop {
+            match rx.blocking_recv() {
+                Some(IngestItem::Entry(name, data)) => {
+                    if let Err(err) = process_entry(
+                        name,
+                        data,
+                        &mut encrypted_marker,
+                        &mut assets_restored,
+                        &mut imported_keys,
+                        &mut created_keys,
+                        &mut imported_inlay_ids,
+                        &mut imported_sidecar_ids,
+                        &mut explicit_sidecars,
+                        &mut legacy_inlay_info,
+                        &mut pending_database,
+                        &mut seen_names,
+                    ) {
+                        break Err(err);
+                    }
+                }
+                Some(IngestItem::Commit { bytes_received, has_trailing_bytes }) => {
+                    if encrypted_marker {
+                        break Err(fail(StatusCode::BAD_REQUEST, BACKUP_ENCRYPTED_MESSAGE.to_string(), "BACKUP_ENCRYPTED"));
+                    }
+                    if has_trailing_bytes {
+                        break Err(fail(StatusCode::BAD_REQUEST, "Backup file is truncated".into(), "BACKUP_TRUNCATED"));
+                    }
+                    break Ok(bytes_received);
+                }
+                None => {
+                    break Err(fail(StatusCode::BAD_REQUEST, "Backup upload interrupted".into(), "UPLOAD_ABORTED"));
                 }
             }
-            assets_restored += 1;
-            return Ok(());
-        }
-        if let Some(id) = parse_inlay_sidecar_backup_name(&name) {
-            let parsed: Value = serde_json::from_slice(data).unwrap_or(json!({}));
-            explicit_sidecars.insert(id.clone(), parsed.clone());
-            let _ = inlay::write_inlay_sidecar(&state.save_dir, &id, &parsed);
-            imported_sidecar_ids.insert(id);
-            return Ok(());
-        }
-        if let Some(id) = name.strip_prefix("inlay_info/") {
-            if !inlay::is_safe_inlay_id(id) {
-                return Err(fail(StatusCode::BAD_REQUEST, format!("Invalid legacy inlay info entry name: {name}"), "BACKUP_BAD_NAME").message);
-            }
-            let parsed: Value = serde_json::from_slice(data).unwrap_or(json!({}));
-            legacy_inlay_info.insert(id.to_string(), parsed.clone());
-            if imported_inlay_ids.contains(id) && !imported_sidecar_ids.contains(id) {
-                let _ = inlay::write_inlay_sidecar(&state.save_dir, id, &parsed);
-            }
-            return Ok(());
-        }
-        if name.starts_with("inlay_thumb/") {
-            return Ok(());
-        }
-        if name == "encryption.risudat" {
-            let meta: Value = serde_json::from_slice(data).unwrap_or(json!({}));
-            if meta.get("type").and_then(|v| v.as_str()) == Some("account") {
-                encrypted_marker = true;
-            }
-            return Ok(());
-        }
-        let storage_key = match resolve_backup_storage_key(&name) {
-            Ok(key) => key,
-            Err(err) => return Err(fail(StatusCode::BAD_REQUEST, err, "BACKUP_BAD_NAME").message),
         };
-        if storage_key == "database/database.bin" {
-            pending_database = Some(data.to_vec());
-            return Ok(());
+
+        let mut bytes_received = 0u64;
+        if let Ok(n) = ingest_res {
+            bytes_received = n;
+            ingest_res = (|| -> Result<u64, ImportError> {
+                let Some(database) = pending_database else {
+                    return Err(fail(StatusCode::BAD_REQUEST, "Backup does not contain database.risudat".into(), "BACKUP_NO_DATABASE"));
+                };
+                assert_backup_database_decodable(&database)?;
+                state_worker
+                    .db
+                    .kv_set("database/database.bin", &database)
+                    .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to write backup database: {err}"), "BACKUP_DB"))?;
+                // Database is committed on disk: never roll back created_keys on post-commit failures,
+                // and immediately invalidate memory caches & sessions before inlay swap steps.
+                db_committed = true;
+                invalidate_db_cache(&state_worker);
+                state_worker.session_lock.revoke_all();
+
+                PluginStorage::remove_all(&state_worker.db)
+                    .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to clear plugin storage: {err}"), "BACKUP_DB"))?;
+                for prefix in REPLACED_PREFIXES {
+                    for key in state_worker.db.kv_list(prefix).unwrap_or_default() {
+                        if !imported_keys.contains(&key) {
+                            state_worker
+                                .db
+                                .kv_del(&key)
+                                .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to prune key {key}: {err}"), "BACKUP_DB"))?;
+                        }
+                    }
+                }
+                let _ = state_worker.db.kv_del(REMOTE_MIGRATION_MARKER_KEY);
+                state_worker
+                    .db
+                    .clear_entities(&[])
+                    .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to clear legacy entities: {err}"), "BACKUP_DB"))?;
+
+                let staged_inlay_dir = inlay::inlay_dir(&staging_root);
+                if staged_inlay_dir.exists() {
+                    let prev_files: Vec<(String, PathBuf)> = imported_inlay_ids
+                        .iter()
+                        .filter_map(|id| inlay::resolve_inlay_file_path(&state_worker.save_dir, id).map(|p| (id.clone(), p)))
+                        .collect();
+                    std::fs::create_dir_all(&inlay_dir)
+                        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to prepare inlay directory: {err}"), "BACKUP_IO"))?;
+                    let mut moved_names: HashSet<std::ffi::OsString> = HashSet::new();
+                    for entry in std::fs::read_dir(&staged_inlay_dir)
+                        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to read staged inlays: {err}"), "BACKUP_IO"))?
+                    {
+                        let entry = entry.map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to read staged inlay entry: {err}"), "BACKUP_IO"))?;
+                        if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+                            continue;
+                        }
+                        let file_name = entry.file_name();
+                        let dest = inlay_dir.join(&file_name);
+                        std::fs::rename(entry.path(), &dest)
+                            .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to move staged inlay {}: {err}", file_name.to_string_lossy()), "BACKUP_IO"))?;
+                        moved_names.insert(file_name);
+                    }
+                    for (id, prev_path) in prev_files {
+                        if let Ok(stat) = std::fs::metadata(&prev_path) {
+                            let version = inlay::inlay_source_version(
+                                stat.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0),
+                                stat.len(),
+                            );
+                            if let Some(thumb) = inlay::inlay_thumb_path(&state_worker.save_dir, &id, &version) {
+                                let _ = std::fs::remove_file(thumb);
+                            }
+                        }
+                        if prev_path.file_name().map(|n| !moved_names.contains(n)).unwrap_or(false) {
+                            let _ = std::fs::remove_file(&prev_path);
+                        }
+                    }
+                }
+
+                // Drop inlay files the backup did not bring.
+                for id in &old_inlay_ids {
+                    if !imported_inlay_ids.contains(id) {
+                        inlay::delete_inlay_file(&state_worker.save_dir, id);
+                    }
+                }
+                // fail-import-swap-preload.cjs: the swap after the commit can fail.
+                if crate::db::test_flag("fail-import-swap") {
+                    return Err(ImportError { status: StatusCode::INTERNAL_SERVER_ERROR, message: "injected inlay swap failure".into(), code: "IMPORT_SWAP".into() });
+                }
+                let _ = std::fs::write(inlay_dir.join(".migrated_to_fs"), format!("{}", now_ms()).as_bytes());
+                Ok(n)
+            })();
         }
-        let value = if storage_key.starts_with("coldstorage/") {
-            let cold_data = crate::cold_storage::parse_cold_storage_json_buffer(data, true).map(|p| p.cold_data).unwrap_or(Value::Null);
-            encode_cold_storage_canonical_buffer(&cold_data)
-        } else {
-            data.to_vec()
-        };
-        imported_keys.insert(storage_key.clone());
-        if state.db.kv_get_updated_at(&storage_key).is_none() {
-            created_keys.push(storage_key.clone());
+
+        if let Err(err) = ingest_res {
+            if !db_committed {
+                for key in created_keys {
+                    let _ = state_worker.db.kv_del(&key);
+                }
+            }
+            return Err(err);
         }
-        let _ = state.db.kv_set(&storage_key, &value);
-        assets_restored += 1;
-        Ok(())
+
+        invalidate_db_cache(&state_worker);
+        let db_value = state_worker.db.kv_get("database/database.bin").unwrap_or_default();
+        let (db_obj, migration) = decode_database_with_persistent_chat_ids(&state_worker, &db_value)
+            .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e, "BACKUP_DB"))?;
+        init_chat_store_from_disk(&state_worker, &db_obj);
+        let _ = state_worker.db.checkpoint_wal();
+        Ok(ImportSummary {
+            assets_restored,
+            bytes_received,
+            cold_storage_failed: migration.cold_storage_failed,
+            plugin_storage_cold_failed: migration.plugin_storage_cold_failed,
+        })
     });
 
-    let result: Result<(), ImportError> = async {
-        parse_result.map_err(|e| fail(StatusCode::BAD_REQUEST, e, "BACKUP_PARSE"))?;
-        if encrypted_marker {
-            return Err(fail(StatusCode::BAD_REQUEST, BACKUP_ENCRYPTED_MESSAGE.to_string(), "BACKUP_ENCRYPTED"));
-        }
-        let Some(database) = pending_database else {
-            return Err(fail(StatusCode::BAD_REQUEST, "Backup does not contain database.risudat".into(), "BACKUP_NO_DATABASE"));
-        };
-        assert_backup_database_decodable(&database)?;
-        // Final transaction: database, plugin-storage wipe, replaced prefixes.
-        let _ = PluginStorage::remove_all(&state.db);
-        let _ = state.db.kv_set("database/database.bin", &database);
-        for prefix in REPLACED_PREFIXES {
-            for key in state.db.kv_list(prefix).unwrap_or_default() {
-                if !imported_keys.contains(&key) {
-                    let _ = state.db.kv_del(&key);
+    let stall_ms = upload_stall_ms();
+    let mut parse_buf: Vec<u8> = Vec::new();
+    let mut bytes_received: u64 = 0;
+    let mut stream_err: Option<ImportError> = None;
+
+    'upload: loop {
+        match tokio::time::timeout(std::time::Duration::from_millis(stall_ms), body.frame()).await {
+            Ok(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    bytes_received = bytes_received.saturating_add(data.len() as u64);
+                    if max_bytes > 0 && bytes_received > max_bytes {
+                        stream_err = Some(fail(StatusCode::PAYLOAD_TOO_LARGE, format!("Backup exceeds max allowed size ({max_bytes} bytes)"), "BACKUP_MAX"));
+                        break;
+                    }
+                    if let Some(cb) = &on_progress {
+                        cb(bytes_received);
+                    }
+                    parse_buf.extend_from_slice(data);
+                    let mut parsed_entries: Vec<(String, Vec<u8>)> = Vec::new();
+                    if let Err(err) = drain_backup_frames(&mut parse_buf, max_bytes, &mut |name, entry_data| {
+                        parsed_entries.push((name, entry_data));
+                        Ok(())
+                    }) {
+                        stream_err = Some(err);
+                        break;
+                    }
+                    for (name, entry_data) in parsed_entries {
+                        if tx.send(IngestItem::Entry(name, entry_data)).await.is_err() {
+                            break 'upload;
+                        }
+                    }
                 }
             }
-        }
-        let _ = state.db.kv_del(REMOTE_MIGRATION_MARKER_KEY);
-        let _ = state.db.clear_entities(&[]);
-        // The new database is committed: drop what describes the old one now,
-        // before the inlay swap that can still fail.
-        invalidate_db_cache(state);
-        state.session_lock.revoke_all();
-        // Drop inlay files the backup did not bring.
-        for id in &old_inlay_ids {
-            if !imported_inlay_ids.contains(id) {
-                inlay::delete_inlay_file(&state.save_dir, id);
+            Ok(Some(Err(err))) => {
+                stream_err = Some(fail(StatusCode::BAD_REQUEST, format!("Backup upload failed: {err}"), "UPLOAD_ABORTED"));
+                break;
+            }
+            Ok(None) => break,
+            Err(_) => {
+                stream_err = Some(fail(StatusCode::BAD_GATEWAY, "Backup upload stalled".into(), "UPLOAD_STALLED"));
+                break;
             }
         }
-        // fail-import-swap-preload.cjs: the swap after the commit can fail.
-        if crate::db::test_flag("fail-import-swap") {
-            return Err(ImportError { status: StatusCode::INTERNAL_SERVER_ERROR, message: "injected inlay swap failure".into(), code: "IMPORT_SWAP".into() });
-        }
-        let _ = std::fs::write(inlay_dir.join(".migrated_to_fs"), format!("{}", now_ms()).as_bytes());
-        Ok(())
     }
-    .await;
 
-    if let Err(err) = result {
-        for key in created_keys {
-            let _ = state.db.kv_del(&key);
+    if stream_err.is_none() {
+        if let Some(expected) = expected_content_length {
+            if expected > 0 && bytes_received != expected {
+                stream_err = Some(fail(StatusCode::BAD_REQUEST, "Backup upload interrupted".into(), "UPLOAD_ABORTED"));
+            }
+        }
+    }
+
+    if let Some(err) = stream_err {
+        drop(tx);
+        // Wait for worker rollback cleanup while preserving any encrypted/entry error if worker errored earlier.
+        let worker_res = worker.await;
+        if matches!(err.code.as_str(), "UPLOAD_STALLED" | "UPLOAD_ABORTED" | "BACKUP_MAX") {
+            if let Ok(Err(werr)) = worker_res {
+                if werr.code != "UPLOAD_ABORTED" {
+                    return Err(werr);
+                }
+            }
+            return Err(err);
         }
         return Err(err);
     }
 
-    invalidate_db_cache(state);
-    let db_value = state.db.kv_get("database/database.bin").unwrap_or(database_after(state, &whole).unwrap_or_default());
-    let (db_obj, migration) = decode_database_with_persistent_chat_ids(state, &db_value).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e, "BACKUP_DB"))?;
-    init_chat_store_from_disk(state, &db_obj);
-    let _ = state.db.checkpoint_wal();
-    Ok(ImportSummary {
-        assets_restored,
-        bytes_received,
-        cold_storage_failed: migration.cold_storage_failed,
-        plugin_storage_cold_failed: migration.plugin_storage_cold_failed,
-    })
-}
-
-fn database_after(_state: &AppState, _whole: &[u8]) -> Option<Vec<u8>> {
-    None
+    let _ = tx
+        .send(IngestItem::Commit {
+            bytes_received,
+            has_trailing_bytes: !parse_buf.is_empty(),
+        })
+        .await;
+    drop(tx);
+    match worker.await {
+        Ok(res) => res,
+        Err(join_err) => Err(fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Backup worker failed: {join_err}"), "BACKUP_DB")),
+    }
 }
 
 // ── Routes ───────────────────────────────────────────────────────────────────
@@ -1024,7 +1298,7 @@ pub async fn prepare_import_route(State(state): State<Arc<AppState>>, headers: H
 struct ImportFlag(Arc<AppState>);
 impl Drop for ImportFlag {
     fn drop(&mut self) {
-        self.0.import_in_progress.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.0.import_in_progress.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -1034,7 +1308,7 @@ pub async fn import_route(State(state): State<Arc<AppState>>, headers: HeaderMap
     }
     // server.cjs: a backup import is a counted write that the session cap
     // never releases, and only one may run at a time.
-    let _auth = match crate::auth::check_active_session(&state, &headers, crate::auth::CheckActiveSessionOpts {
+    let auth_guard = match crate::auth::check_active_session(&state, &headers, crate::auth::CheckActiveSessionOpts {
         allow_expired: false,
         max_expired_age_ms: None,
         changes_data: true,
@@ -1044,11 +1318,14 @@ pub async fn import_route(State(state): State<Arc<AppState>>, headers: HeaderMap
         Ok(auth) => auth,
         Err(fail) => return fail.into_response(),
     };
-    if state.import_in_progress.load(std::sync::atomic::Ordering::Relaxed) {
+    if state
+        .import_in_progress
+        .compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire)
+        .is_err()
+    {
         return (StatusCode::CONFLICT, Json(json!({ "error": "Another import is already in progress" }))).into_response();
     }
-    state.import_in_progress.store(true, std::sync::atomic::Ordering::Relaxed);
-    let _import_flag = ImportFlag(state.clone());
+    let import_flag = ImportFlag(state.clone());
     let content_type = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     if !content_type.is_empty() && !content_type.contains("application/x-risu-backup") && !content_type.contains("application/octet-stream") {
         return (StatusCode::UNSUPPORTED_MEDIA_TYPE, Json(json!({ "error": "Unsupported backup content-type" }))).into_response();
@@ -1060,73 +1337,37 @@ pub async fn import_route(State(state): State<Arc<AppState>>, headers: HeaderMap
     }
     let accept = headers.get("accept").and_then(|v| v.to_str().ok()).unwrap_or("");
     if accept.contains("application/x-ndjson") {
-        // server.cjs ndjson import: progress lines while reading, heartbeats
+        // server.cjs ndjson import: progress lines while streaming upload, heartbeats
         // while processing, one done (or error) line at the end.
         // server.cjs clamps a too-small setting up to 100 rather than ignoring it.
         let hb_ms = std::env::var("BACKUP_NDJSON_HEARTBEAT_MS").ok().and_then(|v| v.parse::<u64>().ok()).map(|v| v.max(100)).unwrap_or(5000);
         let total_bytes = content_length;
-        let mut chunks: Vec<bytes::Bytes> = Vec::new();
-        let mut total = 0u64;
         let (ptx, prx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let mut aborted = false;
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let hb = done.clone();
-        let ptx_h = ptx.clone();
-        let ticker = tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_millis(hb_ms)).await;
-                if hb.load(std::sync::atomic::Ordering::Relaxed) { break; }
-                let _ = ptx_h.send("{\"type\":\"heartbeat\"}\n".to_string());
-            }
-        });
-        let stall_ms = upload_stall_ms();
-        let mut stalled = false;
-        let mut body = body;
-        loop {
-            match tokio::time::timeout(std::time::Duration::from_millis(stall_ms), body.frame()).await {
-                Ok(Some(Ok(frame))) => {
-                    if let Some(data) = frame.data_ref().cloned() {
-                        total += data.len() as u64;
-                        chunks.push(data);
-                        let _ = ptx.send(format!("{{\"type\":\"progress\",\"bytes\":{total},\"totalBytes\":{total_bytes}}}\n"));
-                    }
+        let state_bg = state.clone();
+        tokio::spawn(async move {
+            let ptx_h = ptx.clone();
+            let ticker = tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(hb_ms)).await;
+                    let _ = ptx_h.send("{\"type\":\"heartbeat\"}\n".to_string());
                 }
-                Ok(Some(Err(_))) => { aborted = true; break; }
-                Ok(None) => break,
-                Err(_) => { stalled = true; break; }
-            }
-        }
-        let whole = bytes::Bytes::from(chunks.concat());
-        if stalled || aborted || (total_bytes > 0 && whole.len() as u64 != total_bytes) {
-            // server.cjs: a stalled or truncated upload is a rejected import, not a partial one.
-            done.store(true, std::sync::atomic::Ordering::Relaxed);
-            let line = if stalled {
-                "{\"type\":\"error\",\"message\":\"Backup upload stalled\",\"code\":\"UPLOAD_STALLED\"}\n".to_string()
-            } else {
-                "{\"type\":\"error\",\"message\":\"Backup upload interrupted\",\"code\":\"UPLOAD_ABORTED\"}\n".to_string()
-            };
-            let _ = ptx.send(line);
-            drop(ptx);
+            });
+            let ptx_p = ptx.clone();
+            let on_progress: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |bytes| {
+                let _ = ptx_p.send(format!("{{\"type\":\"progress\",\"bytes\":{bytes},\"totalBytes\":{total_bytes}}}\n"));
+            });
+            let expected = (content_length > 0).then_some(content_length);
+            let summary = import_backup_from_source_with_options(&state_bg, body, max_bytes, expected, Some(on_progress)).await;
+            ticker.abort();
             let _ = ticker.await;
-            let mut res = Response::new(axum::body::Body::from_stream(
-                tokio_stream::wrappers::UnboundedReceiverStream::new(prx).map(|line| line.into_bytes()).map(Ok::<_, std::io::Error>),
-            ));
-            res.headers_mut().insert("content-type", HeaderValue::from_static("application/x-ndjson; charset=utf-8"));
-            res.headers_mut().insert("cache-control", HeaderValue::from_static("no-cache, no-transform"));
-            if stalled {
-                res.headers_mut().insert(axum::http::header::CONNECTION, HeaderValue::from_static("close"));
-            }
-            return res.into_response();
-        }
-        let summary = import_backup_from_source(&state, axum::body::Body::from(whole), max_bytes).await;
-        done.store(true, std::sync::atomic::Ordering::Relaxed);
-        let line = match summary {
-            Ok(summary) => format!("{{\"type\":\"done\",\"ok\":true,\"assetsRestored\":{},\"coldStorageFailed\":{},\"pluginStorageColdFailed\":{}}}\n", summary.assets_restored, summary.cold_storage_failed, summary.plugin_storage_cold_failed),
-            Err(err) => format!("{{\"type\":\"error\",\"message\":{},\"code\":{}}}\n", serde_json::to_string(&err.message).unwrap_or_else(|_| "\"\"".into()), serde_json::to_string(&err.code).unwrap_or_else(|_| "\"\"".into())),
-        };
-        let _ = ptx.send(line);
-        drop(ptx);
-        let _ = ticker.await;
+            let line = match summary {
+                Ok(summary) => format!("{{\"type\":\"done\",\"ok\":true,\"assetsRestored\":{},\"coldStorageFailed\":{},\"pluginStorageColdFailed\":{}}}\n", summary.assets_restored, summary.cold_storage_failed, summary.plugin_storage_cold_failed),
+                Err(err) => format!("{{\"type\":\"error\",\"message\":{},\"code\":{}}}\n", serde_json::to_string(&err.message).unwrap_or_else(|_| "\"\"".into()), serde_json::to_string(&err.code).unwrap_or_else(|_| "\"\"".into())),
+            };
+            drop(import_flag);
+            drop(auth_guard);
+            let _ = ptx.send(line);
+        });
         let mut res = Response::new(axum::body::Body::from_stream(
             tokio_stream::wrappers::UnboundedReceiverStream::new(prx).map(|line| line.into_bytes()).map(Ok::<_, std::io::Error>),
         ));
@@ -1134,22 +1375,20 @@ pub async fn import_route(State(state): State<Arc<AppState>>, headers: HeaderMap
         res.headers_mut().insert("cache-control", HeaderValue::from_static("no-cache, no-transform"));
         return res.into_response();
     }
-    // Non-ndjson path: enforce stall cutoff and truncated-upload guard.
-    let whole2 = match read_upload(body, max_bytes).await {
-        Ok(bytes) => bytes,
+    let expected = (content_length > 0).then_some(content_length);
+    let summary = match import_backup_from_source_with_options(&state, body, max_bytes, expected, None).await {
+        Ok(summary) => summary,
         Err(err) => {
+            let close_conn = matches!(err.code.as_str(), "UPLOAD_STALLED" | "UPLOAD_ABORTED" | "BACKUP_MAX");
             let mut res: Response = err.into();
-            res.headers_mut().insert(axum::http::header::CONNECTION, HeaderValue::from_static("close"));
+            if close_conn {
+                res.headers_mut().insert(axum::http::header::CONNECTION, HeaderValue::from_static("close"));
+            }
             return res;
         }
     };
-    if content_length > 0 && whole2.len() as u64 != content_length {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Backup upload interrupted", "code": "UPLOAD_ABORTED" }))).into_response();
-    }
-    let summary = match import_backup_from_source(&state, axum::body::Body::from(whole2), max_bytes).await {
-        Ok(summary) => summary,
-        Err(err) => return err.into(),
-    };
+    drop(import_flag);
+    drop(auth_guard);
     Json(json!({
         "ok": true,
         "assetsRestored": summary.assets_restored,
@@ -1204,5 +1443,66 @@ mod tests {
         assert_eq!(resolve_backup_storage_key("inlay_sidecar/abc").unwrap(), "inlay_sidecar/abc");
         assert!(resolve_backup_storage_key("../evil").is_err());
         assert!(resolve_backup_storage_key("inlay/a/b").is_err());
+    }
+
+    #[test]
+    fn streaming_frame_drain_handles_split_chunks() {
+        let f1 = encode_backup_entry("assets/a.png", b"hello");
+        let f2 = encode_backup_entry("database.risudat", b"world!");
+        let combined = [f1, f2].concat();
+        let mut buf = Vec::new();
+        let mut out = Vec::new();
+        for ch in combined.chunks(3) {
+            buf.extend_from_slice(ch);
+            drain_backup_frames(&mut buf, 1024, &mut |name, data| {
+                out.push((name, data));
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert!(buf.is_empty());
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0], ("assets/a.png".to_string(), b"hello".to_vec()));
+        assert_eq!(out[1], ("database.risudat".to_string(), b"world!".to_vec()));
+    }
+
+    #[test]
+    fn rejected_import_cleans_up_inlay_staging_and_rejects_truncated_tail() {
+        let dir = std::env::temp_dir().join(format!("prust-bkp-stage-{}", uuid::Uuid::new_v4()));
+        let save_dir = dir.join("save");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let db = Arc::new(crate::db::open_db(&save_dir).unwrap());
+        let state = AppState::new(db, save_dir.clone(), None);
+        inlay::write_inlay_file(&save_dir, "keep-1", "png", b"live-png", None).unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // Backup replaces keep-1 inlay, then omits database.risudat -> must keep live-png and remove .import-staging-*
+            let bad = encode_backup_entry("inlay/keep-1.png", b"staged-replacement");
+            let err = match import_backup_from_source(&state, Body::from(bad), 0).await {
+                Ok(_) => panic!("expected BACKUP_NO_DATABASE"),
+                Err(e) => e,
+            };
+            assert_eq!(err.code, "BACKUP_NO_DATABASE");
+
+            // Truncated trailing bytes must return BACKUP_TRUNCATED
+            let valid_db = encode_risu_save_compressed(&json!({ "characters": [], "modules": [] }));
+            let mut truncated = encode_backup_entry("database.risudat", &valid_db);
+            truncated.extend_from_slice(&[5, 0, 0, 0, b'a', b'b']);
+            let err2 = match import_backup_from_source(&state, Body::from(truncated), 0).await {
+                Ok(_) => panic!("expected BACKUP_TRUNCATED"),
+                Err(e) => e,
+            };
+            assert_eq!(err2.code, "BACKUP_TRUNCATED");
+        });
+
+        let live = inlay::read_inlay_file(&save_dir, "keep-1").unwrap();
+        assert_eq!(live.buffer, b"live-png");
+        let stray_staging = std::fs::read_dir(inlay::inlay_dir(&save_dir))
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(".import-staging-"));
+        assert!(!stray_staging, "temporary staging directory leaked");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

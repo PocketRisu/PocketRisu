@@ -1672,49 +1672,65 @@ async fn read_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     let Some(key) = httpx::hex_to_string(&file_path) else {
         return err_json(StatusCode::BAD_REQUEST, "Invaild Path");
     };
+    let if_none_match = headers.get("if-none-match").and_then(|v| v.to_str().ok()).map(str::to_string);
     if key == DB_BLOB_KEY {
         let _patch_guard = state.patch_lock.lock().await;
-        // server.cjs read route flushes pending persists before decoding.
-        if let Err(fail) = flush_pending_db_unlocked(&state) {
-            return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
-        }
-        if let Err(fail) = load_db_cache_if_missing(&state) {
-            return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
-        }
-        let Some(view) = state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).db.clone() else {
-            return Response::new(Body::from(""));
-        };
-        let cached_etag = state.db_etag.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some(etag) = &cached_etag {
-            if headers.get("if-none-match").and_then(|v| v.to_str().ok()) == Some(etag.as_str()) {
-                return StatusCode::NOT_MODIFIED.into_response();
+        let state2 = state.clone();
+        let outcome = tokio::task::spawn_blocking(move || -> Result<Option<(Vec<u8>, String, bool)>, String> {
+            // server.cjs read route flushes pending persists before decoding.
+            flush_pending_db_unlocked(&state2)?;
+            load_db_cache_if_missing(&state2)?;
+            let Some(view) = state2.db_cache.lock().unwrap_or_else(|e| e.into_inner()).db.clone() else {
+                return Ok(None);
+            };
+            let cached_etag = state2.db_etag.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(etag) = &cached_etag {
+                if if_none_match.as_deref() == Some(etag.as_str()) {
+                    return Ok(Some((Vec::new(), etag.clone(), true)));
+                }
             }
-        }
-        let value = encode_risu_save_legacy(&view);
-        let etag = cached_etag.unwrap_or_else(|| {
-            let computed = md5_hex(&value);
-            *state.db_etag.lock().unwrap_or_else(|e| e.into_inner()) = Some(computed.clone());
-            computed
-        });
-        if headers.get("if-none-match").and_then(|v| v.to_str().ok()) == Some(etag.as_str()) {
-            return StatusCode::NOT_MODIFIED.into_response();
-        }
-        let mut res = Response::new(Body::from(value));
-        if let Ok(v) = HeaderValue::from_str(&etag) {
-            res.headers_mut().insert("x-db-etag", v);
-        }
-        res.headers_mut().insert("content-type", HeaderValue::from_static("application/octet-stream"));
-        return res;
+            let value = encode_risu_save_legacy(&view);
+            let etag = cached_etag.unwrap_or_else(|| {
+                let computed = md5_hex(&value);
+                *state2.db_etag.lock().unwrap_or_else(|e| e.into_inner()) = Some(computed.clone());
+                computed
+            });
+            if if_none_match.as_deref() == Some(etag.as_str()) {
+                return Ok(Some((Vec::new(), etag, true)));
+            }
+            Ok(Some((value, etag, false)))
+        })
+        .await;
+        return match outcome {
+            Ok(Ok(None)) => Response::new(Body::from("")),
+            Ok(Ok(Some((_, _, true)))) => StatusCode::NOT_MODIFIED.into_response(),
+            Ok(Ok(Some((value, etag, false)))) => {
+                let mut res = Response::new(Body::from(value));
+                if let Ok(v) = HeaderValue::from_str(&etag) {
+                    res.headers_mut().insert("x-db-etag", v);
+                }
+                res.headers_mut().insert("content-type", HeaderValue::from_static("application/octet-stream"));
+                res
+            }
+            Ok(Err(fail)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail),
+            Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+        };
     }
-    let value = if key.starts_with("inlay/") {
-        inlay::read_inlay_asset_payload(&state.db, &state.save_dir, key.strip_prefix("inlay/").unwrap())
-            .or_else(|| state.db.kv_get(&key))
-    } else if key.starts_with("inlay_info/") {
-        inlay::read_inlay_info_payload(&state.db, &state.save_dir, key.strip_prefix("inlay_info/").unwrap())
-            .or_else(|| state.db.kv_get(&key))
-    } else {
-        state.db.kv_get(&key)
-    };
+    let state2 = state.clone();
+    let value = tokio::task::spawn_blocking(move || {
+        if key.starts_with("inlay/") {
+            inlay::read_inlay_asset_payload(&state2.db, &state2.save_dir, key.strip_prefix("inlay/").unwrap())
+                .or_else(|| state2.db.kv_get(&key))
+        } else if key.starts_with("inlay_info/") {
+            inlay::read_inlay_info_payload(&state2.db, &state2.save_dir, key.strip_prefix("inlay_info/").unwrap())
+                .or_else(|| state2.db.kv_get(&key))
+        } else {
+            state2.db.kv_get(&key)
+        }
+    })
+    .await
+    .ok()
+    .flatten();
     let Some(value) = value else { return Response::new(Body::from("")) };
     let mut res = Response::new(Body::from(value));
     res.headers_mut().insert("content-type", HeaderValue::from_static("application/octet-stream"));
@@ -1748,128 +1764,151 @@ async fn write_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
         if !inlay::is_safe_inlay_id(&id) {
             return err_json(StatusCode::BAD_REQUEST, "Invalid inlay id");
         }
-        let parsed: Value = serde_json::from_slice(&content).unwrap_or(json!({}));
-        let info_type = parsed.get("type").and_then(|v| v.as_str()).unwrap_or("image").to_string();
-        let ext = inlay::normalize_inlay_ext(parsed.get("ext").and_then(|v| v.as_str()).unwrap_or("bin"));
-        let buffer = if info_type == "signature" {
-            parsed.get("data").and_then(|v| v.as_str()).unwrap_or("").as_bytes().to_vec()
-        } else {
-            let Some((buf, _)) = parsed.get("data").and_then(|v| v.as_str()).and_then(inlay::decode_data_uri) else {
-                return err_json(StatusCode::BAD_REQUEST, "Invalid inlay data URI");
+        let state2 = state.clone();
+        return tokio::task::spawn_blocking(move || {
+            let parsed: Value = serde_json::from_slice(&content).unwrap_or(json!({}));
+            let info_type = parsed.get("type").and_then(|v| v.as_str()).unwrap_or("image").to_string();
+            let ext = inlay::normalize_inlay_ext(parsed.get("ext").and_then(|v| v.as_str()).unwrap_or("bin"));
+            let buffer = if info_type == "signature" {
+                parsed.get("data").and_then(|v| v.as_str()).unwrap_or("").as_bytes().to_vec()
+            } else {
+                let Some((buf, _)) = parsed.get("data").and_then(|v| v.as_str()).and_then(inlay::decode_data_uri) else {
+                    return err_json(StatusCode::BAD_REQUEST, "Invalid inlay data URI");
+                };
+                buf
             };
-            buf
-        };
-        let info = json!({
-            "ext": ext,
-            "name": parsed.get("name").and_then(|v| v.as_str()).unwrap_or(&id),
-            "type": info_type,
-            "height": parsed.get("height"),
-            "width": parsed.get("width"),
-        });
-        if inlay::write_inlay_file(&state.save_dir, &id, &ext, &buffer, Some(&info)).is_err() {
-            return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Failed to write inlay file");
-        }
-        let _ = state.db.kv_del(&key);
-        let _ = state.db.kv_del(&format!("inlay_thumb/{id}"));
-        let _ = state.db.kv_del(&format!("inlay_info/{id}"));
-        return Json(json!({ "success": true })).into_response();
+            let info = json!({
+                "ext": ext,
+                "name": parsed.get("name").and_then(|v| v.as_str()).unwrap_or(&id),
+                "type": info_type,
+                "height": parsed.get("height"),
+                "width": parsed.get("width"),
+            });
+            if inlay::write_inlay_file(&state2.save_dir, &id, &ext, &buffer, Some(&info)).is_err() {
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Failed to write inlay file");
+            }
+            let _ = state2.db.kv_del(&key);
+            let _ = state2.db.kv_del(&format!("inlay_thumb/{id}"));
+            let _ = state2.db.kv_del(&format!("inlay_info/{id}"));
+            Json(json!({ "success": true })).into_response()
+        })
+        .await
+        .unwrap_or_else(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()));
     }
     if key.starts_with("inlay_info/") {
         let id = key.strip_prefix("inlay_info/").unwrap().to_string();
         if !inlay::is_safe_inlay_id(&id) {
             return err_json(StatusCode::BAD_REQUEST, "Invalid inlay id");
         }
-        let parsed: Value = serde_json::from_slice(&content).unwrap_or(json!({}));
-        if inlay::write_inlay_sidecar(&state.save_dir, &id, &parsed).is_err() {
-            return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Failed to write inlay metadata");
-        }
-        let _ = state.db.kv_del(&key);
-        return Json(json!({ "success": true })).into_response();
+        let state2 = state.clone();
+        return tokio::task::spawn_blocking(move || {
+            let parsed: Value = serde_json::from_slice(&content).unwrap_or(json!({}));
+            if inlay::write_inlay_sidecar(&state2.save_dir, &id, &parsed).is_err() {
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Failed to write inlay metadata");
+            }
+            let _ = state2.db.kv_del(&key);
+            Json(json!({ "success": true })).into_response()
+        })
+        .await
+        .unwrap_or_else(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()));
     }
     if key == DB_BLOB_KEY {
         let _patch_guard = state.patch_lock.lock().await;
-        let if_match = headers.get("x-if-match").and_then(|v| v.to_str().ok());
-        let current_etag = state.db_etag.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if if_match.is_some() && current_etag.is_none() {
-            let _ = load_db_cache_if_missing(&state);
-            let etag = db_cache_view(&state).map(|view| compute_db_etag(&state, &view));
-            *state.db_etag.lock().unwrap_or_else(|e| e.into_inner()) = etag;
-        }
-        let current_etag = state.db_etag.lock().unwrap_or_else(|e| e.into_inner()).clone().or_else(|| db_cache_view(&state).map(|view| compute_db_etag(&state, &view)));
-        if let (Some(if_match), Some(current)) = (if_match, &current_etag) {
-            if if_match != current {
-                return err_json_with(StatusCode::CONFLICT, "ETag mismatch - concurrent modification detected", json!({ "currentEtag": current }));
+        let if_match = headers.get("x-if-match").and_then(|v| v.to_str().ok()).map(str::to_string);
+        let state2 = state.clone();
+        return tokio::task::spawn_blocking(move || {
+            let current_etag = state2.db_etag.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if if_match.is_some() && current_etag.is_none() {
+                let _ = load_db_cache_if_missing(&state2);
+                let etag = db_cache_view(&state2).map(|view| compute_db_etag(&state2, &view));
+                *state2.db_etag.lock().unwrap_or_else(|e| e.into_inner()) = etag;
             }
-        }
-        let Ok(incoming) = decode_risu_save(&content) else {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Database merge failed" }))).into_response();
-        };
-        let incoming = normalize_json(&incoming);
-        if !load_db_cache_if_missing(&state).unwrap_or(false) {
-            // server.cjs: cold cache with no blob starts from an empty db.
-            let mut cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.set_db(json!({}));
-            cache.loaded = true;
-        }
-        let current = db_cache_view(&state).unwrap();
-        if let Some(conflict) = find_archive_conflicts(Some(&current), &incoming, None, Some(&state.db), Some(&state.chat_store)) {
-            return err_json_with(StatusCode::CONFLICT, &format!("Write rejected: {conflict}"), json!({ "code": "ARCHIVE_GUARD_REJECTED", "currentEtag": current_etag }));
-        }
-        let losses = manifests::find_asset_manifest_loss_owners(&current, &incoming);
-        if !losses.is_empty() {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Write aborted: asset manifest integrity check failed" }))).into_response();
-        }
-        let mut full_db = hydrate_for_disk(&state, &incoming);
-        let restore = restore_unmerged_archived_chats(&state, &full_db);
-        full_db = restore.db;
-        if !crate::archive::find_stub_flag_loss_chats(&full_db).is_empty() {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Write aborted: chat data integrity check failed" }))).into_response();
-        }
-        if let Ok(report) = PluginStorage::migrate_from_db(&state.db, &full_db, true) {
-            if report.migrated {
-                if let Some(obj) = full_db.as_object_mut() {
-                    obj.insert("pluginCustomStorage".into(), json!({}));
+            let current_etag = state2
+                .db_etag
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .or_else(|| db_cache_view(&state2).map(|view| compute_db_etag(&state2, &view)));
+            if let (Some(if_match), Some(current)) = (if_match.as_deref(), &current_etag) {
+                if if_match != current {
+                    return err_json_with(StatusCode::CONFLICT, "ETag mismatch - concurrent modification detected", json!({ "currentEtag": current }));
                 }
             }
-        }
-        let merged = encode_risu_save_legacy(&full_db);
-        let mut mutable = full_db.clone();
-        state.chat_store.init_from_disk(&mut mutable);
-        if state.db.kv_set(DB_BLOB_KEY, &merged).is_err() {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Database merge failed" }))).into_response();
-        }
-        let persisted_view = normalize_json(&strip_for_client(&state, &full_db, true));
-        let persisted_etag = compute_db_etag(&state, &persisted_view);
-        let persisted_hash = calculate_hash(&persisted_view);
-        let diagnostics = database_hash_diagnostics(&persisted_view);
-        let persisted_arc = Arc::new(persisted_view);
-        *state.db_etag.lock().unwrap_or_else(|e| e.into_inner()) = Some(persisted_etag.clone());
-        {
-            let mut cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(handle) = cache.persisting.take() {
-                handle.abort();
+            let Ok(incoming) = decode_risu_save(&content) else {
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Database merge failed" }))).into_response();
+            };
+            let incoming = normalize_json(&incoming);
+            if !load_db_cache_if_missing(&state2).unwrap_or(false) {
+                // server.cjs: cold cache with no blob starts from an empty db.
+                let mut cache = state2.db_cache.lock().unwrap_or_else(|e| e.into_inner());
+                cache.set_db(json!({}));
+                cache.loaded = true;
             }
-            cache.set_db_arc(persisted_arc);
-            cache.etag = persisted_etag.clone();
-            cache.persist_queued = false;
-            cache.last_persist_failure = None;
-            cache.write_seq = cache.write_seq.wrapping_add(1);
-            cache.persisted_seq = cache.write_seq;
-        }
-        let _ = state.db.create_backup_and_rotate(false);
-        return Json(json!({
-            "success": true,
-            "etag": persisted_etag,
-            "keyHashes": diagnostics.0,
-            "characterHashes": diagnostics.1,
-            "duplicateCharIds": diagnostics.2,
-            "serverHash": format!("{:x}", persisted_hash),
-        })).into_response();
+            let current = db_cache_view(&state2).unwrap();
+            if let Some(conflict) = find_archive_conflicts(Some(&current), &incoming, None, Some(&state2.db), Some(&state2.chat_store)) {
+                return err_json_with(StatusCode::CONFLICT, &format!("Write rejected: {conflict}"), json!({ "code": "ARCHIVE_GUARD_REJECTED", "currentEtag": current_etag }));
+            }
+            let losses = manifests::find_asset_manifest_loss_owners(&current, &incoming);
+            if !losses.is_empty() {
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Write aborted: asset manifest integrity check failed" }))).into_response();
+            }
+            let mut full_db = hydrate_for_disk(&state2, &incoming);
+            let restore = restore_unmerged_archived_chats(&state2, &full_db);
+            full_db = restore.db;
+            if !crate::archive::find_stub_flag_loss_chats(&full_db).is_empty() {
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Write aborted: chat data integrity check failed" }))).into_response();
+            }
+            if let Ok(report) = PluginStorage::migrate_from_db(&state2.db, &full_db, true) {
+                if report.migrated {
+                    if let Some(obj) = full_db.as_object_mut() {
+                        obj.insert("pluginCustomStorage".into(), json!({}));
+                    }
+                }
+            }
+            let merged = encode_risu_save_legacy(&full_db);
+            let mut mutable = full_db.clone();
+            state2.chat_store.init_from_disk(&mut mutable);
+            if state2.db.kv_set(DB_BLOB_KEY, &merged).is_err() {
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Database merge failed" }))).into_response();
+            }
+            let persisted_view = normalize_json(&strip_for_client(&state2, &full_db, true));
+            let persisted_etag = compute_db_etag(&state2, &persisted_view);
+            let persisted_hash = calculate_hash(&persisted_view);
+            let diagnostics = database_hash_diagnostics(&persisted_view);
+            let persisted_arc = Arc::new(persisted_view);
+            *state2.db_etag.lock().unwrap_or_else(|e| e.into_inner()) = Some(persisted_etag.clone());
+            {
+                let mut cache = state2.db_cache.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(handle) = cache.persisting.take() {
+                    handle.abort();
+                }
+                cache.set_db_arc(persisted_arc);
+                cache.etag = persisted_etag.clone();
+                cache.persist_queued = false;
+                cache.last_persist_failure = None;
+                cache.write_seq = cache.write_seq.wrapping_add(1);
+                cache.persisted_seq = cache.write_seq;
+            }
+            let _ = state2.db.create_backup_and_rotate(false);
+            Json(json!({
+                "success": true,
+                "etag": persisted_etag,
+                "keyHashes": diagnostics.0,
+                "characterHashes": diagnostics.1,
+                "duplicateCharIds": diagnostics.2,
+                "serverHash": format!("{:x}", persisted_hash),
+            }))
+            .into_response()
+        })
+        .await
+        .unwrap_or_else(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()));
     }
-    if state.db.kv_set(&key, &content).is_err() {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Failed to write database entry");
+    let state2 = state.clone();
+    match tokio::task::spawn_blocking(move || state2.db.kv_set(&key, &content)).await {
+        Ok(Ok(())) => Json(json!({ "success": true })).into_response(),
+        Ok(Err(_)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Failed to write database entry"),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
-    Json(json!({ "success": true })).into_response()
 }
 
 fn find_chat_internal_field_ops(patch: &Value) -> Vec<Value> {
@@ -2213,10 +2252,17 @@ async fn db_flush_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         return resp;
     }
     let _patch_guard = state.patch_lock.lock().await;
-    if let Err(fail) = flush_pending_db_unlocked(&state) {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
+    let state2 = state.clone();
+    match tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
+        flush_pending_db_unlocked(&state2)?;
+        Ok(state2.db_etag.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    })
+    .await
+    {
+        Ok(Ok(etag)) => Json(json!({ "success": true, "etag": etag })).into_response(),
+        Ok(Err(fail)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
-    Json(json!({ "success": true, "etag": state.db_etag.lock().unwrap_or_else(|e| e.into_inner()).clone() })).into_response()
 }
 
 async fn remove_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -3479,20 +3525,28 @@ async fn db_snapshots_route(State(state): State<Arc<AppState>>, headers: HeaderM
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let mut out: Vec<Value> = state
-        .db
-        .kv_list(DB_BACKUP_PREFIX)
-        .unwrap_or_default()
-        .iter()
-        .filter(|key| is_snapshot_key(key))
-        .map(|key| {
-            let ts = key.strip_prefix(DB_BACKUP_PREFIX).and_then(|s| s.strip_suffix(".bin")).and_then(|s| s.parse::<i64>().ok()).map(|s| s * 100);
-            let size = state.db.kv_size(key).unwrap_or(0) as i64 + PluginStorage::snapshot_logical_bytes(&state.db, &snapshot_plugin_id(key)) as i64;
-            json!({ "key": key, "size": size, "timestamp": ts })
-        })
-        .collect();
-    out.sort_by(|a, b| (b["timestamp"].as_i64().unwrap_or(0)).cmp(&a["timestamp"].as_i64().unwrap_or(0)));
-    Json(json!({ "snapshots": out })).into_response()
+    let state2 = state.clone();
+    match tokio::task::spawn_blocking(move || {
+        let mut out: Vec<Value> = state2
+            .db
+            .kv_list(DB_BACKUP_PREFIX)
+            .unwrap_or_default()
+            .iter()
+            .filter(|key| is_snapshot_key(key))
+            .map(|key| {
+                let ts = key.strip_prefix(DB_BACKUP_PREFIX).and_then(|s| s.strip_suffix(".bin")).and_then(|s| s.parse::<i64>().ok()).map(|s| s * 100);
+                let size = state2.db.kv_size(key).unwrap_or(0) as i64 + PluginStorage::snapshot_logical_bytes(&state2.db, &snapshot_plugin_id(key)) as i64;
+                json!({ "key": key, "size": size, "timestamp": ts })
+            })
+            .collect();
+        out.sort_by(|a, b| (b["timestamp"].as_i64().unwrap_or(0)).cmp(&a["timestamp"].as_i64().unwrap_or(0)));
+        out
+    })
+    .await
+    {
+        Ok(out) => Json(json!({ "snapshots": out })).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
 }
 
 async fn db_snapshot_delete_route(State(state): State<Arc<AppState>>, headers: HeaderMap, query: RawQuery) -> Response {
@@ -3571,6 +3625,13 @@ async fn db_snapshot_limits_put_route(State(state): State<Arc<AppState>>, header
 }
 
 async fn db_snapshot_restore_route(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Json<Value>) -> Response {
+    struct RestoreSnapshotGuard(Arc<crate::db::Db>);
+    impl Drop for RestoreSnapshotGuard {
+        fn drop(&mut self) {
+            self.0.set_restoring_snapshot(None);
+        }
+    }
+
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
@@ -3582,39 +3643,45 @@ async fn db_snapshot_restore_route(State(state): State<Arc<AppState>>, headers: 
     if let Some(resp) = import_gate(&state) {
         return resp;
     }
-    let key = body.get("key").and_then(|v| v.as_str()).unwrap_or("");
-    if !is_snapshot_key(key) {
+    let key = body.get("key").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if !is_snapshot_key(&key) {
         return err_json(StatusCode::BAD_REQUEST, "Invalid snapshot key");
     }
     let _patch_guard = state.patch_lock.lock().await;
-    let Some(blob) = state.db.kv_get(key) else {
-        return err_json(StatusCode::NOT_FOUND, "Snapshot not found");
-    };
-    // The flush below can take a new snapshot and trim the oldest — which may be
-    // this very snapshot. Protect it while the flush runs.
-    state.db.set_restoring_snapshot(Some(key.to_string()));
-    let flushed = flush_pending_db_unlocked(&state);
-    state.db.set_restoring_snapshot(None);
-    if let Err(fail) = flushed {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
-    }
-    if state.db.kv_size(key).is_none() {
-        return err_json(StatusCode::NOT_FOUND, "Snapshot not found");
-    }
-    let _ = state.db.kv_copy_value(key, DB_BLOB_KEY);
-    let _ = PluginStorage::restore_from(&state.db, &snapshot_plugin_id(key));
-    let _ = state.db.trim_snapshots_to_limits();
-    invalidate_db_cache(&state);
-    state.session_lock.revoke_all();
-    let _ = state.db.kv_del(REMOTE_MIGRATION_MARKER_KEY);
-    if let Ok((db_obj, _)) = decode_database_with_persistent_chat_ids(&state, &blob) {
-        let db_obj = backups::init_chat_store_from_disk(&state, &db_obj);
-        let view = normalize_json(&strip_for_client(&state, &db_obj, true));
-        let etag = compute_db_etag(&state, &view);
-        *state.db_etag.lock().unwrap_or_else(|e| e.into_inner()) = Some(etag);
-        state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).set_db(view);
-    }
-    Json(json!({ "ok": true })).into_response()
+    let state2 = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let Some(blob) = state2.db.kv_get(&key) else {
+            return err_json(StatusCode::NOT_FOUND, "Snapshot not found");
+        };
+        // The flush below can take a new snapshot and trim the oldest — which may be
+        // this very snapshot. Protect it while the flush runs.
+        let _restore_guard = RestoreSnapshotGuard(state2.db.clone());
+        state2.db.set_restoring_snapshot(Some(key.clone()));
+        let flushed = flush_pending_db_unlocked(&state2);
+        drop(_restore_guard);
+        if let Err(fail) = flushed {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
+        }
+        if state2.db.kv_size(&key).is_none() {
+            return err_json(StatusCode::NOT_FOUND, "Snapshot not found");
+        }
+        let _ = state2.db.kv_copy_value(&key, DB_BLOB_KEY);
+        let _ = PluginStorage::restore_from(&state2.db, &snapshot_plugin_id(&key));
+        let _ = state2.db.trim_snapshots_to_limits();
+        invalidate_db_cache(&state2);
+        state2.session_lock.revoke_all();
+        let _ = state2.db.kv_del(REMOTE_MIGRATION_MARKER_KEY);
+        if let Ok((db_obj, _)) = decode_database_with_persistent_chat_ids(&state2, &blob) {
+            let db_obj = backups::init_chat_store_from_disk(&state2, &db_obj);
+            let view = normalize_json(&strip_for_client(&state2, &db_obj, true));
+            let etag = compute_db_etag(&state2, &view);
+            *state2.db_etag.lock().unwrap_or_else(|e| e.into_inner()) = Some(etag);
+            state2.db_cache.lock().unwrap_or_else(|e| e.into_inner()).set_db(view);
+        }
+        Json(json!({ "ok": true })).into_response()
+    })
+    .await
+    .unwrap_or_else(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
 }
 
 async fn db_assets_purge_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -3813,13 +3880,16 @@ async fn backup_server_download_route(State(state): State<Arc<AppState>>, header
         return err_json(StatusCode::BAD_REQUEST, "Invalid backup filename");
     }
     let path = backups_dir(&state).await.join(&filename);
-    let Ok(stat) = std::fs::metadata(&path) else {
+    let Ok(file) = tokio::fs::File::open(&path).await else {
         return err_json(StatusCode::NOT_FOUND, "Backup file not found");
     };
-    let Ok(bytes) = std::fs::read(&path) else {
+    let Ok(stat) = file.metadata().await else {
         return err_json(StatusCode::NOT_FOUND, "Backup file not found");
     };
-    let mut res = Response::new(Body::from(bytes));
+    if !stat.is_file() {
+        return err_json(StatusCode::NOT_FOUND, "Backup file not found");
+    }
+    let mut res = Response::new(Body::from_stream(tokio_util::io::ReaderStream::new(file)));
     res.headers_mut().insert("content-type", HeaderValue::from_static("application/octet-stream"));
     if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
         res.headers_mut().insert("content-disposition", v);

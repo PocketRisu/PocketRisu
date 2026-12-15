@@ -278,15 +278,6 @@ fn parse_cold_item(buffer: &[u8]) -> Option<Value> {
     serde_json::from_slice::<Value>(buffer).ok()
 }
 
-fn encode_backup_entry(name: &str, data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + name.len() + data.len());
-    out.extend_from_slice(&(name.len() as u32).to_le_bytes());
-    out.extend_from_slice(name.as_bytes());
-    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    out.extend_from_slice(data);
-    out
-}
-
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(bytes);
@@ -582,40 +573,70 @@ fn parse_retry_after(value: Option<&str>) -> Option<u128> {
     }
     // An HTTP date: only the second-resolution forms matter here.
     let at = http_date_ms(value)?;
-    Some(at.max(now_ms()) - at.min(now_ms()))
+    Some(at.saturating_sub(now_ms()))
+}
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
 }
 
 fn http_date_ms(value: &str) -> Option<u128> {
     // "Wed, 21 Oct 2015 07:28:00 GMT"
-    let mut parts = value.split([' ', ',']);
+    let mut parts = value
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|s| !s.is_empty());
     let _: &str = parts.next()?;
     let day: u32 = parts.next()?.parse().ok()?;
     let month_name = parts.next()?;
     let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
         .iter()
-        .position(|m| *m == month_name)? as u32;
+        .position(|m| *m == month_name)? as u32
+        + 1;
     let year: u32 = parts.next()?.parse().ok()?;
+    if year < 1970 || day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
     let mut time = parts.next()?.split(':');
     let hour: u32 = time.next()?.parse().ok()?;
     let minute: u32 = time.next()?.parse().ok()?;
-    let second: u32 = time.next()?.parse().ok()?;
-    let (y, m, d) = days_from_civil(year, month + 1, day);
-    Some(civil_to_epoch_ms(y, m, d, hour, minute, second))
+    let second_raw: u32 = time.next()?.parse().ok()?;
+    if time.next().is_some() || hour > 23 || minute > 59 || second_raw > 60 {
+        return None;
+    }
+    if let Some(tz) = parts.next() {
+        if !tz.eq_ignore_ascii_case("GMT") && !tz.eq_ignore_ascii_case("UTC") {
+            return None;
+        }
+        if parts.next().is_some() {
+            return None;
+        }
+    }
+    civil_to_epoch_ms(year, month, day, hour, minute, second_raw.min(59))
 }
 
-fn days_from_civil(_y: u32, _m: u32, _d: u32) -> (u32, u32, u32) {
-    (_y, _m, _d)
-}
-
-fn civil_to_epoch_ms(y: u32, m: u32, d: u32, hh: u32, mm: u32, ss: u32) -> u128 {
+fn civil_to_epoch_ms(y: u32, m: u32, d: u32, hh: u32, mm: u32, ss: u32) -> Option<u128> {
     // Days since 1970-01-01 (Howard Hinnant's algorithm).
-    let y = if m <= 2 { y - 1 } else { y } as i64;
+    let y = if m <= 2 { y.checked_sub(1)? } else { y } as i64;
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = (y - era * 400) as u32;
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe as i64 - 719_468;
-    ((days as u128) * 86_400_000) + (hh as u128) * 3_600_000 + (mm as u128) * 60_000 + (ss as u128) * 1000
+    if days < 0 {
+        return None;
+    }
+    Some(((days as u128) * 86_400_000) + (hh as u128) * 3_600_000 + (mm as u128) * 60_000 + (ss as u128) * 1000)
 }
 
 impl RisuAccountImport {
@@ -858,6 +879,10 @@ impl RisuAccountImport {
         };
         let _ = abort;
         let mut inner = self.inner.lock().await;
+        if inner.cancelling || inner.state != "preparing" {
+            inner.preparing = None;
+            return;
+        }
         let resume = match planned {
             Ok((job, summary)) => {
                 inner.job = Some(job);
@@ -915,7 +940,7 @@ impl RisuAccountImport {
         let assets: Vec<String> = list_account_asset_keys(&db);
         let cold = list_account_cold_keys(&db);
         let (assets, skipped_assets): (Vec<String>, Vec<String>) =
-            assets.into_iter().partition(|key| safe_name(key.trim_start_matches("assets/")));
+            assets.into_iter().partition(|key| safe_name(key.strip_prefix("assets/").unwrap_or(key)));
         let (cold, skipped_cold): (Vec<String>, Vec<String>) = cold.into_iter().partition(|key| safe_name(key));
         let skipped = skipped_assets.len() + skipped_cold.len();
         let assets_dir = assets_dir(&self.staging);
@@ -937,7 +962,7 @@ impl RisuAccountImport {
             self.ensure_disk_space(encoded.len() as u64)?;
             self.write_staged(&self.staging.join("database.risudat"), &encoded)?;
         }
-        let assets_staged = assets.iter().filter(|key| assets_dir.join(key.trim_start_matches("assets/")).exists()).count() as u64;
+        let assets_staged = assets.iter().filter(|key| assets_dir.join(key.strip_prefix("assets/").unwrap_or(key)).exists()).count() as u64;
         let cold_staged = cold.iter().filter(|id| cold_dir.join(id).exists()).count() as u64;
         let requests = (assets.len() as u64 - assets_staged) + (cold.len() as u64 - cold_staged);
         let chats: u64 = db
@@ -1167,6 +1192,9 @@ impl RisuAccountImport {
     pub async fn start_download(self: &Arc<Self>) -> Result<Value, AccountError> {
         let abort = {
             let mut inner = self.inner.lock().await;
+            if inner.cancelling {
+                return Err(AccountError::new("An account import is cancelling", "ACCOUNT_IMPORT_BUSY", 409));
+            }
             let state = inner.state.clone();
             if inner.job.is_none() || !(state == "ready" || state == "paused") {
                 return Err(AccountError::new(&format!("Cannot start downloading while {state}"), "ACCOUNT_IMPORT_STATE", 409));
@@ -1220,6 +1248,9 @@ impl RisuAccountImport {
         let auto_apply = match &result {
             Ok(()) => {
                 let mut inner = self.inner.lock().await;
+                if inner.cancelling || inner.state != "downloading" {
+                    return;
+                }
                 inner.state = "downloaded".to_string();
                 let missing = inner.job.as_ref().map(|j| j.missing.len()).unwrap_or(0);
                 drop(inner);
@@ -1227,6 +1258,9 @@ impl RisuAccountImport {
             }
             Err(error) => {
                 let mut inner = self.inner.lock().await;
+                if inner.cancelling || inner.state != "downloading" {
+                    return;
+                }
                 inner.last_error = Some(ErrInfo { message: error.message.clone(), code: Some(error.code.clone()) });
                 if error.code == "ACCOUNT_LOGIN_EXPIRED" {
                     inner.token = None;
@@ -1329,7 +1363,7 @@ impl RisuAccountImport {
                 if let Some(character) = character {
                     let assets = list_account_asset_keys(&Value::Object(Map::from_iter([("characters".into(), json!([character]))])));
                     for key in assets {
-                        if safe_name(key.trim_start_matches("assets/")) {
+                        if safe_name(key.strip_prefix("assets/").unwrap_or(&key)) {
                             job.asset_set.insert(key.clone());
                             if !job.assets.contains(&key) {
                                 job.assets.push(key.clone());
@@ -1374,7 +1408,7 @@ impl RisuAccountImport {
             if abort.load(Ordering::Relaxed) {
                 return Err(AccountError::new("aborted", "ACCOUNT_ABORTED", 400));
             }
-            let name = key.trim_start_matches("assets/").to_string();
+            let name = key.strip_prefix("assets/").unwrap_or(key).to_string();
             if staged_asset_matches(&assets_dir, &name) {
                 self.bump_step(|steps| steps.assets.done += 1);
                 continue;
@@ -1425,6 +1459,9 @@ impl RisuAccountImport {
     pub async fn start_apply(self: &Arc<Self>) -> Result<Value, AccountError> {
         {
             let mut inner = self.inner.lock().await;
+            if inner.cancelling {
+                return Err(AccountError::new("An account import is cancelling", "ACCOUNT_IMPORT_BUSY", 409));
+            }
             if inner.job.is_none() || inner.state != "downloaded" {
                 return Err(AccountError::new(&format!("Nothing downloaded to apply ({})", inner.state), "ACCOUNT_IMPORT_STATE", 409));
             }
@@ -1439,10 +1476,11 @@ impl RisuAccountImport {
         let me = self.clone();
         let handle = tokio::spawn(async move {
             let worker = me.clone();
-            let built = tokio::task::spawn_blocking(move || worker.build_apply_entries()).await;
+            let built = tokio::task::spawn_blocking(move || worker.build_apply_plan()).await;
             let result = match built {
-                Ok(Ok((buffer, total))) => me.apply_entries(total, buffer).await,
-                other => Err(AccountError::new(&format!("{:?}", other.map(|r| r.map(|v| v.0))), "ACCOUNT_APPLY", 400)),
+                Ok(Ok((assets, cold, database, total))) => me.apply_entries(assets, cold, database, total).await,
+                Ok(Err(err)) => Err(err),
+                Err(join_err) => Err(AccountError::new(&join_err.to_string(), "ACCOUNT_APPLY", 400)),
             };
             me.finish_apply(result).await;
         });
@@ -1454,10 +1492,10 @@ impl RisuAccountImport {
 
     /// assets, cold items, then the database (the backup import keeps the
     /// database until the stream ends).
-    fn build_apply_entries(&self) -> Result<(Vec<u8>, u64), AccountError> {
+    fn build_apply_plan(&self) -> Result<(Vec<String>, Vec<String>, PathBuf, u64), AccountError> {
         let assets_dir = assets_dir(&self.staging);
         let cold_dir = cold_dir(&self.staging);
-        let (assets, cold, missing) = {
+        let (assets, cold, _missing) = {
             let inner = self.inner.blocking_lock();
             let job = inner.job.as_ref().unwrap();
             let missing: HashSet<String> = job.missing.iter().filter_map(|m| Some(format!("{}:{}", m.get("kind")?.as_str()?, m.get("key")?.as_str()?))).collect();
@@ -1470,39 +1508,42 @@ impl RisuAccountImport {
         let database = self.staging.join("database.risudat");
         let mut total = file_size(&database);
         for key in &assets {
-            total += file_size(&assets_dir.join(key.trim_start_matches("assets/")));
+            total += file_size(&assets_dir.join(key.strip_prefix("assets/").unwrap_or(key)));
         }
         for id in &cold {
             total += file_size(&cold_dir.join(id));
         }
-        let mut buffer: Vec<u8> = Vec::new();
-        for key in &assets {
-            let name = key.trim_start_matches("assets/");
-            buffer.extend_from_slice(&encode_backup_entry(name, &std::fs::read(assets_dir.join(name)).map_err(|e| AccountError::new(&e.to_string(), "ACCOUNT_STAGING", 400))?));
-        }
-        for id in &cold {
-            buffer.extend_from_slice(&encode_backup_entry(
-                &format!("coldstorage/{id}"),
-                &std::fs::read(cold_dir.join(id)).map_err(|e| AccountError::new(&e.to_string(), "ACCOUNT_STAGING", 400))?,
-            ));
-        }
-        buffer.extend_from_slice(&encode_backup_entry("database.risudat", &std::fs::read(&database).map_err(|e| AccountError::new(&e.to_string(), "ACCOUNT_STAGING", 400))?));
         if let Some(steps) = self.inner.blocking_lock().job.as_mut().and_then(|j| j.steps.as_mut()) {
-            steps.apply = Some(Progress { done: total, total: Some(total), bytes: 0, phase: None });
+            steps.apply = Some(Progress { done: 0, total: Some(total), bytes: 0, phase: None });
         }
-        let _ = missing;
-        Ok((buffer, total))
+        Ok((assets, cold, database, total))
     }
 
-    async fn apply_entries(&self, total_bytes: u64, buffer: Vec<u8>) -> Result<Value, AccountError> {
+    async fn apply_entries(
+        self: &Arc<Self>,
+        assets: Vec<String>,
+        cold: Vec<String>,
+        database: PathBuf,
+        total_bytes: u64,
+    ) -> Result<Value, AccountError> {
+        struct AccountImportFlag(Arc<AppState>);
+        impl Drop for AccountImportFlag {
+            fn drop(&mut self) {
+                self.0.import_in_progress.store(false, Ordering::Release);
+            }
+        }
+
         let state = self.state.get().unwrap().clone();
-        if state.import_in_progress.load(Ordering::Relaxed) {
+        if state
+            .import_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return Err(AccountError::new("Another import is already in progress", "ACCOUNT_IMPORT_BUSY", 409));
         }
-        state.import_in_progress.store(true, Ordering::Relaxed);
-        let disk = backups::check_disk_space(&state.save_dir, total_bytes * backups::BACKUP_DISK_HEADROOM);
+        let _import_flag = AccountImportFlag(state.clone());
+        let disk = backups::check_disk_space(&state.save_dir, total_bytes.saturating_mul(backups::BACKUP_DISK_HEADROOM));
         if !disk.0 {
-            state.import_in_progress.store(false, Ordering::Relaxed);
             return Err(AccountError::new("Not enough free disk space to apply the import", "ACCOUNT_DISK_FULL", 507));
         }
         // Writes accepted before the import started may still be in flight.
@@ -1511,8 +1552,70 @@ impl RisuAccountImport {
             move || state.session_lock.when_idle(Duration::from_secs(120))
         })
         .await;
-        let body = axum::body::Body::from(buffer);
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(16);
+        let assets_dir = assets_dir(&self.staging);
+        let cold_dir = cold_dir(&self.staging);
+        let me = Arc::clone(self);
+        let producer = tokio::task::spawn_blocking(move || -> Result<(), AccountError> {
+            let send_entry = |entry_name: &str, data: Vec<u8>, done_inc: u64| -> Result<(), AccountError> {
+                let raw_len = data.len() as u64;
+                let frame = backups::encode_backup_entry(entry_name, &data);
+                let frame_len = frame.len() as u64;
+                if tx.blocking_send(Ok(bytes::Bytes::from(frame))).is_err() {
+                    return Ok(());
+                }
+                if let Some(apply) = me
+                    .inner
+                    .blocking_lock()
+                    .job
+                    .as_mut()
+                    .and_then(|j| j.steps.as_mut())
+                    .and_then(|s| s.apply.as_mut())
+                {
+                    apply.done += done_inc.max(raw_len);
+                    apply.bytes += frame_len;
+                }
+                Ok(())
+            };
+            for key in &assets {
+                let name = key.strip_prefix("assets/").unwrap_or(key);
+                let data = match std::fs::read(assets_dir.join(name)) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let _ = tx.blocking_send(Err(err));
+                        return Err(AccountError::new(&msg, "ACCOUNT_STAGING", 400));
+                    }
+                };
+                send_entry(name, data, 0)?;
+            }
+            for id in &cold {
+                let data = match std::fs::read(cold_dir.join(id)) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let _ = tx.blocking_send(Err(err));
+                        return Err(AccountError::new(&msg, "ACCOUNT_STAGING", 400));
+                    }
+                };
+                send_entry(&format!("coldstorage/{id}"), data, 0)?;
+            }
+            let db_bytes = match std::fs::read(&database) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    let msg = err.to_string();
+                    let _ = tx.blocking_send(Err(err));
+                    return Err(AccountError::new(&msg, "ACCOUNT_STAGING", 400));
+                }
+            };
+            send_entry("database.risudat", db_bytes, 0)?;
+            Ok(())
+        });
+
+        let body = axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
         let outcome = backups::import_backup_from_source(&state, body, backups::backup_import_max_bytes()).await;
+        let producer_res = producer.await.ok();
         let outcome_summary = outcome.as_ref().map(|s| json!({
             "ok": true,
             "assetsRestored": s.assets_restored,
@@ -1522,7 +1625,9 @@ impl RisuAccountImport {
         }));
         // Every page loaded before the swap holds the old data in memory.
         state.session_lock.revoke_all();
-        state.import_in_progress.store(false, Ordering::Relaxed);
+        if let Some(Err(staging_err)) = producer_res {
+            return Err(staging_err);
+        }
         let summary = outcome_summary.unwrap_or(Value::Null);
         outcome.map_err(|err| AccountError::new(&err.message, &err.code, err.status.as_u16()))?;
         Ok(summary)
@@ -1546,6 +1651,7 @@ impl RisuAccountImport {
             Err(error) => {
                 inner.last_error = Some(ErrInfo { message: error.message, code: Some(error.code) });
                 inner.state = "downloaded".to_string();
+                return;
             }
         }
         drop(inner);
@@ -1756,6 +1862,109 @@ mod tests {
         import.blocking.store(true, Ordering::Release);
         assert!(import.is_blocking());
         drop(_guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_date_ms_parses_imf_fixdate_and_rejects_invalid_dates() {
+        assert_eq!(http_date_ms("Wed, 21 Oct 2015 07:28:00 GMT"), Some(1_445_412_480_000));
+        assert_eq!(http_date_ms("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(http_date_ms("Tue, 29 Feb 2024 12:00:00 UTC"), Some(1_709_208_000_000));
+        // Invalid calendar / bounds / trailing garbage
+        assert_eq!(http_date_ms("Thu, 30 Feb 2024 12:00:00 GMT"), None);
+        assert_eq!(http_date_ms("Wed, 29 Feb 2023 12:00:00 GMT"), None);
+        assert_eq!(http_date_ms("Wed, 21 Foo 2015 07:28:00 GMT"), None);
+        assert_eq!(http_date_ms("Wed, 21 Oct 2015 24:00:00 GMT"), None);
+        assert_eq!(http_date_ms("Wed, 21 Oct 2015 07:28:00 PST"), None);
+        assert_eq!(parse_retry_after(Some("Wed, 21 Oct 2015 07:28:00 GMT")), Some(0));
+    }
+
+    #[test]
+    fn strip_prefix_preserves_asset_names_starting_with_assets_letters() {
+        let key = "assets/avatar.png";
+        assert_eq!(key.strip_prefix("assets/").unwrap_or(key), "avatar.png");
+        let s_key = "assets/sprite.png";
+        assert_eq!(s_key.strip_prefix("assets/").unwrap_or(s_key), "sprite.png");
+    }
+
+    #[test]
+    fn finish_apply_error_preserves_staging_and_downloaded_state() {
+        let dir = temp_dir("finish-apply-err");
+        std::fs::write(dir.join("meta.json"), b"{}").unwrap();
+        let import = import_for(0, &dir);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            {
+                let mut inner = import.inner.lock().await;
+                inner.state = "applying".to_string();
+            }
+            import
+                .finish_apply(Err(AccountError::new("disk full", "ACCOUNT_DISK_FULL", 507)))
+                .await;
+            let inner = import.inner.lock().await;
+            assert_eq!(inner.state, "downloaded");
+            assert_eq!(inner.last_error.as_ref().and_then(|e| e.code.as_deref()), Some("ACCOUNT_DISK_FULL"));
+        });
+        assert!(dir.join("meta.json").exists(), "staging must be preserved on apply error");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_apply_entries_imports_staged_backup_and_cleans_up() {
+        let dir = temp_dir("stream-apply");
+        let save_dir = dir.join("save");
+        let staging_dir = save_dir.join("account_import_staging");
+        std::fs::create_dir_all(staging_dir.join("assets")).unwrap();
+        std::fs::create_dir_all(staging_dir.join("cold")).unwrap();
+        let db = Arc::new(crate::db::open_db(&save_dir).unwrap());
+        let app_state = crate::state::AppState::new(db, save_dir.clone(), None);
+        let import = RisuAccountImport::new(&save_dir);
+        import.set_state(app_state.clone());
+
+        let db_val = json!({
+            "characters": [],
+            "modules": [],
+            "characterOrder": [],
+            "pluginCustomStorage": {},
+        });
+        let encoded_db = crate::risu_save::encode_risu_save_compressed(&db_val);
+        std::fs::write(staging_dir.join("database.risudat"), &encoded_db).unwrap();
+        std::fs::write(staging_dir.join("assets/avatar.png"), b"pngdata").unwrap();
+        std::fs::write(staging_dir.join("meta.json"), b"{\"startedAt\":1}").unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            {
+                let mut inner = import.inner.lock().await;
+                inner.state = "applying".to_string();
+                inner.job = Some(Job {
+                    account_id: "acc-1".into(),
+                    summary: json!({}),
+                    assets: vec!["assets/avatar.png".into()],
+                    cold: vec![],
+                    plugin_cold: HashSet::new(),
+                    asset_set: HashSet::from(["assets/avatar.png".into()]),
+                    missing: vec![],
+                    phase: Some("apply".into()),
+                    steps: None,
+                    handle: None,
+                    abort: Arc::new(AtomicBool::new(false)),
+                });
+            }
+            let (assets, cold, database, total) = tokio::task::spawn_blocking({
+                let im = import.clone();
+                move || im.build_apply_plan().unwrap()
+            })
+            .await
+            .unwrap();
+            let res = import.apply_entries(assets, cold, database, total).await.unwrap();
+            assert_eq!(res["ok"], json!(true));
+            import.finish_apply(Ok(res)).await;
+            let inner = import.inner.lock().await;
+            assert_eq!(inner.state, "idle");
+        });
+        assert!(!app_state.import_in_progress.load(Ordering::Relaxed));
+        assert_eq!(app_state.db.kv_get("assets/avatar.png").as_deref(), Some(b"pngdata".as_slice()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
