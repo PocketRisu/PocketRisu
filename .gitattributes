@@ -1,0 +1,2 @@
+# Keep generated server-deps manifest LF-only across platforms to match gen-server-deps.cjs
+scripts/portable/server-deps/package.json text eol=lf

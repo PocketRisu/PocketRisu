@@ -27,7 +27,7 @@ COPY server/node ./server/node
 COPY scripts/portable ./scripts/portable
 COPY scripts/updater.cjs ./scripts/updater.cjs
 RUN node scripts/portable/gen-server-deps.cjs . /tmp/server-deps-check \
-    && cmp /tmp/server-deps-check/package.json scripts/portable/server-deps/package.json \
+    && diff -q --strip-trailing-cr /tmp/server-deps-check/package.json scripts/portable/server-deps/package.json \
     && mkdir server-deps \
     && cp scripts/portable/server-deps/package.json scripts/portable/server-deps/pnpm-lock.yaml server-deps/
 RUN --mount=type=cache,id=pnpm,target=/pnpm/store cd server-deps && pnpm install --prod --frozen-lockfile
@@ -35,9 +35,10 @@ RUN --mount=type=cache,id=pnpm,target=/pnpm/store cd server-deps && pnpm install
 # ------------------------------------------------------------------------------------------
 
 FROM deps AS builder
-COPY . .
-# Install including dev deps
+COPY patches ./patches
+# Install including dev deps before copying source so edits don't bust node_modules cache
 RUN --mount=type=cache,id=pnpm,target=/pnpm/store pnpm install --frozen-lockfile
+COPY . .
 ENV NODE_OPTIONS="--max-old-space-size=4096"
 RUN --mount=type=cache,id=pnpm,target=/pnpm/store pnpm build
 
