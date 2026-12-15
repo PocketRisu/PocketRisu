@@ -45,13 +45,23 @@ RUN --mount=type=cache,id=pnpm,target=/pnpm/store pnpm build
 
 FROM base AS runtime
 ARG TARGETARCH
+ARG CLOUDFLARED_VERSION=2026.12.0
+ARG CLOUDFLARED_SHA256_AMD64=55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef
+ARG CLOUDFLARED_SHA256_ARM64=113022beb797eb4bb1fa4a32f451aac7ea013dbfad1a55ee22b59c424bf2d373
 WORKDIR /app
 
 # Install cloudflared for remote access tunnel support
-RUN apt-get update \
+RUN set -eu \
+    && case "${TARGETARCH:-}" in \
+        amd64) CLOUDFLARED_SHA256="${CLOUDFLARED_SHA256_AMD64}" ;; \
+        arm64) CLOUDFLARED_SHA256="${CLOUDFLARED_SHA256_ARM64}" ;; \
+        *) echo "Unsupported TARGETARCH: ${TARGETARCH:-}" >&2; exit 1 ;; \
+       esac \
+    && apt-get update \
     && apt-get install -y --no-install-recommends curl ca-certificates \
-    && curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${TARGETARCH}" \
+    && curl -fsSL "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-${TARGETARCH}" \
        -o /usr/local/bin/cloudflared \
+    && echo "${CLOUDFLARED_SHA256}  /usr/local/bin/cloudflared" | sha256sum -c - \
     && chmod +x /usr/local/bin/cloudflared \
     && apt-get purge -y curl \
     && apt-get autoremove -y \
