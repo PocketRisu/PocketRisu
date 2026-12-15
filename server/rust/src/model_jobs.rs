@@ -3,8 +3,11 @@
 //! appends them to `save/model-jobs/<id>.journal`; clients recover via HTTP
 //! or WS replay. Pending-sends tombstones live beside the jobs table.
 
-use crate::proxy_stream::normalize_forward_headers;
-use crate::state::{now_ms, ModelJobHandle, AppState};
+use crate::auth::{check_active_session, CheckActiveSessionOpts};
+use crate::proxy_stream::{
+    normalize_forward_headers, trusted_local_network_origins, validate_outbound_target_url, SsrfPolicy, ValidatedTarget,
+};
+use crate::state::{now_ms, AppState, ModelJobHandle};
 use axum::{
     body::Body,
     extract::{State, WebSocketUpgrade},
@@ -15,12 +18,15 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use rusqlite::params;
 use serde_json::{json, Value};
-use std::net::ToSocketAddrs;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::mpsc;
+
+fn mj_conn(state: &AppState) -> std::sync::MutexGuard<'_, rusqlite::Connection> {
+    state.model_jobs.db.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 pub const MODEL_JOB_DEFAULT_TIMEOUT_MS: u64 = 600_000;
 pub const MODEL_JOB_MAX_TIMEOUT_MS: u64 = 3_600_000;
@@ -50,8 +56,7 @@ pub fn normalize_upstream_headers(input: &Value) -> Vec<(String, String)> {
     out
 }
 
-pub fn open_schema(db: &crate::db::Db) {
-    let conn = db.conn();
+pub fn open_schema_conn(conn: &rusqlite::Connection) {
     let _ = conn.execute(
         "CREATE TABLE IF NOT EXISTS model_jobs (
             id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, character_id TEXT, generation_id TEXT,
@@ -120,7 +125,7 @@ fn row_to_json(row: &rusqlite::Row, active: Option<&ModelJobHandle>) -> Value {
 }
 
 pub fn get_job(state: &AppState, job_id: &str) -> Option<Value> {
-    let conn = state.db.conn();
+    let conn = mj_conn(state);
     let handles = state.model_jobs.map.lock().unwrap_or_else(|e| e.into_inner());
     let row = conn
         .query_row(
@@ -142,7 +147,7 @@ pub fn list_jobs(state: &AppState, filter: &str) -> Option<Vec<Value>> {
     } else {
         return None;
     };
-    let conn = state.db.conn();
+    let conn = mj_conn(state);
     let map = state.model_jobs.map.lock().unwrap_or_else(|e| e.into_inner());
     let rows: Vec<Value> = conn
         .prepare_cached(sql)
@@ -155,7 +160,7 @@ pub fn list_jobs(state: &AppState, filter: &str) -> Option<Vec<Value>> {
 }
 
 pub fn mark_running_jobs_failed(state: &AppState, reason: &str) {
-    let conn = state.db.conn();
+    let conn = mj_conn(state);
     let _ = conn.execute("UPDATE model_jobs SET status = 'failed', error = ?1, ended_at = ?2 WHERE status = 'running'", params![reason, now_ms() as i64]);
 }
 
@@ -175,7 +180,7 @@ pub fn model_job_retention_ms() -> u64 {
 }
 
 pub fn cleanup_terminal_jobs(state: &AppState) {
-    let conn = state.db.conn();
+    let conn = mj_conn(state);
     let retention_ms = model_job_retention_ms() as i64;
     let expired: Vec<String> = conn
         .prepare("SELECT id FROM model_jobs WHERE status IN ('done','failed','aborted') AND (claimed = 1 OR kind = 'aux' OR status = 'aborted') AND ended_at < ?1")
@@ -194,304 +199,9 @@ pub fn cleanup_terminal_jobs(state: &AppState) {
 }
 
 // ── SSRF policy ──────────────────────────────────────────────────────────────
-// utils.cjs `validateOutboundTargetUrl`, which model-jobs.cjs reaches through
-// requestUpstreamStream. Default-deny for loopback/private/local targets: those
-// are allowed only for origins the user configured as model endpoints while
-// Local Network Mode is on, cloud metadata and link-local targets are always
-// refused, and the addresses a name resolves to are validated and then pinned
-// so a DNS answer cannot differ from the address connected to.
-
-static LOCAL_ORIGINS_CACHE: std::sync::Mutex<Option<(i64, std::collections::HashSet<String>)>> = std::sync::Mutex::new(None);
-
-fn normalized_host(hostname: &str) -> String {
-    let lower = hostname.trim().to_lowercase();
-    let bare = lower.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(&lower);
-    bare.split('%').next().unwrap_or("").trim_end_matches('.').to_string()
-}
-
-fn is_ip_literal(host: &str) -> bool {
-    host.parse::<std::net::IpAddr>().is_ok()
-}
-
-/// The IPv4 address an IPv6 address carries inside it, with the same prefixes
-/// utils.cjs unwraps: IPv4-mapped, IPv4-translated, IPv4-compatible, NAT64 and
-/// 6to4. Without this `::ffff:127.0.0.1` reads as a public IPv6 address.
-fn embedded_ipv4(ip: &std::net::Ipv6Addr) -> Option<[u8; 4]> {
-    let g = ip.segments();
-    let tail = || [(g[6] >> 8) as u8, (g[6] & 0xff) as u8, (g[7] >> 8) as u8, (g[7] & 0xff) as u8];
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return Some(v4.octets());
-    }
-    if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0xffff {
-        return Some(tail());
-    }
-    if g[0] == 0x0064 && g[1] == 0xff9b && ((g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0) || g[2] == 0x0001) {
-        return Some(tail());
-    }
-    if g[0] == 0x2002 {
-        return Some([(g[1] >> 8) as u8, (g[1] & 0xff) as u8, (g[2] >> 8) as u8, (g[2] & 0xff) as u8]);
-    }
-    if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0 && !(g[6] == 0 && (g[7] == 0 || g[7] == 1)) {
-        return Some(tail());
-    }
-    None
-}
-
-fn private_v4(octets: [u8; 4]) -> bool {
-    let [a, b, c, _] = octets;
-    a == 0
-        || a == 10
-        || a == 127
-        || (a == 100 && (64..=127).contains(&b))
-        || (a == 169 && b == 254)
-        || (a == 172 && (16..=31).contains(&b))
-        || (a == 192 && b == 0 && c == 0)
-        || (a == 192 && b == 168)
-        || (a == 198 && (b == 18 || b == 19))
-        || a >= 224
-}
-
-/// Link-local ranges and every cloud instance-metadata address.
-fn always_blocked_ip(ip: &str) -> bool {
-    let clean = normalized_host(ip);
-    if let Ok(v4) = clean.parse::<std::net::Ipv4Addr>() {
-        let o = v4.octets();
-        return (o[0] == 169 && o[1] == 254) || o == [100, 100, 100, 200];
-    }
-    if let Ok(v6) = clean.parse::<std::net::Ipv6Addr>() {
-        let g = v6.segments();
-        if (g[0] & 0xffc0) == 0xfe80 || (g[0] == 0xfd00 && g[1] == 0x0ec2) {
-            return true;
-        }
-        if let Some(o) = embedded_ipv4(&v6) {
-            return (o[0] == 169 && o[1] == 254) || o == [100, 100, 100, 200];
-        }
-    }
-    false
-}
-
-fn always_blocked_host(hostname: &str) -> bool {
-    let host = normalized_host(hostname);
-    if host.is_empty() {
-        return true;
-    }
-    if host == "metadata.google.internal"
-        || host.ends_with(".metadata.google.internal")
-        || host == "metadata.goog"
-        || host.ends_with(".metadata.goog")
-        || host == "instance-data"
-        || host == "instance-data.ec2.internal"
-        || host.ends_with(".instance-data.ec2.internal")
-    {
-        return true;
-    }
-    is_ip_literal(&host) && always_blocked_ip(&host)
-}
-
-fn private_or_loopback_ip(ip: &str) -> bool {
-    let clean = normalized_host(ip);
-    if let Ok(v4) = clean.parse::<std::net::Ipv4Addr>() {
-        return private_v4(v4.octets());
-    }
-    if let Ok(v6) = clean.parse::<std::net::Ipv6Addr>() {
-        let g = v6.segments();
-        if v6.is_unspecified() || v6.is_loopback() {
-            return true;
-        }
-        // fc00::/7 ULA, fe80::/10 link-local, fec0::/10 site-local, ff00::/8 multicast
-        if (g[0] & 0xfe00) == 0xfc00 || (g[0] & 0xffc0) == 0xfe80 || (g[0] & 0xffc0) == 0xfec0 || (g[0] & 0xff00) == 0xff00 {
-            return true;
-        }
-        if let Some(o) = embedded_ipv4(&v6) {
-            return private_v4(o);
-        }
-    }
-    false
-}
-
-/// Names that cannot be public: `localhost`, mDNS `.local`, and any single-label
-/// name, which resolvers answer from the LAN.
-fn local_hostname(hostname: &str) -> bool {
-    let host = normalized_host(hostname);
-    host.is_empty()
-        || host == "localhost"
-        || host.ends_with(".localhost")
-        || host == "local"
-        || host.ends_with(".local")
-        || !host.contains('.')
-}
-
-fn canonical_origin(parsed: &url::Url) -> Option<String> {
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        return None;
-    }
-    let raw = parsed.host_str()?.to_string();
-    if normalized_host(&raw).ends_with('.') {
-        return None;
-    }
-    let host = normalized_host(&raw);
-    if host.is_empty() {
-        return None;
-    }
-    let port = parsed.port_or_known_default()?;
-    let host_part = if host.contains(':') { format!("[{host}]") } else { host };
-    Some(format!("{}://{host_part}:{port}", parsed.scheme()))
-}
-
-fn add_url_candidate(candidates: &mut Vec<String>, value: Option<&Value>) {
-    if let Some(url) = value.and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-        candidates.push(url.to_string());
-    }
-}
-
-/// utils.cjs `extractConfiguredLocalOrigins`: the endpoints the user typed into
-/// their own settings are the only private origins Local Network Mode trusts.
-fn configured_local_origins(db: &crate::db::Db) -> std::collections::HashSet<String> {
-    let updated = db.kv_get_updated_at(crate::db::DB_BLOB_KEY).unwrap_or(0);
-    let mut cache = LOCAL_ORIGINS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, origins)) = cache.as_ref() {
-        if *at == updated {
-            return origins.clone();
-        }
-    }
-    let origins = extract_configured_local_origins(db);
-    *cache = Some((updated, origins.clone()));
-    origins
-}
-
-fn extract_configured_local_origins(db: &crate::db::Db) -> std::collections::HashSet<String> {
-    let mut origins = std::collections::HashSet::new();
-    let Some(raw) = db.kv_get(crate::db::DB_BLOB_KEY) else { return origins };
-    let Ok(value) = crate::risu_save::decode_risu_save(&raw) else { return origins };
-    if value.get("localNetworkMode").and_then(|v| v.as_bool()) != Some(true) {
-        return origins;
-    }
-    let mut candidates: Vec<String> = Vec::new();
-    for key in [
-        "forceReplaceUrl",
-        "forceReplaceUrl2",
-        "ollamaURL",
-        "koboldURL",
-        "textgenWebUIBlockingURL",
-        "webUiUrl",
-        "comfyUiUrl",
-        "voicevoxUrl",
-        "openaiCompatImage",
-        "deeplXOptions",
-        "oaiTTSConfig",
-    ] {
-        if matches!(key, "openaiCompatImage" | "deeplXOptions" | "oaiTTSConfig") {
-            let nested = ["url", "baseURL"];
-            for field in nested {
-                add_url_candidate(&mut candidates, value.get(key).and_then(|o| o.get(field)));
-            }
-            continue;
-        }
-        add_url_candidate(&mut candidates, value.get(key));
-    }
-    add_url_candidate(&mut candidates, value.get("hypaCustomSettings").and_then(|o| o.get("url")));
-    for model in value.get("customModels").and_then(|v| v.as_array()).into_iter().flatten() {
-        add_url_candidate(&mut candidates, model.get("url"));
-    }
-    for preset in value.get("modelPresets").and_then(|v| v.as_array()).into_iter().flatten() {
-        add_url_candidate(&mut candidates, preset.get("profileSnapshot").and_then(|p| p.get("endpoint")).and_then(|e| e.get("url")));
-        add_url_candidate(&mut candidates, preset.get("userValues").and_then(|u| u.get("endpointUrl")));
-        // A preset field that maps to a custom endpointUrl holds the user's URL.
-        if let (Some(schema), Some(user_values)) = (
-            preset.get("profileSnapshot").and_then(|p| p.get("schema")).and_then(|s| s.as_array()),
-            preset.get("userValues"),
-        ) {
-            for field in schema {
-                let custom = field.get("mapsTo").is_some_and(|m| {
-                    m.get("target").and_then(|v| v.as_str()) == Some("custom") && m.get("path").and_then(|v| v.as_str()) == Some("endpointUrl")
-                });
-                if custom {
-                    if let Some(key) = field.get("key").and_then(|v| v.as_str()) {
-                        add_url_candidate(&mut candidates, user_values.get(key));
-                    }
-                }
-            }
-        }
-    }
-    for preset in value.get("botPresets").and_then(|v| v.as_array()).into_iter().flatten() {
-        for key in ["forceReplaceUrl", "forceReplaceUrl2", "koboldURL", "textgenWebUIBlockingURL"] {
-            add_url_candidate(&mut candidates, preset.get(key));
-        }
-    }
-    for candidate in candidates {
-        let Ok(parsed) = url::Url::parse(&candidate) else { continue };
-        if always_blocked_host(parsed.host_str().unwrap_or("")) {
-            continue;
-        }
-        if let Some(origin) = canonical_origin(&parsed) {
-            origins.insert(origin);
-        }
-    }
-    origins
-}
-
-pub struct ValidatedTarget {
-    addrs: Vec<std::net::SocketAddr>,
-    /// The name to pin to `addrs`; `None` when the target was a literal address.
-    pin: Option<String>,
-}
-
-impl ValidatedTarget {
-    /// Upstream answers are never followed: model-jobs.cjs passes
-    /// `maxRedirects: 0`, and a redirect would have to be re-validated.
-    fn client(&self, state: &AppState) -> reqwest::Client {
-        let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
-        if let (Some(host), false) = (&self.pin, self.addrs.is_empty()) {
-            builder = builder.resolve_to_addrs(host, &self.addrs);
-        }
-        builder.build().unwrap_or_else(|_| state.client.clone())
-    }
-}
-
-fn validate_job_target(state: &AppState, parsed: &url::Url) -> Result<ValidatedTarget, String> {
-    let reject = || Err("Disallowed target URL".to_string());
-    let host = normalized_host(parsed.host_str().unwrap_or(""));
-    if host.is_empty() || always_blocked_host(&host) {
-        return reject();
-    }
-    let port = parsed.port_or_known_default().filter(|p| *p > 0).ok_or_else(|| "Invalid target URL".to_string())?;
-    let allowed = canonical_origin(parsed)
-        .map(|origin| configured_local_origins(&state.db).contains(&origin))
-        .unwrap_or(false);
-    let literal = |host: &str| -> Option<Vec<std::net::SocketAddr>> {
-        match host.parse::<std::net::IpAddr>() {
-            Ok(ip) => Some(vec![std::net::SocketAddr::new(ip, port)]),
-            Err(_) => None,
-        }
-    };
-    let check = |addr: &std::net::SocketAddr| {
-        let ip = addr.ip().to_string();
-        // A target that is this very server would make the job wait for itself.
-        let self_request = state.port.load(std::sync::atomic::Ordering::Relaxed) == port
-            && (addr.ip().is_loopback()
-                || if_addrs::get_if_addrs().map(|addrs| addrs.iter().any(|a| a.ip() == addr.ip())).unwrap_or(false));
-        !always_blocked_ip(&ip) && !self_request && (allowed || !private_or_loopback_ip(&ip))
-    };
-    if let Some(addrs) = literal(&host) {
-        if !addrs.iter().all(check) {
-            return reject();
-        }
-        return Ok(ValidatedTarget { addrs, pin: None });
-    }
-    if !allowed && local_hostname(&host) {
-        return reject();
-    }
-    // Resolve first, then connect to these exact addresses: a name that points
-    // at an internal address is refused even when it is not one literally.
-    let addrs: Vec<std::net::SocketAddr> = match (host.as_str(), port).to_socket_addrs() {
-        Ok(addrs) => addrs.collect(),
-        Err(_) => return Err("Failed to resolve target URL".to_string()),
-    };
-    if addrs.is_empty() || !addrs.iter().all(check) {
-        return reject();
-    }
-    Ok(ValidatedTarget { addrs, pin: Some(host) })
-}
+// Delegated to `crate::proxy_stream` (`validate_outbound_target_url` +
+// `trusted_local_network_origins` + `ValidatedTarget::build_pinned_client`) so
+// proxy endpoints and model jobs share one audited, pinned SSRF policy.
 
 pub struct CreateJobArgs<'a> {
     pub target_url: &'a str,
@@ -516,30 +226,31 @@ pub struct CreateJobResult {
     pub status: StatusCode,
     pub body: Value,
     pub job_id: Option<String>,
+    pub validated: Option<ValidatedTarget>,
 }
 
-pub fn create_job(state: &AppState, args: &CreateJobArgs) -> CreateJobResult {
-    let fail = |status, body| CreateJobResult { status, body, job_id: None };
+pub async fn create_job(state: &AppState, args: &CreateJobArgs<'_>) -> CreateJobResult {
+    let fail = |status, body| CreateJobResult { status, body, job_id: None, validated: None };
     if args.chat_id.is_empty() {
         return fail(StatusCode::BAD_REQUEST, json!({ "error": "chatId is required" }));
     }
-    let target_url = args.target_url.trim();
-    let Ok(parsed) = url::Url::parse(target_url) else {
-        return fail(StatusCode::BAD_REQUEST, json!({ "error": "Invalid target URL" }));
+    let allow_private_origins = trusted_local_network_origins(state);
+    let policy = SsrfPolicy {
+        allow_private_origins: &allow_private_origins,
+        self_port: state.port.load(Ordering::Relaxed),
+        redirect_hop: false,
     };
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        return fail(StatusCode::BAD_REQUEST, json!({ "error": "Invalid target URL" }));
-    }
-    if let Err(message) = validate_job_target(state, &parsed) {
-        return fail(StatusCode::BAD_REQUEST, json!({ "error": message }));
-    }
+    let validated = match validate_outbound_target_url(args.target_url, &policy).await {
+        Ok(v) => v,
+        Err(err) => return fail(err.status, json!({ "error": err.message })),
+    };
     let method = args.method.to_uppercase();
     if method != "POST" {
         return fail(StatusCode::BAD_REQUEST, json!({ "error": "Invalid method" }));
     }
     let kind = if args.kind == "aux" { "aux" } else { "main" };
     let character_id = args.character_id.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.chars().take(128).collect::<String>());
-    let conn = state.db.conn();
+    let conn = mj_conn(state);
     if kind == "main" {
         let running: Option<(String, Option<String>)> = conn
             .query_row("SELECT id, generation_id FROM model_jobs WHERE chat_id = ?1 AND status = 'running' AND kind = 'main' LIMIT 1", params![args.chat_id], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -565,7 +276,8 @@ pub fn create_job(state: &AppState, args: &CreateJobArgs) -> CreateJobResult {
     let job_id = uuid::Uuid::new_v4().to_string();
     let trunc = |v: Option<&str>| v.map(|v| v.chars().take(128).collect::<String>());
     let round = |v: Option<f64>| v.map(|v| (v.max(0.0)).round() as i64);
-    let _ = conn.execute(
+    let target_origin = format!("{}{}", validated.url.origin().ascii_serialization(), validated.url.path());
+    if let Err(err) = conn.execute(
         "INSERT INTO model_jobs (id, chat_id, character_id, generation_id, adapter_kind, model, model_label, target_origin, kind, streaming, input_tokens, output_tokens, max_context, status, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'running', ?14)",
         params![
@@ -576,7 +288,7 @@ pub fn create_job(state: &AppState, args: &CreateJobArgs) -> CreateJobResult {
             args.adapter_kind,
             trunc(args.model),
             trunc(args.model_label),
-            format!("{}{}", parsed.origin().ascii_serialization(), parsed.path()),
+            target_origin,
             kind,
             if args.streaming { 1 } else { 0 },
             round(args.input_tokens),
@@ -584,32 +296,60 @@ pub fn create_job(state: &AppState, args: &CreateJobArgs) -> CreateJobResult {
             round(args.max_context),
             now_ms() as i64,
         ],
-    );
-    drop(conn);
-    // Touch the journal synchronously so readers never race the async open.
+    ) {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": format!("Failed to persist model job: {err}") }));
+    }
+    // Touch the journal and register the in-memory handle BEFORE releasing the DB lock
+    // so DELETE /api/model-jobs/:id and readers never race handle registration.
     let _ = std::fs::write(journal_path(state, &job_id), []);
     let handle = Arc::new(ModelJobHandle {
         status: std::sync::atomic::AtomicU8::new(0),
         size: std::sync::atomic::AtomicU64::new(0),
-        abort: std::sync::Mutex::new(None),
+        abort: tokio_util::sync::CancellationToken::new(),
         updated_at: std::sync::atomic::AtomicU64::new(now_ms()),
         notify: Arc::new(tokio::sync::Notify::new()),
     });
-    state.model_jobs.map.lock().unwrap_or_else(|e| e.into_inner()).insert(job_id.clone(), handle.clone());
-    CreateJobResult { status: StatusCode::OK, body: json!({ "jobId": job_id }), job_id: Some(job_id) }
+    state.model_jobs.map.lock().unwrap_or_else(|e| e.into_inner()).insert(job_id.clone(), handle);
+    drop(conn);
+    CreateJobResult {
+        status: StatusCode::OK,
+        body: json!({ "jobId": job_id, "wsStream": true }),
+        job_id: Some(job_id),
+        validated: Some(validated),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn spawn_run_job(state: Arc<AppState>, handle: Arc<ModelJobHandle>, job_id: String, target: String, method: String, headers: Vec<(String, String)>, body: Option<String>, timeout_ms: u64) {
-    let state = state.clone();
-    let handle2 = handle.clone();
-    let abort_token = tokio_util::sync::CancellationToken::new();
-    let token2 = abort_token.clone();
-    let task = tokio::spawn(async move {
-        run_job(&state, &handle2, &job_id, target, method, headers, body, timeout_ms, token2).await;
+pub fn spawn_run_job(
+    state: Arc<AppState>,
+    handle: Arc<ModelJobHandle>,
+    job_id: String,
+    validated: ValidatedTarget,
+    method: String,
+    headers: Vec<(String, String)>,
+    body: Option<String>,
+    timeout_ms: u64,
+) {
+    tokio::spawn(async move {
+        run_job(&state, &handle, &job_id, validated, method, headers, body, timeout_ms).await;
     });
-    let mut slot = handle.abort.lock().unwrap_or_else(|e| e.into_inner());
-    *slot = Some(task.abort_handle());
+}
+
+struct FinalizeGuard<'a> {
+    state: &'a AppState,
+    job_id: &'a str,
+    handle: &'a ModelJobHandle,
+    finalized: bool,
+}
+
+impl Drop for FinalizeGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finalized {
+            let status = if self.handle.abort.is_cancelled() { "aborted" } else { "failed" };
+            let msg = if status == "aborted" { None } else { Some("Model job task terminated unexpectedly".to_string()) };
+            finalize(self.state, self.job_id, status, msg, self.handle);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -617,31 +357,42 @@ async fn run_job(
     state: &AppState,
     handle: &ModelJobHandle,
     job_id: &str,
-    target: String,
+    initial_validated: ValidatedTarget,
     method: String,
     headers: Vec<(String, String)>,
     body: Option<String>,
     timeout_ms: u64,
-    abort: tokio_util::sync::CancellationToken,
 ) {
+    let mut guard = FinalizeGuard { state, job_id, handle, finalized: false };
+    let abort = handle.abort.clone();
     let path = journal_path(state, job_id);
     let parsed_method = Method::from_bytes(method.as_bytes()).unwrap_or(Method::POST);
-    // The target is checked again when the request leaves: the settings that
-    // allow a private origin, and the address a name resolves to, can both have
-    // changed since the job was created.
-    let validated = match url::Url::parse(&target) {
-        Ok(parsed) => validate_job_target(state, &parsed),
-        Err(_) => Err("Invalid target URL".to_string()),
+    // Re-validate & re-pin at send time because Local Network Mode settings or DNS
+    // can have changed since job creation.
+    let allow_private_origins = trusted_local_network_origins(state);
+    let policy = SsrfPolicy {
+        allow_private_origins: &allow_private_origins,
+        self_port: state.port.load(Ordering::Relaxed),
+        redirect_hop: false,
     };
-    let client = match validated {
-        Ok(validated) => validated.client(state),
-        Err(message) => {
-            finalize(state, job_id, "failed", Some(message), handle);
-            abort.cancel();
+    let validated = match validate_outbound_target_url(initial_validated.url.as_str(), &policy).await {
+        Ok(validated) => validated,
+        Err(err) => {
+            finalize(state, job_id, "failed", Some(err.message), handle);
+            guard.finalized = true;
             return;
         }
     };
-    let mut req = client.request(parsed_method, &target).timeout(std::time::Duration::from_millis(timeout_ms));
+    let idle_dur = std::time::Duration::from_millis(timeout_ms);
+    let client = match validated.build_pinned_client(Some(idle_dur), true) {
+        Ok(c) => c,
+        Err(err) => {
+            finalize(state, job_id, "failed", Some(err), handle);
+            guard.finalized = true;
+            return;
+        }
+    };
+    let mut req = client.request(parsed_method, validated.url.as_str()).timeout(idle_dur);
     for (k, v) in &headers {
         if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
             req = req.header(name, val);
@@ -650,18 +401,29 @@ async fn run_job(
     if let Some(body) = body {
         req = req.body(body);
     }
-    let resp = req.send().await;
+    let resp = tokio::select! {
+        res = req.send() => res,
+        _ = abort.cancelled() => {
+            finalize(state, job_id, "aborted", None, handle);
+            guard.finalized = true;
+            return;
+        }
+    };
     let resp = match resp {
         Ok(resp) => resp,
-        Err(_) => {
-            finalize(state, job_id, "failed", Some("Upstream request failed".into()), handle);
-            abort.cancel();
+        Err(err) => {
+            if abort.is_cancelled() {
+                finalize(state, job_id, "aborted", None, handle);
+            } else {
+                finalize(state, job_id, "failed", Some(format!("Upstream request failed: {}", err.without_url())), handle);
+            }
+            guard.finalized = true;
             return;
         }
     };
     let content_type = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).map(str::to_string);
     {
-        let conn = state.db.conn();
+        let conn = mj_conn(state);
         let _ = conn.execute(
             "UPDATE model_jobs SET upstream_status = ?1, content_type = ?2 WHERE id = ?3",
             params![resp.status().as_u16() as i64, content_type, job_id],
@@ -673,6 +435,7 @@ async fn run_job(
         Ok(file) => file,
         Err(_) => {
             finalize(state, job_id, "failed", Some("Journal open failed".into()), handle);
+            guard.finalized = true;
             return;
         }
     };
@@ -680,8 +443,8 @@ async fn run_job(
     let mut error: Option<String> = None;
     loop {
         tokio::select! {
-            chunk = stream.next() => match chunk {
-                Some(Ok(bytes)) if !bytes.is_empty() => {
+            chunk = tokio::time::timeout(idle_dur, stream.next()) => match chunk {
+                Ok(Some(Ok(bytes))) if !bytes.is_empty() => {
                     let next = handle.size.load(Ordering::Relaxed) + bytes.len() as u64;
                     if next > MODEL_JOB_MAX_JOURNAL_BYTES {
                         error = Some(format!("Model job journal exceeded max size ({MODEL_JOB_MAX_JOURNAL_BYTES} bytes)"));
@@ -696,33 +459,39 @@ async fn run_job(
                     handle.updated_at.store(now_ms(), Ordering::Relaxed);
                     handle.notify.notify_waiters();
                 }
-                Some(Ok(_)) => {}
-                Some(Err(err)) => {
-                    error = Some(format!("{err}"));
+                Ok(Some(Ok(_))) => {}
+                Ok(Some(Err(err))) => {
+                    error = Some(format!("{}", err.without_url()));
                     break;
                 }
-                None => break,
+                Ok(None) => break,
+                Err(_) => {
+                    error = Some(format!("Upstream stream timed out after {timeout_ms}ms"));
+                    break;
+                }
             },
             _ = abort.cancelled() => {
                 let _ = file.flush().await;
                 finalize(state, job_id, "aborted", None, handle);
+                guard.finalized = true;
                 return;
             }
         }
     }
     let _ = file.flush().await;
-    let size = handle.size.load(Ordering::Relaxed);
     let status = if error.is_none() { "done" } else if abort.is_cancelled() { "aborted" } else { "failed" };
     finalize(state, job_id, status, error, handle);
-    let _ = size;
+    guard.finalized = true;
 }
 
 fn finalize(state: &AppState, job_id: &str, status: &str, error: Option<String>, handle: &ModelJobHandle) {
-    let conn = state.db.conn();
-    let _ = conn.execute(
-        "UPDATE model_jobs SET status = ?1, error = ?2, ended_at = ?3, bytes = ?4 WHERE id = ?5",
-        params![status, error, now_ms() as i64, handle.size.load(Ordering::Relaxed) as i64, job_id],
-    );
+    {
+        let conn = mj_conn(state);
+        let _ = conn.execute(
+            "UPDATE model_jobs SET status = ?1, error = ?2, ended_at = ?3, bytes = ?4 WHERE id = ?5 AND status = 'running'",
+            params![status, error, now_ms() as i64, handle.size.load(Ordering::Relaxed) as i64, job_id],
+        );
+    }
     handle.status.store(if status == "done" { 1 } else { 2 }, Ordering::Relaxed);
     handle.updated_at.store(now_ms(), Ordering::Relaxed);
     handle.notify.notify_waiters();
@@ -730,7 +499,7 @@ fn finalize(state: &AppState, job_id: &str, status: &str, error: Option<String>,
 }
 
 pub fn claim_job(state: &AppState, job_id: &str) -> (StatusCode, Value) {
-    let conn = state.db.conn();
+    let conn = mj_conn(state);
     let row: Option<String> = conn.query_row("SELECT status FROM model_jobs WHERE id = ?1", params![job_id], |r| r.get(0)).ok();
     let Some(status) = row else {
         return (StatusCode::NOT_FOUND, json!({ "error": "Job not found" }));
@@ -743,17 +512,20 @@ pub fn claim_job(state: &AppState, job_id: &str) -> (StatusCode, Value) {
 }
 
 pub fn delete_job(state: &AppState, job_id: &str) -> (StatusCode, Value) {
-    let conn = state.db.conn();
+    let conn = mj_conn(state);
     let running: Option<String> = conn.query_row("SELECT status FROM model_jobs WHERE id = ?1", params![job_id], |r| r.get(0)).ok();
     let Some(status) = running else {
         return (StatusCode::NOT_FOUND, json!({ "error": "Job not found" }));
     };
-    let handle = state.model_jobs.map.lock().unwrap_or_else(|e| e.into_inner()).get(job_id).cloned();
-    let active = handle;
+    let active = state.model_jobs.map.lock().unwrap_or_else(|e| e.into_inner()).remove(job_id);
     if let Some(handle) = active {
-        if let Some(abort) = handle.abort.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            abort.abort();
-        }
+        handle.abort.cancel();
+        let _ = conn.execute(
+            "UPDATE model_jobs SET status = 'aborted', error = NULL, ended_at = ?1, bytes = ?2 WHERE id = ?3 AND status = 'running'",
+            params![now_ms() as i64, handle.size.load(Ordering::Relaxed) as i64, job_id],
+        );
+        handle.status.store(2, Ordering::Relaxed);
+        handle.updated_at.store(now_ms(), Ordering::Relaxed);
         handle.notify.notify_waiters();
         return (StatusCode::OK, json!({ "success": true, "aborted": status == "running" }));
     }
@@ -813,35 +585,15 @@ pub async fn stream_job(state: Arc<AppState>, job_id: String) -> Response {
 }
 
 fn journal_stream(state: Arc<AppState>, job_id: String) -> impl futures_util::Stream<Item = bytes::Bytes> {
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (tx, rx) = mpsc::channel::<bytes::Bytes>(16);
     tokio::spawn(async move {
         let path = journal_path(&state, &job_id);
-        let mut offset = 0u64;
+        let Ok(mut file) = tokio::fs::File::open(&path).await else { return };
         let mut saw_terminal = false;
+        let mut buf = vec![0u8; 64 * 1024];
         loop {
-            let chunk: Option<bytes::Bytes> = {
-                let Ok(mut file) = tokio::fs::File::open(&path).await else { break };
-                if file.seek(std::io::SeekFrom::Start(offset)).await.is_err() {
-                    offset = 0;
-                }
-                let mut buf = vec![0u8; 64 * 1024];
-                match file.read(&mut buf).await {
-                    Ok(0) => None,
-                    Ok(n) => {
-                        offset += n as u64;
-                        Some(bytes::Bytes::from(buf[..n].to_vec()))
-                    }
-                    Err(_) => None,
-                }
-            };
-            match chunk {
-                Some(chunk) => {
-                    if tx.send(chunk).is_err() {
-                        break;
-                    }
-                    wait_for_job_event(&state, &job_id, 25).await;
-                }
-                None => {
+            match file.read(&mut buf).await {
+                Ok(0) => {
                     if saw_terminal {
                         break;
                     }
@@ -849,19 +601,35 @@ fn journal_stream(state: Arc<AppState>, job_id: String) -> impl futures_util::St
                         saw_terminal = true;
                         continue;
                     }
-                    wait_for_job_event(&state, &job_id, MODEL_JOB_TAIL_FALLBACK_MS).await;
+                    tokio::select! {
+                        _ = wait_for_job_event(&state, &job_id, MODEL_JOB_TAIL_FALLBACK_MS) => {}
+                        _ = tx.closed() => break,
+                    }
                 }
+                Ok(n) => {
+                    let chunk = bytes::Bytes::copy_from_slice(&buf[..n]);
+                    tokio::select! {
+                        res = tx.send(chunk) => if res.is_err() { break },
+                        _ = tx.closed() => break,
+                    }
+                }
+                Err(_) => break,
             }
         }
     });
-    tokio_stream::wrappers::UnboundedReceiverStream::new(rx)
+    tokio_stream::wrappers::ReceiverStream::new(rx)
 }
 
 // ── Routes ───────────────────────────────────────────────────────────────────
 
 pub async fn create_model_job_route(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Json<Value>) -> Response {
-    let auth = crate::auth::check_auth(&state, &headers, false);
+    if let Err(fail) = crate::auth::check_auth(&state, &headers, false) {
+        return (fail.status, Json(fail.body)).into_response();
+    }
     let body = body.0;
+    if body.get("body").is_some_and(|v| !v.is_null() && !v.is_string()) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "body must be a string" }))).into_response();
+    }
     let args = CreateJobArgs {
         target_url: body.get("targetUrl").and_then(|v| v.as_str()).unwrap_or(""),
         method: body.get("method").and_then(|v| v.as_str()).unwrap_or("POST"),
@@ -880,16 +648,14 @@ pub async fn create_model_job_route(State(state): State<Arc<AppState>>, headers:
         streaming: body.get("streaming").and_then(|v| v.as_bool()).unwrap_or(false),
         timeout_ms: body.get("timeoutMs").and_then(|v| v.as_f64()),
     };
-    if let Err(fail) = auth { return (fail.status, Json(fail.body)).into_response() }
-    let result = create_job(&state, &args);
-    if result.job_id.is_some() {
-        let job_id = result.job_id.clone().unwrap();
+    let result = create_job(&state, &args).await;
+    if let (Some(job_id), Some(validated)) = (result.job_id.clone(), result.validated) {
         if let Some(handle) = state.model_jobs.map.lock().unwrap_or_else(|e| e.into_inner()).get(&job_id[..]).cloned() {
             spawn_run_job(
                 state.clone(),
                 handle,
                 job_id,
-                args.target_url.trim().to_string(),
+                validated,
                 "POST".into(),
                 normalize_upstream_headers(&args.headers),
                 args.body.map(str::to_string),
@@ -923,7 +689,8 @@ pub async fn get_model_job_route(State(state): State<Arc<AppState>>, headers: He
 }
 
 pub async fn claim_model_job_route(State(state): State<Arc<AppState>>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>) -> Response {
-    if let Err(fail) = crate::auth::check_auth(&state, &headers, false) {
+    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: false, allow_during_import: false, replaces_data: false };
+    if let Err(fail) = check_active_session(&state, &headers, opts) {
         return (fail.status, Json(fail.body)).into_response();
     }
     let (status, body) = claim_job(&state, &id);
@@ -1000,7 +767,7 @@ async fn close_ws_cleanly(
 }
 
 async fn stream_job_ws(state: Arc<AppState>, job_id: String, start_offset: u64, socket: axum::extract::ws::WebSocket) {
-    let (mut sink, stream) = socket.split();
+    let (mut sink, mut stream) = socket.split();
     let mut job = match get_job(&state, &job_id) {
         Some(job) => job,
         None => {
@@ -1009,8 +776,34 @@ async fn stream_job_ws(state: Arc<AppState>, job_id: String, start_offset: u64, 
             return;
         }
     };
+    let mut ping_tick = tokio::time::interval(std::time::Duration::from_secs(15));
+    ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping_tick.tick().await;
+    let mut awaiting_pong = false;
     while job.get("status").and_then(|v| v.as_str()) == Some("running") && job.get("upstreamStatus").is_none() {
-        wait_for_job_event(&state, &job_id, 25).await;
+        tokio::select! {
+            _ = wait_for_job_event(&state, &job_id, 25) => {}
+            _ = ping_tick.tick() => {
+                if awaiting_pong || sink.send(axum::extract::ws::Message::Ping(bytes::Bytes::new())).await.is_err() {
+                    return;
+                }
+                awaiting_pong = true;
+            }
+            msg = stream.next() => match msg {
+                Some(Ok(axum::extract::ws::Message::Pong(_)))
+                | Some(Ok(axum::extract::ws::Message::Ping(_))) => {
+                    awaiting_pong = false;
+                    continue;
+                }
+                Some(Ok(axum::extract::ws::Message::Close(frame))) => {
+                    let _ = sink.send(axum::extract::ws::Message::Close(frame)).await;
+                    let _ = sink.close().await;
+                    return;
+                }
+                None | Some(Err(_)) => return,
+                _ => continue,
+            }
+        }
         let next = get_job(&state, &job_id);
         match next {
             Some(next) => job = next,
@@ -1035,31 +828,45 @@ async fn stream_job_ws(state: Arc<AppState>, job_id: String, start_offset: u64, 
         ))
         .await;
     let path = journal_path(&state, &job_id);
-    let mut offset = start_offset;
+    let mut file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(_) => {
+            let final_row = get_job(&state, &job_id);
+            let _ = sink
+                .send(axum::extract::ws::Message::Text(
+                    serde_json::to_string(&json!({
+                        "type": "end",
+                        "status": final_row.as_ref().and_then(|r| r.get("status")).unwrap_or(&json!("failed")),
+                        "error": final_row.as_ref().and_then(|r| r.get("error")).unwrap_or(&json!("Journal open failed")),
+                    }))
+                    .unwrap()
+                    .into(),
+                ))
+                .await;
+            close_ws_cleanly(sink, stream).await;
+            return;
+        }
+    };
+    if start_offset > 0 && file.seek(std::io::SeekFrom::Start(start_offset)).await.is_err() {
+        let _ = sink
+            .send(axum::extract::ws::Message::Text(
+                serde_json::to_string(&json!({ "type": "end", "status": "failed", "error": "Journal seek failed" })).unwrap().into(),
+            ))
+            .await;
+        close_ws_cleanly(sink, stream).await;
+        return;
+    }
     let mut saw_terminal = false;
+    let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let chunk = {
-            let Ok(mut file) = tokio::fs::File::open(&path).await else { break };
-            if file.seek(std::io::SeekFrom::Start(offset)).await.is_err() {
-                offset = 0;
-            }
-            let mut buf = vec![0u8; 64 * 1024];
-            match file.read(&mut buf).await {
-                Ok(0) => None,
-                Ok(n) => {
-                    offset += n as u64;
-                    Some(bytes::Bytes::from(buf[..n].to_vec()))
-                }
-                Err(_) => None,
-            }
-        };
-        match chunk {
-            Some(bytes) => {
+        match file.read(&mut buf).await {
+            Ok(n) if n > 0 => {
+                let bytes = bytes::Bytes::copy_from_slice(&buf[..n]);
                 if sink.send(axum::extract::ws::Message::Binary(bytes)).await.is_err() {
                     return;
                 }
             }
-            None => {
+            Ok(_) => {
                 if saw_terminal {
                     break;
                 }
@@ -1068,8 +875,30 @@ async fn stream_job_ws(state: Arc<AppState>, job_id: String, start_offset: u64, 
                     saw_terminal = true;
                     continue;
                 }
-                wait_for_job_event(&state, &job_id, MODEL_JOB_TAIL_FALLBACK_MS).await;
+                tokio::select! {
+                    _ = wait_for_job_event(&state, &job_id, MODEL_JOB_TAIL_FALLBACK_MS) => {}
+                    _ = ping_tick.tick() => {
+                        if awaiting_pong || sink.send(axum::extract::ws::Message::Ping(bytes::Bytes::new())).await.is_err() {
+                            return;
+                        }
+                        awaiting_pong = true;
+                    }
+                    msg = stream.next() => match msg {
+                        Some(Ok(axum::extract::ws::Message::Pong(_)))
+                        | Some(Ok(axum::extract::ws::Message::Ping(_))) => {
+                            awaiting_pong = false;
+                        }
+                        Some(Ok(axum::extract::ws::Message::Close(frame))) => {
+                            let _ = sink.send(axum::extract::ws::Message::Close(frame)).await;
+                            let _ = sink.close().await;
+                            return;
+                        }
+                        None | Some(Err(_)) => return,
+                        _ => {}
+                    }
+                }
             }
+            Err(_) => break,
         }
     }
     let final_row = get_job(&state, &job_id);
@@ -1093,7 +922,7 @@ pub fn register_pending_send(state: &AppState, chat_id: &str, generation_id: Opt
     if chat_id.is_empty() {
         return (StatusCode::BAD_REQUEST, json!({ "error": "chatId is required" }));
     }
-    let conn = state.db.conn();
+    let conn = mj_conn(state);
     let _ = conn.execute(
         "INSERT INTO pending_sends (chat_id, generation_id, created_at) VALUES (?1, ?2, ?3) ON CONFLICT(chat_id) DO UPDATE SET generation_id = excluded.generation_id, created_at = excluded.created_at",
         params![chat_id, generation_id, now_ms() as i64],
@@ -1102,7 +931,7 @@ pub fn register_pending_send(state: &AppState, chat_id: &str, generation_id: Opt
 }
 
 pub fn list_pending_sends(state: &AppState) -> Vec<Value> {
-    let conn = state.db.conn();
+    let conn = mj_conn(state);
     conn.prepare("SELECT chat_id, generation_id, created_at FROM pending_sends ORDER BY created_at ASC")
         .and_then(|mut s| s.query_map([], |r| Ok(json!({ "chatId": r.get::<_, String>(0)?, "generationId": r.get::<_, Option<String>>(1)?, "createdAt": r.get::<_, i64>(2)? })))
             .map(|rows| rows.filter_map(|r| r.ok()).collect()))
@@ -1110,23 +939,28 @@ pub fn list_pending_sends(state: &AppState) -> Vec<Value> {
 }
 
 pub fn clear_pending_send(state: &AppState, chat_id: &str) -> Value {
-    let conn = state.db.conn();
+    let conn = mj_conn(state);
     let _ = conn.execute("DELETE FROM pending_sends WHERE chat_id = ?1", params![chat_id]);
     json!({ "success": true })
 }
 
-pub fn clear_pending_send_generation(state: &AppState, chat_id: &str, generation_id: &str) -> Value {
-    let conn = state.db.conn();
-    let changed = conn
-        .execute("DELETE FROM pending_sends WHERE chat_id = ?1 AND generation_id = ?2", params![chat_id, generation_id])
-        .unwrap_or(0);
+pub fn clear_pending_send_generation(state: &AppState, chat_id: &str, generation_id: Option<&str>) -> Value {
+    let conn = mj_conn(state);
+    let changed = match generation_id {
+        Some(gid) => conn
+            .execute("DELETE FROM pending_sends WHERE chat_id = ?1 AND generation_id = ?2", params![chat_id, gid])
+            .unwrap_or(0),
+        None => conn
+            .execute("DELETE FROM pending_sends WHERE chat_id = ?1 AND generation_id IS NULL", params![chat_id])
+            .unwrap_or(0),
+    };
     json!({ "cleared": changed > 0 })
 }
 
 /// `generation_id`: `None` claims any pending send for `chat_id`;
 /// `Some(None)` matches only `generation_id IS NULL`; `Some(Some(gid))` matches exact `gid`.
 pub fn claim_pending_send(state: &AppState, chat_id: &str, generation_id: Option<Option<&str>>) -> Value {
-    let conn = state.db.conn();
+    let conn = mj_conn(state);
     let changed = match generation_id {
         Some(Some(gid)) => conn.execute("DELETE FROM pending_sends WHERE chat_id = ?1 AND generation_id = ?2", params![chat_id, gid]).unwrap_or(0),
         Some(None) => conn.execute("DELETE FROM pending_sends WHERE chat_id = ?1 AND generation_id IS NULL", params![chat_id]).unwrap_or(0),
@@ -1171,14 +1005,54 @@ fn with_pending_send_limit(
     res
 }
 
-pub async fn create_pending_send_route(State(state): State<Arc<AppState>>, headers: HeaderMap, remote: crate::httpx::MaybeConnectInfo, body: Json<Value>) -> Response {
-    with_pending_send_limit(&state, remote, || {
+async fn with_pending_send_limit_async<F>(
+    state: &AppState,
+    remote: crate::httpx::MaybeConnectInfo,
+    run: F,
+) -> Response
+where
+    F: std::future::Future<Output = Response>,
+{
+    let key = pending_send_key(remote.0);
+    let (allowed, _) = state.rate_limiters.hit(&key, PENDING_SEND_LIMIT, PENDING_SEND_WINDOW_MS);
+    if !allowed {
+        let mut res = (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "Too many pending-send requests. Retry shortly." })),
+        )
+            .into_response();
+        res.headers_mut().insert("ratelimit-limit", HeaderValue::from_static("30"));
+        return res;
+    }
+    let mut res = run.await;
+    if res.status().as_u16() < 400 {
+        state.rate_limiters.refund(&key);
+    }
+    res.headers_mut().insert("ratelimit-limit", HeaderValue::from_static("30"));
+    res
+}
+
+async fn read_pending_send_json(body: Body) -> Result<Value, Response> {
+    let bytes = axum::body::to_bytes(body, 64 * 1024)
+        .await
+        .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": "Request body too large" }))).into_response())?;
+    serde_json::from_slice::<Value>(&bytes)
+        .map_err(|_| (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid JSON body" }))).into_response())
+}
+
+pub async fn create_pending_send_route(State(state): State<Arc<AppState>>, headers: HeaderMap, remote: crate::httpx::MaybeConnectInfo, body: Body) -> Response {
+    with_pending_send_limit_async(&state, remote, async {
         if let Err(fail) = crate::auth::check_auth(&state, &headers, false) {
             return (fail.status, Json(fail.body)).into_response();
         }
+        let body = match read_pending_send_json(body).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
         let (status, body) = register_pending_send(&state, body.get("chatId").and_then(|v| v.as_str()).unwrap_or(""), body.get("generationId").and_then(|v| v.as_str()));
         (status, Json(body)).into_response()
     })
+    .await
 }
 
 pub async fn list_pending_sends_route(State(state): State<Arc<AppState>>, headers: HeaderMap, remote: crate::httpx::MaybeConnectInfo) -> Response {
@@ -1199,23 +1073,34 @@ pub async fn delete_pending_send_route(State(state): State<Arc<AppState>>, heade
     })
 }
 
-pub async fn delete_pending_send_generation_route(State(state): State<Arc<AppState>>, headers: HeaderMap, remote: crate::httpx::MaybeConnectInfo, axum::extract::Path(chat_id): axum::extract::Path<String>, body: Json<Value>) -> Response {
-    with_pending_send_limit(&state, remote, || {
+pub async fn delete_pending_send_generation_route(State(state): State<Arc<AppState>>, headers: HeaderMap, remote: crate::httpx::MaybeConnectInfo, axum::extract::Path(chat_id): axum::extract::Path<String>, body: Body) -> Response {
+    with_pending_send_limit_async(&state, remote, async {
         if let Err(fail) = crate::auth::check_auth(&state, &headers, false) {
             return (fail.status, Json(fail.body)).into_response();
         }
-        let Some(generation_id) = body.get("generationId").and_then(|v| v.as_str()) else {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "generationId is required" }))).into_response();
+        let body = match read_pending_send_json(body).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        let generation_id = match body.get("generationId") {
+            Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            _ => return (StatusCode::BAD_REQUEST, Json(json!({ "error": "generationId is required" }))).into_response(),
         };
         Json(clear_pending_send_generation(&state, &chat_id, generation_id)).into_response()
     })
+    .await
 }
 
-pub async fn claim_pending_send_generation_route(State(state): State<Arc<AppState>>, headers: HeaderMap, remote: crate::httpx::MaybeConnectInfo, axum::extract::Path(chat_id): axum::extract::Path<String>, body: Json<Value>) -> Response {
-    with_pending_send_limit(&state, remote, || {
+pub async fn claim_pending_send_generation_route(State(state): State<Arc<AppState>>, headers: HeaderMap, remote: crate::httpx::MaybeConnectInfo, axum::extract::Path(chat_id): axum::extract::Path<String>, body: Body) -> Response {
+    with_pending_send_limit_async(&state, remote, async {
         if let Err(fail) = crate::auth::check_auth(&state, &headers, false) {
             return (fail.status, Json(fail.body)).into_response();
         }
+        let body = match read_pending_send_json(body).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
         let generation_id = match body.get("generationId") {
             Some(Value::Null) => Some(None),
             Some(Value::String(s)) => Some(Some(s.as_str())),
@@ -1223,6 +1108,7 @@ pub async fn claim_pending_send_generation_route(State(state): State<Arc<AppStat
         };
         Json(claim_pending_send(&state, &chat_id, generation_id)).into_response()
     })
+    .await
 }
 
 pub async fn claim_pending_send_route(State(state): State<Arc<AppState>>, headers: HeaderMap, remote: crate::httpx::MaybeConnectInfo, axum::extract::Path(chat_id): axum::extract::Path<String>) -> Response {
@@ -1246,7 +1132,10 @@ pub async fn cleanup_loop(state: Arc<AppState>) {
 }
 
 pub fn init(state: &AppState) {
-    open_schema(&state.db);
+    {
+        let conn = mj_conn(state);
+        open_schema_conn(&conn);
+    }
     mark_running_jobs_failed(state, "server restart");
     cleanup_terminal_jobs(state);
 }
@@ -1254,6 +1143,10 @@ pub fn init(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy_stream::{
+        canonical_origin_from_url, extract_configured_local_origins, is_always_blocked_metadata_or_link_local_host,
+        is_local_hostname, is_private_or_loopback_ip,
+    };
 
     #[test]
     fn ssrf_classifies_hosts_and_addresses() {
@@ -1270,10 +1163,10 @@ mod tests {
             "fd00:ec2::254",
             "::ffff:169.254.170.2",
         ] {
-            assert!(always_blocked_host(host), "{host} must always be blocked");
+            assert!(is_always_blocked_metadata_or_link_local_host(host), "{host} must always be blocked");
         }
-        assert!(!always_blocked_host("api.openai.com"));
-        assert!(!always_blocked_host("8.8.8.8"));
+        assert!(!is_always_blocked_metadata_or_link_local_host("api.openai.com"));
+        assert!(!is_always_blocked_metadata_or_link_local_host("8.8.8.8"));
         // Private, loopback and single-label targets need Local Network Mode.
         for ip in [
             "127.0.0.1",
@@ -1292,22 +1185,24 @@ mod tests {
             "64:ff9b::127.0.0.1",
             "2002:7f00:1::",
         ] {
-            assert!(private_or_loopback_ip(ip), "{ip} must read as local");
+            let parsed: std::net::IpAddr = ip.parse().expect("valid ip literal");
+            assert!(is_private_or_loopback_ip(parsed), "{ip} must read as local");
         }
         for ip in ["8.8.8.8", "2001:4860:4860::8888", "140.82.113.3"] {
-            assert!(!private_or_loopback_ip(ip), "{ip} is public");
+            let parsed: std::net::IpAddr = ip.parse().expect("valid ip literal");
+            assert!(!is_private_or_loopback_ip(parsed), "{ip} is public");
         }
         for name in ["localhost", "ollama", "ollama.local", "ollama.", ""] {
-            assert!(local_hostname(name), "{name} is a local name");
+            assert!(is_local_hostname(name), "{name} is a local name");
         }
-        assert!(!local_hostname("api.openai.com"));
+        assert!(!is_local_hostname("api.openai.com"));
         // A trailing dot must not smuggle a name past the single-label rule.
-        assert!(local_hostname("localhost."));
+        assert!(is_local_hostname("localhost."));
     }
 
     #[test]
     fn canonical_origin_includes_only_non_default_ports() {
-        let origin = |raw| canonical_origin(&url::Url::parse(raw).unwrap());
+        let origin = |raw| canonical_origin_from_url(&url::Url::parse(raw).unwrap());
         assert_eq!(origin("http://127.0.0.1:11434/api/generate").as_deref(), Some("http://127.0.0.1:11434"));
         assert_eq!(origin("http://127.0.0.1/api").as_deref(), Some("http://127.0.0.1:80"));
         assert_eq!(origin("https://api.openai.com/v1").as_deref(), Some("https://api.openai.com:443"));
@@ -1317,17 +1212,20 @@ mod tests {
         assert_eq!(origin("ftp://127.0.0.1:21").as_deref(), None);
     }
 
-    fn db_with_database(value: &Value) -> crate::db::Db {
+    fn db_value_for_origins(value: &Value) -> Value {
         let dir = std::env::temp_dir().join(format!("prust-jobs-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let db = crate::db::open_db(&dir).unwrap();
-        db.kv_set(crate::db::DB_BLOB_KEY, &crate::risu_save::encode_risu_save_legacy(value)).unwrap();
-        db
+        let bytes = crate::risu_save::encode_risu_save_legacy(value);
+        db.kv_set(crate::db::DB_BLOB_KEY, &bytes).unwrap();
+        let raw = db.kv_get(crate::db::DB_BLOB_KEY).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::risu_save::decode_risu_save(&raw).unwrap()
     }
 
     #[test]
     fn only_configured_endpoints_may_be_private() {
-        let db = db_with_database(&json!({
+        let doc = db_value_for_origins(&json!({
             "characters": [],
             "localNetworkMode": true,
             "ollamaURL": "http://localhost:11434/v1",
@@ -1341,7 +1239,7 @@ mod tests {
             "botPresets": [{ "koboldURL": "http://127.0.0.1:5001/v2/generate" }],
             "forceReplaceUrl": "http://metadata.goog/latest/meta-data"
         }));
-        let origins = extract_configured_local_origins(&db);
+        let origins = extract_configured_local_origins(&doc, 0);
         for expected in [
             "http://localhost:11434",
             "http://192.168.1.20:5000",
@@ -1354,8 +1252,8 @@ mod tests {
         // Metadata stays out of the allowlist even when the user typed it in.
         assert!(!origins.iter().any(|o| o.contains("metadata.goog")));
         // Without Local Network Mode nothing private is trusted.
-        let off = db_with_database(&json!({ "characters": [], "ollamaURL": "http://localhost:11434/v1" }));
-        assert!(extract_configured_local_origins(&off).is_empty());
+        let off = db_value_for_origins(&json!({ "characters": [], "ollamaURL": "http://localhost:11434/v1" }));
+        assert!(extract_configured_local_origins(&off, 0).is_empty());
     }
 
     #[test]

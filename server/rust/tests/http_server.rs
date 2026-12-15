@@ -1785,80 +1785,80 @@ fn startup_migrates_legacy_kv_inlays_to_filesystem() {
     assert!(db.kv_get("inlay/legacy1").is_none(), "legacy KV inlay row should be deleted");
 }
 
+fn connect_ws(addr: std::net::SocketAddr, path: &str) -> (TcpStream, Vec<u8>) {
+    let mut s = TcpStream::connect(addr).expect("connect ws");
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let req = format!(
+        "GET {path} HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Connection: Upgrade\r\n\
+         Upgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    );
+    s.write_all(req.as_bytes()).unwrap();
+    s.flush().unwrap();
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    loop {
+        let n = s.read(&mut tmp).expect("read upgrade response");
+        assert!(n > 0, "EOF during WS upgrade");
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let hdr = String::from_utf8_lossy(&buf[..pos]);
+            assert!(hdr.starts_with("HTTP/1.1 101"), "expected 101, got: {hdr}");
+            let rest = buf.split_off(pos + 4);
+            return (s, rest);
+        }
+    }
+}
+
+fn read_exact_buffered(s: &mut TcpStream, buf: &mut Vec<u8>, need: usize) {
+    let mut tmp = [0u8; 1024];
+    while buf.len() < need {
+        let n = s.read(&mut tmp).expect("read ws bytes");
+        assert!(n > 0, "unexpected EOF waiting for {need} bytes (have {})", buf.len());
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+fn next_ws_frame(s: &mut TcpStream, buf: &mut Vec<u8>) -> (u8, Vec<u8>) {
+    read_exact_buffered(s, buf, 2);
+    let b0 = buf[0];
+    let b1 = buf[1];
+    buf.drain(..2);
+    let opcode = b0 & 0x0f;
+    let masked = (b1 & 0x80) != 0;
+    let mut len = (b1 & 0x7f) as usize;
+    if len == 126 {
+        read_exact_buffered(s, buf, 2);
+        len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+        buf.drain(..2);
+    } else if len == 127 {
+        read_exact_buffered(s, buf, 8);
+        len = u64::from_be_bytes(buf[..8].try_into().unwrap()) as usize;
+        buf.drain(..8);
+    }
+    let mask = if masked {
+        read_exact_buffered(s, buf, 4);
+        let m = [buf[0], buf[1], buf[2], buf[3]];
+        buf.drain(..4);
+        Some(m)
+    } else {
+        None
+    };
+    read_exact_buffered(s, buf, len);
+    let mut payload: Vec<u8> = buf.drain(..len).collect();
+    if let Some(m) = mask {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= m[i % 4];
+        }
+    }
+    (opcode, payload)
+}
+
 #[test]
 fn ws_streams_model_job_bytes_and_performs_clean_close_handshake() {
-    fn connect_ws(addr: std::net::SocketAddr, path: &str) -> (TcpStream, Vec<u8>) {
-        let mut s = TcpStream::connect(addr).expect("connect ws");
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let req = format!(
-            "GET {path} HTTP/1.1\r\n\
-             Host: {addr}\r\n\
-             Connection: Upgrade\r\n\
-             Upgrade: websocket\r\n\
-             Sec-WebSocket-Version: 13\r\n\
-             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
-        );
-        s.write_all(req.as_bytes()).unwrap();
-        s.flush().unwrap();
-        let mut buf = Vec::new();
-        let mut tmp = [0u8; 1024];
-        loop {
-            let n = s.read(&mut tmp).expect("read upgrade response");
-            assert!(n > 0, "EOF during WS upgrade");
-            buf.extend_from_slice(&tmp[..n]);
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                let hdr = String::from_utf8_lossy(&buf[..pos]);
-                assert!(hdr.starts_with("HTTP/1.1 101"), "expected 101, got: {hdr}");
-                let rest = buf.split_off(pos + 4);
-                return (s, rest);
-            }
-        }
-    }
-
-    fn read_exact_buffered(s: &mut TcpStream, buf: &mut Vec<u8>, need: usize) {
-        let mut tmp = [0u8; 1024];
-        while buf.len() < need {
-            let n = s.read(&mut tmp).expect("read ws bytes");
-            assert!(n > 0, "unexpected EOF waiting for {need} bytes (have {})", buf.len());
-            buf.extend_from_slice(&tmp[..n]);
-        }
-    }
-
-    fn next_ws_frame(s: &mut TcpStream, buf: &mut Vec<u8>) -> (u8, Vec<u8>) {
-        read_exact_buffered(s, buf, 2);
-        let b0 = buf[0];
-        let b1 = buf[1];
-        buf.drain(..2);
-        let opcode = b0 & 0x0f;
-        let masked = (b1 & 0x80) != 0;
-        let mut len = (b1 & 0x7f) as usize;
-        if len == 126 {
-            read_exact_buffered(s, buf, 2);
-            len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
-            buf.drain(..2);
-        } else if len == 127 {
-            read_exact_buffered(s, buf, 8);
-            len = u64::from_be_bytes(buf[..8].try_into().unwrap()) as usize;
-            buf.drain(..8);
-        }
-        let mask = if masked {
-            read_exact_buffered(s, buf, 4);
-            let m = [buf[0], buf[1], buf[2], buf[3]];
-            buf.drain(..4);
-            Some(m)
-        } else {
-            None
-        };
-        read_exact_buffered(s, buf, len);
-        let mut payload: Vec<u8> = buf.drain(..len).collect();
-        if let Some(m) = mask {
-            for (i, b) in payload.iter_mut().enumerate() {
-                *b ^= m[i % 4];
-            }
-        }
-        (opcode, payload)
-    }
-
     let mock = TcpListener::bind("127.0.0.1:0").expect("bind mock target");
     let mock_addr = mock.local_addr().unwrap();
     mock.set_nonblocking(true).unwrap();
@@ -2075,4 +2075,228 @@ fn inlay_compress_accepts_same_host_session_cookie_without_jwt() {
         br#"{"quality":70}"#,
     );
     assert_eq!(cross_origin.status, 403, "cross-origin cookie request must be rejected");
+}
+
+#[test]
+fn model_job_abort_allows_recreate_and_stream_skips_gzip_compression() {
+    let mock = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+    let mock_addr = mock.local_addr().unwrap();
+    mock.set_nonblocking(true).unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t_stop = Arc::clone(&stop);
+    let payload_2k = vec![b'z'; 2048];
+    let payload_srv = payload_2k.clone();
+    let req_num = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let t_req_num = Arc::clone(&req_num);
+    let worker = thread::spawn(move || {
+        let mut held_sockets = Vec::new();
+        while !t_stop.load(Ordering::SeqCst) {
+            match mock.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf);
+                    let idx = t_req_num.fetch_add(1, Ordering::SeqCst);
+                    if idx == 0 {
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: slow\n\n");
+                        let _ = s.flush();
+                        // Hold open until test finishes so DELETE aborts in-flight stream.
+                        held_sockets.push(s);
+                    } else {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload_srv.len()
+                        );
+                        let _ = s.write_all(head.as_bytes());
+                        let _ = s.write_all(&payload_srv);
+                        let _ = s.flush();
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+    });
+
+    let temp = TempDir::new("mj-abort-recreate");
+    let save = temp.path().join("save");
+    fs::create_dir_all(&save).unwrap();
+    {
+        let db = pocketrisu_server::db::open_db(&save).unwrap();
+        let doc = serde_json::json!({
+            "localNetworkMode": true,
+            "forceReplaceUrl": format!("http://{mock_addr}/v1"),
+            "characters": []
+        });
+        db.kv_set("database/database.bin", &pocketrisu_server::risu_save::encode_risu_save_legacy(&doc)).unwrap();
+    }
+    let jwt = jwt_for(&save);
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+    let auth = [("risu-auth", jwt.as_str()), ("content-type", "application/json")];
+
+    let job1 = http_json(
+        &server.addr,
+        "POST",
+        "/api/model-jobs",
+        &auth,
+        serde_json::json!({
+            "targetUrl": format!("http://{mock_addr}/v1"),
+            "chatId": "abort-chat",
+            "characterId": "abort-char",
+            "kind": "main",
+            "body": "first"
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(job1["wsStream"], true);
+    let id1 = job1["jobId"].as_str().unwrap().to_string();
+    assert!(save.join("model-jobs.db").exists(), "dedicated model-jobs.db must exist");
+
+    for _ in 0..40 {
+        let st = http_json(&server.addr, "GET", &format!("/api/model-jobs/{id1}"), &[("risu-auth", jwt.as_str())], b"");
+        if st.get("upstreamStatus").and_then(|v| v.as_u64()) == Some(200) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let del = http_json(&server.addr, "DELETE", &format!("/api/model-jobs/{id1}"), &[("risu-auth", jwt.as_str())], b"");
+    assert_eq!(del["success"], true);
+    assert_eq!(del["aborted"], true);
+
+    // Must immediately allow recreating a main job for the same chat & character (no 409 lockout).
+    let job2_resp = http_exchange(
+        &server.addr,
+        "POST",
+        "/api/model-jobs",
+        &auth,
+        serde_json::json!({
+            "targetUrl": format!("http://{mock_addr}/v1"),
+            "chatId": "abort-chat",
+            "characterId": "abort-char",
+            "kind": "main",
+            "body": "second"
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(job2_resp.status, 200, "recreate after abort failed: {}", String::from_utf8_lossy(&job2_resp.body));
+    let job2: serde_json::Value = serde_json::from_slice(&job2_resp.body).unwrap();
+    assert_eq!(job2["wsStream"], true);
+    let id2 = job2["jobId"].as_str().unwrap().to_string();
+
+    // Verify /stream honours Cache-Control: no-transform and skips gzip even with Accept-Encoding: gzip.
+    let m_stream = http_exchange(
+        &server.addr,
+        "GET",
+        &format!("/api/model-jobs/{id2}/stream"),
+        &[("risu-auth", jwt.as_str()), ("accept-encoding", "gzip")],
+        b"",
+    );
+    assert_eq!(m_stream.status, 200);
+    assert!(m_stream.header("cache-control").unwrap_or("").contains("no-transform"));
+    assert!(m_stream.header("content-encoding").is_none(), "model-job stream must not be gzip-compressed");
+    assert_eq!(m_stream.body, payload_2k);
+
+    // WS replay handles client Close cleanly.
+    let (mut ws, mut ws_buf) = connect_ws(server.addr, &format!("/api/model-jobs/{id2}/ws?risu-auth={jwt}"));
+    let mut saw_close = false;
+    for _ in 0..32 {
+        let (op, _) = next_ws_frame(&mut ws, &mut ws_buf);
+        if op == 8 {
+            saw_close = true;
+            let _ = ws.write_all(&[0x88, 0x80, 0x11, 0x22, 0x33, 0x44]);
+            break;
+        }
+    }
+    assert!(saw_close, "model-job WS did not complete close handshake");
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = worker.join();
+}
+
+#[test]
+fn proxy_stream_job_emits_error_not_done_on_abrupt_upstream_drop() {
+    use base64::Engine as _;
+
+    let mock = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+    let mock_addr = mock.local_addr().unwrap();
+    mock.set_nonblocking(true).unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t_stop = Arc::clone(&stop);
+    let worker = thread::spawn(move || {
+        while !t_stop.load(Ordering::SeqCst) {
+            match mock.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf);
+                    // Announce 100 bytes then truncate after 7 bytes to force stream error.
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial");
+                    let _ = s.flush();
+                    let _ = s.shutdown(std::net::Shutdown::Both);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+    });
+
+    let temp = TempDir::new("psj-drop");
+    let save = temp.path().join("save");
+    fs::create_dir_all(&save).unwrap();
+    {
+        let db = pocketrisu_server::db::open_db(&save).unwrap();
+        let doc = serde_json::json!({
+            "localNetworkMode": true,
+            "forceReplaceUrl": format!("http://{mock_addr}/chat"),
+            "characters": []
+        });
+        db.kv_set("database/database.bin", &pocketrisu_server::risu_save::encode_risu_save_legacy(&doc)).unwrap();
+    }
+    let jwt = jwt_for(&save);
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+    let auth = [("risu-auth", jwt.as_str()), ("content-type", "application/json")];
+
+    let pj = http_json(
+        &server.addr,
+        "POST",
+        "/proxy-stream-jobs",
+        &auth,
+        serde_json::json!({
+            "url": format!("http://{mock_addr}/chat"),
+            "method": "POST",
+            "bodyBase64": base64::engine::general_purpose::STANDARD.encode(b"hi")
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let p_id = pj["jobId"].as_str().expect("proxy jobId");
+    let (mut p_ws, mut p_buf) = connect_ws(server.addr, &format!("/proxy-stream-jobs/{p_id}/ws?risu-auth={jwt}"));
+    let mut saw_error = false;
+    let mut saw_done = false;
+    for _ in 0..32 {
+        let (op, payload) = next_ws_frame(&mut p_ws, &mut p_buf);
+        if op == 1 {
+            let txt = String::from_utf8_lossy(&payload);
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                match v.get("type").and_then(|t| t.as_str()) {
+                    Some("error") => {
+                        saw_error = true;
+                        break;
+                    }
+                    Some("done") => {
+                        saw_done = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(saw_error && !saw_done, "abrupt drop must emit error (never done): saw_error={saw_error}, saw_done={saw_done}");
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = worker.join();
 }

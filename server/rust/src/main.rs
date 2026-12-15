@@ -137,6 +137,9 @@ async fn async_main(config: pocketrisu_server::routes::Config) {
         let _ = state_flush.db.checkpoint_wal();
         let _ = state_flush.log_store.checkpoint_wal();
         let _ = state_flush.request_log_store.checkpoint_wal();
+        if let Ok(conn) = state_flush.model_jobs.db.lock() {
+            let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |_| Ok(()));
+        }
     })
     .await;
     state.sessions.persist();

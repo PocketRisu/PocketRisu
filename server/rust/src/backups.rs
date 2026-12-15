@@ -305,6 +305,7 @@ pub fn invalidate_db_cache(state: &AppState) {
         *cache = crate::state::DbCache::new();
     }
     *state.db_etag.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *state.local_origins_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
     state.chat_store.clear();
 }
 

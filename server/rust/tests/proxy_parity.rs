@@ -698,3 +698,116 @@ fn proxy2_passes_bodyless_204_and_304_for_post_and_get() {
         assert_eq!(echo.hits(), before + 1);
     }
 }
+
+#[test]
+fn ssrf_blocks_ipv4_translated_imds_trailing_dot_and_non_http_without_dns() {
+    let mut allow = std::collections::HashSet::new();
+    allow.insert("http://localhost:11434".to_string());
+    let strict = SsrfPolicy { allow_private_origins: &allow, self_port: 0, redirect_hop: false };
+
+    let err = validate_outbound_target_with("http://[::ffff:0:169.254.169.254]/latest", &strict, &[], &[])
+        .expect_err("::ffff:0:169.254.169.254 must be blocked");
+    assert_eq!(err.status.as_u16(), 400);
+
+    let err = validate_outbound_target_with("http://localhost.:11434/api", &strict, &[], &[])
+        .expect_err("trailing-dot localhost must not match allowlist");
+    assert_eq!(err.status.as_u16(), 400);
+
+    let priv_ips: Vec<IpAddr> = vec!["127.0.0.1".parse().unwrap()];
+    let err = validate_outbound_target_with("http://rebind.example.:8080/v1", &strict, &priv_ips, &[])
+        .expect_err("trailing-dot domain resolving to loopback must be blocked");
+    assert_eq!(err.status.as_u16(), 400);
+
+    let pub_ips: Vec<IpAddr> = vec!["93.184.216.34".parse().unwrap()];
+    let validated = validate_outbound_target_with("http://rebind.example.:8080/v1", &strict, &pub_ips, &[])
+        .expect("public trailing-dot target allowed with pinned public IP");
+    assert_eq!(validated.url.host_str(), Some("rebind.example"));
+    assert!(validated.build_pinned_client(None, false).is_ok());
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let err = rt
+        .block_on(pocketrisu_server::proxy_stream::validate_outbound_target_url(
+            "ftp://nonexistent.invalid./file",
+            &strict,
+        ))
+        .expect_err("ftp scheme must be rejected before DNS");
+    assert_eq!(err.status.as_u16(), 400);
+}
+
+#[test]
+fn proxy2_preserves_gzip_content_encoding_and_honors_short_timeout() {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+
+    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(b"hello-compressed-upstream-body").unwrap();
+    let gzipped = enc.finish().unwrap();
+    let gzipped_srv = gzipped.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let t_stop = Arc::clone(&stop);
+    let worker = thread::spawn(move || {
+        while !t_stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let Some((req_line, _, _)) = read_request(&mut s) else { continue };
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                    if path == "/gzip" {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            gzipped_srv.len()
+                        );
+                        let _ = s.write_all(head.as_bytes());
+                        let _ = s.write_all(&gzipped_srv);
+                    } else if path == "/slow" {
+                        thread::sleep(Duration::from_millis(800));
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow");
+                    }
+                    let _ = s.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+    });
+
+    let server = PocketRisu::start("proxy-gzip-timeout", None, Some(addr.port()));
+
+    let gz_url = pct_encode(&format!("http://{addr}/gzip"));
+    let gz_reply = server.request(
+        "GET",
+        "/proxy2",
+        &[("risu-auth", server.token.as_str()), ("risu-url", gz_url.as_str())],
+        b"",
+    );
+    assert_eq!(gz_reply.status, 200);
+    assert!(
+        gz_reply.headers.iter().any(|(k, v)| k == "content-encoding" && v.eq_ignore_ascii_case("gzip")),
+        "Content-Encoding: gzip must be preserved intact: {:?}",
+        gz_reply.headers
+    );
+    assert_eq!(gz_reply.body, gzipped, "gzip bytes must arrive uncorrupted");
+
+    let slow_url = pct_encode(&format!("http://{addr}/slow"));
+    let started = std::time::Instant::now();
+    let timeout_reply = server.request(
+        "GET",
+        "/proxy2",
+        &[
+            ("risu-auth", server.token.as_str()),
+            ("risu-url", slow_url.as_str()),
+            ("risu-timeout-ms", "200"),
+        ],
+        b"",
+    );
+    let elapsed = started.elapsed();
+    assert_eq!(timeout_reply.status, 504, "short risu-timeout-ms must trigger 504: {:?}", text(&timeout_reply));
+    assert!(elapsed < Duration::from_secs(2), "risu-timeout-ms must not clamp up to 10 minutes (took {elapsed:?})");
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = worker.join();
+}

@@ -4649,17 +4649,25 @@ fn public_stats_url() -> String {
 
 // ── Tunnel ───────────────────────────────────────────────────────────────────
 
+fn node_platform_name() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    }
+}
+
 async fn tunnel_status_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let status = state.tunnel_status.load(Ordering::Relaxed);
+    let status = state.tunnel_status.load(Ordering::SeqCst);
     Json(json!({
         "disabled": tunnel_disabled(),
         "status": tunnel_status_label(status),
         "url": state.tunnel_url.lock().await.clone(),
         "error": state.tunnel_error.lock().await.clone(),
-        "platform": std::env::consts::OS,
+        "platform": node_platform_name(),
         "lanUrls": lan_urls(&state),
     }))
     .into_response()
@@ -4697,7 +4705,8 @@ async fn tunnel_start_route(State(state): State<Arc<AppState>>, headers: HeaderM
     if tunnel_disabled() {
         return err_json(StatusCode::FORBIDDEN, "Tunnel is disabled via RISU_TUNNEL_DISABLED");
     }
-    let current = state.tunnel_status.load(Ordering::Relaxed);
+    let _tunnel_guard = state.tunnel_lock.lock().await;
+    let current = state.tunnel_status.load(Ordering::SeqCst);
     if matches!(current, 1 | 2) {
         return err_json(StatusCode::CONFLICT, &format!("Tunnel is already {}", tunnel_status_label(current)));
     }
@@ -4719,42 +4728,67 @@ async fn tunnel_start_route(State(state): State<Arc<AppState>>, headers: HeaderM
     let Some(cf) = cf else {
         return err_json(StatusCode::SERVICE_UNAVAILABLE, "Install cloudflared manually before starting a tunnel.");
     };
-    state.tunnel_status.store(1, Ordering::Relaxed);
+    let my_gen = state.tunnel_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let args = cloudflared_tunnel_args(port, state.is_https.load(Ordering::Relaxed));
+    let child = tokio::process::Command::new(&cf)
+        .args(&args)
+        .stderr(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else {
+        state.tunnel_status.store(3, Ordering::SeqCst);
+        *state.tunnel_url.lock().await = None;
+        *state.tunnel_error.lock().await = Some("cloudflared spawn failed".into());
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "cloudflared spawn failed");
+    };
+    state.tunnel_status.store(1, Ordering::SeqCst);
     *state.tunnel_url.lock().await = None;
     *state.tunnel_error.lock().await = None;
-    let state2 = state.clone();
-    tokio::spawn(async move {
-        let args = cloudflared_tunnel_args(port, state2.is_https.load(Ordering::Relaxed));
-        let child = tokio::process::Command::new(&cf)
-            .args(&args)
-            .stderr(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .spawn();
-        let Ok(mut child) = child else {
-            state2.tunnel_status.store(3, Ordering::Relaxed);
-            *state2.tunnel_error.lock().await = Some("cloudflared spawn failed".into());
-            return;
-        };
-        if let Some(stderr) = child.stderr.take() {
-            let state3 = state2.clone();
-            tokio::spawn(async move {
-                use tokio::io::{AsyncBufReadExt, BufReader};
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if line.contains("trycloudflare.com") {
-                        if let Some(url) = line.split_whitespace().find(|w| w.contains("trycloudflare.com")) {
-                            *state3.tunnel_url.lock().await = Some(url.trim().to_string());
-                            state3.tunnel_status.store(2, Ordering::Relaxed);
-                        }
+    if let Some(stderr) = child.stderr.take() {
+        let state3 = state.clone();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            static TRYCLOUDFLARE_URL_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+            let url_re = TRYCLOUDFLARE_URL_RE.get_or_init(|| regex::Regex::new(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com\b").unwrap());
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if state3.tunnel_gen.load(Ordering::SeqCst) != my_gen {
+                    break;
+                }
+                if let Some(m) = url_re.find(&line) {
+                    if state3.tunnel_gen.load(Ordering::SeqCst) == my_gen {
+                        *state3.tunnel_url.lock().await = Some(m.as_str().to_string());
+                        state3.tunnel_status.store(2, Ordering::SeqCst);
                     }
                 }
-            });
+            }
+        });
+    }
+    *state.tunnel_child.lock().await = Some(child);
+    let state_timeout = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        let _guard = state_timeout.tunnel_lock.lock().await;
+        if state_timeout.tunnel_gen.load(Ordering::SeqCst) == my_gen
+            && state_timeout.tunnel_status.load(Ordering::SeqCst) == 1
+        {
+            state_timeout.tunnel_gen.fetch_add(1, Ordering::SeqCst);
+            state_timeout.tunnel_status.store(3, Ordering::SeqCst);
+            *state_timeout.tunnel_url.lock().await = None;
+            *state_timeout.tunnel_error.lock().await = Some("Cloudflare tunnel failed to return a URL within 30s".into());
+            if let Some(mut c) = state_timeout.tunnel_child.lock().await.take() {
+                let _ = c.start_kill();
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(3), c.wait()).await;
+            }
         }
-        // /api/tunnel/stop takes the child out of this slot and kills it, so the
-        // monitor only borrows it briefly for try_wait and never blocks a stop.
-        *state2.tunnel_child.lock().await = Some(child);
+    });
+    let state2 = state.clone();
+    tokio::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            if state2.tunnel_gen.load(Ordering::SeqCst) != my_gen {
+                break;
+            }
             let mut guard = state2.tunnel_child.lock().await;
             let Some(mut child) = guard.take() else { break };
             let exited = match child.try_wait() {
@@ -4767,18 +4801,23 @@ async fn tunnel_start_route(State(state): State<Arc<AppState>>, headers: HeaderM
                 Ok(Some(status)) => {
                     drop(child);
                     drop(guard);
-                    if matches!(state2.tunnel_status.load(Ordering::Relaxed), 1 | 2) {
-                        state2.tunnel_status.store(3, Ordering::Relaxed);
-                        *state2.tunnel_error.lock().await = Some(format!("cloudflared exited unexpectedly ({:?})", status.code()));
+                    if state2.tunnel_gen.load(Ordering::SeqCst) == my_gen {
+                        if matches!(state2.tunnel_status.load(Ordering::SeqCst), 1 | 2) {
+                            state2.tunnel_status.store(3, Ordering::SeqCst);
+                            *state2.tunnel_error.lock().await = Some(format!("cloudflared exited unexpectedly ({:?})", status.code()));
+                        }
+                        *state2.tunnel_url.lock().await = None;
                     }
-                    *state2.tunnel_url.lock().await = None;
                     break;
                 }
                 Err(err) => {
                     drop(child);
                     drop(guard);
-                    state2.tunnel_status.store(3, Ordering::Relaxed);
-                    *state2.tunnel_error.lock().await = Some(err);
+                    if state2.tunnel_gen.load(Ordering::SeqCst) == my_gen {
+                        state2.tunnel_status.store(3, Ordering::SeqCst);
+                        *state2.tunnel_error.lock().await = Some(err);
+                        *state2.tunnel_url.lock().await = None;
+                    }
                     break;
                 }
             }
@@ -4800,10 +4839,11 @@ fn which_cloudflared() -> Option<std::path::PathBuf> {
 }
 
 pub async fn stop_tunnel_pub(state: &AppState) {
-    state.tunnel_status.store(0, Ordering::Relaxed);
+    let _tunnel_guard = state.tunnel_lock.lock().await;
+    state.tunnel_gen.fetch_add(1, Ordering::SeqCst);
+    state.tunnel_status.store(0, Ordering::SeqCst);
     *state.tunnel_url.lock().await = None;
     *state.tunnel_error.lock().await = None;
-    // Kill the running cloudflared outside the lock so the monitor can reap it.
     let child = state.tunnel_child.lock().await.take();
     if let Some(mut child) = child {
         let _ = child.start_kill();
@@ -5002,6 +5042,14 @@ impl tower_http::compression::Predicate for ShouldCompress {
         if response.headers().contains_key(header::CONTENT_ENCODING) {
             return false;
         }
+        if response
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.to_ascii_lowercase().contains("no-transform"))
+        {
+            return false;
+        }
         let ct = response
             .headers()
             .get(header::CONTENT_TYPE)
@@ -5103,9 +5151,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/db/assets/auto-sweep", routing::post(db_assets_auto_sweep_route))
         .route("/api/db/archive/purge-orphans", routing::post(db_archive_purge_route))
         .route("/api/model-jobs", routing::post(model_jobs::create_model_job_route).get(model_jobs::list_model_jobs_route))
-        .route("/api/model-jobs/{id}/stream", routing::get(model_jobs::model_job_stream_route))
         .route("/api/model-jobs/{id}/claim", routing::post(model_jobs::claim_model_job_route))
-        .route("/api/model-jobs/{id}/ws", routing::get(model_jobs::model_job_ws_route))
         .route("/api/model-jobs/{id}", routing::get(model_jobs::get_model_job_route).delete(model_jobs::delete_model_job_route))
         .route("/api/pending-sends", routing::post(model_jobs::create_pending_send_route).get(model_jobs::list_pending_sends_route))
         .route("/api/pending-sends/{chat_id}/generations/claim", routing::post(model_jobs::claim_pending_send_generation_route))
@@ -5113,7 +5159,6 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/pending-sends/{chat_id}/claim", routing::post(model_jobs::claim_pending_send_route))
         .route("/api/pending-sends/{chat_id}", routing::delete(model_jobs::delete_pending_send_route))
         .route("/proxy-stream-jobs", routing::post(crate::proxy_stream::create_proxy_stream_job_route))
-        .route("/proxy-stream-jobs/{job_id}/ws", routing::get(crate::proxy_stream::proxy_stream_ws))
         .route("/proxy-stream-jobs/{job_id}", routing::delete(crate::proxy_stream::delete_proxy_stream_job));
 
     let proxy = crate::proxy_stream::reverse_proxy;
@@ -5129,7 +5174,10 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/proxy2", routing::any(proxy))
         .route("/hub-proxy/{*rest}", routing::get(hub).post(hub))
         .route("/api/backup/export", routing::get(export_backup_route))
-        .route("/api/backup/server/download/{filename}", routing::get(backup_server_download_route));
+        .route("/api/backup/server/download/{filename}", routing::get(backup_server_download_route))
+        .route("/api/model-jobs/{id}/stream", routing::get(model_jobs::model_job_stream_route))
+        .route("/api/model-jobs/{id}/ws", routing::get(model_jobs::model_job_ws_route))
+        .route("/proxy-stream-jobs/{job_id}/ws", routing::get(crate::proxy_stream::proxy_stream_ws));
     uncompressed
         .merge(compressed)
         .layer(axum::middleware::from_fn_with_state(state.clone(), body_limit_middleware))

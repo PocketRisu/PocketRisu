@@ -298,7 +298,7 @@ impl DbCache {
             write_seq: 0,
             persisted_seq: 0,
             last_persist_failure: None,
-            gen: 0,
+            gen: GLOBAL_DB_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             reported_unlisted: Default::default(),
         }
     }
@@ -321,7 +321,7 @@ pub struct PendingSend {
 pub struct ModelJobHandle {
     pub status: AtomicU8,
     pub size: AtomicU64,
-    pub abort: Mutex<Option<tokio::task::AbortHandle>>,
+    pub abort: tokio_util::sync::CancellationToken,
     pub updated_at: AtomicU64,
     pub notify: Arc<Notify>,
 }
@@ -381,6 +381,8 @@ pub struct AppState {
     pub request_log_store: crate::request_logs::RequestLogs,
     pub tunnel_status: AtomicU8,
     pub tunnel_error: TokioMutex<Option<String>>,
+    pub tunnel_lock: TokioMutex<()>,
+    pub tunnel_gen: AtomicU64,
     /// Duration of the last successful debounced database write (server.cjs
     /// lastDbPersistMs), reported in /api/patch timings. -1 = never persisted.
     pub last_db_persist_ms: AtomicI64,
@@ -389,10 +391,16 @@ pub struct AppState {
     pub is_https: AtomicBool,
     /// Actual bound IP recorded after listener bind (used by `lan_urls`).
     pub bound_host: Mutex<Option<std::net::IpAddr>>,
+    /// Cached trusted local-network origins keyed by `(db_cache.gen, self_port)`.
+    pub local_origins_cache: Mutex<Option<LocalOriginsCacheEntry>>,
+    /// Cached Sionyw hub OAuth access token `(token, expires_at_ms)`.
+    pub sionyw_token_cache: TokioMutex<Option<(String, u64)>>,
 }
 
+pub type LocalOriginsCacheEntry = (u64, u16, Arc<std::collections::HashSet<String>>);
+
 pub struct ModelJobStore {
-    pub db: SharedDb,
+    pub db: Mutex<rusqlite::Connection>,
     pub map: Mutex<HashMap<String, Arc<ModelJobHandle>>>,
     pub journal_dir: PathBuf,
     pub cleanup: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -400,7 +408,12 @@ pub struct ModelJobStore {
 
 pub struct ProxyJobStore {
     pub jobs: TokioMutex<Vec<Arc<ProxyJob>>>,
-    pub clients: TokioMutex<HashMap<String, Vec<mpsc::UnboundedSender<String>>>>,
+}
+
+pub struct ProxyJobInner {
+    pub clients: Vec<mpsc::Sender<String>>,
+    pub events: Vec<String>,
+    pub bytes: u64,
 }
 
 pub struct ProxyJob {
@@ -411,12 +424,25 @@ pub struct ProxyJob {
     pub updated_at: AtomicU64,
     pub cleanup_at: AtomicU64,
     pub timeout_ms: u64,
+    pub heartbeat_sec: u64,
     pub state: AtomicU8,
     pub bytes: AtomicU64,
     pub notify: Arc<Notify>,
-    pub abort: TokioMutex<Option<tokio::task::AbortHandle>>,
-    pub events: TokioMutex<Vec<String>>,
+    pub abort: tokio_util::sync::CancellationToken,
+    pub inner: TokioMutex<ProxyJobInner>,
     pub done: Arc<Notify>,
+}
+
+fn open_model_jobs_conn(save_dir: &std::path::Path) -> Mutex<rusqlite::Connection> {
+    let _ = std::fs::create_dir_all(save_dir);
+    let conn = rusqlite::Connection::open(save_dir.join("model-jobs.db"))
+        .unwrap_or_else(|_| rusqlite::Connection::open_in_memory().expect("in-memory sqlite"));
+    let _ = conn.execute_batch(
+        "PRAGMA journal_mode = WAL; \
+         PRAGMA synchronous = NORMAL; \
+         PRAGMA busy_timeout = 5000;",
+    );
+    Mutex::new(conn)
 }
 
 impl AppState {
@@ -490,14 +516,13 @@ impl AppState {
             db_etag_counter: AtomicUsize::new(0),
             pending_sends: TokioMutex::new(HashMap::new()),
             model_jobs: ModelJobStore {
-                db: db.clone(),
+                db: open_model_jobs_conn(&save_dir),
                 map: Mutex::new(HashMap::new()),
                 journal_dir: model_dir,
                 cleanup: Mutex::new(None),
             },
             proxy_jobs: ProxyJobStore {
                 jobs: TokioMutex::new(Vec::new()),
-                clients: TokioMutex::new(HashMap::new()),
             },
             account_import: RisuAccountImport::new(&save_dir),
             request_logs: RequestLogStore {
@@ -544,9 +569,13 @@ impl AppState {
             }),
             tunnel_status: AtomicU8::new(0),
             tunnel_error: TokioMutex::new(None),
+            tunnel_lock: TokioMutex::new(()),
+            tunnel_gen: AtomicU64::new(0),
             last_db_persist_ms: AtomicI64::new(-1),
             is_https: AtomicBool::new(false),
             bound_host: Mutex::new(None),
+            local_origins_cache: Mutex::new(None),
+            sionyw_token_cache: TokioMutex::new(None),
         });
         // Ensure persistent identifiers.
         if db.kv_get("jwtSecret").is_none() {

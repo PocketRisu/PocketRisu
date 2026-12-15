@@ -4,7 +4,7 @@
 
 use crate::auth::{auth_header, check_auth, AuthFail};
 use crate::httpx::MaybeConnectInfo;
-use crate::state::{now_ms, AppState, ProxyJob};
+use crate::state::{now_ms, AppState, ProxyJob, ProxyJobInner};
 use axum::{
     body::Body,
     extract::{State, WebSocketUpgrade},
@@ -16,7 +16,7 @@ use futures_util::{SinkExt, StreamExt};
 use percent_encoding::percent_decode_str;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -319,7 +319,7 @@ pub fn is_self_server_target_url(port: u16, parsed: &url::Url) -> bool {
 // ── Outbound SSRF policy (utils.cjs validateOutboundTargetUrl) ───────────────
 
 /// utils.cjs `normalizeHostForSecurity`: lowercase, no brackets/zone-id/trailing dot.
-fn normalize_host_for_security(hostname: &str) -> String {
+pub fn normalize_host_for_security(hostname: &str) -> String {
     let h = hostname.trim().to_lowercase();
     let h = h.strip_prefix('[').unwrap_or(&h);
     let h = h.strip_suffix(']').unwrap_or(h);
@@ -461,7 +461,7 @@ fn is_loopback_ip(ip: IpAddr) -> bool {
 }
 
 /// utils.cjs `isLocalHostname`: names that cannot be reached from outside.
-fn is_local_hostname(hostname: &str) -> bool {
+pub fn is_local_hostname(hostname: &str) -> bool {
     let h = normalize_host_for_security(hostname);
     if h.is_empty() {
         return true;
@@ -471,7 +471,7 @@ fn is_local_hostname(hostname: &str) -> bool {
 
 /// utils.cjs `canonicalOriginFromUrl`: `scheme://host:port` with the default port
 /// filled in and IPv6 hosts bracketed; trailing-dot hosts have no canonical origin.
-fn canonical_origin_from_url(parsed: &url::Url) -> Option<String> {
+pub fn canonical_origin_from_url(parsed: &url::Url) -> Option<String> {
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return None;
     }
@@ -498,10 +498,67 @@ pub struct SsrfError {
     pub message: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ValidatedTarget {
     pub url: url::Url,
     pub addresses: Vec<IpAddr>,
+}
+
+#[derive(Debug)]
+struct PinnedDnsResolver {
+    expected_host: String,
+    addrs: Vec<SocketAddr>,
+}
+
+impl reqwest::dns::Resolve for PinnedDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let req_host = name.as_str().trim_end_matches('.');
+        if req_host.eq_ignore_ascii_case(&self.expected_host) && !self.addrs.is_empty() {
+            let addrs: Box<dyn Iterator<Item = SocketAddr> + Send> = Box::new(self.addrs.clone().into_iter());
+            Box::pin(std::future::ready(Ok(addrs)))
+        } else {
+            let err: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "DNS lookup refused for unpinned host",
+            ));
+            Box::pin(std::future::ready(Err(err)))
+        }
+    }
+}
+
+impl ValidatedTarget {
+    /// Build a one-shot client pinned strictly to `self.addresses` with redirects disabled.
+    /// Fails closed on builder error rather than falling back to an unpinned client.
+    pub fn build_pinned_client(
+        &self,
+        read_timeout: Option<std::time::Duration>,
+        disable_tcp_keepalive: bool,
+    ) -> Result<reqwest::Client, String> {
+        let port = self
+            .url
+            .port_or_known_default()
+            .filter(|p| *p > 0)
+            .ok_or_else(|| "Invalid target URL".to_string())?;
+        let expected_host = normalize_host_for_security(self.url.host_str().unwrap_or(""));
+        if expected_host.is_empty() || self.addresses.is_empty() {
+            return Err("Disallowed target URL".to_string());
+        }
+        let sock_addrs: Vec<SocketAddr> = self
+            .addresses
+            .iter()
+            .map(|ip| SocketAddr::new(*ip, port))
+            .collect();
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(PinnedDnsResolver { expected_host, addrs: sock_addrs }));
+        if let Some(rt) = read_timeout {
+            builder = builder.read_timeout(rt);
+        }
+        if disable_tcp_keepalive {
+            builder = builder.tcp_keepalive(None);
+        }
+        builder.build().map_err(|err| format!("Failed to build pinned client: {err}"))
+    }
 }
 
 /// Options of utils.cjs `validateOutboundTargetUrl`. `self_port` is the port this
@@ -540,7 +597,7 @@ pub fn validate_outbound_target_with(
     if raw.is_empty() {
         return Err(policy.invalid());
     }
-    let parsed = url::Url::parse(raw).map_err(|_| policy.invalid())?;
+    let mut parsed = url::Url::parse(raw).map_err(|_| policy.invalid())?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err(policy.invalid());
     }
@@ -573,6 +630,12 @@ pub fn validate_outbound_target_with(
             || (!allow_private && is_private_or_loopback_ip(address))
     };
 
+    // Strip any trailing dot on domain hosts AFTER the canonical_origin allowlist check
+    // so outbound request URIs always match the pinned resolver key verbatim.
+    if parsed.host_str().is_some_and(|h| h.ends_with('.')) && parsed.set_host(Some(&host)).is_err() {
+        return Err(policy.invalid());
+    }
+
     if let Ok(address) = host.parse::<IpAddr>() {
         if is_denied_address(address) {
             return Err(policy.denied());
@@ -596,9 +659,22 @@ pub fn validate_outbound_target_with(
 /// utils.cjs `validateOutboundTargetUrl`: resolve the host, then apply the policy
 /// to every answer.
 pub async fn validate_outbound_target_url(raw_url: &str, policy: &SsrfPolicy<'_>) -> Result<ValidatedTarget, SsrfError> {
-    let parsed = url::Url::parse(raw_url.trim()).map_err(|_| policy.invalid())?;
+    let raw = raw_url.trim();
+    if raw.is_empty() {
+        return Err(policy.invalid());
+    }
+    let parsed = url::Url::parse(raw).map_err(|_| policy.invalid())?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(policy.invalid());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(policy.invalid());
+    }
     let host = parsed.host_str().map(normalize_host_for_security).unwrap_or_default();
-    let port = parsed.port_or_known_default().unwrap_or(80);
+    if host.is_empty() {
+        return Err(policy.invalid());
+    }
+    let port = parsed.port_or_known_default().ok_or_else(|| policy.invalid())?;
     let allow_private = canonical_origin_from_url(&parsed)
         .is_some_and(|origin| policy.allow_private_origins.contains(origin.as_str()));
     // Never hand a host the policy rejects anyway to the resolver: a metadata
@@ -615,7 +691,7 @@ pub async fn validate_outbound_target_url(raw_url: &str, policy: &SsrfPolicy<'_>
             .map(|socket| socket.ip())
             .collect()
     };
-    validate_outbound_target_with(raw_url, policy, &resolved, &local_interface_addresses())
+    validate_outbound_target_with(raw, policy, &resolved, &local_interface_addresses())
 }
 
 /// utils.cjs `extractConfiguredLocalOrigins`: the local endpoints the user
@@ -705,23 +781,34 @@ pub fn extract_configured_local_origins(db: &Value, self_port: u16) -> HashSet<S
     origins
 }
 
-/// The database.bin object: the live cache, or the stored blob when nothing has
-/// loaded it yet. Never holds the cache mutex across an `.await`.
-fn current_db_object(state: &AppState) -> Option<Value> {
-    let cached = state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).db.clone();
-    if cached.is_some() {
-        return cached;
+/// server.cjs `getTrustedLocalNetworkOrigins` (zero-clone read from cached DB
+/// snapshot + memoized by `(db_cache.gen, self_port)` on AppState).
+pub fn trusted_local_network_origins(state: &AppState) -> Arc<HashSet<String>> {
+    let self_port = state.port.load(Ordering::Relaxed);
+    {
+        let cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(db_ref) = cache.db.as_ref() {
+            let gen = cache.gen;
+            {
+                let origins_cache = state.local_origins_cache.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((cached_gen, cached_port, ref set)) = *origins_cache {
+                    if cached_gen == gen && cached_port == self_port {
+                        return Arc::clone(set);
+                    }
+                }
+            }
+            let set = Arc::new(extract_configured_local_origins(db_ref, self_port));
+            *state.local_origins_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen, self_port, Arc::clone(&set)));
+            return set;
+        }
     }
-    let raw = state.db.kv_get(crate::db::DB_BLOB_KEY)?;
-    crate::risu_save::decode_risu_save(&raw).ok()
-}
-
-/// server.cjs `getTrustedLocalNetworkOrigins`.
-pub fn trusted_local_network_origins(state: &AppState) -> HashSet<String> {
-    let self_port = state.port.load(std::sync::atomic::Ordering::Relaxed);
-    current_db_object(state)
-        .map(|db| extract_configured_local_origins(&db, self_port))
-        .unwrap_or_default()
+    let Some(raw) = state.db.kv_get(crate::db::DB_BLOB_KEY) else {
+        return Arc::new(HashSet::new());
+    };
+    let Ok(decoded) = crate::risu_save::decode_risu_save(&raw) else {
+        return Arc::new(HashSet::new());
+    };
+    Arc::new(extract_configured_local_origins(&decoded, self_port))
 }
 
 fn ssrf_response(err: SsrfError) -> Response {
@@ -768,14 +855,47 @@ pub fn parse_proxy_target_url(headers: &HeaderMap, query: &Value) -> Result<url:
 const STRIPPED_RESPONSE_HEADERS: &[&str] = &[
     "content-security-policy", "content-security-policy-report-only", "clear-site-data", "set-cookie",
     "cache-control", "expires", "cdn-cache-control", "cloudflare-cdn-cache-control", "surrogate-control",
-    "edge-control", "x-accel-expires", "content-encoding", "content-length", "transfer-encoding",
+    "edge-control", "x-accel-expires",
 ];
+
+fn is_hop_by_hop_header(lower: &str, connection_tokens: &HashSet<String>) -> bool {
+    matches!(
+        lower,
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+    ) || connection_tokens.contains(lower)
+}
 
 fn relay_response(resp: reqwest::Response, strip: &[&str], extra: &[(&'static str, &'static str)]) -> Response {
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
+    let is_bodyless = matches!(
+        status,
+        StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
+    );
+    let mut connection_tokens: HashSet<String> = HashSet::new();
+    for val in resp.headers().get_all(axum::http::header::CONNECTION) {
+        if let Ok(s) = val.to_str() {
+            for tok in s.split(',') {
+                let t = tok.trim().to_ascii_lowercase();
+                if !t.is_empty() {
+                    connection_tokens.insert(t);
+                }
+            }
+        }
+    }
     let mut out_headers = HeaderMap::new();
     for (name, value) in resp.headers().iter() {
-        if strip.contains(&name.as_str()) {
+        let lower = name.as_str().to_ascii_lowercase();
+        if strip.contains(&lower.as_str())
+            || is_hop_by_hop_header(&lower, &connection_tokens)
+            || (is_bodyless && lower == "content-length")
+        {
             continue;
         }
         out_headers.append(name.clone(), value.clone());
@@ -783,10 +903,7 @@ fn relay_response(resp: reqwest::Response, strip: &[&str], extra: &[(&'static st
     for (name, value) in extra {
         out_headers.insert(HeaderName::from_static(name), HeaderValue::from_static(value));
     }
-    let body = if matches!(
-        status,
-        StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
-    ) {
+    let body = if is_bodyless {
         Body::empty()
     } else {
         Body::from_stream(resp.bytes_stream())
@@ -834,18 +951,20 @@ pub async fn reverse_proxy(
     };
     // server.cjs: `/proxy` is default-deny; only `/proxy2` may reach the local
     // origins the user configured while Local Network Mode is on.
-    let allow_private_origins = if uri.path() == "/proxy2" {
+    let allow_private_origins: Arc<HashSet<String>> = if uri.path() == "/proxy2" {
         trusted_local_network_origins(&state)
     } else {
-        HashSet::new()
+        Arc::new(HashSet::new())
     };
     let reject_redirects = headers.get("risu-redirect").and_then(|v| v.to_str().ok()) == Some("manual");
     let timeout_ms = get_request_timeout_ms(headers.get("risu-timeout-ms").and_then(|v| v.to_str().ok()));
-    let idle_ms = std::cmp::max(PROXY_IDLE_TIMEOUT_MS, timeout_ms.unwrap_or(0));
-    let timeout = std::time::Duration::from_millis(idle_ms.max(timeout_ms.unwrap_or(idle_ms)));
+    let idle_ms = timeout_ms.map(|ms| ms.min(PROXY_IDLE_TIMEOUT_MS)).unwrap_or(PROXY_IDLE_TIMEOUT_MS);
+    let idle_timeout = std::time::Duration::from_millis(idle_ms);
+    let deadline = timeout_ms.map(|ms| tokio::time::Instant::now() + std::time::Duration::from_millis(ms));
     let self_port = state.port.load(std::sync::atomic::Ordering::Relaxed);
-    // Redirects are followed one hop at a time, each hop re-validated (server.cjs
-    // `requestSafeUpstreamStream`), because hop N may name a host hop 0 never did.
+    // Redirects are followed one hop at a time, each hop re-validated and pinned
+    // (server.cjs `requestSafeUpstreamStream`), because hop N may name a host
+    // hop 0 never did.
     let mut hop = 0usize;
     let mut current = parsed;
     let mut current_method = method.clone();
@@ -857,18 +976,15 @@ pub async fn reverse_proxy(
             self_port,
             redirect_hop: hop > 0,
         };
-        // The resolver's answers are what the policy judges. shortcut: reqwest has
-        // no per-request DNS pin (utils.cjs `singleHttpRequestToAddress` has), so a
-        // name is resolved a second time when the request goes out, and a
-        // rebinding server could still reroute that hop.
         let validated = match validate_outbound_target_url(current.as_str(), &policy).await {
             Ok(validated) => validated,
             Err(err) => return ssrf_response(err),
         };
-        let mut req = state
-            .proxy_http
-            .request(current_method.clone(), validated.url.as_str())
-            .timeout(timeout);
+        let pinned_client = match validated.build_pinned_client(Some(idle_timeout), false) {
+            Ok(client) => client,
+            Err(err) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": err }))).into_response(),
+        };
+        let mut req = pinned_client.request(current_method.clone(), validated.url.as_str());
         for (k, v) in &current_headers {
             if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
                 req = req.header(name, val);
@@ -877,17 +993,28 @@ pub async fn reverse_proxy(
         if let Some(bytes) = &current_body {
             req = req.body(bytes.clone());
         }
-        let resp = match req.send().await {
+        let send_res = match deadline {
+            Some(dl) => match tokio::time::timeout_at(dl, req.send()).await {
+                Ok(inner) => inner,
+                Err(_) => {
+                    let ms = timeout_ms.unwrap_or(idle_ms);
+                    return (StatusCode::GATEWAY_TIMEOUT, Json(json!({ "error": format!("Proxy request timed out after {ms}ms") }))).into_response();
+                }
+            },
+            None => req.send().await,
+        };
+        let resp = match send_res {
             Ok(resp) => resp,
             Err(err) => {
-                let message = if let (true, Some(ms)) = (err.is_timeout(), timeout_ms) {
+                let is_timeout = err.is_timeout();
+                let message = if let (true, Some(ms)) = (is_timeout, timeout_ms) {
                     format!("Proxy request timed out after {ms}ms")
-                } else if err.is_timeout() {
+                } else if is_timeout {
                     format!("Proxy upstream sent nothing for {idle_ms}ms")
                 } else {
-                    format!("Proxy request failed: {err}")
+                    format!("Proxy request failed: {}", err.without_url())
                 };
-                let status = if err.is_timeout() { StatusCode::GATEWAY_TIMEOUT } else { StatusCode::BAD_GATEWAY };
+                let status = if is_timeout { StatusCode::GATEWAY_TIMEOUT } else { StatusCode::BAD_GATEWAY };
                 return (status, Json(json!({ "error": message }))).into_response();
             }
         };
@@ -986,8 +1113,9 @@ pub async fn hub_proxy(State(state): State<Arc<AppState>>, method: Method, heade
             let lower = k.as_str().to_lowercase();
             if matches!(
                 lower.as_str(),
-                "host" | "connection" | "content-length" | "x-risu-node-path" | "risu-auth" | "cookie" | "authorization" | "content-encoding" | "transfer-encoding"
-            ) {
+                "host" | "connection" | "content-length" | "x-risu-node-path" | "risu-auth" | "cookie" | "origin" | "content-encoding" | "transfer-encoding"
+            ) || (needs_password && lower == "authorization")
+            {
                 continue;
             }
             if let Ok(name) = HeaderName::from_bytes(k.as_str().as_bytes()) {
@@ -1003,7 +1131,7 @@ pub async fn hub_proxy(State(state): State<Arc<AppState>>, method: Method, heade
         }
         let resp = match req.send().await {
             Ok(resp) => resp,
-            Err(err) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": format!("Proxy request failed: {err}") }))).into_response(),
+            Err(err) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": format!("Proxy request failed: {}", err.without_url()) }))).into_response(),
         };
         let status = resp.status().as_u16();
         let location = resp
@@ -1017,7 +1145,7 @@ pub async fn hub_proxy(State(state): State<Arc<AppState>>, method: Method, heade
             return relay_response(
                 resp,
                 &[
-                    "content-encoding", "content-length", "transfer-encoding", "set-cookie", "content-security-policy", "content-security-policy-report-only",
+                    "set-cookie", "content-security-policy", "content-security-policy-report-only",
                 ],
                 &[("x-content-type-options", "nosniff"), ("content-security-policy", "default-src 'none'; sandbox")],
             );
@@ -1047,6 +1175,13 @@ pub async fn hub_proxy(State(state): State<Arc<AppState>>, method: Method, heade
 
 /// getSionywAccessToken: oauth refresh-token flow, cached in memory.
 pub async fn sionyw_access_token(state: &AppState) -> Result<String, String> {
+    let mut cached = state.sionyw_token_cache.lock().await;
+    let now = now_ms();
+    if let Some((ref tok, exp)) = *cached {
+        if exp > now.saturating_add(60_000) && !tok.is_empty() {
+            return Ok(tok.clone());
+        }
+    }
     let path = state.save_dir.join("__sionyw_client_data.json");
     let raw = tokio::fs::read_to_string(&path).await.map_err(|_| "No Sionyw client data found")?;
     let data: Value = serde_json::from_str(&raw).map_err(|_| "No Sionyw client data found")?;
@@ -1071,12 +1206,28 @@ pub async fn sionyw_access_token(state: &AppState) -> Result<String, String> {
     }
     let token_data: Value = resp.json().await.map_err(|_| "Failed to refresh Sionyw access token")?;
     let token = token_data.get("access_token").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if token.is_empty() {
+        return Err("Failed to refresh Sionyw access token".into());
+    }
+    let expires_in_ms = token_data
+        .get("expires_in")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(3600)
+        .saturating_mul(1000);
     let new_refresh = token_data.get("refresh_token").and_then(|v| v.as_str()).unwrap_or("");
     if !new_refresh.is_empty() && new_refresh != refresh {
-        let mut merged = data.as_object().unwrap().clone();
-        merged.insert("refresh_token".into(), json!(new_refresh));
-        let _ = tokio::fs::write(&path, serde_json::to_vec(&merged).unwrap()).await;
+        if let Some(obj) = data.as_object() {
+            let mut merged = obj.clone();
+            merged.insert("refresh_token".into(), json!(new_refresh));
+            if let Ok(bytes) = serde_json::to_vec(&merged) {
+                let tmp = state.save_dir.join(format!(".__sionyw_client_data.{}.tmp", uuid::Uuid::new_v4()));
+                if tokio::fs::write(&tmp, &bytes).await.is_ok() {
+                    let _ = tokio::fs::rename(&tmp, &path).await;
+                }
+            }
+        }
     }
+    *cached = Some((token.clone(), now_ms().saturating_add(expires_in_ms)));
     Ok(token)
 }
 
@@ -1096,45 +1247,52 @@ pub fn normalize_heartbeat_sec(heartbeat_sec: Option<f64>) -> u64 {
     }
 }
 
-async fn fanout_job(state: &AppState, job_id: &str, target: String, headers: Value, method: Method, body_base64: String, timeout_ms: u64) {
+async fn emit_proxy_event(job: &ProxyJob, event: Value) {
+    let Ok(text) = serde_json::to_string(&event) else {
+        return;
+    };
+    job.updated_at.store(now_ms(), Ordering::Relaxed);
+    let mut inner = job.inner.lock().await;
+    if inner.clients.is_empty() {
+        let added = text.len() as u64;
+        inner.events.push(text);
+        inner.bytes = inner.bytes.saturating_add(added);
+        while (inner.events.len() > PROXY_STREAM_MAX_PENDING_EVENTS
+            || inner.bytes > PROXY_STREAM_MAX_PENDING_BYTES as u64)
+            && !inner.events.is_empty()
+        {
+            let removed = inner.events.remove(0);
+            inner.bytes = inner.bytes.saturating_sub(removed.len() as u64);
+        }
+        job.bytes.store(inner.bytes, Ordering::Relaxed);
+    } else {
+        inner.clients.retain(|sender| sender.try_send(text.clone()).is_ok());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fanout_job(
+    state: &AppState,
+    job: Arc<ProxyJob>,
+    validated: ValidatedTarget,
+    headers: Value,
+    method: Method,
+    body_base64: String,
+    timeout_ms: u64,
+) {
     use base64::Engine;
-    let job = state.proxy_jobs.jobs.lock().await.iter().find(|j| j.id == job_id).cloned();
-    let Some(job) = job else { return };
-    let emit = |event: Value| {
-        let job = job.clone();
-        async move {
-            job.updated_at.store(now_ms(), Ordering::Relaxed);
-            let text = serde_json::to_string(&event).unwrap();
-            let clients = state.proxy_jobs.clients.lock().await;
-            let senders: Vec<_> = clients
-                .get(job_id)
-                .map(|list| list.iter().filter(|s| !s.is_closed()).cloned().collect())
-                .unwrap_or_default();
-            if senders.is_empty() {
-                drop(clients);
-                let mut events = job.events.lock().await;
-                let added_bytes = text.len() as u64;
-                events.push(text);
-                let mut total = job.bytes.fetch_add(added_bytes, Ordering::Relaxed) + added_bytes;
-                while (events.len() > PROXY_STREAM_MAX_PENDING_EVENTS
-                    || total > PROXY_STREAM_MAX_PENDING_BYTES as u64)
-                    && !events.is_empty()
-                {
-                    let removed = events.remove(0);
-                    let removed_len = removed.len() as u64;
-                    total = total.saturating_sub(removed_len);
-                    job.bytes.store(total, Ordering::Relaxed);
-                }
-            } else {
-                for sender in &senders {
-                    let _ = sender.send(text.clone());
-                }
-            }
-            job.notify.notify_waiters();
+
+    let timeout_dur = std::time::Duration::from_millis(timeout_ms);
+    let client = match validated.build_pinned_client(Some(timeout_dur), false) {
+        Ok(c) => c,
+        Err(err) => {
+            emit_proxy_event(&job, json!({ "type": "error", "status": 502, "message": err })).await;
+            finish_job(state, &job).await;
+            return;
         }
     };
     let header_pairs = normalize_forward_headers(&headers);
-    let mut req = state.proxy_http.request(method, &target).timeout(std::time::Duration::from_millis(timeout_ms));
+    let mut req = client.request(method, validated.url.as_str()).timeout(timeout_dur);
     for (k, v) in &header_pairs {
         if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
             req = req.header(name, val);
@@ -1145,13 +1303,20 @@ async fn fanout_job(state: &AppState, job_id: &str, target: String, headers: Val
             req = req.body(bytes);
         }
     }
-    let resp = req.send().await;
+    let resp = tokio::select! {
+        res = req.send() => res,
+        _ = job.abort.cancelled() => {
+            emit_proxy_event(&job, json!({ "type": "error", "status": 499, "message": "Proxy stream job aborted" })).await;
+            finish_job(state, &job).await;
+            return;
+        }
+    };
     let resp = match resp {
         Ok(resp) => resp,
         Err(err) => {
-            let aborted = state.proxy_jobs.clients.lock().await.get(job_id).map(|s| s.is_empty()).unwrap_or(true);
-            let message = if err.is_timeout() && aborted { "Proxy stream job aborted".to_string() } else { format!("{err}") };
-            emit(json!({ "type": "error", "status": 504, "message": message })).await;
+            let status = if err.is_timeout() { 504 } else { 502 };
+            let message = format!("{}", err.without_url());
+            emit_proxy_event(&job, json!({ "type": "error", "status": status, "message": message })).await;
             finish_job(state, &job).await;
             return;
         }
@@ -1164,33 +1329,35 @@ async fn fanout_job(state: &AppState, job_id: &str, target: String, headers: Val
         }
         filtered.insert(lower, json!(v.to_str().unwrap_or("")));
     }
-    emit(json!({ "type": "upstream_headers", "status": resp.status().as_u16(), "headers": Value::Object(filtered) })).await;
+    emit_proxy_event(&job, json!({ "type": "upstream_headers", "status": resp.status().as_u16(), "headers": Value::Object(filtered) })).await;
     let mut stream = resp.bytes_stream();
+    let mut stream_err: Option<(u16, String)> = None;
     loop {
         tokio::select! {
             chunk = stream.next() => match chunk {
                 Some(Ok(bytes)) if !bytes.is_empty() => {
-                    emit(json!({ "type": "chunk", "dataBase64": base64::engine::general_purpose::STANDARD.encode(&bytes) })).await;
+                    emit_proxy_event(&job, json!({ "type": "chunk", "dataBase64": base64::engine::general_purpose::STANDARD.encode(&bytes) })).await;
                 }
                 Some(Ok(_)) => {}
-                Some(Err(_)) | None => break,
+                Some(Err(err)) => {
+                    let st = if err.is_timeout() { 504 } else { 502 };
+                    stream_err = Some((st, format!("{}", err.without_url())));
+                    break;
+                }
+                None => break,
             },
-            _ = done_signal(state, &job) => break,
+            _ = job.abort.cancelled() => {
+                stream_err = Some((499, "Proxy stream job aborted".to_string()));
+                break;
+            }
         }
     }
-    emit(json!({ "type": "done" })).await;
+    if let Some((status, message)) = stream_err {
+        emit_proxy_event(&job, json!({ "type": "error", "status": status, "message": message })).await;
+    } else {
+        emit_proxy_event(&job, json!({ "type": "done" })).await;
+    }
     finish_job(state, &job).await;
-}
-
-async fn done_signal(state: &AppState, job: &ProxyJob) {
-    // Fires when the job is cancelled (DELETE /proxy-stream-jobs/:id).
-    let handle = state.proxy_jobs.clients.lock().await.get(&job.id).map(|_| job.notify.clone());
-    if let Some(notify) = handle {
-        loop {
-            notify.notified().await;
-        }
-    }
-    std::future::pending::<()>().await;
 }
 
 async fn finish_job(_state: &AppState, job: &ProxyJob) {
@@ -1222,9 +1389,10 @@ pub async fn create_proxy_stream_job_route(
         self_port: state.port.load(Ordering::Relaxed),
         redirect_hop: false,
     };
-    if let Err(err) = validate_outbound_target_url(&url, &policy).await {
-        return ssrf_response(err);
-    }
+    let validated = match validate_outbound_target_url(&url, &policy).await {
+        Ok(v) => v,
+        Err(err) => return ssrf_response(err),
+    };
     let method = body.get("method").and_then(|m| m.as_str()).unwrap_or("POST").to_uppercase();
     if !["POST", "GET", "PUT", "DELETE", "PATCH"].contains(&method.as_str()) {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid method" }))).into_response();
@@ -1233,45 +1401,60 @@ pub async fn create_proxy_stream_job_route(
     if body_base64.len() > PROXY_STREAM_MAX_BODY_BASE64_BYTES {
         return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": "Request body too large" }))).into_response();
     }
-    let job = {
+    let (job, heartbeat_sec) = {
         let mut jobs = state.proxy_jobs.jobs.lock().await;
-        let running = jobs.iter().filter(|j| j.state.load(Ordering::Relaxed) == 0).count();
-        if running >= PROXY_STREAM_MAX_ACTIVE_JOBS {
+        if jobs.len() >= PROXY_STREAM_MAX_ACTIVE_JOBS {
+            let now = now_ms();
+            let mut keep = Vec::with_capacity(jobs.len());
+            for j in jobs.drain(..) {
+                let is_done = j.state.load(Ordering::Relaxed) != 0;
+                let cleanup_at = j.cleanup_at.load(Ordering::Relaxed);
+                let reap = is_done && cleanup_at > 0 && now >= cleanup_at && j.inner.lock().await.clients.is_empty();
+                if !reap {
+                    keep.push(j);
+                }
+            }
+            *jobs = keep;
+        }
+        if jobs.len() >= PROXY_STREAM_MAX_ACTIVE_JOBS {
             return (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "Too many active stream jobs. Retry shortly." }))).into_response();
         }
         let heartbeat_sec = normalize_heartbeat_sec(body.get("heartbeatSec").and_then(|h| h.as_f64()));
         let timeout_ms = normalize_proxy_stream_timeout_ms(body.get("timeoutMs").and_then(|h| h.as_f64()));
         let job_id = uuid::Uuid::new_v4().to_string();
-        let job_id_for_run = job_id.clone();
-        let state_for_run = state.clone();
-        let fwd_headers = body.get("headers").cloned().unwrap_or(json!({}));
-        let url_for_run = url.clone();
-        let method_for_run = method.clone();
         let created = now_ms();
         let job = Arc::new(ProxyJob {
             id: job_id,
-            target: url,
-            kind: method,
+            target: validated.url.to_string(),
+            kind: method.clone(),
             created_at: created,
             updated_at: AtomicU64::new(created),
             cleanup_at: AtomicU64::new(0),
             timeout_ms,
+            heartbeat_sec,
             state: AtomicU8::new(0),
             bytes: AtomicU64::new(0),
             notify: Arc::new(tokio::sync::Notify::new()),
-            abort: tokio::sync::Mutex::new(None),
-            events: tokio::sync::Mutex::new(Vec::new()),
+            abort: tokio_util::sync::CancellationToken::new(),
+            inner: tokio::sync::Mutex::new(ProxyJobInner {
+                clients: Vec::new(),
+                events: Vec::new(),
+                bytes: 0,
+            }),
             done: Arc::new(tokio::sync::Notify::new()),
         });
         jobs.push(job.clone());
         drop(jobs);
-        let handle = tokio::spawn(async move {
-            fanout_job(&state_for_run, &job_id_for_run, url_for_run, fwd_headers, Method::from_bytes(method_for_run.as_bytes()).unwrap_or(Method::POST), body_base64, timeout_ms).await;
+        let state_for_run = state.clone();
+        let job_for_run = job.clone();
+        let fwd_headers = body.get("headers").cloned().unwrap_or(json!({}));
+        let method_parsed = Method::from_bytes(method.as_bytes()).unwrap_or(Method::POST);
+        tokio::spawn(async move {
+            fanout_job(&state_for_run, job_for_run, validated, fwd_headers, method_parsed, body_base64, timeout_ms).await;
         });
-        *job.abort.lock().await = Some(handle.abort_handle());
         (job, heartbeat_sec)
     };
-    Json(json!({ "jobId": job.0.id, "heartbeatSec": job.1 })).into_response()
+    Json(json!({ "jobId": job.id, "heartbeatSec": heartbeat_sec })).into_response()
 }
 
 pub async fn delete_proxy_stream_job(
@@ -1289,12 +1472,10 @@ pub async fn delete_proxy_stream_job(
     };
     if let Some(job) = job {
         job.state.store(1, Ordering::Relaxed);
-        if let Some(handle) = job.abort.lock().await.as_ref() {
-            handle.abort();
-        }
+        job.abort.cancel();
         job.notify.notify_waiters();
         job.done.notify_waiters();
-        state.proxy_jobs.clients.lock().await.remove(&job_id);
+        job.inner.lock().await.clients.clear();
     }
     Json(json!({ "success": true })).into_response()
 }
@@ -1303,14 +1484,15 @@ pub async fn proxy_stream_ws(State(state): State<Arc<AppState>>, ws: WebSocketUp
     if !is_same_host_ws_request(&headers) {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": "Forbidden origin" }))).into_response();
     }
-    let auth = auth_header(&headers).unwrap_or_else(|| crate::httpx::query_param_of(&query, "risu-auth").unwrap_or_default());
     let mut auth_headers = headers.clone();
-    if let Some(auth) = auth_header(&auth_headers).or_else(|| (auth.as_str() != "").then_some(auth)) {
-        match HeaderValue::from_str(&auth) {
-            Ok(val) => {
-                auth_headers.insert("risu-auth", val);
+    if auth_header(&auth_headers).is_none() {
+        if let Some(qa) = crate::httpx::query_param_of(&query, "risu-auth").filter(|s| !s.is_empty()) {
+            match HeaderValue::from_str(&qa) {
+                Ok(val) => {
+                    auth_headers.insert("risu-auth", val);
+                }
+                Err(_) => return bad_request("Invalid Authorization Header"),
             }
-            Err(_) => return bad_request("Invalid Authorization Header"),
         }
     }
     if let Err(fail) = check_auth(&state, &auth_headers, false) {
@@ -1322,16 +1504,17 @@ pub async fn proxy_stream_ws(State(state): State<Arc<AppState>>, ws: WebSocketUp
     };
     ws.on_upgrade(move |socket| async move {
         let (mut sink, mut stream) = socket.split();
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let (tx, mut rx) = mpsc::channel::<String>(64);
         let pending = {
-            let mut clients = state.proxy_jobs.clients.lock().await;
-            clients.entry(job_id.clone()).or_default().push(tx);
-            let taken = std::mem::take(&mut *job.events.lock().await);
+            let mut inner = job.inner.lock().await;
+            inner.clients.push(tx);
+            let taken = std::mem::take(&mut inner.events);
+            inner.bytes = 0;
             job.bytes.store(0, Ordering::Relaxed);
             taken
         };
         let accepted = serde_json::to_string(&json!({ "type": "job_accepted", "jobId": job_id })).unwrap();
-        let heartbeat = std::time::Duration::from_secs(normalize_heartbeat_sec(None));
+        let heartbeat = std::time::Duration::from_secs(job.heartbeat_sec.clamp(PROXY_STREAM_HEARTBEAT_MIN_SEC, PROXY_STREAM_HEARTBEAT_MAX_SEC));
         let mut send_ok = sink.send(axum::extract::ws::Message::Text(accepted.into())).await.is_ok();
         if send_ok {
             for event in pending {
@@ -1345,28 +1528,38 @@ pub async fn proxy_stream_ws(State(state): State<Arc<AppState>>, ws: WebSocketUp
         let mut close_echo: Option<Option<axum::extract::ws::CloseFrame>> = None;
         if send_ok {
             let mut tick = tokio::time::interval(heartbeat);
-            let notify = job.notify.clone();
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            let mut awaiting_pong = false;
             'outer: loop {
                 tokio::select! {
                     event = rx.recv() => match event {
-                        Some(event) => { if !event.is_empty() && sink.send(axum::extract::ws::Message::Text(event.into())).await.is_err() { break 'outer; } }
-                        _ => break 'outer,
-                    },
-                    _ = notify.notified() => {
-                        let drained = std::mem::take(&mut *job.events.lock().await);
-                        for event in drained {
-                            if sink.send(axum::extract::ws::Message::Text(event.into())).await.is_err() {
+                        Some(event) => {
+                            if !event.is_empty() && sink.send(axum::extract::ws::Message::Text(event.into())).await.is_err() {
                                 break 'outer;
                             }
                         }
-                        let _ = sink.send(axum::extract::ws::Message::Text(serde_json::to_string(&json!({ "type": "ping", "ts": now_ms() })).unwrap().into())).await;
-                    }
+                        None => break 'outer,
+                    },
+                    _ = job.abort.cancelled() => break 'outer,
                     _ = tick.tick() => {
-                        if sink.send(axum::extract::ws::Message::Text(serde_json::to_string(&json!({ "type": "ping", "ts": now_ms() })).unwrap().into())).await.is_err() {
+                        if awaiting_pong {
                             break 'outer;
                         }
+                        let ping_json = serde_json::to_string(&json!({ "type": "ping", "ts": now_ms() })).unwrap();
+                        if sink.send(axum::extract::ws::Message::Text(ping_json.into())).await.is_err() {
+                            break 'outer;
+                        }
+                        if sink.send(axum::extract::ws::Message::Ping(bytes::Bytes::new())).await.is_err() {
+                            break 'outer;
+                        }
+                        awaiting_pong = true;
                     }
                     msg = stream.next() => match msg {
+                        Some(Ok(axum::extract::ws::Message::Pong(_)))
+                        | Some(Ok(axum::extract::ws::Message::Ping(_))) => {
+                            awaiting_pong = false;
+                        }
                         Some(Ok(axum::extract::ws::Message::Close(frame))) => {
                             close_echo = Some(frame);
                             break 'outer;
@@ -1397,17 +1590,9 @@ pub async fn proxy_stream_ws(State(state): State<Arc<AppState>>, ws: WebSocketUp
         }
         drop(rx);
         let no_clients_left = {
-            let mut clients = state.proxy_jobs.clients.lock().await;
-            let empty = if let Some(list) = clients.get_mut(&job_id) {
-                list.retain(|c| !c.is_closed());
-                list.is_empty()
-            } else {
-                true
-            };
-            if empty {
-                clients.remove(&job_id);
-            }
-            empty
+            let mut inner = job.inner.lock().await;
+            inner.clients.retain(|c| !c.is_closed());
+            inner.clients.is_empty()
         };
         if no_clients_left && job.state.load(Ordering::Relaxed) != 0 {
             state.proxy_jobs.jobs.lock().await.retain(|j| j.id != job_id);
@@ -1422,55 +1607,32 @@ pub async fn gc_proxy_stream_jobs(state: Arc<AppState>) {
     loop {
         tick.tick().await;
         let now = now_ms();
-        let mut removed_ids = Vec::new();
-        {
-            let mut jobs = state.proxy_jobs.jobs.lock().await;
-            let mut keep = Vec::with_capacity(jobs.len());
-            for job in jobs.drain(..) {
-                let is_done = job.state.load(Ordering::Relaxed) != 0;
-                if is_done {
-                    let cleanup_at = job.cleanup_at.load(Ordering::Relaxed);
-                    if cleanup_at > 0 && now >= cleanup_at {
-                        removed_ids.push(job.id.clone());
-                        continue;
-                    }
-                } else {
-                    let updated = job.updated_at.load(Ordering::Relaxed);
-                    let stale_limit = job.timeout_ms.saturating_mul(2).max(PROXY_STREAM_DEFAULT_TIMEOUT_MS);
-                    if now.saturating_sub(updated) > stale_limit {
-                        if let Some(handle) = job.abort.lock().await.as_ref() {
-                            handle.abort();
-                        }
-                        removed_ids.push(job.id.clone());
-                        continue;
-                    }
+        let mut jobs = state.proxy_jobs.jobs.lock().await;
+        let mut keep = Vec::with_capacity(jobs.len());
+        for job in jobs.drain(..) {
+            let is_done = job.state.load(Ordering::Relaxed) != 0;
+            if is_done {
+                let cleanup_at = job.cleanup_at.load(Ordering::Relaxed);
+                let mut inner = job.inner.lock().await;
+                inner.clients.retain(|c| !c.is_closed());
+                if inner.clients.is_empty() && cleanup_at > 0 && now >= cleanup_at {
+                    continue;
                 }
-                keep.push(job);
+            } else {
+                let updated = job.updated_at.load(Ordering::Relaxed);
+                let stale_limit = job.timeout_ms.saturating_mul(2).max(PROXY_STREAM_DEFAULT_TIMEOUT_MS);
+                let hard_limit = job.timeout_ms.saturating_add(30_000);
+                if now.saturating_sub(updated) > stale_limit || now.saturating_sub(job.created_at) > hard_limit {
+                    job.state.store(1, Ordering::Relaxed);
+                    job.abort.cancel();
+                    job.inner.lock().await.clients.clear();
+                    job.done.notify_waiters();
+                    continue;
+                }
             }
-            *jobs = keep;
+            keep.push(job);
         }
-        if !removed_ids.is_empty() {
-            let mut clients = state.proxy_jobs.clients.lock().await;
-            for id in &removed_ids {
-                clients.remove(id);
-            }
-        }
-        let live_ids: HashSet<String> = state
-            .proxy_jobs
-            .jobs
-            .lock()
-            .await
-            .iter()
-            .map(|j| j.id.clone())
-            .collect();
-        let mut clients = state.proxy_jobs.clients.lock().await;
-        clients.retain(|id, list| {
-            if !live_ids.contains(id) {
-                return false;
-            }
-            list.retain(|c| !c.is_closed());
-            !list.is_empty()
-        });
+        *jobs = keep;
     }
 }
 
