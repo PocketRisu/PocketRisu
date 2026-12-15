@@ -103,27 +103,72 @@ fn navigate_main_window(app: &tauri::AppHandle, target_url: String) {
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
-    let target_json = serde_json::to_string(&target_url).unwrap_or_else(|_| "\"/\"".to_string());
-    // Perform navigation synchronously in JS right after setting the bypass flag to avoid racing
-    // WebView2's beforeunload prompt with a separate native navigate() call.
-    let script = format!(
-        "globalThis.__POCKETRISU_DESKTOP_NAVIGATING__ = true; window.location.assign({target_json});"
-    );
-    if window.eval(&script).is_err() {
-        if let Ok(url) = Url::parse(&target_url) {
-            let _ = window.navigate(url);
+    let on_loopback_origin = window
+        .url()
+        .ok()
+        .is_some_and(|cur| cur.scheme() == "http" && matches!(cur.host_str(), Some("127.0.0.1") | Some("localhost")));
+    if on_loopback_origin {
+        let target_json = serde_json::to_string(&target_url).unwrap_or_else(|_| "\"/\"".to_string());
+        // Perform navigation synchronously in JS right after setting the bypass flag to avoid racing
+        // WebView2's beforeunload prompt with a separate native navigate() call.
+        let script = format!(
+            "globalThis.__POCKETRISU_DESKTOP_NAVIGATING__ = true; window.location.assign({target_json});"
+        );
+        if window.eval(&script).is_ok() {
+            return;
         }
     }
+    if let Ok(url) = Url::parse(&target_url) {
+        let _ = window.navigate(url);
+    }
+}
+
+fn is_loopback_same_port(candidate: &url::Url, allowed: &url::Url) -> bool {
+    candidate.scheme() == allowed.scheme()
+        && candidate.username().is_empty()
+        && candidate.password().is_none()
+        && candidate.port_or_known_default() == allowed.port_or_known_default()
+        && matches!(candidate.host_str(), Some("127.0.0.1") | Some("localhost"))
+        && matches!(allowed.host_str(), Some("127.0.0.1") | Some("localhost"))
+}
+
+pub fn is_allowed_webview_navigation(url: &str, active_origin: &str, control_origin: &str) -> bool {
+    if url == "about:blank" {
+        return true;
+    }
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    if let Ok(active) = url::Url::parse(active_origin) {
+        if is_loopback_same_port(&parsed, &active) {
+            return true;
+        }
+    }
+    if let Ok(control) = url::Url::parse(control_origin) {
+        if is_loopback_same_port(&parsed, &control) && parsed.path() == "/__desktop/setup" {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn is_allowed_external_url(raw: &str) -> bool {
     if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return false;
     }
+    if raw.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("http:///"))
+        || raw.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("https:///"))
+    {
+        return false;
+    }
     let Ok(parsed) = url::Url::parse(raw) else {
         return false;
     };
-    matches!(parsed.scheme(), "http" | "https" | "mailto")
+    match parsed.scheme() {
+        "http" | "https" => parsed.host_str().is_some_and(|h| !h.is_empty()),
+        "mailto" => !raw.chars().any(|c| matches!(c, ' ' | '\t' | '"' | '\\' | '`')),
+        _ => false,
+    }
 }
 
 #[cfg(all(feature = "desktop-shell", desktop))]
@@ -134,11 +179,19 @@ fn open_external_url(url: &Url) {
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(raw).spawn();
+        if let Ok(mut child) = std::process::Command::new("open").arg(raw).spawn() {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = std::process::Command::new("xdg-open").arg(raw).spawn();
+        if let Ok(mut child) = std::process::Command::new("xdg-open").arg(raw).spawn() {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
     }
     #[cfg(target_os = "windows")]
     {
@@ -154,6 +207,31 @@ fn is_windows_reserved_stem(stem: &str) -> bool {
         || (upper.len() == 4
             && (upper.starts_with("COM") || upper.starts_with("LPT"))
             && matches!(upper.as_bytes()[3], b'1'..=b'9'))
+}
+
+fn truncate_filename_utf8(name: &str, max_bytes: usize) -> String {
+    if name.len() <= max_bytes {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(idx) if idx > 0 && name.len() - idx <= 32 => (&name[..idx], &name[idx..]),
+        _ => (name, ""),
+    };
+    let stem_budget = max_bytes.saturating_sub(ext.len());
+    let mut end = stem.len().min(stem_budget);
+    while end > 0 && !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    let truncated_stem = stem[..end].trim_end_matches(['.', ' ']);
+    if truncated_stem.is_empty() {
+        if ext.is_empty() {
+            "download.bin".to_string()
+        } else {
+            format!("download{ext}")
+        }
+    } else {
+        format!("{truncated_stem}{ext}")
+    }
 }
 
 pub(crate) fn sanitize_download_filename(desired_name: &str) -> String {
@@ -178,11 +256,12 @@ pub(crate) fn sanitize_download_filename(desired_name: &str) -> String {
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         return "download.bin".to_string();
     }
-    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    let bounded = truncate_filename_utf8(trimmed, 200);
+    let stem = bounded.split('.').next().unwrap_or(&bounded).trim_end();
     if is_windows_reserved_stem(stem) {
-        return format!("_{trimmed}");
+        return format!("_{bounded}");
     }
-    trimmed.to_string()
+    bounded
 }
 
 pub fn unique_download_path(dir: &Path, desired_name: &str) -> PathBuf {
@@ -210,7 +289,39 @@ pub fn unique_download_path(dir: &Path, desired_name: &str) -> PathBuf {
             return candidate;
         }
     }
-    initial
+    let uniq = uuid::Uuid::new_v4().simple();
+    let fallback_name = match ext {
+        Some(ext) => format!("{stem} ({uniq}).{ext}"),
+        None => format!("{stem} ({uniq})"),
+    };
+    dir.join(fallback_name)
+}
+
+#[cfg(feature = "desktop-shell")]
+async fn start_startup_error_server(error_message: String) -> std::io::Result<String> {
+    use axum::http::{header, HeaderValue};
+    use axum::response::{Html, IntoResponse};
+    use axum::Router;
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let port = listener.local_addr()?.port();
+    let escaped_err = crate::setup_page::escape_html(&error_message);
+    let html = format!(
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"UTF-8\" /><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\" /><title>PocketRisu — Startup Error</title><style>body{{margin:0;min-height:100vh;background:#111318;color:#eef1f7;font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,sans-serif;display:flex;align-items:center;justify-content:center;padding:24px;}}main{{max-width:620px;background:#1a1d24;border:1px solid rgba(248,113,113,.45);border-radius:14px;padding:28px;}}h1{{margin:0 0 12px;font-size:1.3rem;color:#f87171;}}pre{{white-space:pre-wrap;word-break:break-word;background:#12151c;border:1px solid #303645;border-radius:8px;padding:12px;font-size:.86rem;line-height:1.45;}}p{{color:#9aa3b5;line-height:1.5;}}</style></head><body><main><h1>PocketRisu failed to start</h1><pre>{escaped_err}</pre><p>Resolve any occupied origin port or custom CA certificate issue and relaunch PocketRisu.</p></main></body></html>"
+    );
+    let app = Router::new().fallback(move || {
+        let page = html.clone();
+        async move {
+            let mut res = Html(page).into_response();
+            res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            res.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+            res
+        }
+    });
+    tauri::async_runtime::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok(format!("http://127.0.0.1:{port}"))
 }
 
 #[cfg(feature = "desktop-shell")]
@@ -236,28 +347,37 @@ pub fn run() {
         };
 
         let app_version = app.package_info().version.to_string();
-        let bridge_handle = tauri::async_runtime::block_on(start_bridge(BridgeOptions {
+        let bridge_res = tauri::async_runtime::block_on(start_bridge(BridgeOptions {
             fixed_port: resolve_fixed_bridge_port(),
             config_dir,
             env_backend_url,
             asset_source,
             app_version,
             addr_file: resolve_addr_file(),
-        }))
-        .map_err(std::io::Error::other)?;
+        }));
 
-        let base_url = bridge_handle.active_base_url();
-        let control_origin_json = serde_json::to_string(&bridge_handle.control_base_url())?;
-        let desktop_token_json = serde_json::to_string(&bridge_handle.desktop_token)?;
-        let setup_bootstrap = format!(
-            "if (window.top === window && location.origin === {control_origin_json} && location.pathname === '/__desktop/setup') {{ Object.defineProperty(globalThis, '__POCKETRISU_SETUP_TOKEN__', {{ value: {desktop_token_json}, writable: false, configurable: false }}); }}"
-        );
-        let initial_url = Url::parse(&format!("{base_url}/"))
+        let (initial_url_str, setup_bootstrap, error_origin_only) = match bridge_res {
+            Ok(bridge_handle) => {
+                let base_url = bridge_handle.active_base_url();
+                let control_origin_json = serde_json::to_string(&bridge_handle.control_base_url())?;
+                let desktop_token_json = serde_json::to_string(&bridge_handle.desktop_token)?;
+                let setup_bootstrap = format!(
+                    "if (window.top === window && location.origin === {control_origin_json} && location.pathname === '/__desktop/setup') {{ Object.defineProperty(globalThis, '__POCKETRISU_SETUP_TOKEN__', {{ value: {desktop_token_json}, writable: false, configurable: false }}); }}"
+                );
+                app.manage(DesktopBridgeState {
+                    handle: Mutex::new(bridge_handle),
+                });
+                (format!("{base_url}/"), Some(setup_bootstrap), None)
+            }
+            Err(startup_err) => {
+                eprintln!("[PocketRisu Desktop] Startup error: {startup_err}");
+                let err_origin = tauri::async_runtime::block_on(start_startup_error_server(startup_err))?;
+                (format!("{err_origin}/"), None, Some(err_origin))
+            }
+        };
+
+        let initial_url = Url::parse(&initial_url_str)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
-
-        app.manage(DesktopBridgeState {
-            handle: Mutex::new(bridge_handle),
-        });
 
         #[cfg(desktop)]
         {
@@ -265,10 +385,31 @@ pub fn run() {
             app.set_menu(menu)?;
         }
 
-        #[allow(unused_mut)]
+        let app_handle_nav = app.handle().clone();
         let mut window_builder =
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(initial_url))
-                .initialization_script(&setup_bootstrap);
+            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(initial_url)).on_navigation(move |url| {
+                let target = url.as_str();
+                if let Some(ref err_origin) = error_origin_only {
+                    return is_allowed_webview_navigation(target, err_origin, "");
+                }
+                if let Some(state) = app_handle_nav.try_state::<DesktopBridgeState>() {
+                    if let Ok(guard) = state.handle.lock() {
+                        if is_allowed_webview_navigation(
+                            target,
+                            &guard.active_base_url(),
+                            &guard.control_base_url(),
+                        ) {
+                            return true;
+                        }
+                    }
+                }
+                #[cfg(desktop)]
+                open_external_url(url);
+                false
+            });
+        if let Some(ref script) = setup_bootstrap {
+            window_builder = window_builder.initialization_script(script);
+        }
 
         #[cfg(desktop)]
         {
@@ -418,6 +559,12 @@ mod tests {
             second.file_name().unwrap().to_str().unwrap(),
             "backup (1).bin"
         );
+
+        assert_eq!(sanitize_download_filename("CON .txt"), "_CON .txt");
+        let long_name = format!("{}.charx", "가".repeat(90));
+        let truncated = sanitize_download_filename(&long_name);
+        assert!(truncated.len() <= 200);
+        assert!(truncated.ends_with(".charx"));
     }
 
     #[test]
@@ -430,5 +577,22 @@ mod tests {
         assert!(!is_allowed_external_url("file:///etc/passwd"));
         assert!(!is_allowed_external_url("custom://open"));
         assert!(!is_allowed_external_url("https://example.com/\r\nbad"));
+        assert!(!is_allowed_external_url("mailto:user@example.com?subject=hi there"));
+        assert!(!is_allowed_external_url("mailto:\"bad\"@example.com"));
+        assert!(!is_allowed_external_url("http:///no-host"));
+    }
+
+    #[test]
+    fn enforces_webview_navigation_allowlist() {
+        let active = "http://127.0.0.1:18500";
+        let control = "http://127.0.0.1:49200";
+        assert!(is_allowed_webview_navigation("about:blank", active, control));
+        assert!(is_allowed_webview_navigation("http://127.0.0.1:18500/", active, control));
+        assert!(is_allowed_webview_navigation("http://localhost:18500/?force_app=1", active, control));
+        assert!(is_allowed_webview_navigation("http://127.0.0.1:49200/__desktop/setup", active, control));
+        assert!(!is_allowed_webview_navigation("http://127.0.0.1:49200/__desktop/api/status", active, control));
+        assert!(!is_allowed_webview_navigation("http://127.0.0.1:18501/", active, control));
+        assert!(!is_allowed_webview_navigation("https://evil.example/", active, control));
+        assert!(!is_allowed_webview_navigation("file:///etc/passwd", active, control));
     }
 }

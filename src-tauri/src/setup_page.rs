@@ -276,8 +276,8 @@ pub fn render_setup_page(app_version: &str, csp_nonce: &str) -> String {
       <ul>
         <li>
           <strong>Same PC (Windows / macOS):</strong> Run <code>pnpm runserver</code> or
-          <code>node server/node/server.cjs</code> (or the Rust <code>pocketrisu-server</code>) and use
-          <code>http://127.0.0.1:6001</code>.
+          <code>node server/node/server.cjs</code> and use <code>http://127.0.0.1:6001</code>, or run
+          Rust <code>pocketrisu-server</code> and use <code>http://127.0.0.1:16177</code>.
         </li>
         <li>
           <strong>Same Wi-Fi / LAN (Android / another PC):</strong> Enter
@@ -493,7 +493,7 @@ pub fn render_setup_page(app_version: &str, csp_nonce: &str) -> String {
     )
 }
 
-fn escape_html(input: &str) -> String {
+pub(crate) fn escape_html(input: &str) -> String {
     input
         .replace('&', "&amp;")
         .replace('<', "&lt;")

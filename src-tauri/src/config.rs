@@ -17,9 +17,10 @@ pub const ENV_BRIDGE_ADDR_FILE: &str = "POCKETRISU_DESKTOP_BRIDGE_ADDR_FILE";
 
 const CONFIG_FILENAME: &str = "backend.json";
 
-/// Stable non-privileged loopback port band below the IANA/Windows ephemeral port range (49152..65535).
-pub const STABLE_ORIGIN_PORT_BASE: u16 = 31_000;
-pub const STABLE_ORIGIN_PORT_SPAN: u16 = 16_000;
+/// Stable non-privileged loopback port band (`18000..29999`) below Linux/Android
+/// `ip_local_port_range` (`32768..60999`) and IANA/Windows ephemeral ports (`49152..65535`).
+pub const STABLE_ORIGIN_PORT_BASE: u16 = 18_000;
+pub const STABLE_ORIGIN_PORT_SPAN: u16 = 12_000;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

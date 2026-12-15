@@ -8,7 +8,7 @@ use crate::probe::{
     build_probe_client_with_ca_list, load_custom_ca_bundle_from_env, probe_backend, ProbeOutcome,
 };
 use crate::setup_page::render_setup_page;
-use axum::body::{Body, Bytes};
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::ws::{
     CloseFrame as AxumCloseFrame, Message as AxumWsMessage, WebSocket, WebSocketUpgrade,
 };
@@ -26,8 +26,9 @@ use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{oneshot, Mutex as TokioMutex};
+use tokio::sync::{oneshot, watch, Mutex as TokioMutex};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -39,10 +40,12 @@ use uuid::Uuid;
 
 pub const DESKTOP_TOKEN_HEADER: &str = "x-desktop-token";
 const CONTROL_LISTENER_KEY: &str = "__control__";
-const STAGED_DOWNLOAD_TTL: Duration = Duration::from_secs(60);
+const STAGED_DOWNLOAD_TTL: Duration = Duration::from_secs(180);
 const MAX_STAGED_DOWNLOADS: usize = 4;
-const MAX_STAGED_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;
-const MAX_TOTAL_STAGED_BYTES: usize = 256 * 1024 * 1024;
+const MAX_STAGED_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_TOTAL_STAGED_BYTES: u64 = 256 * 1024 * 1024;
+const STAGED_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const SMALL_PROXY_BODY_LIMIT: u64 = 64 * 1024;
 
 fn setup_page_csp(nonce: &str) -> String {
     format!(
@@ -61,7 +64,8 @@ pub enum AssetSource {
 }
 
 pub struct BridgeOptions {
-    /// When `Some(port)` with `port > 0`, pins the bridge to that explicit port.
+    /// Optional exclusion port (from `POCKETRISU_DESKTOP_BRIDGE_PORT`) so a newly bound stable
+    /// backend origin never reuses a legacy or explicitly avoided loopback port.
     /// When `None`, derives and persists a stable deterministic loopback port per backend URL
     /// so WebView `localStorage`/IndexedDB survive relaunches and stay isolated across backends.
     pub fixed_port: Option<u16>,
@@ -83,20 +87,29 @@ struct ActiveSelection {
 struct ManagedListener {
     addr: SocketAddr,
     origin: String,
+    cancel_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
 #[derive(Clone)]
 struct StagedDownload {
     filename: String,
-    bytes: Bytes,
+    file_path: PathBuf,
+    size: u64,
     created_at: std::time::Instant,
     nav_probed: bool,
+}
+
+#[derive(Default)]
+struct StagedDownloadStore {
+    entries: HashMap<String, StagedDownload>,
+    reserved_bytes: u64,
 }
 
 struct SharedBridgeCore {
     fixed_port: Option<u16>,
     config_dir: PathBuf,
+    staged_dir: PathBuf,
     env_backend_url: Option<String>,
     env_override_error: Option<String>,
     control_origin: String,
@@ -110,8 +123,11 @@ struct SharedBridgeCore {
     addr_file: Option<PathBuf>,
     active: StdRwLock<ActiveSelection>,
     shutdown_senders: StdMutex<HashMap<String, oneshot::Sender<()>>>,
+    listener_cancels: StdMutex<HashMap<String, watch::Sender<bool>>>,
     listeners: TokioMutex<HashMap<String, ManagedListener>>,
-    staged_downloads: StdMutex<HashMap<String, StagedDownload>>,
+    staged_downloads: StdMutex<StagedDownloadStore>,
+    #[allow(dead_code)]
+    static_etag_cache: StdRwLock<HashMap<String, String>>,
 }
 
 #[derive(Clone)]
@@ -134,6 +150,7 @@ struct ListenerState {
     core: Arc<SharedBridgeCore>,
     listen_port: u16,
     target: ListenerTarget,
+    cancel_rx: watch::Receiver<bool>,
 }
 
 pub struct BridgeHandle {
@@ -167,6 +184,16 @@ impl BridgeHandle {
     }
 
     pub fn shutdown(&mut self) {
+        let mut cancels = self
+            .core
+            .listener_cancels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (_, cancel_tx) in cancels.drain() {
+            let _ = cancel_tx.send(true);
+        }
+        drop(cancels);
+
         let mut senders = self
             .core
             .shutdown_senders
@@ -175,6 +202,24 @@ impl BridgeHandle {
         for (_, tx) in senders.drain() {
             let _ = tx.send(());
         }
+        drop(senders);
+
+        let paths: Vec<PathBuf> = {
+            let mut store = self
+                .core
+                .staged_downloads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            store
+                .entries
+                .drain()
+                .map(|(_, entry)| entry.file_path)
+                .collect()
+        };
+        for path in paths {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::remove_dir_all(&self.core.staged_dir);
     }
 }
 
@@ -248,23 +293,27 @@ fn build_ws_connector(ca_pem: Option<&[u8]>) -> Result<Option<WsConnector>, Stri
     if let Some(pem_bytes) = ca_pem {
         let pem_str = std::str::from_utf8(pem_bytes)
             .map_err(|err| format!("Custom CA PEM is not valid UTF-8: {err}"))?;
-        let begin_marker = "-----BEGIN CERTIFICATE-----";
-        let end_marker = "-----END CERTIFICATE-----";
-        let mut cursor = 0usize;
         let mut parsed_count = 0usize;
-        while let Some(begin_rel) = pem_str[cursor..].find(begin_marker) {
-            let begin_idx = cursor + begin_rel;
-            let Some(end_rel) = pem_str[begin_idx..].find(end_marker) else {
-                return Err("Custom CA PEM contains truncated certificate block".to_string());
-            };
-            let end_idx = begin_idx + end_rel + end_marker.len();
-            let cert = native_tls::Certificate::from_pem(pem_str[begin_idx..end_idx].as_bytes())
-                .map_err(|err| {
-                    format!("Failed to parse custom CA certificate for WebSocket TLS: {err}")
-                })?;
-            builder.add_root_certificate(cert);
-            parsed_count += 1;
-            cursor = end_idx;
+        for (begin_marker, end_marker) in [
+            ("-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----"),
+            ("-----BEGIN TRUSTED CERTIFICATE-----", "-----END TRUSTED CERTIFICATE-----"),
+            ("-----BEGIN X509 CERTIFICATE-----", "-----END X509 CERTIFICATE-----"),
+        ] {
+            let mut cursor = 0usize;
+            while let Some(begin_rel) = pem_str[cursor..].find(begin_marker) {
+                let begin_idx = cursor + begin_rel;
+                let Some(end_rel) = pem_str[begin_idx..].find(end_marker) else {
+                    return Err("Custom CA PEM contains truncated certificate block".to_string());
+                };
+                let end_idx = begin_idx + end_rel + end_marker.len();
+                let cert = native_tls::Certificate::from_pem(pem_str[begin_idx..end_idx].as_bytes())
+                    .map_err(|err| {
+                        format!("Failed to parse custom CA certificate for WebSocket TLS: {err}")
+                    })?;
+                builder.add_root_certificate(cert);
+                parsed_count += 1;
+                cursor = end_idx;
+            }
         }
         if parsed_count == 0 {
             return Err(
@@ -320,11 +369,21 @@ fn build_ws_connector(ca_pem: Option<&[u8]>) -> Result<Option<WsConnector>, Stri
 }
 
 pub async fn start_bridge(options: BridgeOptions) -> Result<BridgeHandle, String> {
-    let resolved = resolve_backend_config(&options.config_dir, options.env_backend_url.as_deref());
+    let config_dir_resolve = options.config_dir.clone();
+    let env_url_resolve = options.env_backend_url.clone();
+    let resolved = tokio::task::spawn_blocking(move || {
+        resolve_backend_config(&config_dir_resolve, env_url_resolve.as_deref())
+    })
+    .await
+    .map_err(|err| format!("Failed to load backend config: {err}"))?;
 
     if let Some(ref err) = resolved.env_override_error {
         eprintln!("[PocketRisu Desktop] {err}");
     }
+
+    let staged_dir = options.config_dir.join(".staged-downloads");
+    let staged_cleanup = staged_dir.clone();
+    let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(staged_cleanup)).await;
 
     let fixed_port = options.fixed_port.filter(|p| *p > 0);
     let mut reserved_for_control: HashSet<u16> = resolved.backend_ports.values().copied().collect();
@@ -336,8 +395,10 @@ pub async fn start_bridge(options: BridgeOptions) -> Result<BridgeHandle, String
     let mut client_builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .tcp_nodelay(true)
-        .tcp_keepalive(Some(Duration::from_secs(60)))
-        .pool_idle_timeout(Some(Duration::from_secs(90)))
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .tcp_keepalive_interval(Some(Duration::from_secs(10)))
+        .tcp_keepalive_retries(Some(3))
+        .pool_idle_timeout(Some(Duration::from_secs(4)))
         .pool_max_idle_per_host(16)
         .no_gzip()
         .no_brotli()
@@ -361,6 +422,7 @@ pub async fn start_bridge(options: BridgeOptions) -> Result<BridgeHandle, String
     let core = Arc::new(SharedBridgeCore {
         fixed_port,
         config_dir: options.config_dir,
+        staged_dir,
         env_backend_url: options.env_backend_url,
         env_override_error: resolved.env_override_error,
         control_origin: control_origin.clone(),
@@ -379,8 +441,10 @@ pub async fn start_bridge(options: BridgeOptions) -> Result<BridgeHandle, String
             port: 0,
         }),
         shutdown_senders: StdMutex::new(HashMap::new()),
+        listener_cancels: StdMutex::new(HashMap::new()),
         listeners: TokioMutex::new(HashMap::new()),
-        staged_downloads: StdMutex::new(HashMap::new()),
+        staged_downloads: StdMutex::new(StagedDownloadStore::default()),
+        static_etag_cache: StdRwLock::new(HashMap::new()),
     });
 
     let weak_core = Arc::downgrade(&core);
@@ -393,11 +457,14 @@ pub async fn start_bridge(options: BridgeOptions) -> Result<BridgeHandle, String
             let Some(strong_core) = weak_core.upgrade() else {
                 break;
             };
-            let mut guard = strong_core
-                .staged_downloads
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            purge_expired_staged_downloads(&mut guard);
+            let expired_paths = {
+                let mut store = strong_core
+                    .staged_downloads
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                purge_expired_staged_downloads(&mut store)
+            };
+            cleanup_staged_files(expired_paths).await;
         }
     });
 
@@ -486,9 +553,14 @@ async fn bind_stable_loopback_port(
     fixed_port: Option<u16>,
     control_port: u16,
 ) -> Result<TcpListener, String> {
-    let saved_ports = load_saved_config(config_dir)
-        .map(|cfg| cfg.backend_ports)
-        .unwrap_or_default();
+    let config_dir_owned = config_dir.to_path_buf();
+    let saved_ports = tokio::task::spawn_blocking(move || {
+        load_saved_config(&config_dir_owned)
+            .map(|cfg| cfg.backend_ports)
+            .unwrap_or_default()
+    })
+    .await
+    .map_err(|err| format!("Failed to load saved desktop config: {err}"))?;
 
     // If this backend already has a persisted origin port, bind that exact port.
     // Never silently replace an occupied persisted port, because switching origins would
@@ -503,8 +575,8 @@ async fn bind_stable_loopback_port(
                 format!(
                     "Saved desktop origin port 127.0.0.1:{persisted_port} for backend \
                      '{normalized_backend_url}' is already in use ({err}). Close the process \
-                     using that port (or another PocketRisu Desktop instance), or override with \
-                     {ENV_BRIDGE_PORT}."
+                     using that port (or another PocketRisu Desktop instance), or launch with \
+                     {ENV_BRIDGE_PORT}={persisted_port} to assign a fresh origin port."
                 )
             });
     }
@@ -557,6 +629,33 @@ async fn bind_stable_loopback_port(
     ))
 }
 
+async fn persist_switch_selection(
+    config_dir: &Path,
+    persist: SwitchPersist,
+    normalized: &str,
+    port_for_cfg: Option<u16>,
+) -> Result<(), SwitchError> {
+    let dir = config_dir.to_path_buf();
+    let url = normalized.to_string();
+    tokio::task::spawn_blocking(move || match persist {
+        SwitchPersist::StartupPortOnly => {
+            if let Some(p) = port_for_cfg {
+                persist_backend_port(&dir, &url, p).map_err(SwitchError::Storage)?;
+            }
+            Ok(())
+        }
+        SwitchPersist::SaveConfig => save_config_and_port(&dir, &url, port_for_cfg)
+            .map(|_| ())
+            .map_err(SwitchError::Storage),
+        SwitchPersist::ClearSavedConfig => {
+            clear_saved_config_and_persist_port(&dir, &url, port_for_cfg)
+                .map_err(SwitchError::Storage)
+        }
+    })
+    .await
+    .map_err(|err| SwitchError::Storage(format!("Failed saving desktop config: {err}")))?
+}
+
 async fn switch_backend_listener(
     core: &Arc<SharedBridgeCore>,
     backend_url: &str,
@@ -567,25 +666,12 @@ async fn switch_backend_listener(
         validate_and_normalize_backend_url(backend_url).map_err(SwitchError::Conflict)?;
     let listener_key = normalized.clone();
 
+    // Hold `core.listeners` through teardown + active update + addr_file write so concurrent
+    // switches serialize strictly end-to-end and never bind colliding ports or leave stale state.
     let mut listeners = core.listeners.lock().await;
     let (addr, origin) = if let Some(existing) = listeners.get(&listener_key) {
         let port_for_cfg = Some(existing.addr.port());
-        match persist {
-            SwitchPersist::StartupPortOnly => {
-                if let Some(p) = port_for_cfg {
-                    persist_backend_port(&core.config_dir, &normalized, p)
-                        .map_err(SwitchError::Storage)?;
-                }
-            }
-            SwitchPersist::SaveConfig => {
-                save_config_and_port(&core.config_dir, &normalized, port_for_cfg)
-                    .map_err(SwitchError::Storage)?;
-            }
-            SwitchPersist::ClearSavedConfig => {
-                clear_saved_config_and_persist_port(&core.config_dir, &normalized, port_for_cfg)
-                    .map_err(SwitchError::Storage)?;
-            }
-        }
+        persist_switch_selection(&core.config_dir, persist, &normalized, port_for_cfg).await?;
         (existing.addr, existing.origin.clone())
     } else {
         let tcp = bind_stable_loopback_port(
@@ -603,32 +689,19 @@ async fn switch_backend_listener(
         let port_for_cfg = Some(addr.port());
 
         // Persist BEFORE spawning the new task or updating active state so disk errors abort cleanly.
-        match persist {
-            SwitchPersist::StartupPortOnly => {
-                if let Some(p) = port_for_cfg {
-                    persist_backend_port(&core.config_dir, &normalized, p)
-                        .map_err(SwitchError::Storage)?;
-                }
-            }
-            SwitchPersist::SaveConfig => {
-                save_config_and_port(&core.config_dir, &normalized, port_for_cfg)
-                    .map_err(SwitchError::Storage)?;
-            }
-            SwitchPersist::ClearSavedConfig => {
-                clear_saved_config_and_persist_port(&core.config_dir, &normalized, port_for_cfg)
-                    .map_err(SwitchError::Storage)?;
-            }
-        }
+        persist_switch_selection(&core.config_dir, persist, &normalized, port_for_cfg).await?;
 
         let target = ListenerTarget::Pinned {
             backend_url: normalized.clone(),
             cookie_prefix: backend_cookie_prefix(&normalized),
         };
 
+        let (cancel_tx, cancel_rx) = watch::channel(false);
         let state = ListenerState {
             core: Arc::clone(core),
             listen_port: addr.port(),
             target,
+            cancel_rx,
         };
 
         let app = app_router(state);
@@ -638,6 +711,10 @@ async fn switch_backend_listener(
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(listener_key.clone(), shutdown_tx);
+        core.listener_cancels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(listener_key.clone(), cancel_tx.clone());
 
         let task = tokio::spawn(async move {
             let listener = tcp.tap_io(|stream| {
@@ -656,13 +733,14 @@ async fn switch_backend_listener(
             ManagedListener {
                 addr,
                 origin: origin.clone(),
+                cancel_tx,
                 task,
             },
         );
         (addr, origin)
     };
 
-    // Tear down any superseded non-active app listeners so idle sockets do not linger.
+    // Tear down any superseded non-active app listeners before releasing the lock.
     let stale_keys: Vec<String> = listeners
         .keys()
         .filter(|k| *k != &listener_key)
@@ -671,6 +749,11 @@ async fn switch_backend_listener(
     let mut stale_entries = Vec::new();
     for k in stale_keys {
         if let Some(entry) = listeners.remove(&k) {
+            core.listener_cancels
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&k);
+            let _ = entry.cancel_tx.send(true);
             if let Some(tx) = core
                 .shutdown_senders
                 .lock()
@@ -682,7 +765,6 @@ async fn switch_backend_listener(
             stale_entries.push(entry);
         }
     }
-    drop(listeners);
 
     for entry in stale_entries {
         let mut handle = entry.task;
@@ -703,7 +785,12 @@ async fn switch_backend_listener(
     }
 
     if let Some(ref addr_file) = core.addr_file {
-        let _ = write_addr_file_atomic(addr_file, &origin);
+        let addr_file_owned = addr_file.clone();
+        let origin_owned = origin.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            write_addr_file_atomic(&addr_file_owned, &origin_owned)
+        })
+        .await;
     }
 
     Ok((addr, origin))
@@ -960,7 +1047,7 @@ fn is_loopback_host(headers: &HeaderMap, expected_port: u16) -> bool {
 }
 
 fn collapse_leading_slashes(path: &str) -> String {
-    let trimmed = path.trim_start_matches('/');
+    let trimmed = path.trim_start_matches(['/', '\\']);
     if trimmed.is_empty() {
         "/".to_string()
     } else {
@@ -973,26 +1060,52 @@ fn rewrite_backend_redirect_location(
     target_base: &str,
     base_path: &str,
 ) -> Option<String> {
-    let target_trimmed = target_base.trim_end_matches('/');
-    if let Some(rest) = loc.strip_prefix(target_trimmed) {
-        if rest.is_empty() {
-            return Some("/".to_string());
-        }
-        if rest.starts_with('/') {
-            return Some(collapse_leading_slashes(rest));
-        }
-        if rest.starts_with('?') || rest.starts_with('#') {
-            return Some(format!("/{rest}"));
-        }
-    }
-
+    let raw = loc.trim();
     let normalized_base_path = base_path.trim_end_matches('/');
-    if !normalized_base_path.is_empty() {
-        if let Some(rest) = loc.strip_prefix(normalized_base_path) {
+
+    if let Ok(parsed) = Url::parse(raw) {
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return None;
+        }
+        let target_url = Url::parse(target_base.trim_end_matches('/')).ok()?;
+        if parsed.origin() != target_url.origin()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return None;
+        }
+        let mut rebuilt = parsed.path().to_string();
+        if let Some(q) = parsed.query() {
+            rebuilt.push('?');
+            rebuilt.push_str(q);
+        }
+        if let Some(f) = parsed.fragment() {
+            rebuilt.push('#');
+            rebuilt.push_str(f);
+        }
+        if normalized_base_path.is_empty() {
+            return Some(collapse_leading_slashes(&rebuilt));
+        }
+        if let Some(rest) = rebuilt.strip_prefix(normalized_base_path) {
             if rest.is_empty() {
                 return Some("/".to_string());
             }
             if rest.starts_with('/') {
+                return Some(collapse_leading_slashes(rest));
+            }
+            if rest.starts_with('?') || rest.starts_with('#') {
+                return Some(format!("/{rest}"));
+            }
+        }
+        return None;
+    }
+
+    if !normalized_base_path.is_empty() {
+        if let Some(rest) = raw.strip_prefix(normalized_base_path) {
+            if rest.is_empty() {
+                return Some("/".to_string());
+            }
+            if rest.starts_with('/') || rest.starts_with('\\') {
                 return Some(collapse_leading_slashes(rest));
             }
             if rest.starts_with('?') || rest.starts_with('#') {
@@ -1111,14 +1224,24 @@ fn verify_app_browser_isolation(
     headers: &HeaderMap,
     listen_port: u16,
     allow_same_site_navigation: bool,
+    require_origin: bool,
 ) -> Result<(), Response> {
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        if !is_allowed_loopback_origin(origin, listen_port) {
+    match headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        Some(origin) => {
+            if !is_allowed_loopback_origin(origin, listen_port) {
+                return Err(json_error(
+                    StatusCode::FORBIDDEN,
+                    "Cross-origin request rejected",
+                ));
+            }
+        }
+        None if require_origin => {
             return Err(json_error(
                 StatusCode::FORBIDDEN,
-                "Cross-origin request rejected",
+                "Missing Origin header on backend mutation request",
             ));
         }
+        None => {}
     }
     if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
         let allowed = site.eq_ignore_ascii_case("same-origin")
@@ -1409,8 +1532,80 @@ fn format_content_disposition_attachment(filename: &str) -> String {
     format!("attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}")
 }
 
-fn purge_expired_staged_downloads(map: &mut HashMap<String, StagedDownload>) {
-    map.retain(|_, item| item.created_at.elapsed() <= STAGED_DOWNLOAD_TTL);
+async fn cleanup_staged_files(paths: Vec<PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        for path in paths {
+            let _ = std::fs::remove_file(path);
+        }
+    })
+    .await;
+}
+
+fn purge_expired_staged_downloads(store: &mut StagedDownloadStore) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
+    store.entries.retain(|_, item| {
+        if item.created_at.elapsed() <= STAGED_DOWNLOAD_TTL {
+            true
+        } else {
+            removed.push(item.file_path.clone());
+            false
+        }
+    });
+    removed
+}
+
+struct UploadByteReservation {
+    core: Arc<SharedBridgeCore>,
+    bytes: u64,
+}
+
+impl Drop for UploadByteReservation {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            let mut store = self
+                .core
+                .staged_downloads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            store.reserved_bytes = store.reserved_bytes.saturating_sub(self.bytes);
+        }
+    }
+}
+
+struct TempFileGuard(Option<PathBuf>);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+struct DownloadStreamCleanup(Option<PathBuf>);
+
+impl Drop for DownloadStreamCleanup {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = std::fs::remove_file(path);
+                });
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+struct DownloadStreamState {
+    // Field order guarantees `file` closes BEFORE `_cleanup` unlinks it.
+    file: tokio::fs::File,
+    buf: Vec<u8>,
+    _cleanup: Option<DownloadStreamCleanup>,
 }
 
 async fn handle_stage_client_download(state: ListenerState, req: Request) -> Response {
@@ -1418,6 +1613,20 @@ async fn handle_stage_client_download(state: ListenerState, req: Request) -> Res
         verify_same_origin_headers(req.headers(), state.listen_port, "client download")
     {
         return resp;
+    }
+
+    if let Some(len) = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        if len > MAX_STAGED_DOWNLOAD_BYTES {
+            return json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Download payload exceeds size limit",
+            );
+        }
     }
 
     let raw_filename = req
@@ -1428,51 +1637,143 @@ async fn handle_stage_client_download(state: ListenerState, req: Request) -> Res
         .unwrap_or_else(|| "download.bin".to_string());
     let filename = crate::sanitize_download_filename(&raw_filename);
 
-    let bytes = match axum::body::to_bytes(req.into_body(), MAX_STAGED_DOWNLOAD_BYTES).await {
-        Ok(b) => b,
+    let id = Uuid::new_v4().simple().to_string();
+    let staged_dir = state.core.staged_dir.clone();
+    if tokio::fs::create_dir_all(&staged_dir).await.is_err() {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to create download staging directory",
+        );
+    }
+    let file_path = staged_dir.join(&id);
+    let mut temp_guard = TempFileGuard(Some(file_path.clone()));
+    let mut file = match tokio::fs::File::create(&file_path).await {
+        Ok(f) => f,
         Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to allocate staged download file",
+            );
+        }
+    };
+
+    let mut reservation = UploadByteReservation {
+        core: Arc::clone(&state.core),
+        bytes: 0,
+    };
+    let mut written: u64 = 0;
+    let mut data_stream = req.into_body().into_data_stream();
+    while let Some(chunk_res) = data_stream.next().await {
+        let Ok(chunk) = chunk_res else {
+            return json_error(StatusCode::BAD_REQUEST, "Download upload stream failed");
+        };
+        let chunk_len = chunk.len() as u64;
+        if chunk_len == 0 {
+            continue;
+        }
+        if written.saturating_add(chunk_len) > MAX_STAGED_DOWNLOAD_BYTES {
             return json_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "Download payload exceeds size limit",
             );
         }
-    };
+        let (reserved_ok, evicted_paths) = {
+            let mut store = state
+                .core
+                .staged_downloads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut evicted = purge_expired_staged_downloads(&mut store);
+            let mut completed_bytes: u64 = store.entries.values().map(|v| v.size).sum();
+            while completed_bytes
+                .saturating_add(store.reserved_bytes)
+                .saturating_add(chunk_len)
+                > MAX_TOTAL_STAGED_BYTES
+                && !store.entries.is_empty()
+            {
+                let Some(oldest_key) = store
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.created_at)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                if let Some(old_entry) = store.entries.remove(&oldest_key) {
+                    completed_bytes = completed_bytes.saturating_sub(old_entry.size);
+                    evicted.push(old_entry.file_path);
+                }
+            }
+            let fits = completed_bytes
+                .saturating_add(store.reserved_bytes)
+                .saturating_add(chunk_len)
+                <= MAX_TOTAL_STAGED_BYTES;
+            if fits {
+                store.reserved_bytes = store.reserved_bytes.saturating_add(chunk_len);
+                reservation.bytes = reservation.bytes.saturating_add(chunk_len);
+            }
+            (fits, evicted)
+        };
+        cleanup_staged_files(evicted_paths).await;
+        if !reserved_ok {
+            return json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Total staged downloads exceed capacity",
+            );
+        }
+        if file.write_all(&chunk).await.is_err() {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed writing staged download payload",
+            );
+        }
+        written = written.saturating_add(chunk_len);
+    }
 
-    let id = Uuid::new_v4().simple().to_string();
-    {
-        let incoming_len = bytes.len();
-        let mut guard = state
+    if file.flush().await.is_err() {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed flushing staged download payload",
+        );
+    }
+    drop(file);
+
+    let evicted_paths = {
+        let mut store = state
             .core
             .staged_downloads
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        purge_expired_staged_downloads(&mut guard);
-        let mut total_bytes: usize = guard.values().map(|v| v.bytes.len()).sum();
-        while (guard.len() >= MAX_STAGED_DOWNLOADS
-            || total_bytes.saturating_add(incoming_len) > MAX_TOTAL_STAGED_BYTES)
-            && !guard.is_empty()
-        {
-            let Some(oldest_key) = guard
+        let mut evicted = purge_expired_staged_downloads(&mut store);
+        while store.entries.len() >= MAX_STAGED_DOWNLOADS && !store.entries.is_empty() {
+            let Some(oldest_key) = store
+                .entries
                 .iter()
                 .min_by_key(|(_, v)| v.created_at)
                 .map(|(k, _)| k.clone())
             else {
                 break;
             };
-            if let Some(evicted) = guard.remove(&oldest_key) {
-                total_bytes = total_bytes.saturating_sub(evicted.bytes.len());
+            if let Some(old_entry) = store.entries.remove(&oldest_key) {
+                evicted.push(old_entry.file_path);
             }
         }
-        guard.insert(
+        store.reserved_bytes = store.reserved_bytes.saturating_sub(reservation.bytes);
+        reservation.bytes = 0;
+        store.entries.insert(
             id.clone(),
             StagedDownload {
                 filename: filename.clone(),
-                bytes,
+                file_path,
+                size: written,
                 created_at: std::time::Instant::now(),
                 nav_probed: false,
             },
         );
-    }
+        temp_guard.0 = None;
+        evicted
+    };
+    cleanup_staged_files(evicted_paths).await;
 
     json_no_store(serde_json::json!({
         "url": format!("/__client/download/{id}"),
@@ -1480,7 +1781,7 @@ async fn handle_stage_client_download(state: ListenerState, req: Request) -> Res
     }))
 }
 
-fn handle_fetch_staged_download(
+async fn handle_fetch_staged_download(
     state: ListenerState,
     id: &str,
     headers: &HeaderMap,
@@ -1503,46 +1804,83 @@ fn handle_fetch_staged_download(
             .map(|v| v.eq_ignore_ascii_case("navigate"))
             .unwrap_or(false);
 
-    let entry = {
-        let mut guard = state
+    let (entry, remove_file_on_finish, expired_paths) = {
+        let mut store = state
             .core
             .staged_downloads
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        purge_expired_staged_downloads(&mut guard);
+        let expired = purge_expired_staged_downloads(&mut store);
         if is_head {
-            guard.get(id).cloned()
+            (store.entries.get(id).cloned(), false, expired)
         } else if is_nav_probe {
-            match guard.get_mut(id) {
+            match store.entries.get_mut(id) {
                 Some(item) if !item.nav_probed => {
                     item.nav_probed = true;
-                    Some(item.clone())
+                    item.created_at = std::time::Instant::now();
+                    (Some(item.clone()), false, expired)
                 }
-                Some(_) => guard.remove(id),
-                None => None,
+                Some(_) => (store.entries.remove(id), true, expired),
+                None => (None, false, expired),
             }
         } else {
-            guard.remove(id)
+            (store.entries.remove(id), true, expired)
         }
     };
+    cleanup_staged_files(expired_paths).await;
 
     let Some(entry) = entry else {
         return StatusCode::NOT_FOUND.into_response();
     };
 
     let disposition = format_content_disposition_attachment(&entry.filename);
+    if is_head {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::CONTENT_DISPOSITION, disposition)
+            .header(header::CACHE_CONTROL, "no-store")
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+            .header(header::CONTENT_LENGTH, entry.size)
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    let file = match tokio::fs::File::open(&entry.file_path).await {
+        Ok(f) => f,
+        Err(_) => {
+            if remove_file_on_finish {
+                cleanup_staged_files(vec![entry.file_path]).await;
+            }
+            return StatusCode::NOT_FOUND.into_response();
+        }
+    };
+    let cleanup = if remove_file_on_finish {
+        Some(DownloadStreamCleanup(Some(entry.file_path)))
+    } else {
+        None
+    };
+    let stream_state = DownloadStreamState {
+        file,
+        buf: vec![0u8; STAGED_STREAM_CHUNK_BYTES],
+        _cleanup: cleanup,
+    };
+    let body_stream = futures_util::stream::unfold(stream_state, |mut st| async move {
+        match st.file.read(&mut st.buf).await {
+            Ok(0) => None,
+            Ok(n) => Some((Ok::<Bytes, std::io::Error>(Bytes::copy_from_slice(&st.buf[..n])), st)),
+            Err(err) => Some((Err(err), st)),
+        }
+    });
+
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(header::CONTENT_DISPOSITION, disposition)
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .header(header::CONTENT_LENGTH, entry.bytes.len())
-        .body(if is_head {
-            Body::empty()
-        } else {
-            Body::from(entry.bytes)
-        })
+        .header(header::CONTENT_LENGTH, entry.size)
+        .body(Body::from_stream(body_stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
@@ -1561,7 +1899,7 @@ async fn handle_fallback(State(state): State<ListenerState>, req: Request) -> Re
     }
     if let Some(id) = path.strip_prefix("/__client/download/") {
         if matches!(*req.method(), Method::GET | Method::HEAD) {
-            if let Err(resp) = verify_app_browser_isolation(req.headers(), state.listen_port, false)
+            if let Err(resp) = verify_app_browser_isolation(req.headers(), state.listen_port, false, false)
             {
                 return resp;
             }
@@ -1570,7 +1908,8 @@ async fn handle_fallback(State(state): State<ListenerState>, req: Request) -> Re
                 id,
                 req.headers(),
                 *req.method() == Method::HEAD,
-            );
+            )
+            .await;
         }
     }
     if matches_segment(&path, "/__client") {
@@ -1580,18 +1919,21 @@ async fn handle_fallback(State(state): State<ListenerState>, req: Request) -> Re
     let is_ws = is_websocket_upgrade(req.headers());
     let is_root_document = !is_ws
         && matches!(*req.method(), Method::GET | Method::HEAD)
-        && (path == "/" || path == "/index.html");
+        && normalize_asset_path(&path).as_deref() == Some("index.html");
     let open_setup = is_root_document
         && req
             .uri()
             .query()
             .map(|q| q.split('&').any(|pair| pair == "open_setup=1"))
             .unwrap_or(false);
+    let require_origin = is_backend_path(&path)
+        && !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
 
     if let Err(resp) = verify_app_browser_isolation(
         req.headers(),
         state.listen_port,
         is_root_document && !open_setup,
+        require_origin,
     ) {
         return resp;
     }
@@ -1608,6 +1950,7 @@ async fn handle_fallback(State(state): State<ListenerState>, req: Request) -> Re
             req,
             Some(&cookie_prefix),
             state.listen_port,
+            Some(state.cancel_rx.clone()),
         )
         .await;
     }
@@ -1636,6 +1979,12 @@ async fn handle_fallback(State(state): State<ListenerState>, req: Request) -> Re
             let (target_base, _) = state.resolve_target();
             let probe = probe_backend(&state.core.probe_client, &target_base).await;
             if !probe.is_compatible() {
+                if *req.method() != Method::GET || !is_top_level_document_navigation(req.headers()) {
+                    return json_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "PocketRisu backend is not ready",
+                    );
+                }
                 let setup_url = format!("{}/__desktop/setup", state.core.control_origin);
                 return Response::builder()
                     .status(StatusCode::FOUND)
@@ -1666,7 +2015,8 @@ async fn handle_websocket_proxy(state: ListenerState, req: Request) -> Response 
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| "/".to_string());
 
-    let (upstream_http_base, cookie_prefix) = if is_backend_path(&path) {
+    let is_backend_ws = is_backend_path(&path);
+    let (upstream_http_base, cookie_prefix) = if is_backend_ws {
         let (url, prefix) = state.resolve_target();
         (url, Some(prefix))
     } else {
@@ -1681,7 +2031,7 @@ async fn handle_websocket_proxy(state: ListenerState, req: Request) -> Response 
         }
     };
 
-    let upstream_ws_url = match build_ws_target_url(&upstream_http_base, &path_and_query) {
+    let upstream_ws_url = match build_ws_target_url(&upstream_http_base, &path_and_query, is_backend_ws) {
         Ok(url) => url,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
     };
@@ -1822,8 +2172,9 @@ async fn handle_websocket_proxy(state: ListenerState, req: Request) -> Response 
         ws_upgrade = ws_upgrade.protocols([selected_proto.to_string()]);
     }
 
+    let cancel_rx = state.cancel_rx.clone();
     ws_upgrade.on_upgrade(move |client_socket| async move {
-        pump_websockets(client_socket, upstream_stream).await;
+        pump_websockets(client_socket, upstream_stream, cancel_rx).await;
     })
 }
 
@@ -1831,8 +2182,11 @@ fn is_wire_close_code(code: u16) -> bool {
     !matches!(code, 1005 | 1006 | 1015)
 }
 
-async fn pump_websockets<S>(client_socket: WebSocket, upstream_socket: S)
-where
+async fn pump_websockets<S>(
+    client_socket: WebSocket,
+    upstream_socket: S,
+    mut cancel_rx: watch::Receiver<bool>,
+) where
     S: futures_util::Stream<Item = Result<TungsteniteMessage, TungsteniteError>>
         + futures_util::Sink<TungsteniteMessage, Error = TungsteniteError>
         + Unpin,
@@ -1853,7 +2207,7 @@ where
                 }
                 AxumWsMessage::Binary(bin) => TungsteniteMessage::Binary(bin),
                 AxumWsMessage::Ping(payload) => TungsteniteMessage::Ping(payload),
-                AxumWsMessage::Pong(payload) => TungsteniteMessage::Pong(payload),
+                AxumWsMessage::Pong(_) => continue,
                 AxumWsMessage::Close(frame) => {
                     let mapped_frame = frame.and_then(|cf| {
                         is_wire_close_code(cf.code).then(|| TungsteniteCloseFrame {
@@ -1864,6 +2218,7 @@ where
                     let _ = upstream_tx
                         .send(TungsteniteMessage::Close(mapped_frame))
                         .await;
+                    let _ = upstream_tx.flush().await;
                     break;
                 }
             };
@@ -1885,7 +2240,7 @@ where
                 }
                 TungsteniteMessage::Binary(bin) => AxumWsMessage::Binary(bin),
                 TungsteniteMessage::Ping(payload) => AxumWsMessage::Ping(payload),
-                TungsteniteMessage::Pong(payload) => AxumWsMessage::Pong(payload),
+                TungsteniteMessage::Pong(_) => continue,
                 TungsteniteMessage::Close(frame) => {
                     let mapped_frame = frame.and_then(|cf| {
                         let code: u16 = cf.code.into();
@@ -1895,6 +2250,7 @@ where
                         })
                     });
                     let _ = client_tx.send(AxumWsMessage::Close(mapped_frame)).await;
+                    let _ = client_tx.flush().await;
                     break;
                 }
                 TungsteniteMessage::Frame(_) => continue,
@@ -1905,10 +2261,40 @@ where
         }
     };
 
-    tokio::select! {
-        _ = client_to_upstream => {}
-        _ = upstream_to_client => {}
+    {
+        let mut c2u = std::pin::pin!(client_to_upstream);
+        let mut u2c = std::pin::pin!(upstream_to_client);
+        let mut c2u_first = false;
+        let mut u2c_first = false;
+        let mut cancelled = *cancel_rx.borrow();
+        if !cancelled {
+            tokio::select! {
+                _ = &mut c2u => { c2u_first = true; }
+                _ = &mut u2c => { u2c_first = true; }
+                res = cancel_rx.wait_for(|v| *v) => {
+                    if res.is_ok() {
+                        cancelled = true;
+                    }
+                }
+            }
+        }
+        if !cancelled {
+            let drain_budget = Duration::from_millis(300);
+            if c2u_first {
+                tokio::select! {
+                    _ = tokio::time::timeout(drain_budget, &mut u2c) => {}
+                    _ = cancel_rx.wait_for(|v| *v) => {}
+                }
+            } else if u2c_first {
+                tokio::select! {
+                    _ = tokio::time::timeout(drain_budget, &mut c2u) => {}
+                    _ = cancel_rx.wait_for(|v| *v) => {}
+                }
+            }
+        }
     }
+    let _ = client_tx.close().await;
+    let _ = upstream_tx.close().await;
 }
 
 fn check_subpath_containment(base_path: &str, raw_path: &str) -> Result<(), String> {
@@ -1950,6 +2336,7 @@ fn build_scoped_target_url(
     base_url: &str,
     path_and_query: &str,
     websocket: bool,
+    require_backend_prefix: bool,
 ) -> Result<String, String> {
     let base_trimmed = base_url.trim_end_matches('/');
     let mut base_parsed = Url::parse(base_trimmed)
@@ -2011,16 +2398,35 @@ fn build_scoped_target_url(
         ));
     }
 
+    if require_backend_prefix {
+        let rel_path = if base_path.is_empty() {
+            target.path()
+        } else {
+            target.path().strip_prefix(base_path).unwrap_or("")
+        };
+        if !is_backend_path(rel_path) {
+            return Err("Request path escapes allowed backend route prefix".to_string());
+        }
+    }
+
     Ok(target.to_string())
 }
 
-fn build_http_target_url(base_url: &str, uri: &Uri) -> Result<String, String> {
+fn build_http_target_url(
+    base_url: &str,
+    uri: &Uri,
+    require_backend_prefix: bool,
+) -> Result<String, String> {
     let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
-    build_scoped_target_url(base_url, path_and_query, false)
+    build_scoped_target_url(base_url, path_and_query, false, require_backend_prefix)
 }
 
-fn build_ws_target_url(base_url: &str, path_and_query: &str) -> Result<String, String> {
-    build_scoped_target_url(base_url, path_and_query, true)
+fn build_ws_target_url(
+    base_url: &str,
+    path_and_query: &str,
+    require_backend_prefix: bool,
+) -> Result<String, String> {
+    build_scoped_target_url(base_url, path_and_query, true, require_backend_prefix)
 }
 
 fn is_hop_by_hop_header(name: &HeaderName) -> bool {
@@ -2080,12 +2486,25 @@ fn rewrite_loopback_origin_header(
     None
 }
 
+fn is_disallowed_external_redirect(parsed: &Url) -> bool {
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return true;
+    }
+    match parsed.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => true,
+    }
+}
+
 async fn proxy_http_request(
     client: &reqwest::Client,
     target_base: &str,
     req: Request,
     backend_cookie_prefix: Option<&str>,
     listen_port: u16,
+    mut cancel_rx: Option<watch::Receiver<bool>>,
 ) -> Response {
     let is_backend = backend_cookie_prefix.is_some();
     let backend_base_path = if is_backend {
@@ -2100,7 +2519,7 @@ async fn proxy_http_request(
     };
 
     let (parts, body) = req.into_parts();
-    let target_url = match build_http_target_url(target_base, &parts.uri) {
+    let target_url = match build_http_target_url(target_base, &parts.uri, is_backend) {
         Ok(url) => url,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
     };
@@ -2110,6 +2529,7 @@ async fn proxy_http_request(
         Err(_) => return json_error(StatusCode::METHOD_NOT_ALLOWED, "Unsupported HTTP method"),
     };
 
+    let is_get_or_head = matches!(parts.method, Method::GET | Method::HEAD);
     let mut outgoing = client.request(reqwest_method, &target_url);
     let req_conn_tokens = extract_connection_tokens(&parts.headers);
 
@@ -2117,6 +2537,9 @@ async fn proxy_http_request(
     for (name, value) in &parts.headers {
         let lower_name = name.as_str().to_ascii_lowercase();
         if is_hop_by_hop_header(name) || req_conn_tokens.contains(&lower_name) {
+            continue;
+        }
+        if is_get_or_head && name == header::CONTENT_LENGTH {
             continue;
         }
         if name == header::COOKIE {
@@ -2152,12 +2575,41 @@ async fn proxy_http_request(
         outgoing = outgoing.header(header::COOKIE.as_str(), combined_cookies.join("; "));
     }
 
-    if !matches!(parts.method, Method::GET | Method::HEAD) {
-        let stream = body.into_data_stream();
-        outgoing = outgoing.body(reqwest::Body::wrap_stream(stream));
+    if !is_get_or_head {
+        let hint = body.size_hint();
+        if body.is_end_stream() || hint.exact() == Some(0) {
+            // Leave body unset so bodyless DELETE/OPTIONS do not emit Transfer-Encoding: chunked.
+        } else if hint.exact().is_some_and(|n| n <= SMALL_PROXY_BODY_LIMIT) {
+            match axum::body::to_bytes(body, SMALL_PROXY_BODY_LIMIT as usize).await {
+                Ok(bytes) if !bytes.is_empty() => {
+                    outgoing = outgoing.body(bytes);
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    return json_error(StatusCode::BAD_REQUEST, "Failed reading request body");
+                }
+            }
+        } else {
+            let stream = body.into_data_stream();
+            outgoing = outgoing.body(reqwest::Body::wrap_stream(stream));
+        }
     }
 
-    let upstream_resp = match outgoing.send().await {
+    let upstream_res = if let Some(ref mut rx) = cancel_rx {
+        if *rx.borrow() {
+            return json_error(StatusCode::SERVICE_UNAVAILABLE, "Bridge listener closed");
+        }
+        tokio::select! {
+            res = outgoing.send() => res,
+            _ = rx.wait_for(|v| *v) => {
+                return json_error(StatusCode::SERVICE_UNAVAILABLE, "Bridge listener closed");
+            }
+        }
+    } else {
+        outgoing.send().await
+    };
+
+    let upstream_resp = match upstream_res {
         Ok(resp) => resp,
         Err(err) => {
             let label = if is_backend {
@@ -2215,12 +2667,22 @@ async fn proxy_http_request(
                             continue;
                         }
                     }
-                    if raw_loc.trim_start().starts_with("//") {
-                        let safe_loc = collapse_leading_slashes(raw_loc.trim_start());
+                    let trimmed_loc = raw_loc.trim_start();
+                    if trimmed_loc.starts_with("//")
+                        || trimmed_loc.starts_with("/\\")
+                        || trimmed_loc.starts_with("\\/")
+                        || trimmed_loc.starts_with("\\\\")
+                    {
+                        let safe_loc = collapse_leading_slashes(trimmed_loc);
                         if let Ok(hv) = HeaderValue::from_str(&safe_loc) {
                             headers_mut.append(header::LOCATION, hv);
                         }
                         continue;
+                    }
+                    if let Ok(parsed_loc) = Url::parse(trimmed_loc) {
+                        if is_disallowed_external_redirect(&parsed_loc) {
+                            continue;
+                        }
                     }
                 }
             }
@@ -2228,7 +2690,24 @@ async fn proxy_http_request(
         }
     }
 
-    let response_body = Body::from_stream(upstream_resp.bytes_stream());
+    let response_body = if let Some(rx) = cancel_rx {
+        let stream = upstream_resp.bytes_stream();
+        Body::from_stream(futures_util::stream::unfold(
+            (stream, rx),
+            |(mut stream, mut rx)| async move {
+                if *rx.borrow() {
+                    return None;
+                }
+                let next_item = tokio::select! {
+                    item = stream.next() => item,
+                    _ = rx.wait_for(|v| *v) => None,
+                };
+                next_item.map(|res| (res, (stream, rx)))
+            },
+        ))
+    } else {
+        Body::from_stream(upstream_resp.bytes_stream())
+    };
     builder
         .body(response_body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
@@ -2259,6 +2738,7 @@ async fn serve_frontend(state: &ListenerState, req: Request, inject_globals: boo
                 req,
                 None,
                 state.listen_port,
+                Some(state.cancel_rx.clone()),
             )
             .await
         }
@@ -2270,14 +2750,36 @@ async fn serve_frontend(state: &ListenerState, req: Request, inject_globals: boo
             let Some(asset_path) = normalize_asset_path(req.uri().path()) else {
                 return StatusCode::NOT_FOUND.into_response();
             };
-            let Some(asset) = app_handle.asset_resolver().get(asset_path.clone()) else {
-                return StatusCode::NOT_FOUND.into_response();
-            };
             let if_none_match = req
                 .headers()
                 .get(header::IF_NONE_MATCH)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
+            if !inject_globals {
+                if let (Some(hdr), Ok(cache)) =
+                    (if_none_match.as_deref(), state.core.static_etag_cache.read())
+                {
+                    if let Some(cached_etag) = cache.get(&asset_path) {
+                        if if_none_match_matches(hdr, cached_etag) {
+                            let cache_control = if asset_path.starts_with("assets/") {
+                                "public, max-age=31536000, immutable"
+                            } else {
+                                "no-cache"
+                            };
+                            return Response::builder()
+                                .status(StatusCode::NOT_MODIFIED)
+                                .header(header::CACHE_CONTROL, cache_control)
+                                .header(header::ETAG, cached_etag.as_str())
+                                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                                .body(Body::empty())
+                                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                        }
+                    }
+                }
+            }
+            let Some(asset) = app_handle.asset_resolver().get(asset_path.clone()) else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
 
             build_static_asset_response(
                 asset.bytes,
@@ -2287,6 +2789,7 @@ async fn serve_frontend(state: &ListenerState, req: Request, inject_globals: boo
                 backend_insecure,
                 *req.method() == Method::HEAD,
                 if_none_match.as_deref(),
+                Some(&state.core.static_etag_cache),
             )
         }
         AssetSource::Directory(root_dir) => {
@@ -2296,21 +2799,29 @@ async fn serve_frontend(state: &ListenerState, req: Request, inject_globals: boo
             let Some(asset_path) = normalize_asset_path(req.uri().path()) else {
                 return StatusCode::NOT_FOUND.into_response();
             };
-            let Some(file_path) = resolve_safe_file(root_dir, &asset_path) else {
-                return StatusCode::NOT_FOUND.into_response();
-            };
-            let Ok(bytes) = tokio::fs::read(&file_path).await else {
-                return StatusCode::NOT_FOUND.into_response();
-            };
-            let mime = mime_guess::from_path(&file_path)
-                .first_or_octet_stream()
-                .essence_str()
-                .to_string();
+            let is_head = *req.method() == Method::HEAD;
             let if_none_match = req
                 .headers()
                 .get(header::IF_NONE_MATCH)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
+            let root = root_dir.clone();
+            let rel = asset_path.clone();
+            let read_res = tokio::task::spawn_blocking(move || {
+                let file_path = resolve_safe_file(&root, &rel)?;
+                let bytes = std::fs::read(&file_path).ok()?;
+                let mime = mime_guess::from_path(&file_path)
+                    .first_or_octet_stream()
+                    .essence_str()
+                    .to_string();
+                Some((bytes, mime))
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some((bytes, mime)) = read_res else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
 
             build_static_asset_response(
                 bytes,
@@ -2318,8 +2829,9 @@ async fn serve_frontend(state: &ListenerState, req: Request, inject_globals: boo
                 &asset_path,
                 inject_globals,
                 backend_insecure,
-                *req.method() == Method::HEAD,
+                is_head,
                 if_none_match.as_deref(),
+                None,
             )
         }
     }
@@ -2331,7 +2843,7 @@ async fn serve_vite_injected_html(
     req: Request,
     backend_insecure: bool,
 ) -> Response {
-    let target_url = match build_http_target_url(dev_url, req.uri()) {
+    let target_url = match build_http_target_url(dev_url, req.uri(), false) {
         Ok(u) => u,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
     };
@@ -2340,14 +2852,23 @@ async fn serve_vite_injected_html(
     let resp = match client.get(&target_url).send().await {
         Ok(r) => r,
         Err(err) => {
+            let escaped_dev_url = crate::setup_page::escape_html(dev_url);
+            let escaped_err = crate::setup_page::escape_html(&err.to_string());
             let html = format!(
                 "<!DOCTYPE html><html><body style=\"font-family:sans-serif;background:#111318;color:#eef1f7;padding:32px;\">\
                  <h2>Vite dev server unavailable</h2>\
-                 <p>Could not reach Vite dev server at <code>{dev_url}</code> ({err}).</p>\
+                 <p>Could not reach Vite dev server at <code>{escaped_dev_url}</code> ({escaped_err}).</p>\
                  <p>Start desktop development with <code>pnpm run tauri:dev</code> or build a packaged binary with <code>pnpm run tauri:build</code>.</p>\
                  </body></html>"
             );
-            return (StatusCode::BAD_GATEWAY, Html(html)).into_response();
+            let mut res = (StatusCode::BAD_GATEWAY, Html(html)).into_response();
+            res.headers_mut().insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            res.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return res;
         }
     };
 
@@ -2369,6 +2890,8 @@ async fn serve_vite_injected_html(
         .status(status)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::REFERRER_POLICY, "same-origin")
         .header(header::CONTENT_LENGTH, bytes.len())
         .body(if is_head {
             Body::empty()
@@ -2425,8 +2948,10 @@ fn resolve_safe_file(root: &Path, rel: &str) -> Option<PathBuf> {
             _ => return None,
         }
     }
-    if joined.is_file() {
-        Some(joined)
+    let canon_root = std::fs::canonicalize(root).ok()?;
+    let canon_joined = std::fs::canonicalize(&joined).ok()?;
+    if canon_joined.starts_with(&canon_root) && canon_joined.is_file() {
+        Some(canon_joined)
     } else {
         None
     }
@@ -2454,6 +2979,7 @@ fn if_none_match_matches(header_val: &str, etag: &str) -> bool {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_static_asset_response(
     bytes: Vec<u8>,
     mime: &str,
@@ -2462,6 +2988,7 @@ fn build_static_asset_response(
     backend_insecure: bool,
     is_head: bool,
     if_none_match: Option<&str>,
+    etag_cache: Option<&StdRwLock<HashMap<String, String>>>,
 ) -> Response {
     let (final_bytes, content_type, cache_control) = if inject_globals {
         let html = String::from_utf8_lossy(&bytes);
@@ -2478,6 +3005,8 @@ fn build_static_asset_response(
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, content_type)
             .header(header::CACHE_CONTROL, cache_control)
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+            .header(header::REFERRER_POLICY, "same-origin")
             .header(header::CONTENT_LENGTH, final_bytes.len())
             .body(if is_head {
                 Body::empty()
@@ -2488,11 +3017,17 @@ fn build_static_asset_response(
     }
 
     let etag = compute_static_asset_etag(&final_bytes);
+    if let Some(cache) = etag_cache {
+        if let Ok(mut guard) = cache.write() {
+            guard.insert(asset_path.to_string(), etag.clone());
+        }
+    }
     if if_none_match.is_some_and(|hdr| if_none_match_matches(hdr, &etag)) {
         return Response::builder()
             .status(StatusCode::NOT_MODIFIED)
             .header(header::CACHE_CONTROL, cache_control)
             .header(header::ETAG, etag)
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
             .body(Body::empty())
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
@@ -2502,6 +3037,7 @@ fn build_static_asset_response(
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CACHE_CONTROL, cache_control)
         .header(header::ETAG, etag)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::CONTENT_LENGTH, final_bytes.len())
         .body(if is_head {
             Body::empty()
@@ -2756,6 +3292,32 @@ mod tests {
             .as_deref(),
             Some("/evil.example/phish")
         );
+        assert_eq!(
+            rewrite_backend_redirect_location(
+                "HTTPS://RISU.EXAMPLE.COM:443/subpath/api/done?ok=1",
+                "https://risu.example.com/subpath",
+                "/subpath",
+            )
+            .as_deref(),
+            Some("/api/done?ok=1")
+        );
+        assert_eq!(
+            rewrite_backend_redirect_location(
+                "https://risu.example.com/subpath/\\evil.example",
+                "https://risu.example.com/subpath",
+                "/subpath",
+            )
+            .as_deref(),
+            Some("/evil.example")
+        );
+        assert_eq!(
+            rewrite_backend_redirect_location(
+                "javascript:alert(1)",
+                "https://risu.example.com/subpath",
+                "/subpath",
+            ),
+            None
+        );
     }
 
     #[test]
@@ -2778,21 +3340,28 @@ mod tests {
 
         // Normal paths and dot segments staying inside the configured subpath remain allowed.
         assert_eq!(
-            build_http_target_url(base, &"/api/test_auth".parse::<Uri>().unwrap()).unwrap(),
+            build_http_target_url(base, &"/api/test_auth".parse::<Uri>().unwrap(), true).unwrap(),
             "https://risu.example.com/risu/api/test_auth"
         );
         assert_eq!(
             build_http_target_url(
                 base,
-                &"/api/v1/../v2?next=../../other".parse::<Uri>().unwrap()
+                &"/api/v1/../v2?next=../../other".parse::<Uri>().unwrap(),
+                true
             )
             .unwrap(),
             "https://risu.example.com/risu/api/v2?next=../../other"
         );
         assert_eq!(
-            build_ws_target_url(base, "/proxy-stream-jobs/job-1/ws?risu-auth=tok").unwrap(),
+            build_ws_target_url(base, "/proxy-stream-jobs/job-1/ws?risu-auth=tok", true).unwrap(),
             "wss://risu.example.com/risu/proxy-stream-jobs/job-1/ws?risu-auth=tok"
         );
+        assert!(build_http_target_url(
+            "https://risu.example.com",
+            &"/api/../healthz".parse::<Uri>().unwrap(),
+            true
+        )
+        .is_err());
 
         // Same-host dot-segment escapes (raw, encoded, slash-encoded, backslash, prefix-sibling) are rejected.
         for bad_http in [
@@ -2807,11 +3376,11 @@ mod tests {
         ] {
             let uri: Uri = bad_http.parse().unwrap();
             assert!(
-                build_http_target_url(base, &uri).is_err(),
+                build_http_target_url(base, &uri, true).is_err(),
                 "expected HTTP subpath escape to be rejected: {bad_http}"
             );
             assert!(
-                build_http_target_url(nested_base, &uri).is_err(),
+                build_http_target_url(nested_base, &uri, true).is_err(),
                 "expected nested HTTP subpath escape to be rejected: {bad_http}"
             );
         }
@@ -2826,7 +3395,7 @@ mod tests {
             "@evil.example/ws",
         ] {
             assert!(
-                build_ws_target_url(base, bad_ws).is_err(),
+                build_ws_target_url(base, bad_ws, true).is_err(),
                 "expected WS subpath escape to be rejected: {bad_ws}"
             );
         }

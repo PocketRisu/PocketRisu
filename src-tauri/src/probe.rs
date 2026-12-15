@@ -1,7 +1,9 @@
 use crate::config::ENV_BACKEND_CA_CERT;
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::path::Path;
 use std::time::{Duration, Instant};
+
+const MAX_PROBE_BODY_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -76,13 +78,76 @@ pub fn load_custom_ca_bundle(path: &Path) -> Result<CustomCaBundle, String> {
             path.display()
         ));
     }
-    let mut validator = reqwest::Client::builder();
-    for cert in &reqwest_certs {
-        validator = validator.add_root_certificate(cert.clone());
+    #[cfg(not(windows))]
+    {
+        use rustls_pki_types::pem::PemObject;
+        use rustls_pki_types::CertificateDer;
+
+        let mut root_store = rustls::RootCertStore::empty();
+        let mut parsed_count = 0usize;
+        for item in CertificateDer::pem_slice_iter(&pem) {
+            let cert = item.map_err(|err| {
+                format!(
+                    "Failed to parse PEM CA certificate '{}': {err}",
+                    path.display()
+                )
+            })?;
+            root_store.add(cert).map_err(|err| {
+                format!(
+                    "Failed to parse PEM CA certificate '{}': {err}",
+                    path.display()
+                )
+            })?;
+            parsed_count += 1;
+        }
+        if parsed_count == 0 {
+            return Err(format!(
+                "Failed to parse PEM CA certificate '{}': no PEM certificates found",
+                path.display()
+            ));
+        }
     }
-    validator.build().map_err(|err| {
-        format!("Failed to parse PEM CA certificate '{}': {err}", path.display())
-    })?;
+    #[cfg(windows)]
+    {
+        let pem_str = std::str::from_utf8(&pem).map_err(|err| {
+            format!(
+                "Failed to parse PEM CA certificate '{}': {err}",
+                path.display()
+            )
+        })?;
+        let mut parsed_count = 0usize;
+        for (begin_marker, end_marker) in [
+            ("-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----"),
+            ("-----BEGIN TRUSTED CERTIFICATE-----", "-----END TRUSTED CERTIFICATE-----"),
+            ("-----BEGIN X509 CERTIFICATE-----", "-----END X509 CERTIFICATE-----"),
+        ] {
+            let mut cursor = 0usize;
+            while let Some(begin_rel) = pem_str[cursor..].find(begin_marker) {
+                let begin_idx = cursor + begin_rel;
+                let Some(end_rel) = pem_str[begin_idx..].find(end_marker) else {
+                    return Err(format!(
+                        "Failed to parse PEM CA certificate '{}': truncated certificate block",
+                        path.display()
+                    ));
+                };
+                let end_idx = begin_idx + end_rel + end_marker.len();
+                native_tls::Certificate::from_pem(pem_str[begin_idx..end_idx].as_bytes()).map_err(|err| {
+                    format!(
+                        "Failed to parse PEM CA certificate '{}': {err}",
+                        path.display()
+                    )
+                })?;
+                parsed_count += 1;
+                cursor = end_idx;
+            }
+        }
+        if parsed_count == 0 {
+            return Err(format!(
+                "Failed to parse PEM CA certificate '{}': no PEM certificates found",
+                path.display()
+            ));
+        }
+    }
     Ok(CustomCaBundle { pem, reqwest_certs })
 }
 
@@ -144,6 +209,29 @@ pub fn build_probe_client(timeout: Duration) -> Result<reqwest::Client, String> 
     build_probe_client_with_ca_list(timeout, &certs)
 }
 
+async fn read_json_bounded<T: DeserializeOwned>(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<T, String> {
+    if let Some(len) = response.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!("response exceeds {max_bytes} byte limit"));
+        }
+    }
+    let mut buf = Vec::with_capacity(response.content_length().unwrap_or(0).min(max_bytes as u64) as usize);
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| format!("failed reading response chunk: {err}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("response exceeds {max_bytes} byte limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice::<T>(&buf).map_err(|err| format!("invalid JSON: {err}"))
+}
+
 pub async fn probe_backend(client: &reqwest::Client, base_url: &str) -> ProbeOutcome {
     let base = base_url.trim_end_matches('/');
     let auth_url = format!("{base}/api/test_auth");
@@ -167,7 +255,7 @@ pub async fn probe_backend(client: &reqwest::Client, base_url: &str) -> ProbeOut
     let latency_ms = started.elapsed().as_millis() as u64;
 
     if status.is_success() {
-        match response.json::<TestAuthPayload>().await {
+        match read_json_bounded::<TestAuthPayload>(response, MAX_PROBE_BODY_BYTES).await {
             Ok(payload) => {
                 if let Some(auth_status) = payload.status {
                     if matches!(auth_status.as_str(), "unset" | "incorrect" | "success") {
@@ -210,7 +298,7 @@ pub async fn probe_backend(client: &reqwest::Client, base_url: &str) -> ProbeOut
         let healthz_url = format!("{base}/healthz");
         if let Ok(health_resp) = client.get(&healthz_url).send().await {
             if health_resp.status().is_success() {
-                if let Ok(health) = health_resp.json::<HealthzPayload>().await {
+                if let Ok(health) = read_json_bounded::<HealthzPayload>(health_resp, MAX_PROBE_BODY_BYTES).await {
                     if health.status.as_deref() == Some("ok") {
                         return ProbeOutcome::LimitedRustBackend {
                             status_code,
@@ -315,5 +403,31 @@ FKVtv8xGNsAAHjsw7luGngVPrawuX8GZ55m/GTRoCgTFVCN2rjNqHbWfODdTY0su
             let err = load_custom_ca_bundle(&invalid_path).unwrap_err();
             assert!(err.contains("Failed to parse PEM CA certificate"));
         }
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_probe_json_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let big = format!(
+                "{{\"status\":\"success\",\"pad\":\"{}\"}}",
+                "a".repeat(MAX_PROBE_BODY_BYTES + 1024)
+            );
+            let header = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                big.len()
+            );
+            let _ = sock.write_all(header.as_bytes()).await;
+            let _ = sock.write_all(big.as_bytes()).await;
+        });
+
+        let client = build_probe_client_with_ca(Duration::from_secs(4), None).unwrap();
+        let outcome = probe_backend(&client, &format!("http://{addr}")).await;
+        assert!(matches!(outcome, ProbeOutcome::Incompatible { status_code: 200, .. }));
     }
 }

@@ -396,6 +396,7 @@ async fn switches_backend_via_protected_setup_api_and_proxies_auth_assets_sse_an
     // 6. Session cookie issuance namespaces cookie per backend and strips Secure/Domain
     let session_resp = client
         .post(format!("{target_origin}/api/session"))
+        .header(header::ORIGIN, &target_origin)
         .header("risu-auth", "valid-jwt")
         .send()
         .await
@@ -511,6 +512,7 @@ async fn preserves_stable_origin_across_relaunch_and_isolates_cookies_across_bac
 
     let session_a_resp = client
         .post(format!("{origin_a_first}/api/session"))
+        .header(header::ORIGIN, &origin_a_first)
         .header("risu-auth", "valid-jwt")
         .send()
         .await
@@ -603,6 +605,7 @@ async fn preserves_stable_origin_across_relaunch_and_isolates_cookies_across_bac
     // Authenticate on Backend B and verify both cookies coexist cleanly with strict per-backend filtering
     let session_b_resp = client
         .post(format!("{origin_b}/api/session"))
+        .header(header::ORIGIN, &origin_b)
         .header("risu-auth", "valid-jwt")
         .send()
         .await
@@ -818,6 +821,7 @@ async fn rewrites_subpath_cookies_and_downgrades_samesite_none() {
     let client = reqwest::Client::new();
     let session_resp = client
         .post(format!("{}/api/session", bridge.base_url))
+        .header(header::ORIGIN, &bridge.base_url)
         .send()
         .await
         .unwrap();
@@ -1079,6 +1083,7 @@ async fn drops_malformed_set_cookie_and_rewrites_ws_origin_and_addr_file() {
     let client = reqwest::Client::new();
     let cookie_resp = client
         .post(format!("{}/api/bad-cookie", bridge.base_url))
+        .header(header::ORIGIN, &bridge.base_url)
         .send()
         .await
         .unwrap();
@@ -1528,6 +1533,7 @@ async fn proxies_eight_concurrent_model_job_websockets_and_isolates_close() {
     let http_client = reqwest::Client::new();
     let patch_resp = http_client
         .post(format!("{}/api/patch", bridge.base_url))
+        .header(header::ORIGIN, &bridge.base_url)
         .json(&json!({ "ops": [] }))
         .send()
         .await
@@ -1985,4 +1991,231 @@ async fn rejects_http_and_ws_subpath_escape_requests_before_contacting_backend()
     }
 
     assert_eq!(outside_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn hardens_prefix_escape_origin_mutations_canonical_index_delete_framing_redirects_switches_and_disk_downloads() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let outside_hits = Arc::new(AtomicUsize::new(0));
+    let delete_had_te = Arc::new(AtomicBool::new(false));
+    let outside_hits_route = Arc::clone(&outside_hits);
+    let delete_te_route = Arc::clone(&delete_had_te);
+    let backend_addr_cell = Arc::new(std::sync::OnceLock::<SocketAddr>::new());
+    let backend_addr_redir = Arc::clone(&backend_addr_cell);
+
+    let router = Router::new()
+        .route("/api/test_auth", get(|| async { Json(json!({ "status": "success" })) }))
+        .route(
+            "/healthz",
+            get(move || {
+                let hits = Arc::clone(&outside_hits_route);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    "secret-healthz"
+                }
+            }),
+        )
+        .route(
+            "/api/item",
+            axum::routing::delete(move |headers: HeaderMap| {
+                let had_te = Arc::clone(&delete_te_route);
+                async move {
+                    if headers.contains_key(header::TRANSFER_ENCODING) {
+                        had_te.store(true, Ordering::SeqCst);
+                    }
+                    Json(json!({ "deleted": true }))
+                }
+            }),
+        )
+        .route(
+            "/api/redirect-upper",
+            get(move || {
+                let cell = Arc::clone(&backend_addr_redir);
+                async move {
+                    let addr = cell.get().unwrap();
+                    Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header(
+                            header::LOCATION,
+                            format!("HTTP://127.0.0.1:{}/api/done?case=1", addr.port()),
+                        )
+                        .body(Body::empty())
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/api/redirect-backslash",
+            get(|| async {
+                Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(header::LOCATION, "/\\evil.example/phish")
+                    .body(Body::empty())
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/api/redirect-js",
+            get(|| async {
+                Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(header::LOCATION, "javascript:alert(1)")
+                    .body(Body::empty())
+                    .unwrap()
+            }),
+        );
+
+    let backend_a_addr = spawn_mock_server(router).await;
+    let _ = backend_addr_cell.set(backend_a_addr);
+    let backend_b_addr = spawn_mock_server(build_mock_pocketrisu_backend("sess-b")).await;
+    let backend_c_addr = spawn_mock_server(build_mock_pocketrisu_backend("sess-c")).await;
+
+    let config_dir = tempfile::tempdir().unwrap();
+    let dist_dir = create_temp_dist();
+    let addr_file = config_dir.path().join("bridge.addr");
+
+    let mut bridge = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: Some(format!("http://{backend_a_addr}")),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.19.0-test".to_string(),
+        addr_file: Some(addr_file.clone()),
+    })
+    .await
+    .unwrap();
+
+    let host = format!("127.0.0.1:{}", bridge.addr.port());
+    for raw_path in ["/api/../healthz", "/api/%2e%2e/healthz"] {
+        let raw_req = format!("GET {raw_path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        let mut sock = TcpStream::connect(bridge.addr).await.unwrap();
+        sock.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        sock.read_to_end(&mut buf).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 400 Bad Request"),
+            "expected 400 for {raw_path}: {}",
+            String::from_utf8_lossy(&buf)
+        );
+    }
+    assert_eq!(outside_hits.load(Ordering::SeqCst), 0);
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // Missing and cross-origin POST on /api/* must return 403
+    let missing_origin = client
+        .post(format!("{}/api/session", bridge.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_origin.status(), StatusCode::FORBIDDEN);
+    let evil_origin = client
+        .post(format!("{}/api/session", bridge.base_url))
+        .header(header::ORIGIN, "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_origin.status(), StatusCode::FORBIDDEN);
+
+    // Canonical root-doc global injection + nosniff
+    for index_path in ["//index.html", "/%69ndex.html"] {
+        let resp = client
+            .get(format!("{}{index_path}", bridge.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+        let html = resp.text().await.unwrap();
+        assert!(html.contains("globalThis.__POCKETRISU_DESKTOP__ = true;"), "missing globals for {index_path}");
+    }
+
+    // Bodyless DELETE must not send Transfer-Encoding: chunked
+    let del_resp = client
+        .delete(format!("{}/api/item", bridge.base_url))
+        .header(header::ORIGIN, &bridge.base_url)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
+    assert!(!delete_had_te.load(Ordering::SeqCst));
+
+    // Redirect hardening: uppercase host rewritten to relative path, /\ sanitized, javascript: stripped
+    let redir_upper = client
+        .get(format!("{}/api/redirect-upper", bridge.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(redir_upper.headers().get(header::LOCATION).unwrap(), "/api/done?case=1");
+
+    let redir_backslash = client
+        .get(format!("{}/api/redirect-backslash", bridge.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(redir_backslash.headers().get(header::LOCATION).unwrap(), "/evil.example/phish");
+
+    let redir_js = client
+        .get(format!("{}/api/redirect-js", bridge.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert!(redir_js.headers().get(header::LOCATION).is_none());
+
+    // Disk-backed /__client/download removes temp file after consume
+    let staged_res = client
+        .post(format!("{}/__client/download", bridge.base_url))
+        .header(header::ORIGIN, &bridge.base_url)
+        .header("x-download-filename", "disk-test.bin")
+        .body(vec![42u8; 4096])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(staged_res.status(), StatusCode::OK);
+    let staged_json: Value = staged_res.json().await.unwrap();
+    let staged_url = staged_json["url"].as_str().unwrap();
+    let staged_dir = config_dir.path().join(".staged-downloads");
+    assert_eq!(fs::read_dir(&staged_dir).unwrap().count(), 1);
+    let fetched = client
+        .get(format!("{}{}", bridge.base_url, staged_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fetched.status(), StatusCode::OK);
+    assert_eq!(fetched.bytes().await.unwrap().len(), 4096);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(fs::read_dir(&staged_dir).unwrap().count(), 0);
+
+    // Concurrent switches must leave active_base_url, status targetOrigin, and addr_file consistent
+    let sw1 = client
+        .post(format!("{}/__desktop/api/config", bridge.control_base_url))
+        .header(DESKTOP_TOKEN_HEADER, &bridge.desktop_token)
+        .header(header::ORIGIN, &bridge.control_base_url)
+        .json(&json!({ "backendUrl": format!("http://{backend_b_addr}") }))
+        .send();
+    let sw2 = client
+        .post(format!("{}/__desktop/api/config", bridge.control_base_url))
+        .header(DESKTOP_TOKEN_HEADER, &bridge.desktop_token)
+        .header(header::ORIGIN, &bridge.control_base_url)
+        .json(&json!({ "backendUrl": format!("http://{backend_c_addr}") }))
+        .send();
+    let (r1, r2) = tokio::join!(sw1, sw2);
+    assert_eq!(r1.unwrap().status(), StatusCode::OK);
+    assert_eq!(r2.unwrap().status(), StatusCode::OK);
+    let status: Value = client
+        .get(format!("{}/__desktop/api/status", bridge.control_base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["targetOrigin"].as_str().unwrap(), bridge.active_base_url());
+    assert_eq!(fs::read_to_string(&addr_file).unwrap().trim(), bridge.active_base_url());
+
+    bridge.shutdown();
 }
