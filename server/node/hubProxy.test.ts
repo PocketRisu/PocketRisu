@@ -14,38 +14,77 @@ import { fileURLToPath } from 'node:url'
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const SERVER_PATH = path.join(HERE, 'server.cjs')
 
-// Preloaded into the server: answers fetches to the hub itself (no network)
-// and passes every other fetch through untouched. Like the real fetch, it
-// follows redirects unless the caller asked for redirect: 'manual'.
+// Preloaded into the server: answers DNS lookups for the hub with a public
+// test IP (or an attacker-controlled IP when FAKE_HUB_REBIND_FILE is set to
+// test DNS-rebinding SSRF protection) and mocks https.request to the pinned
+// hub IP so tests never touch the external network.
 const FAKE_HUB = `
-const realFetch = globalThis.fetch
-function hubResponse(url, init) {
-    switch (url.pathname) {
-        case '/echo':
-            return Response.json({ path: url.pathname, headers: Object.fromEntries(new Headers(init.headers)) })
-        case '/redirect-out':
-            return new Response(null, { status: 302, headers: { location: process.env.FAKE_HUB_OUTSIDE_URL } })
-        case '/redirect-in':
-            return new Response(null, { status: 302, headers: { location: '/landed' } })
-        case '/landed':
-            return new Response('landed')
-        default:
-            return new Response('not found', { status: 404 })
+const dns = require('dns')
+const fs = require('fs')
+const https = require('https')
+const { EventEmitter } = require('events')
+const { PassThrough } = require('stream')
+
+const HUB_PUBLIC_IP = '93.184.216.34'
+const realLookup = dns.promises.lookup.bind(dns.promises)
+dns.promises.lookup = async (hostname, options) => {
+    if (hostname === 'sv.risuai.xyz') {
+        let addr = HUB_PUBLIC_IP
+        const flagFile = process.env.FAKE_HUB_REBIND_FILE
+        if (flagFile && fs.existsSync(flagFile)) {
+            const override = fs.readFileSync(flagFile, 'utf-8').trim()
+            if (override) addr = override
+        }
+        return options && options.all ? [{ address: addr, family: 4 }] : { address: addr, family: 4 }
     }
+    return realLookup(hostname, options)
 }
-globalThis.fetch = async (input, init = {}) => {
-    const url = new URL(input instanceof Request ? input.url : String(input))
-    if (url.origin !== 'https://sv.risuai.xyz') return realFetch(input, init)
-    const res = hubResponse(url, init)
-    const redirect = init.redirect ?? (input instanceof Request ? input.redirect : 'follow')
-    if (res.status >= 300 && res.status < 400 && redirect !== 'manual') {
-        return globalThis.fetch(new URL(res.headers.get('location'), url), { ...init, redirect })
+
+const realHttpsRequest = https.request.bind(https)
+https.request = (options, cb) => {
+    if (options && options.host === HUB_PUBLIC_IP && options.servername === 'sv.risuai.xyz') {
+        const req = new EventEmitter()
+        req.write = () => true
+        req.setTimeout = () => req
+        req.destroy = () => req
+        req.end = () => {
+            const url = new URL(options.path || '/', 'https://sv.risuai.xyz')
+            const lowerHeaders = {}
+            for (const [k, v] of Object.entries(options.headers || {})) {
+                lowerHeaders[k.toLowerCase()] = v
+            }
+            const res = new PassThrough()
+            if (url.pathname === '/echo') {
+                res.statusCode = 200
+                res.headers = { 'content-type': 'application/json' }
+                res.end(JSON.stringify({ path: url.pathname, headers: lowerHeaders }))
+            } else if (url.pathname === '/redirect-out') {
+                res.statusCode = 302
+                res.headers = { location: process.env.FAKE_HUB_OUTSIDE_URL }
+                res.end()
+            } else if (url.pathname === '/redirect-in') {
+                res.statusCode = 302
+                res.headers = { location: '/landed' }
+                res.end()
+            } else if (url.pathname === '/landed') {
+                res.statusCode = 200
+                res.headers = { 'content-type': 'text/plain' }
+                res.end('landed')
+            } else {
+                res.statusCode = 404
+                res.headers = { 'content-type': 'text/plain' }
+                res.end('not found')
+            }
+            process.nextTick(() => cb(res))
+        }
+        return req
     }
-    return res
+    return realHttpsRequest(options, cb)
 }
 `
 
 let tmpDir: string
+let rebindFlagPath: string
 let base: string
 let child: ChildProcessWithoutNullStreams
 let outside: http.Server
@@ -104,6 +143,7 @@ beforeAll(async () => {
 
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-proxy-test-'))
     const fakeHubPath = path.join(tmpDir, 'fake-hub.cjs')
+    rebindFlagPath = path.join(tmpDir, 'rebind-ip.txt')
     fs.writeFileSync(fakeHubPath, FAKE_HUB)
     const port = await reservePort()
     base = `http://127.0.0.1:${port}`
@@ -116,6 +156,7 @@ beforeAll(async () => {
             RISU_UPDATE_CHECK: 'false',
             POCKETRISU_BACKUP_INTERVAL_MS: String(60 * 60 * 1000),
             FAKE_HUB_OUTSIDE_URL: outsideURL,
+            FAKE_HUB_REBIND_FILE: rebindFlagPath,
         },
     })
     child.stdout.on('data', (chunk) => { stdout += String(chunk) })
@@ -125,6 +166,9 @@ beforeAll(async () => {
 
 beforeEach(() => {
     outsideHits = 0
+    if (rebindFlagPath && fs.existsSync(rebindFlagPath)) {
+        fs.unlinkSync(rebindFlagPath)
+    }
 })
 
 afterAll(async () => {
@@ -175,5 +219,24 @@ describe('/hub-proxy', () => {
         const res = await fetch(`${base}/hub-proxy/redirect-in`, { redirect: 'manual' })
         expect(res.status).toBe(200)
         expect(await res.text()).toBe('landed')
+    })
+
+    it('rejects protocol-relative and backslash host-confusion paths', async () => {
+        const resDoubleSlash = await fetch(`${base}/hub-proxy//evil.example/secret`)
+        expect(resDoubleSlash.status).toBe(400)
+        const resBackslash = await fetch(`${base}/hub-proxy/\\evil.example/secret`)
+        expect(resBackslash.status).toBe(400)
+        expect(outsideHits).toBe(0)
+    })
+
+    it('blocks hub requests when DNS resolves to loopback or cloud metadata IPs', async () => {
+        fs.writeFileSync(rebindFlagPath, '127.0.0.1')
+        const loopbackRes = await fetch(`${base}/hub-proxy/echo`)
+        expect(loopbackRes.status).toBe(400)
+
+        fs.writeFileSync(rebindFlagPath, '169.254.169.254')
+        const imdsRes = await fetch(`${base}/hub-proxy/echo`)
+        expect(imdsRes.status).toBe(400)
+        expect(outsideHits).toBe(0)
     })
 })

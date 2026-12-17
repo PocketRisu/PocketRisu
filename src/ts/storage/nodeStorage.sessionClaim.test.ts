@@ -15,7 +15,7 @@ vi.mock('./database.svelte', () => ({
     normalizeChat: (chat: any) => chat,
 }))
 
-const { NodeStorage } = await import('./nodeStorage')
+const { NodeStorage, mintWriterSessionId } = await import('./nodeStorage')
 
 const KEY = 'risu-writer-session-id'
 
@@ -84,5 +84,26 @@ describe('NodeStorage writer lock claim', () => {
         vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Failed to fetch')))
         await expect(setUpStorage().claimWriterLock()).resolves.toBe(false)
         expect(sessionStorage.getItem(KEY)).toBe(before)
+    })
+
+    test('mints writer session IDs strictly with CSPRNG and never falls back to Math.random()', () => {
+        const mathRandomSpy = vi.spyOn(Math, 'random')
+        const uuidV4Re = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+
+        expect(mintWriterSessionId()).toMatch(uuidV4Re)
+
+        vi.stubGlobal('crypto', {
+            getRandomValues: (arr: Uint8Array) => {
+                for (let i = 0; i < arr.length; i++) arr[i] = i + 1
+                return arr
+            },
+        })
+        const fallbackId = mintWriterSessionId()
+        expect(fallbackId).toMatch(uuidV4Re)
+        expect(mathRandomSpy).not.toHaveBeenCalled()
+
+        vi.stubGlobal('crypto', undefined)
+        expect(() => mintWriterSessionId()).toThrow()
+        expect(mathRandomSpy).not.toHaveBeenCalled()
     })
 })

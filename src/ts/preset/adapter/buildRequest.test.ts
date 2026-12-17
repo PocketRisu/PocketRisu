@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest'
 import type { ModelPreset, ResolvedModelProfileSnapshot } from '../types'
-import { buildPreparedRequest } from './buildRequest'
+import { buildPreparedRequest, setNested } from './buildRequest'
 import { ModelPresetAdapterError } from './error'
 
 function makeSnapshot(overrides: Partial<ResolvedModelProfileSnapshot> = {}): ResolvedModelProfileSnapshot {
@@ -929,6 +929,41 @@ describe('buildPreparedRequest — Vertex project/location resolution', () => {
                 expect(err.kind).toBe('invalid-request')
                 expect(err.message).toMatch(/project/i)
             }
+        }
+    })
+
+    test('guards setNested and additionalParamsText against prototype pollution', () => {
+        const target: Record<string, unknown> = {}
+        try {
+            setNested(target, '__proto__.polluted', 'yes')
+            setNested(target, 'constructor.prototype.polluted', 'yes')
+            setNested(target, 'nested.__proto__.polluted', 'yes')
+            setNested(target, 'prototype.polluted', 'yes')
+            setNested(target, 'a..b', 'ignored')
+            setNested(target, 'safe.deep.value', 42)
+
+            expect(({} as Record<string, unknown>).polluted).toBeUndefined()
+            expect(target.nested).toBeUndefined()
+            expect(target.safe).toEqual({ deep: { value: 42 } })
+
+            const preset = makePreset({
+                additionalParamsText: [
+                    '__proto__=polluted',
+                    '__proto__.polluted=yes',
+                    'constructor.prototype.polluted=yes',
+                    'header::__proto__=evil',
+                    'custom_flag=true',
+                ].join('\n'),
+            })
+            const prepared = buildPreparedRequest({
+                preset,
+                credential: { apiKey: 'sk-test' },
+            })
+            expect(({} as Record<string, unknown>).polluted).toBeUndefined()
+            expect(prepared.body.custom_flag).toBe(true)
+            expect(Object.prototype.hasOwnProperty.call(prepared.headers, '__proto__')).toBe(false)
+        } finally {
+            delete (Object.prototype as Record<string, unknown>).polluted
         }
     })
 })

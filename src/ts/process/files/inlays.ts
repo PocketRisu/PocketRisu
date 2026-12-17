@@ -723,7 +723,7 @@ export type InlayScanResult = {
     refCounts: Record<string, number>
 }
 
-const INLAY_REF_REGEX = /\{\{(?:inlay|inlayed|inlayeddata)::(.+?)\}\}/g
+const INLAY_REF_REGEX = /\{\{(?:inlay|inlayed|inlayeddata)::([^\r\n{}]+)\}\}/g
 
 /**
  * Count inlay references in every chat message.

@@ -11,6 +11,9 @@ import type { RequestDataArgumentExtended, requestDataResponse, StreamResponseCh
 import { toLogSource } from './logSource'
 import { applyAdditionalParameters, applyParameters, getAdditionalParameters, type LLMParameter } from './shared'
 import { bodyIntercepterStore } from "src/ts/stores.svelte"
+import { isValidGoogleServiceAccountEmail } from './googleEmail'
+
+export { isValidGoogleServiceAccountEmail }
 
 type GeminiFunctionCall = {
     id?: string;
@@ -448,9 +451,10 @@ export async function requestGoogleCloudVertex(arg:RequestDataArgumentExtended):
             throw new Error("Web Crypto API is not available in this environment. Please ensure you are using HTTPS.");
         }
         // Input validation
-        if (!email.includes("gserviceaccount.com")) {
-            throw new Error("Invalid Vertex client email. Must include gserviceaccount.com");
+        if (!isValidGoogleServiceAccountEmail(email)) {
+            throw new Error("Invalid Vertex client email. Must be a valid gserviceaccount.com address.");
         }
+        const normalizedEmail = email.trim();
         if (!key.includes("-----BEGIN PRIVATE KEY-----") ||
             !key.includes("-----END PRIVATE KEY-----")) {
             throw new Error("Invalid Vertex private key. Must include proper key markers.");
@@ -473,7 +477,7 @@ export async function requestGoogleCloudVertex(arg:RequestDataArgumentExtended):
         };
 
         const claimSet = {
-            iss: email,
+            iss: normalizedEmail,
             iat: time,
             exp: time + 3600,
             scope: "https://www.googleapis.com/auth/cloud-platform",

@@ -47,6 +47,9 @@ import {
     type TTSHookFn,
 } from "src/ts/process/ttsHooks";
 import isEqual from "lodash/isEqual";
+import { randomUnbiasedInt } from "./random";
+
+export { randomUnbiasedInt };
 
 /*
     V3 API for RisuAI Plugins
@@ -354,7 +357,7 @@ class SafeElement {
             const modifiedListener = (event: any) => {
                 let delay = 0;
                 try {
-                    delay = (crypto.getRandomValues(new Uint32Array(1))[0] / 100) % 100; //0-99 ms              
+                    delay = randomUnbiasedInt(100); // 0-99 ms
                 } catch (error) {}
                 setTimeout(() => {
                     listener(trimEvent(event));

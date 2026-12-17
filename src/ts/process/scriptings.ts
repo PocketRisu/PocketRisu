@@ -663,7 +663,7 @@ export async function runScripted(code:string, arg:{
                 if(useMultimodal) {
                     for(const msg of promptbody) {
                         const inlays:string[] = []
-                        msg.content = msg.content.replace(/{{(inlay|inlayed|inlayeddata)::(.+?)}}/g, (
+                        msg.content = msg.content.replace(/\{\{(inlay|inlayed|inlayeddata)::([^\r\n{}]+)\}\}/g, (
                             match: string,
                             p1: string,
                             p2: string
@@ -1028,7 +1028,7 @@ export async function runScripted(code:string, arg:{
                 if(useMultimodal) {
                     for(const msg of promptbody) {
                         const inlays:string[] = []
-                        msg.content = msg.content.replace(/{{(inlay|inlayed|inlayeddata)::(.+?)}}/g, (
+                        msg.content = msg.content.replace(/\{\{(inlay|inlayed|inlayeddata)::([^\r\n{}]+)\}\}/g, (
                             match: string,
                             p1: string,
                             p2: string
