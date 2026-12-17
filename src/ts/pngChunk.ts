@@ -26,19 +26,19 @@ class StreamChunkWriter{
                 break
             }
             if(typeString === 'tEXt'){
-                const endPos = 12 + len + pos
+                const chunkStart = pos
+                const endPos = 12 + len + chunkStart
                 //get key
-                let key=''
-                while(data[pos+8] !== 0){
-                    key += String.fromCharCode(data[pos+8])
-                    pos++
-                    if(pos === endPos || key.length > 6){
-                        break
-                    }
+                let key = ''
+                let keyPos = chunkStart + 8
+                const payloadEnd = Math.min(chunkStart + 8 + len, data.length)
+                while(keyPos < payloadEnd && data[keyPos] !== 0 && key.length < 80){
+                    key += String.fromCharCode(data[keyPos])
+                    keyPos++
                 }
 
                 if(key !== 'ccv3' && key !== 'chara'){
-                    await this.pushData(data.slice(pos,endPos))
+                    await this.pushData(data.slice(chunkStart, endPos))
                 }
                 pos = endPos
             }
@@ -221,7 +221,7 @@ export const PngChunk = {
 
     trim: (data:Uint8Array) => {
         let pos = 8
-        let newData:Uint8Array[] = []
+        let newData:Uint8Array[] = [data.slice(0, 8)]
         while(pos < data.length){
             const len = data[pos] * 0x1000000 + data[pos+1] * 0x10000 + data[pos+2] * 0x100 + data[pos+3]
             const type = data.slice(pos+4,pos+8)
@@ -238,7 +238,6 @@ export const PngChunk = {
                 pos += 12 + len
             }
         }
-        newData.push(data.slice(pos))
         return Buffer.concat(newData)
     },
 

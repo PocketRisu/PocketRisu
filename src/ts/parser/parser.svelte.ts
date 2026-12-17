@@ -1513,23 +1513,27 @@ const dateTimeFormat = (main:string, time = 0) => {
     if(main.length > 300){
         return ''
     }
-    return main
-        .replace(/YYYY/g, date.getFullYear().toString())
-        .replace(/YY/g, date.getFullYear().toString().substring(2))
-        .replace(/MMMM/g, Intl.DateTimeFormat('en', { month: 'long' }).format(date))
-        .replace(/MMM/g, Intl.DateTimeFormat('en', { month: 'short' }).format(date))
-        .replace(/MM/g, (date.getMonth() + 1).toString().padStart(2, '0'))
-        .replace(/DDDD/g, Math.floor((date.getTime() - new Date(date.getFullYear(), 0, 0).getTime()) / (1000 * 60 * 60 * 24)).toString())
-        .replace(/DD/g, date.getDate().toString().padStart(2, '0'))
-        .replace(/dddd/g, Intl.DateTimeFormat('en', { weekday: 'long' }).format(date))
-        .replace(/ddd/g, Intl.DateTimeFormat('en', { weekday: 'short' }).format(date))
-        .replace(/HH/g, date.getHours().toString().padStart(2, '0'))
-        .replace(/hh/g, (date.getHours() % 12 || 12).toString().padStart(2, '0'))
-        .replace(/mm/g, date.getMinutes().toString().padStart(2, '0'))
-        .replace(/ss/g, date.getSeconds().toString().padStart(2, '0'))
-        .replace(/X/g, Math.floor(date.getTime() / 1000).toString())
-        .replace(/x/g, date.getTime().toString())
-        .replace(/A/g, date.getHours() >= 12 ? 'PM' : 'AM')
+    return main.replace(/YYYY|YY|MMMM|MMM|MM|DDDD|DD|dddd|ddd|HH|hh|mm|ss|X|x|A/g, (token) => {
+        switch (token) {
+            case 'YYYY': return date.getFullYear().toString()
+            case 'YY': return date.getFullYear().toString().substring(2)
+            case 'MMMM': return Intl.DateTimeFormat('en', { month: 'long' }).format(date)
+            case 'MMM': return Intl.DateTimeFormat('en', { month: 'short' }).format(date)
+            case 'MM': return (date.getMonth() + 1).toString().padStart(2, '0')
+            case 'DDDD': return Math.floor((date.getTime() - new Date(date.getFullYear(), 0, 0).getTime()) / (1000 * 60 * 60 * 24)).toString()
+            case 'DD': return date.getDate().toString().padStart(2, '0')
+            case 'dddd': return Intl.DateTimeFormat('en', { weekday: 'long' }).format(date)
+            case 'ddd': return Intl.DateTimeFormat('en', { weekday: 'short' }).format(date)
+            case 'HH': return date.getHours().toString().padStart(2, '0')
+            case 'hh': return (date.getHours() % 12 || 12).toString().padStart(2, '0')
+            case 'mm': return date.getMinutes().toString().padStart(2, '0')
+            case 'ss': return date.getSeconds().toString().padStart(2, '0')
+            case 'X': return Math.floor(date.getTime() / 1000).toString()
+            case 'x': return date.getTime().toString()
+            case 'A': return date.getHours() >= 12 ? 'PM' : 'AM'
+            default: return token
+        }
+    })
 
 }
 
@@ -2027,9 +2031,9 @@ export function risuChatParser(da:string, arg:{
         arg:string[]
     }> = arg.functions ?? (new Map())
 
-    arg.callStack = (arg.callStack ?? 0) + 1
+    const callStack = (arg.callStack ?? 0) + 1
 
-    if(arg.callStack > 20){
+    if(callStack > 20){
         return 'ERROR: Call stack limit reached'
     }
 
@@ -2045,7 +2049,7 @@ export function risuChatParser(da:string, arg:{
         runVar: arg.runVar ?? false,
         consistantChar: arg.consistantChar ?? false,
         cbsConditions: arg.cbsConditions ?? {},
-        callStack: arg.callStack,
+        callStack: callStack,
         getNested: () => {
             return nested
         },
@@ -2177,7 +2181,7 @@ export function risuChatParser(da:string, arg:{
                     }
                 }
                 if(dat.startsWith('call::')){
-                    if(arg.callStack && arg.callStack > 20){
+                    if(callStack > 20){
                         nested[0] += `ERROR: Call stack limit reached`
                         break
                     }
@@ -2190,8 +2194,11 @@ export function risuChatParser(da:string, arg:{
                         for(let i = 0;i < argData.length;i++){
                             data = data.replaceAll(`{{arg::${i}}}`, argData[i])
                         }
-                        arg.functions = functions
-                        nested[0] += risuChatParser(data, arg)
+                        nested[0] += risuChatParser(data, {
+                            ...arg,
+                            functions,
+                            callStack,
+                        })
                         break
                     }
                 }

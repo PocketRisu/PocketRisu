@@ -1450,26 +1450,35 @@ export class RisuSavePatcher {
             patch.push({ op: 'replace', path: '/characters', value: normChars })
             // Update all character hashes
             const previousCharHashes = new Map<string, number>()
-            for (const lastId of lastIds) {
+            const previousCharJsons = new Map<string, string>()
+            const previousCharsById = new Map<string, any>()
+            for (const lastChar of lastCharacters) {
+                const lastId = lastChar?.chaId
                 if (lastId) {
                     previousCharHashes.set(lastId, this.hashBlocks[lastId])
+                    const prevJson = this.lastCharJsons.get(lastId)
+                    if (prevJson !== undefined) previousCharJsons.set(lastId, prevJson)
+                    previousCharsById.set(lastId, lastChar)
                     delete this.hashBlocks[lastId];
                 }
             }
-            for (const char of normChars) {
-                if (char?.chaId) {
-                    const charHash = calculateHash(char)
-                    if (previousCharHashes.get(char.chaId) !== charHash) this.lastChangedCharacterIds.push(char.chaId)
-                    this.hashBlocks[char.chaId] = charHash;
-                }
-            }
-            this.lastSyncedDb.characters = normChars;
             // Rebuild the cheap baselines from the NORMALIZED chars (the server's
             // state), not the raw input — see init().
             this.lastCharJsons = new JsonSizeMap();
             for (const char of normChars) {
-                if (char?.chaId) this.lastCharJsons.set(char.chaId, JSON.stringify(char))
+                if (char?.chaId) {
+                    const charHash = calculateHash(char)
+                    const charJson = JSON.stringify(char)
+                    const prevChar = previousCharsById.get(char.chaId)
+                    const changed = !prevChar
+                        || previousCharHashes.get(char.chaId) !== charHash
+                        || (previousCharJsons.get(char.chaId) !== charJson && compare(prevChar, char).length > 0)
+                    if (changed) this.lastChangedCharacterIds.push(char.chaId)
+                    this.hashBlocks[char.chaId] = charHash;
+                    this.lastCharJsons.set(char.chaId, charJson)
+                }
             }
+            this.lastSyncedDb.characters = normChars;
         } else {
             // Same structure → per-character field-level diff (efficient)
             for (let i = 0; i < curCharacters.length; i++) {
@@ -1488,16 +1497,21 @@ export class RisuSavePatcher {
                 }
 
                 const normChar = normalizeJSON(withStubs(curChar))
+                const normCharJson = JSON.stringify(normChar)
                 const curCharHash = curCharId ? calculateHash(normChar) : undefined
                 const changedByHash = !!(curCharId && curCharHash !== this.hashBlocks[curCharId])
+                const changedByJson = !!(curCharId && normCharJson !== this.lastCharJsons.get(curCharId))
 
-                if (trackedBySave || changedByHash) {
-                    if (changedByHash && curCharId) this.lastChangedCharacterIds.push(curCharId)
+                if (trackedBySave || changedByHash || changedByJson) {
+                    const charOps = compare(lastChar, normChar)
+                    if ((changedByHash || charOps.length > 0) && curCharId) {
+                        this.lastChangedCharacterIds.push(curCharId)
+                    }
                     // Iterate instead of spreading — a single character's diff
                     // can exceed spread-argument limits (e.g. a shifted
                     // multi-thousand-entry lorebook). Same rule as the
                     // module/preset paths above.
-                    for (const v of compare(lastChar, normChar)) {
+                    for (const v of charOps) {
                         v.path = `/characters/${i}` + v.path;
                         patch.push(v);
                     }
@@ -1511,7 +1525,7 @@ export class RisuSavePatcher {
                 // real change. Normalized baseline keeps such chars on the safe
                 // full path. normChar is cycle-free, so stringify won't throw.
                 if (curCharId) {
-                    this.lastCharJsons.set(curCharId, JSON.stringify(normChar))
+                    this.lastCharJsons.set(curCharId, normCharJson)
                 }
             }
         }

@@ -201,9 +201,12 @@ export class CharXWriter{
             sanitized = 'file_' + Date.now();
         }
 
-        const splitName = sanitized.split('.');
-        let baseName = splitName.slice(0, -1).join('.');
-        const extension = splitName.length > 1 ? '.' + splitName[splitName.length - 1] : '';
+        const lastSlash = sanitized.lastIndexOf('/');
+        const dir = lastSlash >= 0 ? sanitized.slice(0, lastSlash + 1) : '';
+        const leaf = lastSlash >= 0 ? sanitized.slice(lastSlash + 1) : sanitized;
+        const lastDot = leaf.lastIndexOf('.');
+        const baseName = lastDot > 0 ? dir + leaf.slice(0, lastDot) : sanitized;
+        const extension = lastDot > 0 ? leaf.slice(lastDot) : '';
         let counter = 1;
         let uniqueName = baseName + extension;
         while (this.#takenFilenames.has(uniqueName)) {

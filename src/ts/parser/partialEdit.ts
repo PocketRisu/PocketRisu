@@ -170,7 +170,7 @@ function normalizeText(text: string, sourceMap: number[]): { norm: string; map: 
         if (ch === '\u2026') {
             const basePos = sourceMap[i];
             out.push('.', '.', '.');
-            map.push(basePos, basePos, basePos + 1);
+            map.push(basePos, basePos, basePos);
             i++;
             continue;
         }
@@ -347,6 +347,7 @@ export function findAllOriginalRangesFromText(
 
     const { norm: mdN, map: mdMap } = normalizeWithMap(originalMd);
     const { norm: plN } = normalizeWithMap(plainText);
+    if (!plN) return [];
 
     function mapBack(nStart: number, nEnd: number, method: RangeResult['method'], confidence: number): RangeResult {
         const start = mdMap[nStart];
