@@ -121,7 +121,7 @@
     "autoprefixer": "^10.7.1",
     "fast-check": "^4.5.3",
     "happy-dom": "^20.1.0",
-    "postcss": "^8.5.34",
+    "postcss": "^8.5.35",
     "source-map": "^0.7.6",
     "svelte": "^5.56.8",
     "svelte-check": "^4.3.5",
@@ -143,7 +143,8 @@
       "rollup": "^4.59.0",
       "semver": ">=7.8.6",
       "sharp": "^0.35.6",
-      "tar": "^8.0.2"
+      "tar": "^8.0.2",
+      "yaml": ">=2.8.3"
     },
     "onlyBuiltDependencies": [
       "@swc/core",
