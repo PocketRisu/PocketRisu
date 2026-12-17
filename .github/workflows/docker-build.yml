@@ -6,6 +6,8 @@ on:
     tags:
       - 'v*'
 
+permissions: {}
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
@@ -104,31 +106,45 @@ jobs:
         id: version
         shell: bash
         run: |
-          if [[ "${{ github.ref }}" =~ ^refs/tags/v(.+)$ ]]; then
+          if [[ "${GITHUB_REF:-}" =~ ^refs/tags/v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
             VERSION="${BASH_REMATCH[1]}"
-            MINOR="${VERSION%.*}"
-            echo "version=$VERSION" >> $GITHUB_OUTPUT
-            echo "minor=$MINOR" >> $GITHUB_OUTPUT
-            echo "is_tag=true" >> $GITHUB_OUTPUT
+            PRERELEASE="${BASH_REMATCH[2]}"
+            MINOR=""
+            if [[ "$VERSION" =~ ^([0-9]+\.[0-9]+)\.[0-9]+ ]]; then
+              MINOR="${BASH_REMATCH[1]}"
+            fi
+            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+            echo "minor=$MINOR" >> "$GITHUB_OUTPUT"
+            echo "is_tag=true" >> "$GITHUB_OUTPUT"
+            echo "is_prerelease=$([[ -n "$PRERELEASE" ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
           else
-            echo "version=${GITHUB_SHA::7}" >> $GITHUB_OUTPUT
-            echo "is_tag=false" >> $GITHUB_OUTPUT
+            echo "version=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+            echo "minor=" >> "$GITHUB_OUTPUT"
+            echo "is_tag=false" >> "$GITHUB_OUTPUT"
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Create manifest list and push
         working-directory: /tmp/digests
         shell: bash
+        env:
+          IMAGE_NAME_LOWER: ${{ steps.lower.outputs.image_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+          MINOR: ${{ steps.version.outputs.minor }}
+          IS_TAG: ${{ steps.version.outputs.is_tag }}
+          IS_PRERELEASE: ${{ steps.version.outputs.is_prerelease }}
         run: |
-          IMAGE="${{ env.REGISTRY }}/${{ steps.lower.outputs.image_name }}"
-          TAGS=""
-          if [[ "${{ steps.version.outputs.is_tag }}" == "true" ]]; then
-            TAGS="-t ${IMAGE}:latest"
-            TAGS="$TAGS -t ${IMAGE}:v${{ steps.version.outputs.version }}"
-            TAGS="$TAGS -t ${IMAGE}:v${{ steps.version.outputs.minor }}"
+          IMAGE="${REGISTRY}/${IMAGE_NAME_LOWER}"
+          tags=()
+          if [[ "$IS_TAG" == "true" ]]; then
+            tags+=(-t "${IMAGE}:v${VERSION}")
+            if [[ "$IS_PRERELEASE" != "true" ]]; then
+              tags+=(-t "${IMAGE}:latest" -t "${IMAGE}:v${MINOR}")
+            fi
           else
-            TAGS="-t ${IMAGE}:${{ steps.version.outputs.version }}"
+            tags+=(-t "${IMAGE}:${VERSION}")
           fi
-          docker buildx imagetools create $TAGS \
+          docker buildx imagetools create "${tags[@]}" \
             $(printf "${IMAGE}@sha256:%s " *)
 
       # Dual publish to legacy GHCR path for v1.5.x Docker users
@@ -145,18 +161,25 @@ jobs:
         if: github.repository == 'PocketRisu/PocketRisu'
         working-directory: /tmp/digests
         shell: bash
+        env:
+          IMAGE_NAME_LOWER: ${{ steps.lower.outputs.image_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+          MINOR: ${{ steps.version.outputs.minor }}
+          IS_TAG: ${{ steps.version.outputs.is_tag }}
+          IS_PRERELEASE: ${{ steps.version.outputs.is_prerelease }}
         run: |
-          NEW="${{ env.REGISTRY }}/${{ steps.lower.outputs.image_name }}"
-          LEGACY="${{ env.REGISTRY }}/mrbart3885/risuai-nodeonly"
-          TAGS=""
-          if [[ "${{ steps.version.outputs.is_tag }}" == "true" ]]; then
-            TAGS="-t ${LEGACY}:latest"
-            TAGS="$TAGS -t ${LEGACY}:v${{ steps.version.outputs.version }}"
-            TAGS="$TAGS -t ${LEGACY}:v${{ steps.version.outputs.minor }}"
+          NEW="${REGISTRY}/${IMAGE_NAME_LOWER}"
+          LEGACY="${REGISTRY}/mrbart3885/risuai-nodeonly"
+          tags=()
+          if [[ "$IS_TAG" == "true" ]]; then
+            tags+=(-t "${LEGACY}:v${VERSION}")
+            if [[ "$IS_PRERELEASE" != "true" ]]; then
+              tags+=(-t "${LEGACY}:latest" -t "${LEGACY}:v${MINOR}")
+            fi
           else
-            TAGS="-t ${LEGACY}:${{ steps.version.outputs.version }}"
+            tags+=(-t "${LEGACY}:${VERSION}")
           fi
-          docker buildx imagetools create $TAGS \
+          docker buildx imagetools create "${tags[@]}" \
             $(printf "${NEW}@sha256:%s " *)
 
   build-rust:
@@ -253,31 +276,45 @@ jobs:
         id: version
         shell: bash
         run: |
-          if [[ "${{ github.ref }}" =~ ^refs/tags/v(.+)$ ]]; then
+          if [[ "${GITHUB_REF:-}" =~ ^refs/tags/v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
             VERSION="${BASH_REMATCH[1]}"
-            MINOR="${VERSION%.*}"
-            echo "version=$VERSION" >> $GITHUB_OUTPUT
-            echo "minor=$MINOR" >> $GITHUB_OUTPUT
-            echo "is_tag=true" >> $GITHUB_OUTPUT
+            PRERELEASE="${BASH_REMATCH[2]}"
+            MINOR=""
+            if [[ "$VERSION" =~ ^([0-9]+\.[0-9]+)\.[0-9]+ ]]; then
+              MINOR="${BASH_REMATCH[1]}"
+            fi
+            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+            echo "minor=$MINOR" >> "$GITHUB_OUTPUT"
+            echo "is_tag=true" >> "$GITHUB_OUTPUT"
+            echo "is_prerelease=$([[ -n "$PRERELEASE" ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
           else
-            echo "version=${GITHUB_SHA::7}" >> $GITHUB_OUTPUT
-            echo "is_tag=false" >> $GITHUB_OUTPUT
+            echo "version=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+            echo "minor=" >> "$GITHUB_OUTPUT"
+            echo "is_tag=false" >> "$GITHUB_OUTPUT"
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Create Rust manifest list and push
         working-directory: /tmp/rust-digests
         shell: bash
+        env:
+          IMAGE_NAME_LOWER: ${{ steps.lower.outputs.image_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+          MINOR: ${{ steps.version.outputs.minor }}
+          IS_TAG: ${{ steps.version.outputs.is_tag }}
+          IS_PRERELEASE: ${{ steps.version.outputs.is_prerelease }}
         run: |
-          IMAGE="${{ env.REGISTRY }}/${{ steps.lower.outputs.image_name }}"
-          TAGS=""
-          if [[ "${{ steps.version.outputs.is_tag }}" == "true" ]]; then
-            TAGS="-t ${IMAGE}:rust"
-            TAGS="$TAGS -t ${IMAGE}:v${{ steps.version.outputs.version }}-rust"
-            TAGS="$TAGS -t ${IMAGE}:v${{ steps.version.outputs.minor }}-rust"
+          IMAGE="${REGISTRY}/${IMAGE_NAME_LOWER}"
+          tags=()
+          if [[ "$IS_TAG" == "true" ]]; then
+            tags+=(-t "${IMAGE}:v${VERSION}-rust")
+            if [[ "$IS_PRERELEASE" != "true" ]]; then
+              tags+=(-t "${IMAGE}:rust" -t "${IMAGE}:v${MINOR}-rust")
+            fi
           else
-            TAGS="-t ${IMAGE}:${{ steps.version.outputs.version }}-rust"
+            tags+=(-t "${IMAGE}:${VERSION}-rust")
           fi
-          docker buildx imagetools create $TAGS \
+          docker buildx imagetools create "${tags[@]}" \
             $(printf "${IMAGE}@sha256:%s " *)
 
   cleanup-old-images:

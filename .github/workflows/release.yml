@@ -40,7 +40,7 @@ jobs:
               process.exit(1);
             }
             const ref = process.env.GITHUB_REF_NAME || "";
-            if (ref.startsWith("v") && ref.slice(1) !== pkg) {
+            if (process.env.GITHUB_REF_TYPE === "tag" && ref.startsWith("v") && ref.slice(1) !== pkg) {
               console.error(`Tag ${ref} does not match manifest version ${pkg}`);
               process.exit(1);
             }
@@ -61,8 +61,7 @@ jobs:
             !server/node/*.test.ts
             package.json
             pnpm-lock.yaml
-            update.sh
-          retention-days: 1
+            retention-days: 1
 
   portable:
     needs: build
@@ -218,8 +217,9 @@ jobs:
       - name: Create macOS app bundle
         if: matrix.platform == 'macos'
         shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
           APP="portable/PocketRisu.app"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
           ICONSET="$(mktemp -d)/AppIcon.iconset"
@@ -262,16 +262,23 @@ jobs:
           PORTABLE_DIR="$(cd "$(dirname "$0")/../../.." && pwd)"
           cd "$PORTABLE_DIR"
           PORT="${PORT:-6001}"
+          if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+              PORT=6001
+          fi
           if [ ! -f "bin/node" ]; then
               osascript -e 'display dialog "PocketRisu.app must remain inside the PocketRisu portable folder." buttons {"OK"} default button 1 with icon stop'
               exit 1
           fi
           (sleep 2 && open "http://localhost:$PORT") &
-          osascript << ENDSCRIPT
-          tell application "Terminal"
-              activate
-              do script "cd '$PORTABLE_DIR' && PORT=$PORT exec ./bin/node server/node/server.cjs"
-          end tell
+          osascript - "$PORTABLE_DIR" "$PORT" << 'ENDSCRIPT'
+          on run argv
+              set portableDir to item 1 of argv
+              set portNum to item 2 of argv
+              tell application "Terminal"
+                  activate
+                  do script "cd " & quoted form of portableDir & " && PORT=" & quoted form of portNum & " exec ./bin/node server/node/server.cjs"
+              end tell
+          end run
           ENDSCRIPT
           LAUNCHER
           chmod +x "$APP/Contents/MacOS/PocketRisu"
@@ -303,7 +310,9 @@ jobs:
           SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
           cd "$SCRIPT_DIR"
           bin/node scripts/updater.cjs
-          rm -rf .update-tmp 2>/dev/null
+          status=$?
+          rm -rf .update-tmp 2>/dev/null || true
+          exit $status
           EOF
           chmod +x portable/start.sh portable/update.sh
 
@@ -350,8 +359,9 @@ jobs:
       - name: Package portable (Windows)
         if: matrix.platform == 'win'
         shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
           NAME="PocketRisu-v${VERSION}-win-x64"
           LEGACY_NAME="RisuAI-NodeOnly-v${VERSION}-win-x64"
           cd portable
@@ -364,8 +374,9 @@ jobs:
       - name: Package portable (Unix)
         if: matrix.platform != 'win'
         shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
           NAME="PocketRisu-v${VERSION}-${{ matrix.platform }}-${{ matrix.arch }}"
           LEGACY_NAME="RisuAI-NodeOnly-v${VERSION}-${{ matrix.platform }}-${{ matrix.arch }}"
           mv portable "$NAME"
@@ -429,7 +440,7 @@ jobs:
         id: version
         shell: bash
         run: |
-          if [[ "$GITHUB_REF_NAME" == v* ]]; then
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [[ "$GITHUB_REF_NAME" == v* ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
           else
             VERSION="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' app-build/package.json | head -n 1)"
@@ -531,18 +542,20 @@ jobs:
       - name: Package Rust portable (Windows)
         if: matrix.platform == 'win'
         shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
-          NAME="PocketRisu-Rust-v${VERSION}-win-x64"
+          NAME="pocketrisu-server-v${VERSION}-win-x64"
           cd rust-portable
           7z a -tzip "../${NAME}.zip" .
 
       - name: Package Rust portable (Unix)
         if: matrix.platform != 'win'
         shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
-          NAME="PocketRisu-Rust-v${VERSION}-${{ matrix.platform }}-${{ matrix.arch }}"
+          NAME="pocketrisu-server-v${VERSION}-${{ matrix.platform }}-${{ matrix.arch }}"
           mv rust-portable "$NAME"
           tar -czf "${NAME}.tar.gz" "$NAME"
           rm -rf "$NAME"
@@ -551,7 +564,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: rust-server-${{ matrix.platform }}-${{ matrix.arch }}
-          path: PocketRisu-Rust-*
+          path: pocketrisu-server-v*
           retention-days: 1
 
   release:
@@ -575,7 +588,7 @@ jobs:
 
       - name: Generate SHA-256 checksums
         shell: bash
-        run: LC_ALL=C sha256sum PocketRisu-* RisuAI-NodeOnly-* | sort -k2 > SHA256SUMS.txt
+        run: LC_ALL=C sha256sum PocketRisu-* pocketrisu-server-v* RisuAI-NodeOnly-* | sort -k2 > SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
@@ -586,5 +599,6 @@ jobs:
           draft: true
           files: |
             PocketRisu-*
+            pocketrisu-server-v*
             RisuAI-NodeOnly-*
             SHA256SUMS.txt

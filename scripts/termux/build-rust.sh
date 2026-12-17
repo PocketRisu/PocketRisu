@@ -9,14 +9,18 @@ if [ ! -f package.json ] || [ ! -d server/rust ]; then
 fi
 
 echo "[1/5] Installing Termux packages..."
-pkg install -y rust nodejs-lts clang pkg-config binutils tar curl
+pkg install -y rust nodejs-lts python make clang pkg-config binutils tar curl
 
 echo "[2/5] Enabling pnpm via corepack..."
 corepack enable
 corepack install --global pnpm@10
 
 echo "[3/5] Termux wake lock (best effort)..."
+trap 'termux-wake-unlock 2>/dev/null || true' EXIT
 termux-wake-lock 2>/dev/null || true
+
+# Termux nodejs-lts gyp references android_ndk_path without defining it.
+export GYP_DEFINES="android_ndk_path=''"
 
 echo "[4/5] Installing frontend dependencies and building dist/..."
 pnpm install --frozen-lockfile

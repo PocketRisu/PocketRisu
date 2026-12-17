@@ -15,6 +15,13 @@ static void wait_for_enter(void) {
     (void)getwchar();
 }
 
+static BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
+    if (ctrl_type == CTRL_C_EVENT) {
+        return TRUE;
+    }
+    return FALSE;
+}
+
 int wmain(void) {
     WCHAR dir[MAX_PATH], buf[MAX_PATH + 32], cmd[MAX_PATH * 3 + 64], port[16];
 
@@ -28,7 +35,7 @@ int wmain(void) {
     WCHAR *sep = wcsrchr(dir, L'\\');
     if (sep) *sep = L'\0';
 
-    SetConsoleTitleW(L"RisuAI NodeOnly");
+    SetConsoleTitleW(L"PocketRisu");
     if (!SetCurrentDirectoryW(dir)) {
         wprintf(L"[Error] Failed to set working directory (error %lu).\n",
                 GetLastError());
@@ -68,11 +75,7 @@ int wmain(void) {
         return 1;
     }
 
-    /* Open default browser */
-    n = swprintf(buf, bufCap, L"http://localhost:%ls", port);
-    if (n >= 0 && (size_t)n < bufCap) {
-        ShellExecuteW(NULL, L"open", buf, NULL, NULL, SW_SHOWNORMAL);
-    }
+    SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
 
     /* Launch: bin\node.exe server\node\server.cjs */
     size_t cmdCap = sizeof(cmd) / sizeof(cmd[0]);
@@ -96,6 +99,14 @@ int wmain(void) {
                 GetLastError());
         wait_for_enter();
         return 1;
+    }
+
+    Sleep(1000);
+
+    /* Open default browser */
+    n = swprintf(buf, bufCap, L"http://localhost:%ls", port);
+    if (n >= 0 && (size_t)n < bufCap) {
+        ShellExecuteW(NULL, L"open", buf, NULL, NULL, SW_SHOWNORMAL);
     }
 
     WaitForSingleObject(pi.hProcess, INFINITE);

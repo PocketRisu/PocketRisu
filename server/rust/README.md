@@ -50,11 +50,13 @@ See [the backup CLI documentation](backup/README.md) for its supported unencrypt
 cargo build --locked --manifest-path server/rust/Cargo.toml -p pocketrisu-backup
 ```
 
-Set `POCKETRISU_RUST_BACKUP_BIN` to the **absolute path** to `server/rust/target/debug/pocketrisu-backup` (append `.exe` on Windows), then run:
+Set `POCKETRISU_RUST_BACKUP_BIN` to the **absolute path** to `server/rust/target/debug/pocketrisu-backup` (append `.exe` on Windows), then run the Node↔Rust interop gate:
 
 ```sh
-POCKETRISU_RUST_SERVER=1 POCKETRISU_RUST_BACKUP_BIN="$PWD/server/rust/target/debug/pocketrisu-backup" \
+POCKETRISU_RUST_BACKUP_BIN="$PWD/server/rust/target/debug/pocketrisu-backup" \
   pnpm exec vitest run --config vitest.config.compat.ts test/compat/rust-backup-interop.test.ts
 ```
+
+When also setting `POCKETRISU_RUST_SERVER=1`, build the full workspace (`--workspace`, not `-p pocketrisu-backup` alone) since that runs the suite Rust server → Rust CLI → Rust server.
 
 The gate skips when `POCKETRISU_RUST_BACKUP_BIN` is unset and fails if the configured executable does not work.

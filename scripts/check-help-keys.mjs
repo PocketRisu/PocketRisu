@@ -121,7 +121,7 @@ async function collectReferences() {
     const refs = new Map()
     for (const scanDir of SCAN_DIRS) {
         for await (const filePath of walkSource(join(ROOT, scanDir))) {
-            const rel = relative(ROOT, filePath)
+            const rel = relative(ROOT, filePath).replaceAll('\\', '/')
             if (SELF_FILES.has(rel)) continue
             const text = await readFile(filePath, 'utf8')
             const lines = text.split('\n')

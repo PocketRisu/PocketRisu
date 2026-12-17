@@ -5,12 +5,20 @@ WORKDIR /app
 ENV PNPM_HOME="/pnpm"
 ENV PATH="$PNPM_HOME:$PATH"
 
+RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ && rm -rf /var/lib/apt/lists/*
 RUN corepack enable && corepack install --global pnpm@10.34.1
 
 COPY package.json pnpm-lock.yaml .npmrc ./
+COPY patches ./patches
 RUN --mount=type=cache,id=pnpm,target=/pnpm/store pnpm install --frozen-lockfile
 
-COPY . .
+COPY index.html tsconfig.json tsconfig.node.json vite.config.ts version.json ./
+COPY src ./src
+COPY public ./public
+COPY assets ./assets
+COPY i18n ./i18n
+COPY util ./util
+COPY server/node/splitChats.mjs ./server/node/splitChats.mjs
 ENV NODE_OPTIONS="--max-old-space-size=4096"
 RUN pnpm build
 
@@ -37,8 +45,6 @@ RUN apt-get update \
     && curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${TARGETARCH}" \
        -o /usr/local/bin/cloudflared \
     && chmod +x /usr/local/bin/cloudflared \
-    && apt-get purge -y curl \
-    && apt-get autoremove -y \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home pocketrisu
 
@@ -48,7 +54,7 @@ COPY --from=rust-builder /out/pocketrisu-server /app/pocketrisu-server
 COPY --from=rust-builder /out/pocketrisu-backup /app/pocketrisu-backup
 
 RUN mkdir -p /app/save /app/backups \
-    && chown -R pocketrisu:pocketrisu /app
+    && chown -R pocketrisu:pocketrisu /app/save /app/backups
 
 ENV HOST=0.0.0.0
 ENV PORT=6001
@@ -60,4 +66,6 @@ ENV SQLITE_TMPDIR=/app/save
 EXPOSE 6001
 USER pocketrisu
 
-ENTRYPOINT ["/app/pocketrisu-server", "--dist", "/app/dist", "--save", "/app/save"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 CMD ["sh", "-c", "curl -fsS http://127.0.0.1:${PORT:-6001}/healthz"]
+
+CMD ["/app/pocketrisu-server", "--dist", "/app/dist", "--save", "/app/save"]

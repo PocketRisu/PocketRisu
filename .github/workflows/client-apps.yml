@@ -59,7 +59,7 @@ jobs:
               process.exit(1);
             }
             const ref = process.env.GITHUB_REF_NAME || "";
-            if (ref.startsWith("v") && ref.slice(1) !== pkg) {
+            if (process.env.GITHUB_REF_TYPE === "tag" && ref.startsWith("v") && ref.slice(1) !== pkg) {
               console.error(`Tag ${ref} does not match manifest version ${pkg}`);
               process.exit(1);
             }
@@ -172,27 +172,6 @@ jobs:
         with:
           workspaces: src-tauri -> target
 
-      - name: Decode optional release keystore
-        shell: bash
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          # The secrets context is not allowed in step-level `if:`; check inside the script instead.
-          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "ANDROID_KEYSTORE_BASE64 secret not set; building with the debug signing config."
-            exit 0
-          fi
-          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release-keystore.jks"
-          {
-            echo "POCKETRISU_ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release-keystore.jks"
-            echo "POCKETRISU_ANDROID_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD"
-            echo "POCKETRISU_ANDROID_KEY_ALIAS=$ANDROID_KEY_ALIAS"
-            echo "POCKETRISU_ANDROID_KEY_PASSWORD=$ANDROID_KEY_PASSWORD"
-          } >> "$GITHUB_ENV"
-
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
@@ -209,14 +188,43 @@ jobs:
               process.exit(1);
             }
             const ref = process.env.GITHUB_REF_NAME || "";
-            if (ref.startsWith("v") && ref.slice(1) !== pkg) {
+            if (process.env.GITHUB_REF_TYPE === "tag" && ref.startsWith("v") && ref.slice(1) !== pkg) {
               console.error(`Tag ${ref} does not match manifest version ${pkg}`);
               process.exit(1);
             }
           '
 
+      - name: Decode optional release keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          # The secrets context is not allowed in step-level `if:`; check inside the script instead.
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "ANDROID_KEYSTORE_BASE64 secret not set; building with the debug signing config."
+            exit 0
+          fi
+          if [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+            echo "Missing ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, or ANDROID_KEY_PASSWORD" >&2
+            exit 1
+          fi
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/release-keystore.jks"
+          echo "POCKETRISU_ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release-keystore.jks" >> "$GITHUB_ENV"
+
       - name: Build Android APK (aarch64)
+        env:
+          POCKETRISU_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          POCKETRISU_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          POCKETRISU_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: pnpm run tauri:android:build
+
+      - name: Remove temporary release keystore
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/release-keystore.jks"
 
       - name: Generate Android checksums
         shell: bash

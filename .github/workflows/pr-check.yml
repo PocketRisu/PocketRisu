@@ -7,6 +7,8 @@ on:
     branches: [ "main" ]
   workflow_dispatch:
 
+permissions: {}
+
 concurrency:
   group: pr-check-${{ github.ref }}
   cancel-in-progress: true
@@ -68,10 +70,16 @@ jobs:
       - name: Validate CI workflows, Docker ignore, and scripts
         run: |
           bash -n scripts/termux/build-rust.sh
+          bash -n scripts/termux/build.sh
+          node --check scripts/updater.cjs
           ruby -ryaml -e 'Dir[".github/workflows/*.yml"].sort.each { |f| YAML.safe_load(File.read(f), aliases: true) }'
           test -f Dockerfile.rust.dockerignore
           if grep -Eq '^[[:space:]]*server/rust/?[[:space:]]*$' Dockerfile.rust.dockerignore; then
             echo "Dockerfile.rust.dockerignore must not ignore server/rust" >&2
+            exit 1
+          fi
+          if ! grep -Eq '^COPY[[:space:]]+patches([[:space:]]|$)' Dockerfile.rust; then
+            echo "Dockerfile.rust must copy patches before pnpm install" >&2
             exit 1
           fi
 
@@ -159,7 +167,9 @@ jobs:
           cargo test --locked --manifest-path src-tauri/Cargo.toml
 
       - name: Clippy Tauri desktop crate
-        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+        run: |
+          cargo clippy --locked --no-default-features --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 
   rust-windows:
     name: Windows / Rust Server
@@ -178,10 +188,17 @@ jobs:
       - name: Cache Rust server dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: server/rust -> target
+          workspaces: |
+            server/rust -> target
+            src-tauri -> target
 
       - name: Test Rust server workspace
         run: cargo test --locked --manifest-path server/rust/Cargo.toml --workspace
 
       - name: Clippy Rust server workspace
         run: cargo clippy --locked --manifest-path server/rust/Cargo.toml --workspace --all-targets -- -D warnings
+
+      - name: Test and Clippy Tauri crate (Windows headless)
+        run: |
+          cargo test --locked --no-default-features --manifest-path src-tauri/Cargo.toml
+          cargo clippy --locked --no-default-features --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
