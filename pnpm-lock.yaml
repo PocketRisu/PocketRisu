@@ -119,8 +119,8 @@ importers:
         specifier: ^8.3.1
         version: 8.3.1(express@4.22.1)
       fast-json-patch:
-        specifier: ^3.1.1
-        version: 3.1.1
+        specifier: ^3.1.4
+        version: 3.1.4
       fflate:
         specifier: ^0.8.2
         version: 0.8.2
@@ -2032,8 +2032,8 @@ packages:
     resolution: {integrity: sha512-IE9csY7lnhxBnA8g/WI5eg/hygA6MGWJMSNfFRrBlXUciADEhS1EDB0SIsMSvzubzIlOBbVITSsypCsW717poA==}
     engines: {node: '>=12.17.0'}
 
-  fast-json-patch@3.1.1:
-    resolution: {integrity: sha512-vf6IHUX2SBcA+5/+4883dsIjpBTqmfBjmYiWK1savxQmFk4JfBMLa7ynTYOs1Rolp/T1betJxHiGD3g1Mn8lUQ==}
+  fast-json-patch@3.1.4:
+    resolution: {integrity: sha512-aWC8uFmMVTw2hZTboSexWlTRAPtKDqOv+d4kGawLKdAhcyb6f8hom05bDTsURPRXBSyNfLb1EuIg2fEVqZGyvA==}
 
   fdir@6.5.0:
     resolution: {integrity: sha512-tIbYtZbucOs0BRGqPJkshJUYdL+SDH7dVM8gjy+ERp3WAUjLEFJE+02kanyHtwjWOnwrKYBiwAmM0p4kLJAnXg==}
@@ -4610,7 +4610,7 @@ snapshots:
     dependencies:
       pure-rand: 7.0.1
 
-  fast-json-patch@3.1.1: {}
+  fast-json-patch@3.1.4: {}
 
   fdir@6.5.0(picomatch@4.0.3):
     optionalDependencies:
