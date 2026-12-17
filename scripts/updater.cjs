@@ -46,26 +46,37 @@ function getCurrentVersion() {
 // ROOT (e.g. <ROOT>/data/backups), the server writes the absolute path here so
 // the updater can preserve the top-level segment instead of wiping it.
 // Outside-ROOT paths return null (updater never touches them anyway).
-function getCustomBackupKeepEntry() {
-    const markerPath = path.join(ROOT, 'save', '__backup_path');
+function getCustomKeepEntryForMarker(markerFilename, label, rootDir = ROOT, onError = error) {
+    const markerPath = path.join(rootDir, 'save', markerFilename);
     try {
         if (!fs.existsSync(markerPath)) return null;
         const raw = fs.readFileSync(markerPath, 'utf-8').trim();
         if (!raw) return null;
         const abs = path.resolve(raw);
-        const rel = path.relative(ROOT, abs);
-        if (rel.startsWith('..') || path.isAbsolute(rel)) return null;
+        const rel = path.relative(rootDir, abs);
+        if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return null;
         if (!rel) {
-            error('Custom backup directory points at the PocketRisu app root. Move it to a separate folder before updating.');
+            onError(`Custom ${label} directory points at the PocketRisu app root. Move it to a separate folder before updating.`);
+            return null;
         }
         const top = rel.split(path.sep)[0];
-        if (MANAGED_BACKUP_PATH_ROOTS.has(top)) {
-            error(`Custom backup directory is inside PocketRisu app files (${rel}). Move it to a separate folder such as data/backups before updating.`);
+        if (top.toLowerCase() === 'save') return null;
+        if (MANAGED_BACKUP_PATH_ROOTS.has(top.toLowerCase())) {
+            onError(`Custom ${label} directory is inside PocketRisu app files (${rel}). Move it to a separate folder such as data/${label} before updating.`);
+            return null;
         }
         return top || null;
     } catch {
         return null;
     }
+}
+
+function getCustomBackupKeepEntry(rootDir = ROOT, onError = error) {
+    return getCustomKeepEntryForMarker('__backup_path', 'backup', rootDir, onError);
+}
+
+function getCustomInlayKeepEntry(rootDir = ROOT, onError = error) {
+    return getCustomKeepEntryForMarker('__inlay_path', 'inlay', rootDir, onError);
 }
 
 function readInstalledManifest() {
@@ -198,11 +209,14 @@ function downloadToFile(url, dest, redirectCount = 0) {
     });
 }
 
-function getPlatformSuffix() {
-    const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
-    if (isWin) return `win-${arch}`;
-    if (process.platform === 'darwin') return `macos-${arch}`;
-    return `linux-${arch}`;
+function getPlatformSuffix(platform = process.platform, rawArch = process.arch) {
+    if (rawArch !== 'arm64' && rawArch !== 'x64') return null;
+    if (platform === 'win32') return `win-${rawArch}`;
+    if (platform === 'darwin') return `macos-${rawArch}`;
+    if (platform === 'linux') return `linux-${rawArch}`;
+    // Never fall through to a glibc Linux tarball on Android/Termux (issue #113)
+    // or other unsupported platforms.
+    return null;
 }
 
 function resolveExtractedRoot(extractedDir) {
@@ -309,6 +323,13 @@ async function main() {
     log(`New version available: ${latest}`);
 
     const suffix = getPlatformSuffix();
+    if (!suffix) {
+        error(
+            process.platform === 'android'
+                ? 'Automatic portable self-update is not supported on Android/Termux. Update manually from GitHub Releases or your source checkout.'
+                : `Unsupported platform/architecture for portable self-update: ${process.platform}-${process.arch}.`,
+        );
+    }
     const assets = release.assets || [];
     const asset = assets.find(a => typeof a.name === 'string' && a.name.startsWith('PocketRisu-') && a.name.includes(suffix))
         || assets.find(a => typeof a.name === 'string' && a.name.includes(suffix));
@@ -395,6 +416,11 @@ async function main() {
     if (customBackupKeep && !keep.has(customBackupKeep)) {
         log(`Preserving custom backup directory: ${customBackupKeep}/`);
         keep.add(customBackupKeep);
+    }
+    const customInlayKeep = getCustomInlayKeepEntry();
+    if (customInlayKeep && !keep.has(customInlayKeep)) {
+        log(`Preserving custom inlay directory: ${customInlayKeep}/`);
+        keep.add(customInlayKeep);
     }
     const newEntries = fs.readdirSync(extractedRoot);
     const oldManifest = readInstalledManifest();
@@ -537,4 +563,12 @@ async function main() {
     }
 }
 
-main().catch((e) => error(e.message));
+if (require.main === module) {
+    main().catch((e) => error(e.message));
+}
+
+module.exports = {
+    getPlatformSuffix,
+    getCustomBackupKeepEntry,
+    getCustomInlayKeepEntry,
+};
