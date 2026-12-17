@@ -129,7 +129,7 @@
     "tailwindcss": "^4.2.2",
     "tslib": "^2.8.1",
     "typescript": "^5.9.3",
-    "vite": "^8.3.4",
+    "vite": "^8.3.7",
     "vite-plugin-wasm": "3.6.0",
     "vitest": "^4.1.0"
   },
@@ -147,6 +147,9 @@
     ],
     "patchedDependencies": {
       "@protontech/crypto@2.2.0": "patches/@protontech__crypto@2.2.0.patch"
+    },
+    "overrides": {
+      "semver": ">=7.8.6"
     }
   }
 }
