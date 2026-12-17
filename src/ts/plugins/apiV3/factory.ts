@@ -495,6 +495,7 @@ export class SandboxHost {
     private callbackWrapperCache = new Map<string, Function>();
 
     private pendingCallbacks = new Map<string, { resolve: Function, reject: Function, call?: Promise<unknown> }>();
+    private pendingExecs = new Set<{ handler: (event: MessageEvent) => void, reject: (err: Error) => void }>();
     private terminated = false;
 
     // Teardown hooks for streams bridged over MessagePort. MessagePort has no
@@ -507,15 +508,23 @@ export class SandboxHost {
     }
 
     public executeInIframe(code: string): Promise<any> {
+        if (this.terminated) {
+            return Promise.reject(new Error('Sandbox terminated'));
+        }
         return new Promise((resolve, reject) => {
             const reqId = 'exec_' + Math.random().toString(36).substring(2);
+            const entry = {
+                handler: null as unknown as (event: MessageEvent) => void,
+                reject,
+            };
 
             const handler = (event: MessageEvent) => {
-                if (event.source !== this.iframe.contentWindow) return;
+                if (event.source !== this.iframe?.contentWindow) return;
                 const data = event.data;
 
-                if (data.type === 'EXEC_RESULT' && data.reqId === reqId) {
+                if (data?.type === 'EXEC_RESULT' && data.reqId === reqId) {
                     window.removeEventListener('message', handler);
+                    this.pendingExecs.delete(entry);
                     if (data.error) {
                         reject(new Error(data.error));
                     } else {
@@ -524,6 +533,8 @@ export class SandboxHost {
                 }
             };
 
+            entry.handler = handler;
+            this.pendingExecs.add(entry);
             window.addEventListener('message', handler);
 
             this.iframe.contentWindow?.postMessage({
@@ -1031,6 +1042,11 @@ export class SandboxHost {
         // callers such as request.ts await them with no timeout. Callers that
         // never await (DOM listeners, observers) must not get an unhandled
         // rejection alert for it, so each call is marked handled first.
+        for (const exec of this.pendingExecs) {
+            window.removeEventListener('message', exec.handler);
+            exec.reject(new Error('Sandbox terminated'));
+        }
+        this.pendingExecs.clear();
         for (const pending of this.pendingCallbacks.values()) {
             pending.call?.catch(() => {});
             pending.reject(new Error('Sandbox terminated'));

@@ -211,11 +211,40 @@ export async function ensureChatHydrated(
             }
 
             // Yield one frame so loading overlay dismissal paints before heavy DOM work
-            await new Promise<void>(r => requestAnimationFrame(() => r()))
+            if (typeof document === 'undefined' || !document.hidden) {
+                await new Promise<void>((resolve) => {
+                    let settled = false
+                    let rafId: number | null = null
+                    const done = () => {
+                        if (settled) return
+                        settled = true
+                        clearTimeout(timer)
+                        if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+                            cancelAnimationFrame(rafId)
+                        }
+                        resolve()
+                    }
+                    const timer = setTimeout(done, 50)
+                    if (typeof requestAnimationFrame === 'function') {
+                        rafId = requestAnimationFrame(() => done())
+                    }
+                })
+            }
+
+            // Re-lookup index and slot after yielding in case chats mutated concurrently
+            const applyIndex = chats.findIndex(chat => chat?.id === chatId)
+            if (applyIndex === -1) {
+                console.warn(`[chatStorage] hydrate skipped: chat removed before apply (${key})`)
+                return null
+            }
+            const applySlot = chats[applyIndex]
+            if (!applySlot?._placeholder) {
+                return applySlot
+            }
 
             // Apply to memory — mark JustApplied to suppress the reactive write-back
             hydrationJustApplied.add(key)
-            chats[currentIndex] = full
+            chats[applyIndex] = full
 
             // Wait one tick so Svelte reactivity settles before allowing dirty tracking
             await tick()

@@ -473,9 +473,31 @@ export async function characterURLImport() {
         location.hash = ''
         const url = hash.replace('#import=', '')
         try {
-            const res = await fetch(url, {
+            const parsed = new URL(url)
+            const hostname = parsed.hostname.toLowerCase()
+            const isDisallowedHost = parsed.origin === location.origin
+                || hostname === 'localhost'
+                || hostname.endsWith('.localhost')
+                || hostname.startsWith('127.')
+                || hostname === '0.0.0.0'
+                || hostname === '[::1]'
+                || hostname === '[::]'
+            if(parsed.protocol !== 'https:' || isDisallowedHost){
+                notifyError(language.errors.noData)
+                return null
+            }
+            const conf = await alertConfirm(`Import external data from ${parsed.href}?`)
+            if(!conf){
+                return false
+            }
+            const res = await fetch(parsed.href, {
                 method: 'GET',
+                credentials: 'omit',
             })
+            if(!res.ok){
+                notifyError(language.errors.noData)
+                return null
+            }
             const data = new Uint8Array(await res.arrayBuffer())
             await importFileByName(getFileName(res), data)
             checkCharOrder()
@@ -485,10 +507,32 @@ export async function characterURLImport() {
         }
     }
     if(hash.startsWith('#import_module=')){
+        location.hash = ''
         const data = hash.replace('#import_module=', '')
-        const importData = JSON.parse(Buffer.from(decodeURIComponent(data), 'base64').toString('utf-8'))
+        let importData: any
+        try {
+            importData = JSON.parse(Buffer.from(decodeURIComponent(data), 'base64').toString('utf-8'))
+        } catch {
+            notifyError(language.errors.noData)
+            return null
+        }
+        if(
+            !importData
+            || typeof importData !== 'object'
+            || Array.isArray(importData)
+            || typeof importData.name !== 'string'
+            || importData.name.trim().length === 0
+        ){
+            notifyError(language.errors.noData)
+            return null
+        }
         importData.id = v4()
         delete importData.mcp
+
+        const confImport = await alertConfirm(`Import module "${importData.name.trim()}"?`)
+        if(!confImport){
+            return false
+        }
 
         const db = getDatabase()
         if(importData.lowLevelAccess){
@@ -503,8 +547,19 @@ export async function characterURLImport() {
         return
     }
     if(hash.startsWith('#import_preset=')){
+        location.hash = ''
         const data = hash.replace('#import_preset=', '')
-        const importData =Buffer.from(decodeURIComponent(data), 'base64')
+        let importData: Buffer
+        try {
+            importData = Buffer.from(decodeURIComponent(data), 'base64')
+        } catch {
+            notifyError(language.errors.noData)
+            return null
+        }
+        const confImport = await alertConfirm('Import preset from URL?')
+        if(!confImport){
+            return false
+        }
         await importPreset({
             name: 'imported.risupreset',
             data: importData

@@ -216,14 +216,21 @@ export async function exportChat(page:number){
         }
         else if(mode === '2'){
 
+            const escapeExportHtml = (value: string) => value
+                .replaceAll('&', '&amp;')
+                .replaceAll('<', '&lt;')
+                .replaceAll('>', '&gt;')
+                .replaceAll('"', '&quot;')
+                .replaceAll("'", '&#39;')
+
             let chatContentHTML = ''
 
             let i = 0
             for(const v of chat.message){
                 alertWait(`Translating... ${i++}/${chat.message.length}`)
-                const name = v.saying ? findCharacterbyId(v.saying).name : v.role === 'char' ? char.name : anonymous ? '×××' : getUserName()
+                const name = v.saying ? (findCharacterbyId(v.saying)?.name ?? 'Unknown') : v.role === 'char' ? char.name : anonymous ? '×××' : getUserName()
                 chatContentHTML += `<div class="chat">
-                    <h2>${name}</h2>
+                    <h2>${escapeExportHtml(String(name ?? 'Unknown'))}</h2>
                     <div>${await htmlChatParse(v.data)}</div>
                 </div>`
             }
@@ -232,7 +239,7 @@ export async function exportChat(page:number){
                 <!DOCTYPE html>
                 <html>
                     <head>
-                        <title>${char.name} Chat</title>
+                        <title>${escapeExportHtml(String(char.name ?? 'Chat'))} Chat</title>
                         <style>
                             body{
                                 font-family: Arial, sans-serif;

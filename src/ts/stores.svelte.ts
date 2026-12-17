@@ -250,6 +250,7 @@ export type MenuDef = {
     iconType:'html'|'img'|'none',
     callback: any,
     id: string,
+    pluginName?: string,
 }
 
 export type ChatPanelDef = {
@@ -266,6 +267,7 @@ export const additionalChatMenu = $state([] as MenuDef[])
 export const chatPanelStore = $state([] as ChatPanelDef[])
 export const bodyIntercepterStore = $state([] as {
     id: string,
+    pluginName?: string,
     callback: (body: any, type: string) => Promise<any>
 }[])
 export const popupStore = $state({

@@ -562,10 +562,16 @@ export async function runScripted(code:string, arg:{
                     const img = await readImage(character.image)
                     const imgObj = new Image()
                     const extention = character.image.split('.').at(-1)
+                    const src = URL.createObjectURL(new Blob([asBuffer(img)], {type: `image/${extention}`}))
 
-                    imgObj.src = URL.createObjectURL(new Blob([asBuffer(img)], {type: `image/${extention}`}))
-
-                    const imgid = await writeInlayImage(imgObj, { name: character.image, ext: extention, id: character.image})
+                    imgObj.src = src
+                    const imgid = await (async () => {
+                        try {
+                            return await writeInlayImage(imgObj, { name: character.image, ext: extention, id: character.image})
+                        } finally {
+                            URL.revokeObjectURL(src)
+                        }
+                    })()
 
                     if (imgid) {
                         return `{{inlayed::${imgid}}}`
@@ -589,10 +595,16 @@ export async function runScripted(code:string, arg:{
                     const img = await readImage(icon)
                     const imgObj = new Image()
                     const extention = icon.split('.').at(-1)
+                    const src = URL.createObjectURL(new Blob([asBuffer(img)], {type: `image/${extention}`}))
 
-                    imgObj.src = URL.createObjectURL(new Blob([asBuffer(img)], {type: `image/${extention}`}))
-
-                    const imgid = await writeInlayImage(imgObj, { name: icon, ext: extention, id: icon})
+                    imgObj.src = src
+                    const imgid = await (async () => {
+                        try {
+                            return await writeInlayImage(imgObj, { name: icon, ext: extention, id: icon})
+                        } finally {
+                            URL.revokeObjectURL(src)
+                        }
+                    })()
 
                     if (imgid) {
                         return `{{inlayed::${imgid}}}`

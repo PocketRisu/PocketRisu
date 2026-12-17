@@ -210,7 +210,7 @@
 
 <svelte:window onmessage={async (e) => {
     if(isTrustedHubOrigin(e.origin)){
-        if(e.data.msg?.data?.vaild && $alertStore.type === 'login'){
+        if(e.data?.msg?.data?.vaild && $alertStore.type === 'login'){
             $alertStore = {
                 type: 'none',
                 msg: JSON.stringify(e.data.msg)

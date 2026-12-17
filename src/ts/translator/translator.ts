@@ -642,7 +642,8 @@ async function translateLLM(text:string, arg:{
         return text
     }
     const result = rq.result.replace(/<style-data style-index="(\d+)" ?\/?>/g, (match, p1) => {
-        return styleDecodes[parseInt(p1)] ?? ''
+        const hex = styleDecodes[parseInt(p1)]
+        return hex !== undefined ? `<risu-style>${hex}</risu-style>` : ''
     }).replace(/<\/style-data>/g, '')
     if(isUsableTranslation(result)){
         llmEmptyReplies.delete(cacheKey)

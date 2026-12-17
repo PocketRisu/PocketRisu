@@ -1348,32 +1348,68 @@ async function requestOobaLegacy(arg:RequestDataArgumentExtended):Promise<reques
             })
         }
 
-        const close = () => {
-            oobaboogaSocket.close()
+        let streamEnded = false
+        let closedCleanly = false
+        let controllerRef: ReadableStreamDefaultController<any> | null = null
+        let onAbort: (() => void) | null = null
+        const cleanupSocket = () => {
+            if (onAbort) {
+                abortSignal?.removeEventListener("abort", onAbort)
+                onAbort = null
+            }
+            if (oobaboogaSocket.readyState === WebSocket.OPEN || oobaboogaSocket.readyState === WebSocket.CONNECTING) {
+                oobaboogaSocket.close()
+            }
         }
-        const stream = new ReadableStream({
+        const closeStream = () => {
+            if (streamEnded) return
+            streamEnded = true
+            closedCleanly = true
+            cleanupSocket()
+            try { controllerRef?.close() } catch {}
+        }
+        const failStream = (err: unknown) => {
+            if (streamEnded) return
+            streamEnded = true
+            cleanupSocket()
+            try { controllerRef?.error(err) } catch {}
+        }
+        onAbort = () => {
+            failStream(abortSignal?.reason || new DOMException('Aborted', 'AbortError'))
+        }
+        const stream = new ReadableStream<any>({
             start(controller){
+                controllerRef = controller
                 let readed = "";
                 oobaboogaSocket.onmessage = (event) => {
-                    const json = JSON.parse(event.data);
-                    if (json.event === "stream_end") {
-                        close()
-                        controller.close()
-                        return
+                    try {
+                        const json = JSON.parse(event.data);
+                        if (json.event === "stream_end") {
+                            closeStream()
+                            return
+                        }
+                        if (json.event !== "text_stream") return
+                        readed += json.text
+                        if (!streamEnded) controller.enqueue(readed)
+                    } catch (err) {
+                        failStream(err)
                     }
-                    if (json.event !== "text_stream") return
-                    readed += json.text
-                    controller.enqueue(readed)
                 };
                 oobaboogaSocket.send(JSON.stringify(bodyTemplate));
             },
             cancel(){
-                close()
+                streamEnded = true
+                closedCleanly = true
+                cleanupSocket()
             }
         })
-        oobaboogaSocket.onerror = close
-        oobaboogaSocket.onclose = close
-        abortSignal?.addEventListener("abort", close)
+        oobaboogaSocket.onerror = () => failStream(new Error(`WebSocket error from '${streamUrl}'`))
+        oobaboogaSocket.onclose = () => {
+            if (!closedCleanly) {
+                failStream(new Error(`WebSocket closed unexpectedly from '${streamUrl}'`))
+            }
+        }
+        abortSignal?.addEventListener("abort", onAbort, { once: true })
 
         return {
             type: 'streaming',

@@ -956,11 +956,15 @@ export async function loadV2Plugin(plugins: RisuPlugin[]) {
         }
 
         pluginV2.providers.clear()
+        pluginV2.providerOptions.clear()
         pluginV2.editdisplay.clear()
         pluginV2.editoutput.clear()
         pluginV2.editprocess.clear()
         pluginV2.editinput.clear()
+        pluginV2.replacerbeforeRequest.clear()
+        pluginV2.replacerafterRequest.clear()
         pluginV2.chatOutput.clear()
+        pluginV2.unload.clear()
     }
 
     pluginV2.loaded = true

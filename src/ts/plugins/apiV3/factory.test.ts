@@ -104,6 +104,29 @@ describe('SandboxHost.terminate', () => {
 
         expect(unhandled).toEqual([])
     })
+
+    test('rejects and removes pending executeInIframe message listeners on terminate', async () => {
+        const addSpy = vi.spyOn(window, 'addEventListener')
+        const removeSpy = vi.spyOn(window, 'removeEventListener')
+        const host = new SandboxHost({})
+        const iframe = document.createElement('iframe')
+        const contentWindow = { postMessage: vi.fn() }
+        Object.defineProperty(iframe, 'contentWindow', { value: contentWindow })
+        ;(host as any).iframe = iframe
+
+        const execPromise = host.executeInIframe('1 + 1')
+        const execHandlers = addSpy.mock.calls.filter(([type]) => type === 'message').map(([, fn]) => fn)
+        expect(execHandlers.length).toBeGreaterThanOrEqual(1)
+
+        host.terminate()
+        await expect(execPromise).rejects.toThrow('Sandbox terminated')
+        for (const handler of execHandlers) {
+            expect(removeSpy).toHaveBeenCalledWith('message', handler)
+        }
+        await expect(host.executeInIframe('2 + 2')).rejects.toThrow('Sandbox terminated')
+        addSpy.mockRestore()
+        removeSpy.mockRestore()
+    })
 })
 
 describe('SandboxHost security hardening', () => {

@@ -2566,6 +2566,17 @@ export class LocalWriter {
         }
         await this.writer.close()
     }
+
+    async abort(): Promise<void> {
+        if (this.fallbackBuf) {
+            this.fallbackBuf = null
+            this.fallbackFilename = ''
+            return
+        }
+        try {
+            await this.writer?.abort()
+        } catch {}
+    }
 }
 
 /**
@@ -2914,6 +2925,7 @@ async function fetchNativeRaw(url: string, arg: FetchNativeArgs, hooks?: {
                 hooks?.onRoute?.('proxy')
                 return res
             } catch (wsErr) {
+                if (requestSignal?.aborted) throw wsErr
                 console.warn('[ProxyJobWS] fallback to /proxy2 due to error:', wsErr)
             }
         }
@@ -3030,32 +3042,54 @@ async function fetchViaProxyJobWs(url: string, arg: {
     return new Promise<Response>((resolve, reject) => {
         const ws = new WebSocket(wsUrl)
         let resolved = false
+        let streamEnded = false
+        let receivedDone = false
         let responseStatus = 200
         let responseHeaders: Record<string, string> = {}
         let streamController: ReadableStreamDefaultController<Uint8Array> | null = null
+
+        const closeStream = () => {
+            if (streamEnded) return
+            streamEnded = true
+            try { streamController?.close() } catch { /* already closed */ }
+        }
+
+        const errorStream = (err: unknown) => {
+            if (streamEnded) return
+            streamEnded = true
+            try { streamController?.error(err) } catch { /* already closed or errored */ }
+        }
+
+        const cancelJobOnServer = () => {
+            forageStorage.createAuth()
+                .catch(() => auth)
+                .then((freshAuth) => fetch(`/proxy-stream-jobs/${encodeURIComponent(jobId)}`, {
+                    method: 'DELETE',
+                    headers: { 'risu-auth': freshAuth },
+                }))
+                .catch(() => {})
+        }
 
         const stream = new ReadableStream<Uint8Array>({
             start(controller) {
                 streamController = controller
             },
             cancel() {
+                streamEnded = true
+                arg.signal?.removeEventListener('abort', abortHandler)
                 ws.close()
-                fetch(`/proxy-stream-jobs/${encodeURIComponent(jobId)}`, {
-                    method: 'DELETE',
-                    headers: { 'risu-auth': auth },
-                }).catch(() => {})
+                cancelJobOnServer()
             }
         })
 
         const abortHandler = () => {
             ws.close()
-            fetch(`/proxy-stream-jobs/${encodeURIComponent(jobId)}`, {
-                method: 'DELETE',
-                headers: { 'risu-auth': auth },
-            }).catch(() => {})
+            cancelJobOnServer()
             if (!resolved) {
                 resolved = true
                 reject(new DOMException('Aborted', 'AbortError'))
+            } else {
+                errorStream(new DOMException('Aborted', 'AbortError'))
             }
         }
 
@@ -3087,41 +3121,51 @@ async function fetchViaProxyJobWs(url: string, arg: {
                     }
                     break
                 case 'chunk': {
+                    if (streamEnded) break
                     const bytes = decodeProxyJobWsChunk(event.dataBase64)
-                    streamController?.enqueue(bytes)
+                    try {
+                        streamController?.enqueue(bytes)
+                    } catch { /* stream closed */ }
                     break
                 }
                 case 'error': {
                     const msg = formatProxyStreamErrorMessage(event.status, event.message)
                     if (!resolved) {
                         resolved = true
+                        closeStream()
                         resolve(new Response(msg, {
                             status: event.status ?? 502,
                             headers: { 'content-type': 'text/plain' },
                         }))
+                    } else {
+                        errorStream(new Error(msg))
                     }
-                    streamController?.close()
                     break
                 }
                 case 'done':
-                    streamController?.close()
+                    receivedDone = true
+                    closeStream()
                     break
             }
         }
 
         ws.onerror = () => {
+            arg.signal?.removeEventListener('abort', abortHandler)
             if (!resolved) {
                 resolved = true
                 reject(new Error('WebSocket connection failed'))
+            } else if (!receivedDone) {
+                errorStream(new Error('WebSocket connection failed'))
             }
         }
 
         ws.onclose = () => {
             arg.signal?.removeEventListener('abort', abortHandler)
-            try { streamController?.close() } catch { /* already closed */ }
             if (!resolved) {
                 resolved = true
                 reject(new Error('WebSocket closed before response'))
+            } else if (!receivedDone) {
+                errorStream(new Error('WebSocket closed before stream completed'))
             }
         }
     })

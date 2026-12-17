@@ -29,12 +29,17 @@
         }, 10);
     });
 
+    let destroyed = false;
+
     onMount(async () => {
         await sleep(0)
-        document.addEventListener('click', close);
+        if (!destroyed) {
+            document.addEventListener('click', close);
+        }
     })
 
     onDestroy(() => {
+        destroyed = true;
         document.removeEventListener('click', close);
     })
 

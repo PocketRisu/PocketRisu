@@ -12,10 +12,12 @@ export class AutoStorage{
     realStorage:NodeStorage
 
     async setItem(key:string, value:Uint8Array, etag?:string, options?: { saveDeadline?: boolean }):Promise<string|null> {
+        await this.Init()
         await this.realStorage.setItem(key, value, etag, options)
         return null
     }
     async getItem(key:string, options?: { saveDeadline?: boolean }):Promise<Buffer> {
+        await this.Init()
         return await this.realStorage.getItem(key, options)
     }
     async keys(prefix: string = ''):Promise<string[]>{
@@ -23,6 +25,7 @@ export class AutoStorage{
         return await this.realStorage.keys(prefix)
     }
     async removeItem(key:string){
+        await this.Init()
         return await this.realStorage.removeItem(key)
     }
 
@@ -42,6 +45,11 @@ export class AutoStorage{
             this.realStorage = new NodeStorage()
         }
         return this.realStorage.createAuth()
+    }
+
+    async authenticatedFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+        await this.Init()
+        return this.realStorage.authenticatedFetch(input, init)
     }
 
     async getSessionId(): Promise<string> {
@@ -93,8 +101,8 @@ export class AutoStorage{
     listItem = this.keys
 
     // ── Bulk asset operations ──────────────────────────────────────────────────
-    async getItems(keys: string[]) { return this.realStorage.getItems(keys) }
-    async setItems(entries: {key: string, value: Uint8Array}[]) { return this.realStorage.setItems(entries) }
+    async getItems(keys: string[]) { await this.Init(); return this.realStorage.getItems(keys) }
+    async setItems(entries: {key: string, value: Uint8Array}[]) { await this.Init(); return this.realStorage.setItems(entries) }
 
     // ── Plugin storage (server kv, per key) ───────────────────────────────────
     async getPluginStorageIndex() { await this.Init(); return this.realStorage.getPluginStorageIndex() }

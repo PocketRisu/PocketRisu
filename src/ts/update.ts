@@ -98,6 +98,18 @@ export async function executeSelfUpdate(): Promise<void> {
         const decoder = new TextDecoder()
         let buf = ''
 
+        const processLine = (line: string) => {
+            if (!line.trim()) return
+            try {
+                const progress: SelfUpdateProgress = JSON.parse(line)
+                set(progress)
+                if (progress.step === 'error') throw new Error(progress.message)
+            } catch (e) {
+                if (e instanceof SyntaxError) return
+                throw e
+            }
+        }
+
         while (true) {
             const { done, value } = await reader.read()
             if (done) break
@@ -105,16 +117,12 @@ export async function executeSelfUpdate(): Promise<void> {
             const lines = buf.split('\n')
             buf = lines.pop()! // keep incomplete line in buffer
             for (const line of lines) {
-                if (!line) continue
-                try {
-                    const progress: SelfUpdateProgress = JSON.parse(line)
-                    set(progress)
-                    if (progress.step === 'error') throw new Error(progress.message)
-                } catch (e) {
-                    if (e instanceof SyntaxError) continue
-                    throw e
-                }
+                processLine(line)
             }
+        }
+        buf += decoder.decode()
+        if (buf.trim()) {
+            processLine(buf)
         }
 
         // Server is restarting — poll until the new version is actually running

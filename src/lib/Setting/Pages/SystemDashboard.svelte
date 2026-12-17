@@ -161,8 +161,7 @@
         loading = true
         loadError = null
         try {
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/db/stats', { headers: { 'risu-auth': auth } })
+            const res = await forageStorage.authenticatedFetch('/api/db/stats')
             if (!res.ok) throw new Error(`HTTP ${res.status}`)
             stats = await res.json()
         } catch (err) {
@@ -181,10 +180,8 @@
         optimizeMessage = language.storageOrphanPurging
         optimizeOpen = true
         try {
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/db/archive/purge-orphans', {
+            const res = await forageStorage.authenticatedFetch('/api/db/archive/purge-orphans', {
                 method: 'POST',
-                headers: { 'risu-auth': auth },
             })
             const json = await res.json().catch(() => ({}))
             if (!res.ok) {
@@ -209,10 +206,8 @@
         optimizeMessage = language.storageOrphanPurging
         optimizeOpen = true
         try {
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/db/assets/purge-orphans', {
+            const res = await forageStorage.authenticatedFetch('/api/db/assets/purge-orphans', {
                 method: 'POST',
-                headers: { 'risu-auth': auth },
             })
             const json = await res.json().catch(() => ({}))
             if (!res.ok) {
@@ -236,8 +231,7 @@
         charError = null
         const t0 = Date.now()
         try {
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/db/stats/characters', { headers: { 'risu-auth': auth } })
+            const res = await forageStorage.authenticatedFetch('/api/db/stats/characters')
             if (!res.ok) throw new Error(`HTTP ${res.status}`)
             characters = await res.json()
             charElapsed = Date.now() - t0
@@ -254,8 +248,7 @@
         modError = null
         const t0 = Date.now()
         try {
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/db/stats/modules', { headers: { 'risu-auth': auth } })
+            const res = await forageStorage.authenticatedFetch('/api/db/stats/modules')
             if (!res.ok) throw new Error(`HTTP ${res.status}`)
             modules = await res.json()
             modElapsed = Date.now() - t0
@@ -272,10 +265,8 @@
         if (!ok) return
         walCleanupOpen = true
         try {
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/db/wal-checkpoint', {
+            const res = await forageStorage.authenticatedFetch('/api/db/wal-checkpoint', {
                 method: 'POST',
-                headers: { 'risu-auth': auth },
             })
             const json = await res.json().catch(() => ({}))
             if (!res.ok) {
@@ -302,10 +293,8 @@
         optimizeMessage = language.storageOptimizing
         optimizeOpen = true
         try {
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/db/optimize', {
+            const res = await forageStorage.authenticatedFetch('/api/db/optimize', {
                 method: 'POST',
-                headers: { 'risu-auth': auth },
             })
             const json = await res.json().catch(() => ({}))
             if (!res.ok) {

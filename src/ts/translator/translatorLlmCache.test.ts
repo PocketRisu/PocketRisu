@@ -93,4 +93,15 @@ describe('LLM translation cache', () => {
         expect(await t.runTranslator('Old blank', false, 'ko', 'en')).toBe('예전 빈칸')
         expect(requestChatData).toHaveBeenCalledTimes(1)
     })
+
+    it('restores <risu-style> wrapper tags around encoded hex CSS in translations', async () => {
+        const t = await load()
+        const hex = '626f64797b636f6c6f723a7265643b7d'
+        requestChatData.mockResolvedValueOnce({
+            type: 'success',
+            result: `<style-data style-index="0"></style-data>안녕`,
+        })
+        const out = await t.runTranslator(`<risu-style>${hex}</risu-style>Hello`, false, 'ko', 'en')
+        expect(out).toBe(`<risu-style>${hex}</risu-style>안녕`)
+    })
 })
