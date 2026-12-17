@@ -50,7 +50,7 @@ jobs:
     needs: build
     env:
       NODE_VERSION: '24.24.0'
-      CLOUDFLARED_VERSION: '2026.12.0'
+      CLOUDFLARED_VERSION: '2026.12.1'
     strategy:
       fail-fast: false
       matrix:
@@ -159,7 +159,7 @@ jobs:
         if: matrix.platform == 'win'
         shell: bash
         run: |
-          CLOUDFLARED_SHA256="d0e5ea55d46d0d28e5b55029f5a960b08751594634eb75e43652aeeb0082bcba"
+          CLOUDFLARED_SHA256="a2d069c637a199e208a83fc38247ae7cccd128d90d2335ed74f31224cb83db3b"
           curl -fsSL "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-windows-amd64.exe" -o portable/bin/cloudflared.exe
           echo "${CLOUDFLARED_SHA256} *portable/bin/cloudflared.exe" | sha256sum -c -
 
@@ -172,11 +172,11 @@ jobs:
           case "${MATRIX_ARCH}" in
             x64)
               CLOUDFLARED_ARCH="amd64"
-              CLOUDFLARED_SHA256="55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef"
+              CLOUDFLARED_SHA256="0b11d07d65a43a66da5f9a883a8defe8aa5da0d69b4cfcf461601cd32cbf7657"
               ;;
             arm64)
               CLOUDFLARED_ARCH="arm64"
-              CLOUDFLARED_SHA256="113022beb797eb4bb1fa4a32f451aac7ea013dbfad1a55ee22b59c424bf2d373"
+              CLOUDFLARED_SHA256="b577984c074b37547753266775915340caf31b43893d26f62093bec172b89ae9"
               ;;
             *)
               echo "Unsupported architecture: ${MATRIX_ARCH}" >&2
@@ -191,9 +191,9 @@ jobs:
         if: matrix.platform == 'macos'
         shell: bash
         run: |
-          # SHA-256 matches the official GitHub release asset digest for 2026.12.0
+          # SHA-256 matches the official GitHub release asset digest for 2026.12.1
           # (Cloudflare's release body lists a stale hash for darwin-arm64.tgz).
-          CLOUDFLARED_SHA256="898c3fbb9660b56c1badc03e9cb978e9c503c206dc9ce611126da681de726d60"
+          CLOUDFLARED_SHA256="9d632cca1a44988dc173a7de348589e5b0bdb67d37903f0474dfb0d62215aebb"
           curl -fsSL "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-darwin-arm64.tgz" -o cloudflared.tgz
           echo "${CLOUDFLARED_SHA256}  cloudflared.tgz" | shasum -a 256 -c -
           tar -xzf cloudflared.tgz
