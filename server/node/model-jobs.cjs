@@ -20,6 +20,8 @@ const { WebSocketServer } = require('ws');
 const { setTimeout: sleep } = require('timers/promises');
 const {
     normalizeForwardHeaders,
+    isSafeIdentifier,
+    resolvePathInsideDir,
     validateOutboundTargetUrl,
     requestSafeUpstreamStream,
 } = require('./utils.cjs');
@@ -276,8 +278,18 @@ function createModelJobs(opts = {}) {
         });
     }
 
+    const resolvedJournalDir = path.resolve(journalDir);
+    const journalDirPrefix = resolvedJournalDir.endsWith(path.sep) ? resolvedJournalDir : resolvedJournalDir + path.sep;
+
     function journalPath(jobId) {
-        return path.join(journalDir, `${jobId}.journal`);
+        if (!isSafeIdentifier(jobId, { maxLength: 128 })) {
+            throw new Error('Invalid model job id');
+        }
+        const resolved = resolvePathInsideDir(resolvedJournalDir, `${jobId}.journal`);
+        if (!resolved.startsWith(journalDirPrefix)) {
+            throw new Error('Model job journal path escapes journal directory');
+        }
+        return resolved;
     }
 
     function rowToJson(row, active) {
@@ -323,7 +335,12 @@ function createModelJobs(opts = {}) {
     }
 
     function deleteJobFiles(jobId) {
-        try { fs.unlinkSync(journalPath(jobId)); } catch { /* already gone */ }
+        if (!isSafeIdentifier(jobId, { maxLength: 128 })) return;
+        try {
+            const targetPath = journalPath(jobId);
+            if (!targetPath.startsWith(journalDirPrefix)) return;
+            fs.unlinkSync(targetPath);
+        } catch { /* already gone */ }
     }
 
     function cleanupTerminalJobs() {
@@ -569,6 +586,9 @@ function createModelJobs(opts = {}) {
     // Abort if running (the run loop finalizes status to 'aborted'); delete
     // record + journal if already terminal.
     function deleteJob(jobId) {
+        if (!isSafeIdentifier(jobId, { maxLength: 128 })) {
+            return { error: 'Invalid job id', httpStatus: 400 };
+        }
         const row = stmtGet.get(jobId);
         if (!row) return { error: 'Job not found', httpStatus: 404 };
         const active = activeJobs.get(jobId);
@@ -576,8 +596,8 @@ function createModelJobs(opts = {}) {
             active.controller.abort();
             return { success: true, aborted: true };
         }
-        stmtDelete.run(jobId);
-        deleteJobFiles(jobId);
+        stmtDelete.run(row.id);
+        deleteJobFiles(row.id);
         return { success: true, deleted: true };
     }
 
@@ -588,6 +608,10 @@ function createModelJobs(opts = {}) {
     // status to terminal after its final write, so once we observe terminal
     // the file size is final.
     async function streamJob(jobId, res) {
+        if (!isSafeIdentifier(jobId, { maxLength: 128 })) {
+            res.status(400).send({ error: 'Invalid job id' });
+            return;
+        }
         let row = stmtGet.get(jobId);
         if (!row) {
             res.status(404).send({ error: 'Job not found' });
@@ -621,7 +645,11 @@ function createModelJobs(opts = {}) {
         }
         res.flushHeaders();
 
-        const filePath = journalPath(jobId);
+        const filePath = journalPath(row.id);
+        if (!filePath.startsWith(journalDirPrefix)) {
+            res.end();
+            return;
+        }
         let fh;
         try {
             fh = await fsp.open(filePath, 'r');
@@ -818,6 +846,11 @@ function createModelJobs(opts = {}) {
             socket.destroy();
             return true;
         }
+        if (!isSafeIdentifier(jobId, { maxLength: 128 })) {
+            socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+            socket.destroy();
+            return true;
+        }
         if (!stmtGet.get(jobId)) {
             socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
             socket.destroy();
@@ -840,8 +873,16 @@ function createModelJobs(opts = {}) {
     // checkProxyAuth: send its own error response and return false on failure.
     function registerRoutes(app, { auth, checkSession, wsEnabled = false }) {
         const asyncHandler = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+        const modelJobLimiter = rateLimit({
+            windowMs: 60_000,
+            max: 600,
+            standardHeaders: true,
+            legacyHeaders: false,
+            validate: { xForwardedForHeader: false },
+            message: { error: 'Too many requests. Please try again later.' },
+        });
 
-        app.post('/api/model-jobs', asyncHandler(async (req, res) => {
+        app.post('/api/model-jobs', modelJobLimiter, asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
             const result = await createJob({
                 targetUrl: req.body?.targetUrl,
@@ -874,7 +915,7 @@ function createModelJobs(opts = {}) {
             res.send(wsEnabled ? { jobId: result.jobId, wsStream: true } : { jobId: result.jobId });
         }));
 
-        app.get('/api/model-jobs', asyncHandler(async (req, res) => {
+        app.get('/api/model-jobs', modelJobLimiter, asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
             const filter = req.query.active ? 'active' : req.query.unclaimed ? 'unclaimed' : null;
             const jobs = listJobs(filter);
@@ -885,13 +926,21 @@ function createModelJobs(opts = {}) {
             res.send({ jobs });
         }));
 
-        app.get('/api/model-jobs/:id/stream', asyncHandler(async (req, res) => {
+        app.get('/api/model-jobs/:id/stream', modelJobLimiter, asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
+            if (!isSafeIdentifier(req.params.id, { maxLength: 128 })) {
+                res.status(400).send({ error: 'Invalid job id' });
+                return;
+            }
             await streamJob(req.params.id, res);
         }));
 
-        app.get('/api/model-jobs/:id', asyncHandler(async (req, res) => {
+        app.get('/api/model-jobs/:id', modelJobLimiter, asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
+            if (!isSafeIdentifier(req.params.id, { maxLength: 128 })) {
+                res.status(400).send({ error: 'Invalid job id' });
+                return;
+            }
             const job = getJob(req.params.id);
             if (!job) {
                 res.status(404).send({ error: 'Job not found' });
@@ -900,9 +949,13 @@ function createModelJobs(opts = {}) {
             res.send(job);
         }));
 
-        app.post('/api/model-jobs/:id/claim', asyncHandler(async (req, res) => {
+        app.post('/api/model-jobs/:id/claim', modelJobLimiter, asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
             if (typeof checkSession === 'function' && !checkSession(req, res)) return;
+            if (!isSafeIdentifier(req.params.id, { maxLength: 128 })) {
+                res.status(400).send({ error: 'Invalid job id' });
+                return;
+            }
             const result = claimJob(req.params.id);
             if (result.error) {
                 res.status(result.httpStatus).send({ error: result.error });
@@ -911,8 +964,12 @@ function createModelJobs(opts = {}) {
             res.send(result);
         }));
 
-        app.delete('/api/model-jobs/:id', asyncHandler(async (req, res) => {
+        app.delete('/api/model-jobs/:id', modelJobLimiter, asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
+            if (!isSafeIdentifier(req.params.id, { maxLength: 128 })) {
+                res.status(400).send({ error: 'Invalid job id' });
+                return;
+            }
             const result = deleteJob(req.params.id);
             if (result.error) {
                 res.status(result.httpStatus).send({ error: result.error });

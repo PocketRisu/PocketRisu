@@ -6,7 +6,7 @@ vi.mock('src/ts/storage/database.svelte', () => ({
     getDatabase: () => ({}),
 }))
 
-import { collectStreamingText } from './shared'
+import { applyAdditionalParameters, collectStreamingText, setObjectValue } from './shared'
 
 // collectStreamingText underpins per-preset decoupled streaming: the wire stays
 // SSE, but the stream is drained to a single string. Every chunk carries the
@@ -42,5 +42,38 @@ describe('collectStreamingText', () => {
     test('returns empty string for an empty stream', async () => {
         const stream = streamOf([])
         expect(await collectStreamingText(stream)).toBe('')
+    })
+})
+
+describe('prototype pollution protection in shared request helpers', () => {
+    test('blocks __proto__, constructor, and prototype paths in setObjectValue and applyAdditionalParameters', () => {
+        const body: Record<string, any> = {}
+        const headers: Record<string, string> = {}
+        try {
+            setObjectValue(body, '__proto__.polluted', true)
+            setObjectValue(body, 'constructor.prototype.polluted', true)
+            setObjectValue(body, 'nested.__proto__.x', 1)
+            setObjectValue(body, 'prototype.x', 1)
+            setObjectValue(body, 'a.b.c', 'ok')
+
+            applyAdditionalParameters(body, headers, [
+                ['__proto__.polluted', 'true'],
+                ['constructor.prototype.polluted', 'true'],
+                ['header::__proto__', 'evil'],
+                ['header::constructor', 'evil'],
+                ['__proto__', '{{none}}'],
+                ['header::__proto__', '{{none}}'],
+                ['safe_num', '7'],
+            ])
+
+            expect(({} as Record<string, unknown>).polluted).toBeUndefined()
+            expect(body.nested).toBeUndefined()
+            expect(body.a).toEqual({ b: { c: 'ok' } })
+            expect(body.safe_num).toBe(7)
+            expect(Object.prototype.hasOwnProperty.call(headers, '__proto__')).toBe(false)
+            expect(Object.prototype.hasOwnProperty.call(headers, 'constructor')).toBe(false)
+        } finally {
+            delete (Object.prototype as Record<string, unknown>).polluted
+        }
     })
 })

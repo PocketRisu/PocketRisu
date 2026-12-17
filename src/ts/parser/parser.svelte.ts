@@ -726,10 +726,52 @@ type InlayDimensions = { width: number; height: number }
 
 const blobUrlCache = new Map<string, InlayCacheEntry>()
 const inlayImageExts = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif']
+const HEX_LUT: readonly string[] = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'))
+const utf8Encoder = new TextEncoder()
+const SAFE_INLAY_ASSET_URL_RE = /^\/api\/asset\/([0-9a-f]+)$/i
+const INLAY_ASSET_TOKEN_RE = /\{\{(inlay|inlayed|inlayeddata)::([^\r\n{}]+)\}\}/g
+
+function escapeHtmlAttr(value: string): string {
+    return value
+        .replace(/&/g, '&amp;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+}
+
+export function isSafeInlayId(id: string): boolean {
+    return typeof id === 'string'
+        && id.length > 0
+        && !id.startsWith('.')
+        && !id.endsWith('.')
+        && !id.includes('..')
+        && !id.includes(':')
+        && !id.includes('\0')
+        && !id.includes('/')
+        && !id.includes('\\')
+        && !/[\r\n{}]/.test(id)
+}
+
+function utf8ToHex(input: string): string {
+    const bytes = utf8Encoder.encode(input)
+    let hex = ''
+    for (let i = 0; i < bytes.length; i++) {
+        hex += HEX_LUT[bytes[i]]
+    }
+    return hex
+}
 
 /** Build a direct-serve URL for a KV key via /api/asset/ */
 function assetUrl(kvKey: string): string {
-    return `/api/asset/${Buffer.from(kvKey, 'utf-8').toString('hex')}`
+    return `/api/asset/${utf8ToHex(kvKey)}`
+}
+
+function toSafeInlayAssetUrl(url: string): string | null {
+    if (typeof url !== 'string') return null
+    const match = SAFE_INLAY_ASSET_URL_RE.exec(url)
+    if (!match) return null
+    return `/api/asset/${encodeURIComponent(match[1])}`
 }
 
 function getInlayDimensions(source: { width?: number; height?: number } | undefined): InlayDimensions | undefined {
@@ -816,42 +858,49 @@ function createMissingInlayPlaceholder(id: string): HTMLDivElement {
 }
 
 export function parseInlayAssets(data:string){
-    const inlayMatch = data.match(/{{(inlay|inlayed|inlayeddata)::(.+?)}}/g)
+    const inlayMatch = data.match(INLAY_ASSET_TOKEN_RE)
     if(inlayMatch){
         for(const inlay of inlayMatch){
             const inlayType = inlay.startsWith('{{inlayed') ? 'inlayed' : 'inlay'
             const id = inlay.substring(inlay.indexOf('::') + 2, inlay.length - 2)
+            const escapedId = escapeHtmlAttr(id)
             let prefix = inlayType !== 'inlay' ? `<div class="risu-inlay-image">` : ''
             let postfix = inlayType !== 'inlay' ? `</div>\n\n` : ''
 
             let cached = blobUrlCache.get(id)
             if(!cached){
                 // If not in memory cache, inject placeholder
-                const placeholder = `${prefix}<div data-inlay-id="${id}" data-inlay-type="${inlayType}" class="risu-inlay-placeholder risu-loading-spinner" style="width: 100%; min-height: 100px; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,0.1); border-radius: 8px;"></div>${postfix}`
-                data = data.replace(inlay, placeholder)
+                const placeholder = `${prefix}<div data-inlay-id="${escapedId}" data-inlay-type="${inlayType}" class="risu-inlay-placeholder risu-loading-spinner" style="width: 100%; min-height: 100px; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,0.1); border-radius: 8px;"></div>${postfix}`
+                data = data.replace(inlay, () => placeholder)
                 continue
             }
 
-            const url = cached.url
+            const safeUrl = toSafeInlayAssetUrl(cached.url)
+            if(!safeUrl){
+                const placeholder = `${prefix}<div data-inlay-id="${escapedId}" data-inlay-type="${inlayType}" class="risu-inlay-placeholder risu-loading-spinner" style="width: 100%; min-height: 100px; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,0.1); border-radius: 8px;"></div>${postfix}`
+                data = data.replace(inlay, () => placeholder)
+                continue
+            }
+            const escapedUrl = escapeHtmlAttr(safeUrl)
             switch(cached.type){
                 case 'image':
                     // Hide inlay images when hideAllImages is enabled
                     if(DBState.db.hideAllImages){
-                        data = data.replace(inlay, '')
+                        data = data.replace(inlay, () => '')
                         break
                     }
                     // No dimensions yet but a lookup in flight: mark the
                     // element so resolveInlayPlaceholders can reconnect it.
                     const pending = !getInlayDimensions(cached) && pendingInlayDimensions.has(id)
-                        ? ` data-inlay-pending="${id}"`
+                        ? ` data-inlay-pending="${escapedId}"`
                         : ''
-                    data = data.replace(inlay, `${prefix}<img src="${url}"${getInlayDimensionAttributes(cached)}${pending}/>${postfix}`)
+                    data = data.replace(inlay, () => `${prefix}<img src="${escapedUrl}"${getInlayDimensionAttributes(cached)}${pending}/>${postfix}`)
                     break
                 case 'video':
-                    data = data.replace(inlay, `${prefix}<video controls><source src="${url}" type="video/mp4"></video>${postfix}`)
+                    data = data.replace(inlay, () => `${prefix}<video controls><source src="${escapedUrl}" type="video/mp4"></video>${postfix}`)
                     break
                 case 'audio':
-                    data = data.replace(inlay, `${prefix}<audio controls><source src="${url}" type="audio/mpeg"></audio>${postfix}`)
+                    data = data.replace(inlay, () => `${prefix}<audio controls><source src="${escapedUrl}" type="audio/mpeg"></audio>${postfix}`)
                     break
             }
         }
@@ -905,39 +954,47 @@ async function processInlayQueue() {
         for (const { el, id } of batch) {
             try {
                 if (!el.parentNode) continue
+                if (!isSafeInlayId(id)) {
+                    el.replaceWith(createMissingInlayPlaceholder(id))
+                    continue
+                }
 
                 const cached = blobUrlCache.get(id)
-                const url = cached?.url ?? assetUrl(`inlay/${id}`)
+                const safeUrl = toSafeInlayAssetUrl(cached?.url ?? assetUrl(`inlay/${id}`))
+                if (!safeUrl) {
+                    el.replaceWith(createMissingInlayPlaceholder(id))
+                    continue
+                }
                 const type = cached?.type ?? 'image'
-                if (!cached) blobUrlCache.set(id, { url, type })
+                if (!cached) blobUrlCache.set(id, { url: safeUrl, type })
 
                 switch (type) {
                     case 'image':
                         if (DBState.db.hideAllImages) { el.remove(); break }
                         const img = document.createElement('img')
-                        img.src = url
+                        img.src = safeUrl
                         sizeInlayImage(img, id)
                         img.style.animation = 'risu-fade-in 0.3s ease-out'
                         // Fallback for legacy inlays without inlay_info:
                         // if <img> fails, probe Content-Type and swap to video/audio
                         img.onerror = async () => {
                             try {
-                                const head = await fetch(url, { method: 'HEAD' })
+                                const head = await fetch(safeUrl, { method: 'HEAD' })
                                 const ct = head.headers.get('content-type') || ''
                                 if (ct.startsWith('video/')) {
-                                    blobUrlCache.set(id, { url, type: 'video' })
+                                    blobUrlCache.set(id, { url: safeUrl, type: 'video' })
                                     const video = document.createElement('video')
                                     video.controls = true
                                     const src = document.createElement('source')
-                                    src.src = url; src.type = ct
+                                    src.src = safeUrl; src.type = ct
                                     video.appendChild(src)
                                     img.replaceWith(video)
                                 } else if (ct.startsWith('audio/')) {
-                                    blobUrlCache.set(id, { url, type: 'audio' })
+                                    blobUrlCache.set(id, { url: safeUrl, type: 'audio' })
                                     const audio = document.createElement('audio')
                                     audio.controls = true
                                     const src = document.createElement('source')
-                                    src.src = url; src.type = ct
+                                    src.src = safeUrl; src.type = ct
                                     audio.appendChild(src)
                                     img.replaceWith(audio)
                                 } else {
@@ -953,7 +1010,7 @@ async function processInlayQueue() {
                         const video = document.createElement('video')
                         video.controls = true
                         const source = document.createElement('source')
-                        source.src = url
+                        source.src = safeUrl
                         source.type = 'video/mp4'
                         video.appendChild(source)
                         el.replaceWith(video)
@@ -963,7 +1020,7 @@ async function processInlayQueue() {
                         const audio = document.createElement('audio')
                         audio.controls = true
                         const source = document.createElement('source')
-                        source.src = url
+                        source.src = safeUrl
                         source.type = 'audio/mpeg'
                         audio.appendChild(source)
                         el.replaceWith(audio)
@@ -999,10 +1056,13 @@ export function resolveInlayPlaceholders(root: HTMLElement) {
                 const el = entry.target as HTMLElement
                 const id = el.getAttribute('data-inlay-id')
                 const type = el.getAttribute('data-inlay-type')
-                if (id) {
+                if (id && isSafeInlayId(id)) {
                     resolveQueue.push({ el, id, type: type || 'inlay' })
                     observer.unobserve(el)
                     processInlayQueue()
+                } else if (id) {
+                    observer.unobserve(el)
+                    el.replaceWith(createMissingInlayPlaceholder(id))
                 }
             }
         })

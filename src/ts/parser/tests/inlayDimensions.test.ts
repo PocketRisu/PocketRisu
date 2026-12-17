@@ -13,7 +13,8 @@ vi.mock('../../stores.svelte', () => ({
 }))
 vi.mock('../../process/files/inlays', () => ({ getInlayInfosBatch }))
 
-import { parseInlayAssets, resolveInlayPlaceholders, trimMarkdown } from '../parser.svelte'
+import { isSafeInlayId, parseInlayAssets, resolveInlayPlaceholders, trimMarkdown } from '../parser.svelte'
+import { inlayTokenRegex } from '../../util/inlayTokens'
 import { DBState } from '../../stores.svelte'
 
 type Info = Record<string, { type: 'image'; width: number; height: number }>
@@ -182,5 +183,59 @@ describe('inlay dimensions on the fast path', () => {
         expect(img.hasAttribute('data-inlay-pending')).toBe(false)
         expect(img.hasAttribute('width')).toBe(false)
         expect(getInlayInfosBatch).not.toHaveBeenCalled()
+    })
+
+    test('validates inlay IDs, escapes attribute injection, prevents XSS in placeholders, and resists ReDoS', async () => {
+        expect(isSafeInlayId('uuid-123_abc.png')).toBe(true)
+        for (const badId of ['', '../etc/passwd', 'a/b', 'a\\b', 'javascript:alert(1)', '.hidden', 'foo.', '{bad}', 'a\nb']) {
+            expect(isSafeInlayId(badId), badId).toBe(false)
+        }
+
+        const escapedHtml = parseInlayAssets('{{inlay::x" onclick="alert(1)}}')
+        expect(escapedHtml).toContain('data-inlay-id="x&quot; onclick=&quot;alert(1)"')
+        expect(escapedHtml).not.toContain(' onclick="alert(1)"')
+
+        const dollarSafeHtml = parseInlayAssets('prefix {{inlay::$&-$`}} suffix')
+        expect(dollarSafeHtml).toContain('prefix ')
+        expect(dollarSafeHtml).toContain(' suffix')
+        expect(dollarSafeHtml).not.toContain('{{inlay::')
+
+        const xssRoot = document.createElement('div')
+        const unsafePlaceholder = document.createElement('div')
+        unsafePlaceholder.setAttribute('data-inlay-id', '../secret')
+        unsafePlaceholder.setAttribute('data-inlay-type', 'inlay')
+        const protoPlaceholder = document.createElement('div')
+        protoPlaceholder.setAttribute('data-inlay-id', 'javascript:alert(1)')
+        protoPlaceholder.setAttribute('data-inlay-type', 'inlay')
+        xssRoot.append(unsafePlaceholder, protoPlaceholder)
+        document.body.appendChild(xssRoot)
+
+        resolveInlayPlaceholders(xssRoot)
+        intersect[intersect.length - 1](
+            [
+                { isIntersecting: true, target: unsafePlaceholder } as any,
+                { isIntersecting: true, target: protoPlaceholder } as any,
+            ],
+            {} as any,
+        )
+        await Promise.resolve()
+        expect(xssRoot.querySelector('img')).toBeNull()
+        const missing = xssRoot.querySelectorAll('.risu-inlay-missing')
+        expect(missing.length).toBe(2)
+        expect(missing[0].getAttribute('data-missing-inlay-id')).toBe('../secret')
+        expect(missing[1].getAttribute('data-missing-inlay-id')).toBe('javascript:alert(1)')
+
+        const adversarial = '{{{{inlay::a'.repeat(20_000)
+        const t0 = performance.now()
+        expect(parseInlayAssets(adversarial)).toBe(adversarial)
+        expect(performance.now() - t0).toBeLessThan(100)
+
+        const t1 = performance.now()
+        expect(adversarial.match(inlayTokenRegex)).toBeNull()
+        expect(performance.now() - t1).toBeLessThan(100)
+        expect('a {{inlay::id-1}} b {{inlayeddata::id-2}}'.match(inlayTokenRegex)).toEqual([
+            '{{inlay::id-1}}',
+            '{{inlayeddata::id-2}}',
+        ])
     })
 })

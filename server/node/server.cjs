@@ -39,8 +39,13 @@ const {
     calculateHash,
     normalizeJSON,
     normalizeForwardHeaders,
+    asSingleString,
     hasRemoteBlocks,
     timingSafeStringEqual,
+    resolveRealAncestorPath,
+    isPathInsideDir,
+    resolvePathInsideDir,
+    isRestrictedSystemDir,
     buildReverseProxyHeaders,
     serializeForwardBody,
     validateBackupEntryNameLength,
@@ -1482,6 +1487,29 @@ app.use('/assets', express.static(path.join(process.cwd(), 'dist/assets'), {
     immutable: true,
 }));
 app.use(express.static(path.join(process.cwd(), 'dist'), {index: false, maxAge: 0}));
+
+// Baseline rate limiter for all API, proxy, auth, and filesystem endpoints.
+// Generous enough for normal UI bursts (e.g., loading hundreds of character
+// avatars concurrently) and automated test suites while capping flood/DoS
+// abuse. Stricter per-route limiters still apply to login/setup/refresh.
+const globalRouteLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 6000,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many requests. Please wait and try again later.' },
+    validate: { xForwardedForHeader: false },
+});
+const termuxNotifyLimiter = rateLimit({
+    windowMs: 30 * 1000,
+    max: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many notification requests. Please wait and try again later.' },
+    validate: { xForwardedForHeader: false },
+});
+app.use(globalRouteLimiter);
+
 const authenticatedBody = Symbol('authenticatedBody');
 app.use(async (req, res, next) => {
     const p = req.path;
@@ -1499,7 +1527,7 @@ const parsePublicJson = express.json({ limit: '1mb' });
 app.use((req, res, next) => (req[authenticatedBody] ? parseJson : parsePublicJson)(req, res, next));
 
 // PocketRisu -> Termux native Android notification
-app.post('/api/termux-notify', async (req, res) => {
+app.post('/api/termux-notify', termuxNotifyLimiter, async (req, res) => {
     if (!await checkAuth(req, res)) return;
 
     // A request relayed through a local reverse proxy arrives with a loopback
@@ -1616,14 +1644,103 @@ const MANAGED_BACKUP_PATH_ROOTS = new Set(['server', 'dist', 'scripts', 'bin', '
 // during in-place updates. KV lives inside the SQLite DB so the updater (which
 // runs without npm deps) can't read it; this marker bridges that gap.
 const BACKUP_PATH_MARKER = path.join(savePath, '__backup_path');
+const resolvedServerRoot = path.resolve(process.cwd());
+const resolvedServerRootPrefix = resolvedServerRoot.endsWith(path.sep)
+    ? resolvedServerRoot
+    : resolvedServerRoot + path.sep;
+
+function getAllowedBackupRoots() {
+    const roots = [resolvedServerRoot];
+    const extraRaw = process.env.POCKETRISU_ALLOWED_BACKUP_ROOTS;
+    if (typeof extraRaw === 'string' && extraRaw.trim()) {
+        for (const entry of extraRaw.split(path.delimiter)) {
+            const trimmed = entry.trim();
+            if (!trimmed || trimmed.includes('\0') || /[\r\n]/.test(trimmed)) continue;
+            if (!path.isAbsolute(trimmed)) continue;
+            const resolved = path.resolve(trimmed);
+            if (isRestrictedSystemDir(resolved)) continue;
+            if (!roots.includes(resolved)) {
+                roots.push(resolved);
+            }
+        }
+    }
+    return roots;
+}
+
+let backupsDirFallbackToDefault = false;
+
+function isManagedBackupPath(absPath) {
+    const cwdReal = resolveRealAncestorPath(process.cwd());
+    const targetReal = resolveRealAncestorPath(absPath);
+    const rel = path.relative(cwdReal, targetReal);
+    if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return false;
+    if (!rel) return true;
+    return MANAGED_BACKUP_PATH_ROOTS.has(rel.split(path.sep)[0].toLowerCase());
+}
+
+function validateBackupDirPath(rawPath) {
+    const str = asSingleString(rawPath);
+    if (!str) {
+        return { error: 'Path required' };
+    }
+    const trimmed = str.trim();
+    if (!trimmed) {
+        return { error: 'Path required' };
+    }
+    if (trimmed.includes('\0') || /[\r\n]/.test(trimmed)) {
+        return { error: 'Invalid backup path' };
+    }
+    if (!path.isAbsolute(trimmed)) {
+        return { error: 'Path must be absolute' };
+    }
+    if (trimmed.split(/[/\\]/).includes('..')) {
+        return { error: 'Backup path cannot contain parent traversal segments' };
+    }
+    const candidate = path.resolve(trimmed);
+    const realCandidate = resolveRealAncestorPath(candidate);
+    if (isManagedBackupPath(candidate) || isManagedBackupPath(realCandidate)) {
+        return {
+            error: 'Backup path cannot be inside PocketRisu app files. Choose a separate folder such as data/backups.',
+        };
+    }
+    if (isRestrictedSystemDir(candidate) || isRestrictedSystemDir(realCandidate)) {
+        return { error: 'Backup path cannot point to a system or root directory.' };
+    }
+    for (const root of getAllowedBackupRoots()) {
+        const allowEqual = root !== resolvedServerRoot;
+        const rel = path.relative(root, candidate);
+        if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+            continue;
+        }
+        const resolved = rel ? path.resolve(root, rel) : root;
+        const rootPrefix = root.endsWith(path.sep) ? root : root + path.sep;
+        if (resolved !== root && !resolved.startsWith(rootPrefix)) {
+            continue;
+        }
+        if (!isPathInsideDir(root, resolved, { allowEqual, checkRealpath: true })) {
+            continue;
+        }
+        return { path: resolved, root };
+    }
+    return {
+        error: 'Backup path must be inside the PocketRisu directory (or a directory listed in POCKETRISU_ALLOWED_BACKUP_ROOTS).',
+    };
+}
 
 function readBackupsDirConfig() {
+    if (backupsDirFallbackToDefault) return DEFAULT_BACKUPS_DIR;
     try {
         const raw = kvGet(BACKUP_PATH_CONFIG_KEY);
         if (!raw) return DEFAULT_BACKUPS_DIR;
         const text = Buffer.from(raw).toString('utf-8').trim();
-        return text || DEFAULT_BACKUPS_DIR;
+        if (!text) return DEFAULT_BACKUPS_DIR;
+        const checked = validateBackupDirPath(text);
+        return checked.path || DEFAULT_BACKUPS_DIR;
     } catch { return DEFAULT_BACKUPS_DIR; }
+}
+
+function getBackupsDir() {
+    return readBackupsDirConfig();
 }
 
 function writeBackupPathMarker(absPath) {
@@ -1635,38 +1752,37 @@ function writeBackupPathMarker(absPath) {
     }
 }
 
-function resolveRealAncestorPath(targetPath) {
-    const fsSync = require('fs');
-    let cur = path.resolve(targetPath);
-    const tail = [];
-    while (!existsSync(cur)) {
-        const parent = path.dirname(cur);
-        if (parent === cur) break;
-        tail.unshift(path.basename(cur));
-        cur = parent;
+const BACKUP_FILENAME_REGEX = /^risu-backup-\d+\.bin$/;
+
+function resolveBackupFilePath(filename, dir = getBackupsDir()) {
+    if (typeof filename !== 'string' || !BACKUP_FILENAME_REGEX.test(filename)) {
+        return null;
     }
     try {
-        cur = fsSync.realpathSync(cur);
-    } catch { /* fall back to resolved path */ }
-    return path.join(cur, ...tail);
+        const resolvedDir = path.resolve(dir);
+        const dirPrefix = resolvedDir.endsWith(path.sep) ? resolvedDir : resolvedDir + path.sep;
+        const target = resolvePathInsideDir(resolvedDir, filename);
+        if (!target.startsWith(dirPrefix)) {
+            return null;
+        }
+        return target;
+    } catch {
+        return null;
+    }
 }
 
-function isManagedBackupPath(absPath) {
-    const cwdReal = resolveRealAncestorPath(process.cwd());
-    const targetReal = resolveRealAncestorPath(absPath);
-    const rel = path.relative(cwdReal, targetReal);
-    if (rel.startsWith('..') || path.isAbsolute(rel)) return false;
-    if (!rel) return true;
-    return MANAGED_BACKUP_PATH_ROOTS.has(rel.split(path.sep)[0]);
+{
+    const startupBackupsDir = getBackupsDir();
+    if (!existsSync(startupBackupsDir)) {
+        try {
+            mkdirSync(startupBackupsDir, { recursive: true });
+        } catch {
+            backupsDirFallbackToDefault = true;
+            mkdirSync(DEFAULT_BACKUPS_DIR, { recursive: true });
+        }
+    }
+    writeBackupPathMarker(getBackupsDir());
 }
-
-let backupsDir = readBackupsDirConfig();
-if(!existsSync(backupsDir)){
-    try { mkdirSync(backupsDir, { recursive: true }); }
-    catch { backupsDir = DEFAULT_BACKUPS_DIR; mkdirSync(backupsDir, { recursive: true }); }
-}
-writeBackupPathMarker(backupsDir);
-const BACKUP_FILENAME_REGEX = /^risu-backup-\d+\.bin$/;
 
 // A server restart mid-save (the update popup lets a user start a backup and
 // then update) leaves `risu-backup-<ts>.bin.tmp` behind: invisible in the
@@ -1674,10 +1790,14 @@ const BACKUP_FILENAME_REGEX = /^risu-backup-\d+\.bin$/;
 // to a save still running in another instance.
 function sweepStaleBackupTmp() {
     const STALE_MS = 60 * 60 * 1000;
+    const activeBackupsDir = getBackupsDir();
     try {
-        for (const name of readdirSync(backupsDir)) {
+        for (const name of readdirSync(activeBackupsDir)) {
             if (!/^risu-backup-\d+\.bin\.tmp$/.test(name)) continue;
-            const full = path.join(backupsDir, name);
+            let full;
+            try {
+                full = resolvePathInsideDir(activeBackupsDir, name);
+            } catch { continue; }
             try {
                 if (Date.now() - statSync(full).mtimeMs < STALE_MS) continue;
                 unlinkSync(full);
@@ -1692,10 +1812,10 @@ sweepStaleBackupTmp();
 // directory is the default, outside the app root, or inside managed files),
 // so an in-app self-update preserves it exactly like scripts/updater.cjs does.
 function customBackupKeepEntry(rootDir) {
-    const rel = path.relative(rootDir, path.resolve(backupsDir));
-    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null;
+    const rel = path.relative(rootDir, path.resolve(getBackupsDir()));
+    if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return null;
     const top = rel.split(path.sep)[0];
-    if (!top || MANAGED_BACKUP_PATH_ROOTS.has(top)) return null;
+    if (!top || MANAGED_BACKUP_PATH_ROOTS.has(top.toLowerCase())) return null;
     return top;
 }
 
@@ -1912,7 +2032,7 @@ function normalizeInlayExt(ext) {
 const resolvedInlayDir = path.resolve(inlayDir) + path.sep;
 
 function assertInsideInlayDir(filePath) {
-    if (!path.resolve(filePath).startsWith(resolvedInlayDir)) {
+    if (!isPathInsideDir(inlayDir, filePath, { allowEqual: false, checkRealpath: true })) {
         throw new Error(`Path escapes inlay directory: ${filePath}`);
     }
 }
@@ -2451,11 +2571,12 @@ const refreshRouteLimiter = rateLimit({
 // by the raw string, so an upper-case header would get its own cache entry
 // and dodge every check that reads the canonical (lower-case) key.
 function normalizeFilePathHeader(value) {
-    return typeof value === 'string' ? value.trim().toLowerCase() : value;
+    const str = asSingleString(value);
+    return str !== null ? str.trim().toLowerCase() : null;
 }
 
 function isHex(str) {
-    return hexRegex.test(str.toUpperCase().trim());
+    return typeof str === 'string' && hexRegex.test(str.toUpperCase().trim());
 }
 
 // NodeOnly: server-issued JWT (see jwt_secret comment above)
@@ -3276,7 +3397,7 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
     // even if a parser misses one (e.g. "\" separators on Windows).
     const resolvedStagingDir = path.resolve(stagingDir) + path.sep;
     function assertInsideStagingDir(filePath) {
-        if (!path.resolve(filePath).startsWith(resolvedStagingDir)) {
+        if (!isPathInsideDir(stagingDir, filePath, { allowEqual: false, checkRealpath: true })) {
             throw new Error(`Path escapes inlay import staging directory: ${filePath}`);
         }
         return filePath;
@@ -3708,8 +3829,11 @@ async function checkAuth(req, res, returnOnlyStatus = false, {allowExpired = fal
 function parseProxyTargetUrl(req) {
     let rawUrl = '';
     if (req.headers['risu-url'] !== undefined) {
+        if (typeof req.headers['risu-url'] !== 'string') {
+            return { error: 'Invalid risu-url header' };
+        }
         try {
-            rawUrl = decodeURIComponent(String(req.headers['risu-url']));
+            rawUrl = decodeURIComponent(req.headers['risu-url']);
         } catch {
             return { error: 'Invalid risu-url encoding' };
         }
@@ -3984,78 +4108,207 @@ async function getSionywAccessToken() {
 }
 
 
-async function hubProxyFunc(req, res) {
-    const excludedHeaders = [
-        'content-encoding',
-        'content-length',
-        'transfer-encoding',
-        'set-cookie',
-        'content-security-policy',
-        'content-security-policy-report-only',
-    ];
+const HUB_STRIP_RESPONSE_HEADERS = new Set([
+    'transfer-encoding',
+    'connection',
+    'keep-alive',
+    'proxy-authenticate',
+    'proxy-authorization',
+    'te',
+    'trailer',
+    'upgrade',
+    'set-cookie',
+    'content-security-policy',
+    'content-security-policy-report-only',
+    'clear-site-data',
+]);
 
+const HUB_EXTRA_REQ_STRIP_HEADERS = new Set([
+    'origin',
+    'referer',
+    'x-risu-node-path',
+    'x-session-id',
+    'x-user-active',
+]);
+
+function buildValidatedHubUrl(originalUrl, baseHubUrl = hubURL) {
+    if (typeof originalUrl !== 'string') return null;
+    const hubBase = new URL(baseHubUrl);
+    if (hubBase.protocol !== 'https:' && hubBase.protocol !== 'http:') return null;
+    if (!originalUrl.startsWith('/hub-proxy/')) return null;
+    const pathAndQuery = originalUrl.slice('/hub-proxy'.length);
+    if (!pathAndQuery.startsWith('/') || pathAndQuery.startsWith('//') || pathAndQuery.startsWith('/\\') || /[\r\n\0]/.test(pathAndQuery)) {
+        return null;
+    }
+    let externalURL;
     try {
-        const hubOrigin = new URL(hubURL).origin;
-        const pathAndQuery = req.originalUrl.replace(/^\/hub-proxy/, '');
-        const externalURL = new URL(hubURL + pathAndQuery);
-        if (externalURL.origin !== hubOrigin) {
+        externalURL = new URL(pathAndQuery, hubBase);
+    } catch {
+        return null;
+    }
+    if (externalURL.origin !== hubBase.origin
+        || externalURL.protocol !== hubBase.protocol
+        || externalURL.hostname !== hubBase.hostname
+        || externalURL.username
+        || externalURL.password) {
+        return null;
+    }
+    return { hubBase, externalURL };
+}
+
+async function hubProxyFunc(req, res) {
+    try {
+        const built = buildValidatedHubUrl(req.originalUrl, hubURL);
+        if (!built) {
             res.status(400).send({ error: 'Invalid hub path' });
             return;
         }
+        const { hubBase, externalURL } = built;
+        const hubOrigin = hubBase.origin;
+        const excludeLoopbackPorts = getServerLoopbackPorts();
 
-        const headersToSend = { ...req.headers };
-        delete headersToSend.host;
-        delete headersToSend.connection;
-        delete headersToSend['content-length'];
-        delete headersToSend['x-risu-node-path'];
-        delete headersToSend['risu-auth'];
-        delete headersToSend.cookie;
-
-        headersToSend.origin = hubOrigin;
-
-        //if Authorization header is "X-Node-Server-Auth", swap in the Sionyw bearer token
-        if(headersToSend['authorization'] === 'X-Node-Server-Auth'){
-            //this requires password auth
-            if(!await checkAuth(req, res)){
+        let preValidatedTarget;
+        try {
+            preValidatedTarget = await validateOutboundTargetUrl(externalURL.toString(), {
+                allowPrivateOrigins: null,
+                excludeLoopbackPorts,
+            });
+        } catch (err) {
+            if (err?.statusCode === 400 || err?.statusCode === 502) {
+                res.status(err.statusCode).send({ error: err.message });
                 return;
             }
-
-            headersToSend['authorization'] = "Bearer " + await getSionywAccessToken();
-            delete headersToSend['risu-auth'];
+            logger.error('[Hub Proxy] DNS/SSRF validation error:', err);
+            res.status(502).send({ error: 'Failed to resolve hub host' });
+            return;
         }
-        const requestBody = serializeForwardBody(req.method, req.body, req.headers['content-type']);
 
-        const response = await fetch(externalURL, {
+        const baseHeaders = normalizeForwardHeaders(req.headers);
+        const headersToSend = {};
+        for (const [key, value] of Object.entries(baseHeaders)) {
+            if (!HUB_EXTRA_REQ_STRIP_HEADERS.has(key.toLowerCase())) {
+                headersToSend[key] = value;
+            }
+        }
+        headersToSend.origin = hubOrigin;
+
+        // If Authorization header is "X-Node-Server-Auth", swap in the Sionyw bearer token.
+        if (req.headers['authorization'] === 'X-Node-Server-Auth') {
+            if (!await checkAuth(req, res)) {
+                return;
+            }
+            for (const key of Object.keys(headersToSend)) {
+                if (key.toLowerCase() === 'authorization') {
+                    delete headersToSend[key];
+                }
+            }
+            headersToSend['authorization'] = 'Bearer ' + await getSionywAccessToken();
+        }
+
+        const serializedBody = serializeForwardBody(req.method, req.body, req.headers['content-type']);
+        const requestBodyBuffer = serializedBody === undefined
+            ? undefined
+            : (Buffer.isBuffer(serializedBody)
+                ? serializedBody
+                : Buffer.from(serializedBody));
+
+        const response = await requestSafeUpstreamStream(externalURL.toString(), {
             method: req.method,
             headers: headersToSend,
-            body: requestBody,
-            redirect: 'manual',
-            signal: AbortSignal.timeout(60_000),
-            duplex: 'half'
+            bodyBuffer: requestBodyBuffer,
+            timeoutMs: 60_000,
+            maxRedirects: 0,
+            allowPrivateOrigins: null,
+            excludeLoopbackPorts,
+            preValidatedTarget,
+            abortMessage: 'Hub proxy request aborted',
         });
 
         let finalResponse = response;
-        if (response.status >= 300 && response.status < 400 && response.headers.get('location')) {
-            const redirectUrl = new URL(response.headers.get('location'), externalURL);
-            if (redirectUrl.origin !== hubOrigin) {
-                await response.body?.cancel().catch(() => {});
+        let finalMethod = req.method;
+        const rawLocation = response.headers?.location;
+        const location = Array.isArray(rawLocation) ? rawLocation[0] : rawLocation;
+        if (response.status >= 300 && response.status < 400 && typeof location === 'string' && location.trim()) {
+            let redirectUrl;
+            try {
+                redirectUrl = new URL(location.trim(), externalURL);
+            } catch {
+                response.body?.destroy?.();
+                res.status(502).send({ error: 'Invalid hub redirect location' });
+                return;
+            }
+            if (redirectUrl.origin !== hubOrigin
+                || redirectUrl.protocol !== hubBase.protocol
+                || redirectUrl.hostname !== hubBase.hostname
+                || redirectUrl.username
+                || redirectUrl.password) {
+                response.body?.destroy?.();
                 res.status(502).send({ error: 'Hub redirected to a different origin' });
                 return;
             }
-            await response.body?.cancel().catch(() => {});
-            finalResponse = await fetch(redirectUrl, {
-                method: req.method,
-                headers: { ...headersToSend },
-                body: requestBody,
-                redirect: 'manual',
-                signal: AbortSignal.timeout(60_000),
-                duplex: 'half'
+            response.body?.resume?.();
+            response.body?.destroy?.();
+
+            const redirectHeaders = { ...headersToSend };
+            let redirectBody = requestBodyBuffer;
+            if ((response.status === 303 && finalMethod !== 'GET' && finalMethod !== 'HEAD')
+                || ((response.status === 301 || response.status === 302) && finalMethod === 'POST')) {
+                finalMethod = 'GET';
+                redirectBody = undefined;
+                for (const key of Object.keys(redirectHeaders)) {
+                    const lower = key.toLowerCase();
+                    if (lower === 'content-length' || lower === 'content-type' || lower === 'content-encoding' || lower === 'content-language' || lower === 'content-location') {
+                        delete redirectHeaders[key];
+                    }
+                }
+            }
+
+            let validatedRedirectTarget;
+            try {
+                validatedRedirectTarget = await validateOutboundTargetUrl(redirectUrl.toString(), {
+                    allowPrivateOrigins: null,
+                    excludeLoopbackPorts,
+                    statusCode: 502,
+                    errorMessage: 'Disallowed hub redirect target',
+                });
+            } catch (err) {
+                res.status(err?.statusCode === 400 || err?.statusCode === 502 ? err.statusCode : 502)
+                    .send({ error: err?.message || 'Disallowed hub redirect target' });
+                return;
+            }
+
+            finalResponse = await requestSafeUpstreamStream(redirectUrl.toString(), {
+                method: finalMethod,
+                headers: redirectHeaders,
+                bodyBuffer: redirectBody,
+                timeoutMs: 60_000,
+                maxRedirects: 0,
+                allowPrivateOrigins: null,
+                excludeLoopbackPorts,
+                preValidatedTarget: validatedRedirectTarget,
+                abortMessage: 'Hub proxy redirect aborted',
             });
         }
 
-        for (const [key, value] of finalResponse.headers.entries()) {
-            // Skip encoding-related and cookie headers
-            if (excludedHeaders.includes(key.toLowerCase())) {
+        const rawRespHeaders = finalResponse.headers || {};
+        const connTokens = new Set();
+        if (rawRespHeaders.connection) {
+            const joined = Array.isArray(rawRespHeaders.connection)
+                ? rawRespHeaders.connection.join(',')
+                : String(rawRespHeaders.connection);
+            for (const token of joined.split(',')) {
+                const clean = token.trim().toLowerCase();
+                if (clean) connTokens.add(clean);
+            }
+        }
+        const isNullBodyStatus = finalResponse.status === 204 || finalResponse.status === 304;
+        for (const [key, value] of Object.entries(rawRespHeaders)) {
+            if (value === undefined) continue;
+            const lower = key.toLowerCase();
+            if (HUB_STRIP_RESPONSE_HEADERS.has(lower) || connTokens.has(lower)) {
+                continue;
+            }
+            if (isNullBodyStatus && (lower === 'content-length' || lower === 'content-encoding')) {
                 continue;
             }
             res.setHeader(key, value);
@@ -4064,15 +4317,17 @@ async function hubProxyFunc(req, res) {
         res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
         res.status(finalResponse.status);
 
-        if (finalResponse.body) {
-            await pipeline(finalResponse.body, res);
-        } else {
+        if (isNullBodyStatus || finalMethod === 'HEAD' || !finalResponse.body) {
+            finalResponse.body?.resume?.();
             res.end();
+        } else {
+            await pipeline(finalResponse.body, res);
         }
     } catch (error) {
         logger.error("[Hub Proxy] Error:", error);
         if (!res.headersSent) {
-            res.status(502).send({ error: 'Proxy request failed: ' + error.message });
+            const status = error?.statusCode === 400 || error?.statusCode === 502 ? error.statusCode : 502;
+            res.status(status).send({ error: 'Proxy request failed: ' + error.message });
         } else {
             res.end();
         }
@@ -4909,8 +5164,12 @@ app.post('/api/write', async (req, res, next) => {
     }
     const filePath = normalizeFilePathHeader(req.headers['file-path']);
     const fileContent = req.body;
-    if (!filePath || !fileContent) {
+    if (!filePath) {
         res.status(400).send({ error:'File path required' });
+        return;
+    }
+    if (typeof fileContent === 'string' || Array.isArray(fileContent) || !Buffer.isBuffer(fileContent)) {
+        res.status(400).send({ error: 'Binary payload required' });
         return;
     }
     if(!isHex(filePath)){
@@ -5537,9 +5796,9 @@ app.get('/api/asset-manifests/:manifestId', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     try {
         const page = assetManifestStore.getPage(req.params.manifestId, {
-            offset: req.query.offset,
-            limit: req.query.limit,
-            search: req.query.search,
+            offset: typeof req.query.offset === 'string' ? req.query.offset : undefined,
+            limit: typeof req.query.limit === 'string' ? req.query.limit : undefined,
+            search: typeof req.query.search === 'string' ? req.query.search : undefined,
         });
         if (!page) return res.status(404).set('Cache-Control', 'no-store').json({ error: 'Asset manifest not found' });
         // Manifest ids are content-addressed, so a page for a given id and
@@ -6338,12 +6597,14 @@ app.post('/api/backup/server/save', async (req, res, next) => {
     try {
         await flushPendingDb();
 
+        const activeBackupsDir = getBackupsDir();
+
         // Pre-flight disk check — bail before streaming if the target dir
         // can't fit the backup. Avoids wasted minutes + half-written tmp files.
         try {
             const estimate = await estimateServerBackupSize();
             const required = Math.ceil(estimate * 1.05); // 5% safety margin
-            const sf = await fs.statfs(backupsDir);
+            const sf = await fs.statfs(activeBackupsDir);
             const free = sf.bsize * sf.bavail;
             if (estimate > 0 && free < required) {
                 return res.status(400).json({
@@ -6388,8 +6649,8 @@ app.post('/api/backup/server/save', async (req, res, next) => {
         res.flushHeaders();
 
         const filename = `risu-backup-${Date.now()}.bin`;
-        const finalPath = path.join(backupsDir, filename);
-        const tmpPath = finalPath + '.tmp';
+        const finalPath = resolveBackupFilePath(filename, activeBackupsDir);
+        const tmpPath = resolvePathInsideDir(activeBackupsDir, `${filename}.tmp`);
         const { createWriteStream: createFsWriteStream } = require('fs');
         const writeStream = createFsWriteStream(tmpPath);
 
@@ -6441,7 +6702,7 @@ app.post('/api/backup/server/save', async (req, res, next) => {
 
             const stat = await fs.stat(finalPath);
             console.log(`[Server Backup] Saved: ${filename} (${(stat.size / 1024 / 1024).toFixed(1)} MB)`);
-            res.write(JSON.stringify({ type: 'done', ok: true, filename, size: stat.size, dir: backupsDir }) + '\n');
+            res.write(JSON.stringify({ type: 'done', ok: true, filename, size: stat.size, dir: activeBackupsDir }) + '\n');
             res.end();
         } catch (innerError) {
             // Clean up incomplete temp file
@@ -6464,9 +6725,10 @@ app.post('/api/backup/server/save', async (req, res, next) => {
 app.get('/api/backup/server/list', async (req, res, next) => {
     if (!await checkAuth(req, res)) { return; }
     try {
+        const activeBackupsDir = getBackupsDir();
         let entries;
         try {
-            entries = await fs.readdir(backupsDir, { withFileTypes: true });
+            entries = await fs.readdir(activeBackupsDir, { withFileTypes: true });
         } catch {
             res.json({ backups: [] });
             return;
@@ -6474,7 +6736,9 @@ app.get('/api/backup/server/list', async (req, res, next) => {
         const backups = [];
         for (const entry of entries) {
             if (!entry.isFile() || !BACKUP_FILENAME_REGEX.test(entry.name)) continue;
-            const stat = await fs.stat(path.join(backupsDir, entry.name));
+            const entryPath = resolveBackupFilePath(entry.name, activeBackupsDir);
+            if (!entryPath) continue;
+            const stat = await fs.stat(entryPath);
             const tsMatch = entry.name.match(/^risu-backup-(\d+)\.bin$/);
             backups.push({
                 filename: entry.name,
@@ -6501,12 +6765,12 @@ app.post('/api/backup/server/restore', async (req, res, next) => {
     importInProgress = true;
 
     try {
-        const filename = req.body?.filename;
-        if (!filename || !BACKUP_FILENAME_REGEX.test(filename)) {
+        const filename = asSingleString(req.body?.filename);
+        const filePath = resolveBackupFilePath(filename);
+        if (!filePath) {
             res.status(400).json({ error: 'Invalid backup filename' });
             return;
         }
-        const filePath = path.join(backupsDir, filename);
         let fileStat;
         try {
             fileStat = await fs.stat(filePath);
@@ -6568,12 +6832,12 @@ app.delete('/api/backup/server/:filename', async (req, res, next) => {
     if (!await checkAuth(req, res)) { return; }
     if (!checkActiveSession(req, res)) return;
     try {
-        const filename = req.params.filename;
-        if (!BACKUP_FILENAME_REGEX.test(filename)) {
+        const filename = asSingleString(req.params.filename);
+        const filePath = resolveBackupFilePath(filename);
+        if (!filePath) {
             res.status(400).json({ error: 'Invalid backup filename' });
             return;
         }
-        const filePath = path.join(backupsDir, filename);
         try {
             await fs.unlink(filePath);
         } catch (err) {
@@ -6593,12 +6857,12 @@ app.delete('/api/backup/server/:filename', async (req, res, next) => {
 app.get('/api/backup/server/download/:filename', async (req, res, next) => {
     if (!await checkBackupDownloadAuth(req, res)) { return; }
     try {
-        const filename = req.params.filename;
-        if (!BACKUP_FILENAME_REGEX.test(filename)) {
+        const filename = asSingleString(req.params.filename);
+        const filePath = resolveBackupFilePath(filename);
+        if (!filePath) {
             res.status(400).json({ error: 'Invalid backup filename' });
             return;
         }
-        const filePath = path.join(backupsDir, filename);
         let stat;
         try {
             stat = await fs.stat(filePath);
@@ -6923,18 +7187,20 @@ app.post('/api/chat-content/:chaId/:chatIndex', async (req, res, next) => {
             }
             const chaId = req.params.chaId;
             const chatIndex = parseInt(req.params.chatIndex, 10);
-            const expectedChatId = req.headers['x-chat-id'];
+            const expectedChatId = asSingleString(req.headers['x-chat-id']);
             let chatData;
-            if (Buffer.isBuffer(req.body)) {
+            if (typeof req.body !== 'string' && !Array.isArray(req.body) && Buffer.isBuffer(req.body)) {
                 // Binary msgpack body (application/octet-stream)
                 try {
                     chatData = await decodeRisuSave(req.body);
                 } catch (e) {
                     return res.status(400).json({ error: 'Invalid binary chat data' });
                 }
-            } else {
+            } else if (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) {
                 // JSON body (legacy)
                 chatData = req.body;
+            } else {
+                return res.status(400).json({ error: 'Invalid chat payload' });
             }
 
             if (!chatData || !expectedChatId) {
@@ -6977,10 +7243,41 @@ app.post('/api/chat-content/:chaId/:chatIndex', async (req, res, next) => {
 // ── Save-folder migration endpoints ──────────────────────────────────────────
 const migrationMarkerPath = path.join(savePath, '.migrated_to_sqlite');
 
+function resolveAllowedMigrationDir(rawPath) {
+    if (rawPath === undefined || rawPath === null || rawPath === '') {
+        return savePath;
+    }
+    const str = asSingleString(rawPath);
+    if (!str || str.includes('\0') || /[\r\n]/.test(str)) {
+        return null;
+    }
+    const trimmed = str.trim();
+    if (!trimmed) {
+        return savePath;
+    }
+    const candidate = path.resolve(trimmed);
+    const rel = path.relative(resolvedServerRoot, candidate);
+    if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+        return null;
+    }
+    const resolved = rel ? path.resolve(resolvedServerRoot, rel) : resolvedServerRoot;
+    if (resolved !== resolvedServerRoot && !resolved.startsWith(resolvedServerRootPrefix)) {
+        return null;
+    }
+    if (!isPathInsideDir(resolvedServerRoot, resolved, { allowEqual: true, checkRealpath: true })) {
+        return null;
+    }
+    return resolved;
+}
+
 function scanHexFilesInDir(dirPath) {
+    const safeDir = resolveAllowedMigrationDir(dirPath);
+    if (!safeDir || (safeDir !== resolvedServerRoot && !safeDir.startsWith(resolvedServerRootPrefix))) {
+        return { hexFiles: [], count: 0, totalSize: 0, hasDatabase: false };
+    }
     let entries;
     try {
-        entries = readdirSync(dirPath, { withFileTypes: true });
+        entries = readdirSync(safeDir, { withFileTypes: true });
     } catch {
         return { hexFiles: [], count: 0, totalSize: 0, hasDatabase: false };
     }
@@ -6991,7 +7288,8 @@ function scanHexFilesInDir(dirPath) {
     let hasDatabase = false;
     for (const f of hexFiles) {
         try {
-            const stat = require('fs').statSync(path.join(dirPath, f));
+            const fullPath = resolvePathInsideDir(safeDir, f);
+            const stat = require('fs').statSync(fullPath);
             totalSize += stat.size;
         } catch { /* skip unreadable files */ }
         try {
@@ -7038,7 +7336,11 @@ function clearExistingData() {
 }
 
 async function importHexFilesFromDir(dirPath) {
-    const { hexFiles, hasDatabase } = scanHexFilesInDir(dirPath);
+    const safeDir = resolveAllowedMigrationDir(dirPath);
+    if (!safeDir || (safeDir !== resolvedServerRoot && !safeDir.startsWith(resolvedServerRootPrefix))) {
+        throw new Error('Directory path is outside allowed server root');
+    }
+    const { hexFiles, hasDatabase } = scanHexFilesInDir(safeDir);
     if (hexFiles.length === 0) return { imported: 0 };
     if (!hasDatabase) throw new Error('Save folder does not contain database/database.bin');
 
@@ -7055,7 +7357,8 @@ async function importHexFilesFromDir(dirPath) {
         clearExistingData();
         for (const hexFile of hexFiles) {
             const key = Buffer.from(hexFile, 'hex').toString('utf-8');
-            const value = readFileSync(path.join(dirPath, hexFile));
+            const fullPath = resolvePathInsideDir(safeDir, hexFile);
+            const value = readFileSync(fullPath);
             // Chunk the DB blob so an oversized database.bin imports instead of
             // failing the BLOB bind limit; other keys keep the bulk fast path.
             if (key === DB_BLOB_KEY) { kvSet(key, value); continue; }
@@ -7107,8 +7410,11 @@ app.post('/api/migrate/save-folder/scan', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res)) return;
     try {
-        const folderPath = req.body?.path || savePath;
-        const resolved = path.resolve(folderPath);
+        const resolved = resolveAllowedMigrationDir(req.body?.path);
+        if (!resolved || (resolved !== resolvedServerRoot && !resolved.startsWith(resolvedServerRootPrefix))) {
+            res.status(400).json({ error: 'Directory path is outside allowed server root' });
+            return;
+        }
         try {
             const stat = require('fs').statSync(resolved);
             if (!stat.isDirectory()) {
@@ -7135,8 +7441,11 @@ app.post('/api/migrate/save-folder/execute', async (req, res, next) => {
     }
     importInProgress = true;
     try {
-        const folderPath = req.body?.path || savePath;
-        const resolved = path.resolve(folderPath);
+        const resolved = resolveAllowedMigrationDir(req.body?.path);
+        if (!resolved || (resolved !== resolvedServerRoot && !resolved.startsWith(resolvedServerRootPrefix))) {
+            res.status(400).json({ error: 'Directory path is outside allowed server root' });
+            return;
+        }
         try {
             const stat = require('fs').statSync(resolved);
             if (!stat.isDirectory()) {
@@ -7293,7 +7602,7 @@ app.post('/api/migrate/save-folder/cleanup/execute', async (req, res, next) => {
         let freedBytes = 0;
         for (const f of hexFiles) {
             try {
-                const filePath = path.join(savePath, f);
+                const filePath = resolvePathInsideDir(savePath, f);
                 const stat = require('fs').statSync(filePath);
                 unlinkSync(filePath);
                 freedBytes += stat.size;
@@ -7690,7 +7999,8 @@ function jsonLength(value) {
 
 // `{{inlay::id}}` / `{{inlayed::id}}` / `{{inlayeddata::id}}` references in
 // chat messages. Mirrors INLAY_REF_REGEX in src/ts/process/files/inlays.ts.
-const INLAY_REF_RE = /\{\{(?:inlay|inlayed|inlayeddata)::(.+?)\}\}/g;
+// Negated character class avoids polynomial backtracking on malformed inputs.
+const INLAY_REF_RE = /\{\{(?:inlay|inlayed|inlayeddata)::([^\r\n{}]+)\}\}/g;
 
 // Bump when addInlayRefCounts reads more fields: archive index rows counted
 // by an older version are counted again from their payload.
@@ -8468,18 +8778,19 @@ app.get('/api/db/stats', async (req, res, next) => {
         // `sameAsSaveDir` is true when both paths land on the same filesystem
         // (compared by Stat.dev). Dashboard uses this to decide whether to
         // count file backups against the save/ disk in the storage chart.
+        const activeBackupsDir = getBackupsDir();
         let backupDisk;
-        if (backupsDir === DEFAULT_BACKUPS_DIR) {
-            backupDisk = { ...disk, path: backupsDir, sameAsSaveDir: true };
+        if (activeBackupsDir === DEFAULT_BACKUPS_DIR) {
+            backupDisk = { ...disk, path: activeBackupsDir, sameAsSaveDir: true };
         } else {
-            const bDisk = await diskFreeStat(backupsDir);
+            const bDisk = await diskFreeStat(activeBackupsDir);
             let sameAsSaveDir = false;
             try {
                 const saveStat = require('fs').statSync(saveDir);
-                const bStat = require('fs').statSync(backupsDir);
+                const bStat = require('fs').statSync(activeBackupsDir);
                 sameAsSaveDir = saveStat.dev === bStat.dev;
             } catch { /* non-fatal */ }
-            backupDisk = { ...bDisk, path: backupsDir, sameAsSaveDir };
+            backupDisk = { ...bDisk, path: activeBackupsDir, sameAsSaveDir };
         }
 
         const pageSize = sqliteDb.pragma('page_size', { simple: true });
@@ -8538,10 +8849,12 @@ app.get('/api/db/stats', async (req, res, next) => {
 
         let fileBackups = { count: 0, totalSize: 0, oldest: null, newest: null };
         try {
-            const entries = await fs.readdir(backupsDir, { withFileTypes: true });
+            const entries = await fs.readdir(activeBackupsDir, { withFileTypes: true });
             for (const e of entries) {
                 if (!e.isFile() || !BACKUP_FILENAME_REGEX.test(e.name)) continue;
-                const st = await fs.stat(path.join(backupsDir, e.name));
+                const entryPath = resolveBackupFilePath(e.name, activeBackupsDir);
+                if (!entryPath) continue;
+                const st = await fs.stat(entryPath);
                 fileBackups.count++;
                 fileBackups.totalSize += st.size;
                 const ts = st.mtimeMs;
@@ -9182,10 +9495,11 @@ app.put('/api/backup/boot-reminder', async (req, res, next) => {
 app.get('/api/backup/server/path', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     try {
+        const activeBackupsDir = getBackupsDir();
         res.json({
-            path: backupsDir,
+            path: activeBackupsDir,
             default: DEFAULT_BACKUPS_DIR,
-            isDefault: backupsDir === DEFAULT_BACKUPS_DIR,
+            isDefault: activeBackupsDir === DEFAULT_BACKUPS_DIR,
         });
     } catch (err) { next(err); }
 });
@@ -9194,37 +9508,44 @@ app.put('/api/backup/server/path', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res)) return;
     try {
-        const next = typeof req.body?.path === 'string' ? req.body.path.trim() : '';
-        if (!next) {
-            return res.status(400).json({ error: 'Path required' });
+        const checked = validateBackupDirPath(req.body?.path);
+        if (checked.error) {
+            return res.status(400).json({ error: checked.error });
         }
-        const resolved = path.resolve(next);
-        if (isManagedBackupPath(resolved)) {
-            return res.status(400).json({
-                error: 'Backup path cannot be inside PocketRisu app files. Choose a separate folder such as data/backups.',
-            });
+        const allowedRoot = checked.root;
+        const allowedRootPrefix = allowedRoot.endsWith(path.sep) ? allowedRoot : allowedRoot + path.sep;
+        const resolved = checked.path;
+        if (resolved !== allowedRoot && !resolved.startsWith(allowedRootPrefix)) {
+            return res.status(400).json({ error: 'Invalid backup path' });
         }
         // Ensure parent exists / target is writable. Create the dir if missing.
         try {
-            if (!existsSync(resolved)) {
+            if (existsSync(resolved)) {
+                if (!statSync(resolved).isDirectory()) {
+                    return res.status(400).json({ error: 'Path is not a directory' });
+                }
+            } else {
                 mkdirSync(resolved, { recursive: true });
             }
-            // Probe writability with a tmpfile.
-            const probe = path.join(resolved, `.risu-write-probe-${Date.now()}`);
+            // Probe writability with a tmpfile strictly inside resolved.
+            const probe = resolvePathInsideDir(resolved, `.risu-write-probe-${Date.now()}`);
+            if (!probe.startsWith(allowedRootPrefix)) {
+                return res.status(400).json({ error: 'Invalid backup path' });
+            }
             require('fs').writeFileSync(probe, '');
             require('fs').unlinkSync(probe);
         } catch (e) {
             return res.status(400).json({ error: 'Path is not writable: ' + (e?.message || String(e)) });
         }
-        const previous = backupsDir;
-        backupsDir = resolved;
+        const previous = getBackupsDir();
+        backupsDirFallbackToDefault = false;
         kvSet(BACKUP_PATH_CONFIG_KEY, Buffer.from(resolved, 'utf-8'));
         writeBackupPathMarker(resolved);
         res.json({
-            path: backupsDir,
+            path: resolved,
             previous,
             default: DEFAULT_BACKUPS_DIR,
-            isDefault: backupsDir === DEFAULT_BACKUPS_DIR,
+            isDefault: resolved === DEFAULT_BACKUPS_DIR,
         });
     } catch (err) { next(err); }
 });
@@ -9362,7 +9683,7 @@ app.get('/api/update-check', async (req, res) => {
         res.json({ currentVersion, hasUpdate: false, severity: 'none', disabled: true, deploymentType, canSelfUpdate: false });
         return;
     }
-    const result = await fetchLatestRelease(req.query.lang);
+    const result = await fetchLatestRelease(typeof req.query.lang === 'string' ? req.query.lang : undefined);
     const response = result || { currentVersion, hasUpdate: false, severity: 'none' };
     response.deploymentType = deploymentType;
     response.canSelfUpdate = false;
