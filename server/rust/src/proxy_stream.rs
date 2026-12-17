@@ -14,11 +14,12 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use percent_encoding::percent_decode_str;
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 pub const HUB_URL: &str = "https://sv.risuai.xyz";
@@ -746,17 +747,163 @@ pub async fn validate_outbound_target_url(
     .await
 }
 
+const PINNED_CLIENT_CACHE_MAX_ENTRIES: usize = 64;
+const PINNED_CLIENT_CACHE_TTL: Duration = Duration::from_secs(30);
+const PINNED_CLIENT_POOL_MAX_IDLE_PER_HOST: usize = 8;
+const PROXY_ENV_KEYS: [&str; 8] = [
+    "HTTP_PROXY", "http_proxy",
+    "HTTPS_PROXY", "https_proxy",
+    "ALL_PROXY", "all_proxy",
+    "NO_PROXY", "no_proxy",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PinnedClientKey {
+    runtime_id: Option<tokio::runtime::Id>,
+    host_for_resolve: String,
+    normalized_host: String,
+    addrs: Vec<SocketAddr>,
+    proxy_env: [Option<String>; 8],
+}
+
+impl PinnedClientKey {
+    fn from_target(target: &ValidatedOutboundTarget) -> Self {
+        Self::from_target_with_proxy_env(target, PROXY_ENV_KEYS.map(|k| std::env::var(k).ok()))
+    }
+
+    fn from_target_with_proxy_env(target: &ValidatedOutboundTarget, proxy_env: [Option<String>; 8]) -> Self {
+        let mut addrs = target.addrs.clone();
+        addrs.sort();
+        addrs.dedup();
+        Self {
+            runtime_id: tokio::runtime::Handle::try_current().ok().map(|h| h.id()),
+            host_for_resolve: target.host_for_resolve.to_ascii_lowercase(),
+            normalized_host: target.normalized_host.clone(),
+            addrs,
+            proxy_env,
+        }
+    }
+}
+
+struct PinnedClientEntry {
+    client: reqwest::Client,
+    created_at: Instant,
+    last_used_at: Instant,
+}
+
+struct PinnedClientCache {
+    entries: HashMap<PinnedClientKey, PinnedClientEntry>,
+    max_entries: usize,
+    ttl: Duration,
+}
+
+impl PinnedClientCache {
+    fn new(max_entries: usize, ttl: Duration) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_entries,
+            ttl,
+        }
+    }
+
+    fn is_expired(&self, entry: &PinnedClientEntry, now: Instant) -> bool {
+        now.saturating_duration_since(entry.created_at) >= self.ttl
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        let ttl = self.ttl;
+        self.entries
+            .retain(|_, entry| now.saturating_duration_since(entry.created_at) < ttl);
+    }
+
+    fn get_at(&mut self, key: &PinnedClientKey, now: Instant) -> Option<reqwest::Client> {
+        let expired = self.entries.get(key).is_some_and(|e| self.is_expired(e, now));
+        if expired {
+            self.entries.remove(key);
+            return None;
+        }
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used_at = now;
+        Some(entry.client.clone())
+    }
+
+    fn insert_at(&mut self, key: PinnedClientKey, client: reqwest::Client, now: Instant) -> reqwest::Client {
+        self.prune_expired(now);
+        if self.max_entries == 0 {
+            return client;
+        }
+        if let Some(existing) = self.entries.get_mut(&key) {
+            existing.last_used_at = now;
+            return existing.client.clone();
+        }
+        while self.entries.len() >= self.max_entries {
+            let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&lru_key);
+        }
+        self.entries.insert(
+            key,
+            PinnedClientEntry {
+                client: client.clone(),
+                created_at: now,
+                last_used_at: now,
+            },
+        );
+        client
+    }
+}
+
+fn pinned_client_cache() -> &'static Mutex<PinnedClientCache> {
+    static CACHE: OnceLock<Mutex<PinnedClientCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(PinnedClientCache::new(PINNED_CLIENT_CACHE_MAX_ENTRIES, PINNED_CLIENT_CACHE_TTL))
+    })
+}
+
+fn build_fresh_pinned_client(key: &PinnedClientKey) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_idle_timeout(Some(PINNED_CLIENT_CACHE_TTL))
+        .pool_max_idle_per_host(PINNED_CLIENT_POOL_MAX_IDLE_PER_HOST)
+        .resolve_to_addrs(&key.host_for_resolve, &key.addrs);
+    if key.normalized_host != key.host_for_resolve {
+        builder = builder.resolve_to_addrs(&key.normalized_host, &key.addrs);
+    }
+    builder.build()
+}
+
+fn get_or_build_pinned_client_in<F>(
+    cache: &Mutex<PinnedClientCache>,
+    key: PinnedClientKey,
+    build_fn: F,
+) -> Result<reqwest::Client, reqwest::Error>
+where
+    F: FnOnce(&PinnedClientKey) -> Result<reqwest::Client, reqwest::Error>,
+{
+    {
+        let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(client) = guard.get_at(&key, Instant::now()) {
+            return Ok(client);
+        }
+    }
+    // Build outside the mutex so TLS root store initialization does not stall concurrent callers.
+    let built = build_fn(&key)?;
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    Ok(guard.insert_at(key, built, Instant::now()))
+}
+
 fn build_pinned_client(state: &AppState, target: &ValidatedOutboundTarget) -> Result<reqwest::Client, reqwest::Error> {
     if target.is_literal_ip {
         return Ok(state.proxy_http.clone());
     }
-    let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs(&target.host_for_resolve, &target.addrs);
-    if target.normalized_host != target.host_for_resolve {
-        builder = builder.resolve_to_addrs(&target.normalized_host, &target.addrs);
-    }
-    builder.build()
+    let key = PinnedClientKey::from_target(target);
+    get_or_build_pinned_client_in(pinned_client_cache(), key, build_fresh_pinned_client)
 }
 
 /// Send an outbound HTTP/HTTPS request using pre-validated, DNS-pinned IPs with
@@ -1684,5 +1831,135 @@ mod tests {
         h.insert("origin", HeaderValue::from_static("http://127.0.0.1:16177"));
         h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
         assert!(!is_same_host_ws_request(&h));
+    }
+
+    fn make_target(host: &str, addrs: Vec<SocketAddr>) -> ValidatedOutboundTarget {
+        let port = addrs[0].port();
+        ValidatedOutboundTarget {
+            url: url::Url::parse(&format!("https://{host}:{port}/v1/chat")).unwrap(),
+            host_for_resolve: host.to_string(),
+            normalized_host: normalize_target_host(host),
+            port,
+            addrs,
+            is_literal_ip: false,
+        }
+    }
+
+    #[test]
+    fn pinned_client_cache_keys_and_reuses_same_host_and_sorted_addrs() {
+        let cache = Mutex::new(PinnedClientCache::new(PINNED_CLIENT_CACHE_MAX_ENTRIES, PINNED_CLIENT_CACHE_TTL));
+        let mut builds = 0usize;
+        let ip1: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let ip2: SocketAddr = "93.184.216.35:443".parse().unwrap();
+        let ip3: SocketAddr = "93.184.216.36:443".parse().unwrap();
+
+        let t1 = make_target("Api.Example.Com", vec![ip2, ip1]);
+        let t2 = make_target("api.example.com", vec![ip1, ip2, ip1]);
+        let no_proxy: [Option<String>; 8] = Default::default();
+
+        let _ = get_or_build_pinned_client_in(
+            &cache,
+            PinnedClientKey::from_target_with_proxy_env(&t1, no_proxy.clone()),
+            |k| {
+                builds += 1;
+                build_fresh_pinned_client(k)
+            },
+        )
+        .unwrap();
+        assert_eq!(builds, 1);
+
+        // Same normalized host and reordered/duplicate addrs hits cache.
+        let _ = get_or_build_pinned_client_in(
+            &cache,
+            PinnedClientKey::from_target_with_proxy_env(&t2, no_proxy.clone()),
+            |k| {
+                builds += 1;
+                build_fresh_pinned_client(k)
+            },
+        )
+        .unwrap();
+        assert_eq!(builds, 1);
+
+        // Changed IP for same host misses cache.
+        let t_diff_ip = make_target("api.example.com", vec![ip1, ip3]);
+        let _ = get_or_build_pinned_client_in(
+            &cache,
+            PinnedClientKey::from_target_with_proxy_env(&t_diff_ip, no_proxy.clone()),
+            |k| {
+                builds += 1;
+                build_fresh_pinned_client(k)
+            },
+        )
+        .unwrap();
+        assert_eq!(builds, 2);
+
+        // Changed port for same host misses cache.
+        let t_diff_port = make_target("api.example.com", vec!["93.184.216.34:8443".parse().unwrap()]);
+        let _ = get_or_build_pinned_client_in(
+            &cache,
+            PinnedClientKey::from_target_with_proxy_env(&t_diff_port, no_proxy.clone()),
+            |k| {
+                builds += 1;
+                build_fresh_pinned_client(k)
+            },
+        )
+        .unwrap();
+        assert_eq!(builds, 3);
+
+        // Changed host for same IP misses cache.
+        let t_diff_host = make_target("other.example.com", vec![ip1, ip2]);
+        let _ = get_or_build_pinned_client_in(
+            &cache,
+            PinnedClientKey::from_target_with_proxy_env(&t_diff_host, no_proxy.clone()),
+            |k| {
+                builds += 1;
+                build_fresh_pinned_client(k)
+            },
+        )
+        .unwrap();
+        assert_eq!(builds, 4);
+
+        // Changed proxy env misses cache.
+        let mut with_proxy = no_proxy;
+        with_proxy[2] = Some("http://proxy.internal:3128".to_string());
+        let _ = get_or_build_pinned_client_in(
+            &cache,
+            PinnedClientKey::from_target_with_proxy_env(&t2, with_proxy),
+            |k| {
+                builds += 1;
+                build_fresh_pinned_client(k)
+            },
+        )
+        .unwrap();
+        assert_eq!(builds, 5);
+    }
+
+    #[test]
+    fn pinned_client_cache_enforces_absolute_ttl_and_max_entries() {
+        let mut cache = PinnedClientCache::new(2, Duration::from_secs(30));
+        let t0 = Instant::now();
+        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+
+        let key_a = PinnedClientKey::from_target(&make_target("a.example", vec!["93.184.216.34:443".parse().unwrap()]));
+        let key_b = PinnedClientKey::from_target(&make_target("b.example", vec!["93.184.216.35:443".parse().unwrap()]));
+        let key_c = PinnedClientKey::from_target(&make_target("c.example", vec!["93.184.216.36:443".parse().unwrap()]));
+
+        cache.insert_at(key_a.clone(), client.clone(), t0);
+        // Hit at t0 + 20s updates last_used_at, NOT created_at.
+        assert!(cache.get_at(&key_a, t0 + Duration::from_secs(20)).is_some());
+        // At t0 + 30s, absolute TTL is reached -> must expire and miss.
+        assert!(cache.get_at(&key_a, t0 + Duration::from_secs(30)).is_none());
+
+        // Bounded LRU eviction when full within TTL.
+        cache.insert_at(key_a.clone(), client.clone(), t0);
+        cache.insert_at(key_b.clone(), client.clone(), t0 + Duration::from_secs(1));
+        // Touch A so B becomes least recently used.
+        assert!(cache.get_at(&key_a, t0 + Duration::from_secs(2)).is_some());
+        cache.insert_at(key_c.clone(), client, t0 + Duration::from_secs(3));
+
+        assert_eq!(cache.entries.len(), 2);
+        assert!(cache.get_at(&key_a, t0 + Duration::from_secs(4)).is_some());
+        assert!(cache.get_at(&key_b, t0 + Duration::from_secs(4)).is_none());
+        assert!(cache.get_at(&key_c, t0 + Duration::from_secs(4)).is_some());
     }
 }

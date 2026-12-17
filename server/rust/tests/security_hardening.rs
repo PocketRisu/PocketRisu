@@ -686,3 +686,143 @@ async fn model_jobs_and_proxy_stream_jobs_enforce_ssrf_and_no_redirects() {
         .unwrap();
     assert_eq!(psj_ok.status(), StatusCode::OK);
 }
+
+async fn post_db_flush_with_host_origin(
+    addr: SocketAddr,
+    session_cookie: &str,
+    host: &str,
+    origin: &str,
+) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "POST /api/db/flush HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nCookie: {session_cookie}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let resp = String::from_utf8_lossy(&buf);
+    let status_line = resp.lines().next().unwrap_or("");
+    status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or_else(|| panic!("unexpected HTTP response: {resp}"))
+}
+
+#[tokio::test]
+async fn same_host_csrf_normalizes_default_ports_and_rejects_mismatches() {
+    let srv = start_test_server("csrf-default-ports").await;
+
+    for (host, origin) in [
+        ("example.com:443", "https://example.com"),
+        ("example.com", "https://example.com:443"),
+        ("example.com:80", "http://example.com"),
+        ("[::1]:443", "https://[::1]"),
+    ] {
+        let status = post_db_flush_with_host_origin(srv.addr, &srv.session_cookie, host, origin).await;
+        assert_eq!(status, 200, "expected 200 for Host={host} Origin={origin}");
+    }
+
+    for (host, origin) in [
+        ("example.com:8443", "https://example.com"),
+        ("example.com:443", "http://example.com"),
+        ("[::1]:8443", "https://[::1]"),
+        ("example.com:443", "https://evil.example"),
+        ("example.com:443", "ftp://example.com"),
+        ("user@example.com:443", "https://example.com"),
+    ] {
+        let status = post_db_flush_with_host_origin(srv.addr, &srv.session_cookie, host, origin).await;
+        assert_eq!(status, 403, "expected 403 for Host={host} Origin={origin}");
+    }
+}
+
+#[tokio::test]
+async fn pinned_client_cache_preserves_dns_pinning_and_ssrf_redirect_blocking() {
+    use pocketrisu_server::proxy_stream::{
+        send_safe_upstream_request, SafeUpstreamError, SafeUpstreamRequest, ValidatedOutboundTarget,
+    };
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let srv = start_test_server("pinned-cache").await;
+    let secret = start_secret_server().await;
+    let upstream_a = start_echo_server(secret.base_url.clone(), None).await;
+    let upstream_b = start_echo_server(secret.base_url.clone(), None).await;
+
+    let port_a = url::Url::parse(&upstream_a.base_url).unwrap().port().unwrap();
+    let port_b = url::Url::parse(&upstream_b.base_url).unwrap().port().unwrap();
+
+    let make_pinned = |port: u16, path: &str| ValidatedOutboundTarget {
+        url: url::Url::parse(&format!("http://pinned-test.invalid:{port}{path}")).unwrap(),
+        host_for_resolve: "pinned-test.invalid".to_string(),
+        normalized_host: "pinned-test.invalid".to_string(),
+        port,
+        addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)],
+        is_literal_ip: false,
+    };
+
+    // Repeated requests to the same host + pinned IP:port succeed without OS DNS.
+    for _ in 0..2 {
+        let resp = send_safe_upstream_request(
+            &srv.state,
+            SafeUpstreamRequest {
+                target: make_pinned(port_a, "/echo"),
+                method: axum::http::Method::GET,
+                headers: Vec::new(),
+                body: None,
+                timeout: std::time::Duration::from_secs(5),
+                max_redirects: 5,
+                reject_redirects: false,
+                allow_private_origins: None,
+                exclude_port: srv.addr.port(),
+            },
+        )
+        .await
+        .expect("pinned request to upstream_a must succeed");
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    assert_eq!(upstream_a.hits.load(Ordering::SeqCst), 2);
+
+    // Same synthetic hostname pinned to a different port routes to upstream_b, not stale upstream_a.
+    let resp_b = send_safe_upstream_request(
+        &srv.state,
+        SafeUpstreamRequest {
+            target: make_pinned(port_b, "/echo"),
+            method: axum::http::Method::GET,
+            headers: Vec::new(),
+            body: None,
+            timeout: std::time::Duration::from_secs(5),
+            max_redirects: 5,
+            reject_redirects: false,
+            allow_private_origins: None,
+            exclude_port: srv.addr.port(),
+        },
+    )
+    .await
+    .expect("pinned request to upstream_b must succeed");
+    assert_eq!(resp_b.status(), StatusCode::OK);
+    assert_eq!(upstream_b.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(upstream_a.hits.load(Ordering::SeqCst), 2);
+
+    // Cached pinned client still disables auto-redirects and enforces per-hop SSRF validation.
+    for redirect_path in ["/redirect-secret", "/redirect-metadata-v4"] {
+        let err = send_safe_upstream_request(
+            &srv.state,
+            SafeUpstreamRequest {
+                target: make_pinned(port_a, redirect_path),
+                method: axum::http::Method::GET,
+                headers: Vec::new(),
+                body: None,
+                timeout: std::time::Duration::from_secs(5),
+                max_redirects: 5,
+                reject_redirects: false,
+                allow_private_origins: None,
+                exclude_port: srv.addr.port(),
+            },
+        )
+        .await
+        .expect_err("redirect to internal/metadata target must be blocked");
+        assert!(matches!(err, SafeUpstreamError::Ssrf(_)), "expected Ssrf error for {redirect_path}");
+    }
+    assert_eq!(secret.hits.load(Ordering::SeqCst), 0);
+}
