@@ -104,6 +104,7 @@ struct StagedDownload {
 struct StagedDownloadStore {
     entries: HashMap<String, StagedDownload>,
     reserved_bytes: u64,
+    active_paths: HashMap<PathBuf, usize>,
 }
 
 struct SharedBridgeCore {
@@ -457,14 +458,7 @@ pub async fn start_bridge(options: BridgeOptions) -> Result<BridgeHandle, String
             let Some(strong_core) = weak_core.upgrade() else {
                 break;
             };
-            let expired_paths = {
-                let mut store = strong_core
-                    .staged_downloads
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                purge_expired_staged_downloads(&mut store)
-            };
-            cleanup_staged_files(expired_paths).await;
+            sweep_staged_downloads(&strong_core).await;
         }
     });
 
@@ -1532,6 +1526,16 @@ fn format_content_disposition_attachment(filename: &str) -> String {
     format!("attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}")
 }
 
+fn spawn_remove_file(path: PathBuf) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || {
+            let _ = std::fs::remove_file(path);
+        });
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 async fn cleanup_staged_files(paths: Vec<PathBuf>) {
     if paths.is_empty() {
         return;
@@ -1546,15 +1550,50 @@ async fn cleanup_staged_files(paths: Vec<PathBuf>) {
 
 fn purge_expired_staged_downloads(store: &mut StagedDownloadStore) -> Vec<PathBuf> {
     let mut removed = Vec::new();
+    let active_paths = &store.active_paths;
     store.entries.retain(|_, item| {
         if item.created_at.elapsed() <= STAGED_DOWNLOAD_TTL {
             true
         } else {
-            removed.push(item.file_path.clone());
+            if !active_paths.contains_key(&item.file_path) {
+                removed.push(item.file_path.clone());
+            }
             false
         }
     });
     removed
+}
+
+async fn sweep_staged_downloads(core: &Arc<SharedBridgeCore>) {
+    let staged_dir = core.staged_dir.clone();
+    let disk_paths: Vec<PathBuf> = tokio::task::spawn_blocking(move || {
+        let Ok(rd) = std::fs::read_dir(&staged_dir) else {
+            return Vec::new();
+        };
+        rd.flatten()
+            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+            .map(|e| e.path())
+            .collect()
+    })
+    .await
+    .unwrap_or_default();
+
+    let to_remove: Vec<PathBuf> = {
+        let mut store = core
+            .staged_downloads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut evicted = purge_expired_staged_downloads(&mut store);
+        for path in disk_paths {
+            let active = store.active_paths.contains_key(&path);
+            let tracked = store.entries.values().any(|entry| entry.file_path == path);
+            if !active && !tracked && !evicted.contains(&path) {
+                evicted.push(path);
+            }
+        }
+        evicted
+    };
+    cleanup_staged_files(to_remove).await;
 }
 
 struct UploadByteReservation {
@@ -1575,28 +1614,70 @@ impl Drop for UploadByteReservation {
     }
 }
 
-struct TempFileGuard(Option<PathBuf>);
+struct StagedPathGuard {
+    core: Arc<SharedBridgeCore>,
+    file_path: Option<PathBuf>,
+}
 
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = std::fs::remove_file(path);
+impl StagedPathGuard {
+    fn acquire(core: &Arc<SharedBridgeCore>, path: PathBuf) -> Self {
+        {
+            let mut store = core
+                .staged_downloads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *store.active_paths.entry(path.clone()).or_insert(0) += 1;
+        }
+        Self {
+            core: Arc::clone(core),
+            file_path: Some(path),
+        }
+    }
+
+    fn acquire_locked(
+        core: &Arc<SharedBridgeCore>,
+        store: &mut StagedDownloadStore,
+        path: PathBuf,
+    ) -> Self {
+        *store.active_paths.entry(path.clone()).or_insert(0) += 1;
+        Self {
+            core: Arc::clone(core),
+            file_path: Some(path),
+        }
+    }
+
+    fn release_locked(&mut self, store: &mut StagedDownloadStore) {
+        if let Some(path) = self.file_path.take() {
+            if let Some(count) = store.active_paths.get_mut(&path) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    store.active_paths.remove(&path);
+                }
+            }
         }
     }
 }
 
-struct DownloadStreamCleanup(Option<PathBuf>);
-
-impl Drop for DownloadStreamCleanup {
+impl Drop for StagedPathGuard {
     fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn_blocking(move || {
-                    let _ = std::fs::remove_file(path);
-                });
-            } else {
-                let _ = std::fs::remove_file(path);
+        let Some(path) = self.file_path.take() else { return };
+        let should_delete = {
+            let mut store = self
+                .core
+                .staged_downloads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(count) = store.active_paths.get_mut(&path) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    store.active_paths.remove(&path);
+                }
             }
+            !store.active_paths.contains_key(&path)
+                && !store.entries.values().any(|entry| entry.file_path == path)
+        };
+        if should_delete {
+            spawn_remove_file(path);
         }
     }
 }
@@ -1605,7 +1686,7 @@ struct DownloadStreamState {
     // Field order guarantees `file` closes BEFORE `_cleanup` unlinks it.
     file: tokio::fs::File,
     buf: Vec<u8>,
-    _cleanup: Option<DownloadStreamCleanup>,
+    _cleanup: Option<StagedPathGuard>,
 }
 
 async fn handle_stage_client_download(state: ListenerState, req: Request) -> Response {
@@ -1646,7 +1727,7 @@ async fn handle_stage_client_download(state: ListenerState, req: Request) -> Res
         );
     }
     let file_path = staged_dir.join(&id);
-    let mut temp_guard = TempFileGuard(Some(file_path.clone()));
+    let mut temp_guard = StagedPathGuard::acquire(&state.core, file_path.clone());
     let mut file = match tokio::fs::File::create(&file_path).await {
         Ok(f) => f,
         Err(_) => {
@@ -1701,7 +1782,9 @@ async fn handle_stage_client_download(state: ListenerState, req: Request) -> Res
                 };
                 if let Some(old_entry) = store.entries.remove(&oldest_key) {
                     completed_bytes = completed_bytes.saturating_sub(old_entry.size);
-                    evicted.push(old_entry.file_path);
+                    if !store.active_paths.contains_key(&old_entry.file_path) {
+                        evicted.push(old_entry.file_path);
+                    }
                 }
             }
             let fits = completed_bytes
@@ -1755,7 +1838,9 @@ async fn handle_stage_client_download(state: ListenerState, req: Request) -> Res
                 break;
             };
             if let Some(old_entry) = store.entries.remove(&oldest_key) {
-                evicted.push(old_entry.file_path);
+                if !store.active_paths.contains_key(&old_entry.file_path) {
+                    evicted.push(old_entry.file_path);
+                }
             }
         }
         store.reserved_bytes = store.reserved_bytes.saturating_sub(reservation.bytes);
@@ -1770,7 +1855,7 @@ async fn handle_stage_client_download(state: ListenerState, req: Request) -> Res
                 nav_probed: false,
             },
         );
-        temp_guard.0 = None;
+        temp_guard.release_locked(&mut store);
         evicted
     };
     cleanup_staged_files(evicted_paths).await;
@@ -1804,7 +1889,7 @@ async fn handle_fetch_staged_download(
             .map(|v| v.eq_ignore_ascii_case("navigate"))
             .unwrap_or(false);
 
-    let (entry, remove_file_on_finish, expired_paths) = {
+    let (entry, reader_guard, expired_paths) = {
         let mut store = state
             .core
             .staged_downloads
@@ -1812,19 +1897,25 @@ async fn handle_fetch_staged_download(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let expired = purge_expired_staged_downloads(&mut store);
         if is_head {
-            (store.entries.get(id).cloned(), false, expired)
-        } else if is_nav_probe {
-            match store.entries.get_mut(id) {
-                Some(item) if !item.nav_probed => {
-                    item.nav_probed = true;
-                    item.created_at = std::time::Instant::now();
-                    (Some(item.clone()), false, expired)
-                }
-                Some(_) => (store.entries.remove(id), true, expired),
-                None => (None, false, expired),
-            }
+            (store.entries.get(id).cloned(), None, expired)
         } else {
-            (store.entries.remove(id), true, expired)
+            let picked = if is_nav_probe {
+                match store.entries.get_mut(id) {
+                    Some(item) if !item.nav_probed => {
+                        item.nav_probed = true;
+                        item.created_at = std::time::Instant::now();
+                        Some(item.clone())
+                    }
+                    Some(_) => store.entries.remove(id),
+                    None => None,
+                }
+            } else {
+                store.entries.remove(id)
+            };
+            let guard = picked
+                .as_ref()
+                .map(|item| StagedPathGuard::acquire_locked(&state.core, &mut store, item.file_path.clone()));
+            (picked, guard, expired)
         }
     };
     cleanup_staged_files(expired_paths).await;
@@ -1849,21 +1940,14 @@ async fn handle_fetch_staged_download(
     let file = match tokio::fs::File::open(&entry.file_path).await {
         Ok(f) => f,
         Err(_) => {
-            if remove_file_on_finish {
-                cleanup_staged_files(vec![entry.file_path]).await;
-            }
+            drop(reader_guard);
             return StatusCode::NOT_FOUND.into_response();
         }
-    };
-    let cleanup = if remove_file_on_finish {
-        Some(DownloadStreamCleanup(Some(entry.file_path)))
-    } else {
-        None
     };
     let stream_state = DownloadStreamState {
         file,
         buf: vec![0u8; STAGED_STREAM_CHUNK_BYTES],
-        _cleanup: cleanup,
+        _cleanup: reader_guard,
     };
     let body_stream = futures_util::stream::unfold(stream_state, |mut st| async move {
         match st.file.read(&mut st.buf).await {
@@ -2297,8 +2381,12 @@ async fn pump_websockets<S>(
     let _ = upstream_tx.close().await;
 }
 
-fn check_subpath_containment(base_path: &str, raw_path: &str) -> Result<(), String> {
-    if raw_path.contains('\0') || raw_path.contains('\\') {
+fn check_subpath_containment(base_path: &str, raw_path: &str) -> Result<String, String> {
+    if raw_path.contains('\0')
+        || raw_path.contains('\\')
+        || raw_path.contains("%2f")
+        || raw_path.contains("%2F")
+    {
         return Err("Request path contains disallowed characters".to_string());
     }
     let decoded = percent_decode_utf8(raw_path)
@@ -2307,29 +2395,28 @@ fn check_subpath_containment(base_path: &str, raw_path: &str) -> Result<(), Stri
         return Err("Request path contains disallowed encoded characters".to_string());
     }
 
-    if !base_path.is_empty() {
-        for candidate in [raw_path, decoded.as_str()] {
-            let mut depth: usize = 0;
-            for segment in candidate.split('/') {
-                match segment {
-                    "" | "." => {}
-                    ".." => {
-                        if depth == 0 {
-                            return Err(format!(
-                                "Request path escapes configured backend subpath '{base_path}'"
-                            ));
-                        }
-                        depth -= 1;
-                    }
-                    _ => {
-                        depth += 1;
+    let mut normalized_decoded = String::from("/");
+    for (idx, candidate) in [raw_path, decoded.as_str()].into_iter().enumerate() {
+        let mut stack: Vec<&str> = Vec::new();
+        for segment in candidate.split('/') {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    if stack.pop().is_none() && !base_path.is_empty() {
+                        return Err(format!(
+                            "Request path escapes configured backend subpath '{base_path}'"
+                        ));
                     }
                 }
+                other => stack.push(other),
             }
+        }
+        if idx == 1 && !stack.is_empty() {
+            normalized_decoded = format!("/{}", stack.join("/"));
         }
     }
 
-    Ok(())
+    Ok(normalized_decoded)
 }
 
 fn build_scoped_target_url(
@@ -2374,7 +2461,7 @@ fn build_scoped_target_url(
     };
 
     let base_path = base_parsed.path().trim_end_matches('/');
-    check_subpath_containment(base_path, raw_path)?;
+    let normalized_decoded = check_subpath_containment(base_path, raw_path)?;
 
     let effective_base = base_parsed.as_str().trim_end_matches('/');
     let joined = format!("{effective_base}{path_and_query}");
@@ -2404,7 +2491,7 @@ fn build_scoped_target_url(
         } else {
             target.path().strip_prefix(base_path).unwrap_or("")
         };
-        if !is_backend_path(rel_path) {
+        if !is_backend_path(rel_path) || !is_backend_path(&normalized_decoded) {
             return Err("Request path escapes allowed backend route prefix".to_string());
         }
     }
@@ -2491,9 +2578,18 @@ fn is_disallowed_external_redirect(parsed: &Url) -> bool {
         return true;
     }
     match parsed.host() {
-        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(d)) => {
+            let trimmed = d.trim_end_matches('.');
+            trimmed.eq_ignore_ascii_case("localhost")
+                || (trimmed.len() > ".localhost".len()
+                    && trimmed[trimmed.len() - ".localhost".len()..].eq_ignore_ascii_case(".localhost"))
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        Some(url::Host::Ipv6(ip)) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+        }
         None => true,
     }
 }
@@ -2684,6 +2780,8 @@ async fn proxy_http_request(
                             continue;
                         }
                     }
+                } else {
+                    continue;
                 }
             }
             headers_mut.append(name.clone(), value.clone());
@@ -3362,6 +3460,30 @@ mod tests {
             true
         )
         .is_err());
+        assert!(build_http_target_url(
+            "https://risu.example.com",
+            &"/api/%2e%2e%2fhealthz".parse::<Uri>().unwrap(),
+            true
+        )
+        .is_err());
+        assert!(build_http_target_url(
+            "https://risu.example.com",
+            &"/api/%2e%2e/healthz".parse::<Uri>().unwrap(),
+            true
+        )
+        .is_err());
+
+        for disallowed in [
+            "http://0.0.0.0/secret",
+            "http://[::]/secret",
+            "http://[::ffff:127.0.0.1]/secret",
+            "http://[::ffff:0.0.0.0]/secret",
+            "http://LOCALHOST./secret",
+            "http://sub.localhost/secret",
+        ] {
+            let parsed = Url::parse(disallowed).unwrap();
+            assert!(is_disallowed_external_redirect(&parsed), "must block {disallowed}");
+        }
 
         // Same-host dot-segment escapes (raw, encoded, slash-encoded, backslash, prefix-sibling) are rejected.
         for bad_http in [
@@ -3399,5 +3521,53 @@ mod tests {
                 "expected WS subpath escape to be rejected: {bad_ws}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn sweep_staged_downloads_keeps_active_files_and_removes_orphans() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged_dir = dir.path().join(".staged-downloads");
+        std::fs::create_dir_all(&staged_dir).unwrap();
+        let active_path = staged_dir.join("activefile");
+        let orphan_path = staged_dir.join("orphanfile");
+        std::fs::write(&active_path, b"keep-me").unwrap();
+        std::fs::write(&orphan_path, b"drop-me").unwrap();
+
+        let core = Arc::new(SharedBridgeCore {
+            fixed_port: None,
+            config_dir: dir.path().to_path_buf(),
+            staged_dir: staged_dir.clone(),
+            env_backend_url: None,
+            env_override_error: None,
+            control_origin: "http://127.0.0.1:0".to_string(),
+            control_port: 0,
+            desktop_token: "tok".to_string(),
+            proxy_client: reqwest::Client::new(),
+            probe_client: reqwest::Client::new(),
+            ws_connector: None,
+            asset_source: AssetSource::Directory(dir.path().to_path_buf()),
+            app_version: "1.19.0".to_string(),
+            active: StdRwLock::new(ActiveSelection {
+                backend_url: "http://127.0.0.1:0".to_string(),
+                source: ConfigSource::Saved,
+                origin: "http://127.0.0.1:0".to_string(),
+                port: 0,
+            }),
+            addr_file: None,
+            shutdown_senders: StdMutex::new(HashMap::new()),
+            listener_cancels: StdMutex::new(HashMap::new()),
+            listeners: TokioMutex::new(HashMap::new()),
+            staged_downloads: StdMutex::new(StagedDownloadStore::default()),
+            static_etag_cache: StdRwLock::new(HashMap::new()),
+        });
+        {
+            let guard = StagedPathGuard::acquire(&core, active_path.clone());
+            sweep_staged_downloads(&core).await;
+            assert!(active_path.exists(), "active path must remain untouched during sweep");
+            assert!(!orphan_path.exists(), "untracked orphan must be removed by sweep");
+            drop(guard);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!active_path.exists(), "releasing active guard without entry removes deferred file");
     }
 }

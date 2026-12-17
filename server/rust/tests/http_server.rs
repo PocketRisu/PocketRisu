@@ -158,12 +158,24 @@ impl RunningServer {
         }
     }
 
+    fn connect_addr(&self) -> SocketAddr {
+        match self.addr {
+            SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), v4.port())
+            }
+            SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+                SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), v6.port())
+            }
+            other => other,
+        }
+    }
+
     fn request(&self, method: &str, path: &str) -> HttpResponse {
         self.request_with(method, path, &[])
     }
 
     fn request_with(&self, method: &str, path: &str, headers: &[(&str, &str)]) -> HttpResponse {
-        let mut stream = TcpStream::connect_timeout(&self.addr, Duration::from_secs(3))
+        let mut stream = TcpStream::connect_timeout(&self.connect_addr(), Duration::from_secs(3))
             .expect("connect to loopback server");
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -197,7 +209,7 @@ impl RunningServer {
     /// Raw bytes returned for a plaintext request; a TLS-only listener answers
     /// with nothing because the handshake fails.
     fn plaintext_probe(&self, method: &str, path: &str) -> Vec<u8> {
-        let mut stream = TcpStream::connect_timeout(&self.addr, Duration::from_secs(3))
+        let mut stream = TcpStream::connect_timeout(&self.connect_addr(), Duration::from_secs(3))
             .expect("connect to server");
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -422,7 +434,8 @@ fn serves_explicit_dist_with_node_injection_and_fails_honestly() {
     fs::write(fake_api.join("leak.txt"), "must-not-leak").expect("write api file");
     fs::write(fixture_root.path().join("secret.txt"), "outside-dist").expect("write secret");
 
-    let server = RunningServer::spawn(&["--port", "0", "--dist", dist.to_str().unwrap()], None);
+    let save = fixture_root.path().join("save");
+    let server = RunningServer::spawn(&["--port", "0", "--dist", dist.to_str().unwrap(), "--save", save.to_str().unwrap()], None);
 
     let health = server.request("GET", "/healthz");
     assert_eq!(health.status, 200);
@@ -576,8 +589,9 @@ fn tls_flags_require_both_paths() {
 
 #[test]
 fn allow_non_loopback_env_binds_wildcard() {
+    let save = TempDir::new("non-loopback");
     let server = RunningServer::spawn_with(
-        &["--port", "0", "--host", "0.0.0.0"],
+        &["--port", "0", "--host", "0.0.0.0", "--save", save.path().to_str().unwrap()],
         None,
         &[("POCKETRISU_ALLOW_NON_LOOPBACK", "1")],
     );
@@ -588,15 +602,17 @@ fn allow_non_loopback_env_binds_wildcard() {
 #[test]
 fn host_env_honoured_only_when_loopback_or_opted_in() {
     let bin = env!("CARGO_BIN_EXE_pocketrisu-server");
+    let denied_save = TempDir::new("host-denied");
     let output = Command::new(bin)
-        .args(["--port", "0"])
+        .args(["--port", "0", "--save", denied_save.path().to_str().unwrap()])
         .env("HOST", "0.0.0.0")
         .output()
         .expect("run binary with HOST=0.0.0.0");
     assert!(!output.status.success(), "HOST=0.0.0.0 must be refused without opt-in");
 
+    let wildcard_save = TempDir::new("host-wildcard");
     let server = RunningServer::spawn_with(
-        &["--port", "0"],
+        &["--port", "0", "--save", wildcard_save.path().to_str().unwrap()],
         None,
         &[("HOST", "0.0.0.0"), ("POCKETRISU_ALLOW_NON_LOOPBACK", "true")],
     );
@@ -604,7 +620,12 @@ fn host_env_honoured_only_when_loopback_or_opted_in() {
     assert_eq!(server.request("GET", "/healthz").status, 200);
 
     // Shells export HOST as a hostname; unparseable values are ignored, like PORT.
-    let server = RunningServer::spawn_with(&["--port", "0"], None, &[("HOST", "pocketrisu.local")]);
+    let local_save = TempDir::new("host-local");
+    let server = RunningServer::spawn_with(
+        &["--port", "0", "--save", local_save.path().to_str().unwrap()],
+        None,
+        &[("HOST", "pocketrisu.local")],
+    );
     assert_eq!(server.addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
 }
 
@@ -612,9 +633,11 @@ fn host_env_honoured_only_when_loopback_or_opted_in() {
 fn serves_https_with_explicit_tls_cert_and_key() {
     let (crt, key) = tls_fixtures();
     assert!(crt.exists() && key.exists(), "committed TLS fixtures must exist");
+    let save = TempDir::new("https-tls");
     let server = RunningServer::spawn_with(
         &[
             "--port", "0",
+            "--save", save.path().to_str().unwrap(),
             "--tls-cert", crt.to_str().unwrap(),
             "--tls-key", key.to_str().unwrap(),
             "--allow-non-loopback",
@@ -624,7 +647,7 @@ fn serves_https_with_explicit_tls_cert_and_key() {
     );
 
     let ca = fs::read(&crt).expect("read fixture certificate");
-    let health = tls_request(server.addr, &ca, "GET", "/healthz");
+    let health = tls_request(server.connect_addr(), &ca, "GET", "/healthz");
     assert_eq!(health.status, 200);
     assert_eq!(health.body.trim(), r#"{"status":"ok"}"#);
 
@@ -638,9 +661,11 @@ fn serves_https_with_explicit_tls_cert_and_key() {
 #[test]
 fn no_tls_flag_keeps_plain_http_with_certificates_present() {
     let (crt, key) = tls_fixtures();
+    let save = TempDir::new("no-tls");
     let server = RunningServer::spawn(
         &[
             "--port", "0",
+            "--save", save.path().to_str().unwrap(),
             "--tls-cert", crt.to_str().unwrap(),
             "--tls-key", key.to_str().unwrap(),
             "--no-tls",
@@ -655,8 +680,9 @@ fn no_tls_flag_keeps_plain_http_with_certificates_present() {
 #[test]
 fn update_check_always_reports_self_update_unsupported() {
     // .invalid never resolves, so the online-check failure fallback is exercised.
+    let save1 = TempDir::new("update-unsupported-1");
     let server = RunningServer::spawn_with(
-        &["--port", "0"],
+        &["--port", "0", "--save", save1.path().to_str().unwrap()],
         None,
         &[("RISU_UPDATE_URL", "http://pocketrisu-update.invalid/check")],
     );
@@ -668,7 +694,12 @@ fn update_check_always_reports_self_update_unsupported() {
         resp.body
     );
 
-    let disabled = RunningServer::spawn_with(&["--port", "0"], None, &[("RISU_UPDATE_CHECK", "false")]);
+    let save2 = TempDir::new("update-unsupported-2");
+    let disabled = RunningServer::spawn_with(
+        &["--port", "0", "--save", save2.path().to_str().unwrap()],
+        None,
+        &[("RISU_UPDATE_CHECK", "false")],
+    );
     let resp = disabled.request("GET", "/api/update-check");
     assert_eq!(resp.status, 200);
     assert!(
@@ -683,7 +714,12 @@ fn update_check_refuses_self_update_when_online_check_succeeds() {
     let upstream = r#"{"currentVersion":"1.0.0","latestVersion":"9.9.9","hasUpdate":true,"severity":"minor","canSelfUpdate":true}"#;
     let port = spawn_update_upstream(upstream);
     let url = format!("http://127.0.0.1:{port}/check");
-    let server = RunningServer::spawn_with(&["--port", "0"], None, &[("RISU_UPDATE_URL", url.as_str())]);
+    let save = TempDir::new("update-refuse-online");
+    let server = RunningServer::spawn_with(
+        &["--port", "0", "--save", save.path().to_str().unwrap()],
+        None,
+        &[("RISU_UPDATE_URL", url.as_str())],
+    );
 
     let resp = server.request("GET", "/api/update-check");
     assert_eq!(resp.status, 200);

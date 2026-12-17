@@ -1197,6 +1197,26 @@ async fn subpath_backend_rewrites_redirects_to_relative_bridge_path() {
         redir_resp.headers().get(header::LOCATION).unwrap(),
         "/api/done?ok=1"
     );
+
+    let base_path = bridge
+        .base_url
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split_once('/'))
+        .map(|(_, p)| format!("/{}", p.trim_end_matches('/')))
+        .unwrap_or_default();
+    let raw_req = format!(
+        "GET {base_path}/api/%2e%2e%2fhealthz HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        bridge.addr
+    );
+    let mut sock = TcpStream::connect(bridge.addr).await.unwrap();
+    sock.write_all(raw_req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    sock.read_to_end(&mut buf).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 400 Bad Request"),
+        "expected 400 for encoded subpath escape: {}",
+        String::from_utf8_lossy(&buf)
+    );
 }
 
 #[tokio::test]
@@ -2064,6 +2084,49 @@ async fn hardens_prefix_escape_origin_mutations_canonical_index_delete_framing_r
                     .body(Body::empty())
                     .unwrap()
             }),
+        )
+        .route(
+            "/api/redirect-unspecified",
+            get(|| async {
+                Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(header::LOCATION, "http://0.0.0.0/secret")
+                    .body(Body::empty())
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/api/redirect-mapped",
+            get(|| async {
+                Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(header::LOCATION, "http://[::ffff:127.0.0.1]/secret")
+                    .body(Body::empty())
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/api/redirect-sublocal",
+            get(|| async {
+                Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(header::LOCATION, "http://sub.localhost/secret")
+                    .body(Body::empty())
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/api/redirect-nonutf8",
+            get(|| async {
+                Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(
+                        header::LOCATION,
+                        axum::http::HeaderValue::from_bytes(b"http://127.0.0.1/\xff").unwrap(),
+                    )
+                    .body(Body::empty())
+                    .unwrap()
+            }),
         );
 
     let backend_a_addr = spawn_mock_server(router).await;
@@ -2087,7 +2150,11 @@ async fn hardens_prefix_escape_origin_mutations_canonical_index_delete_framing_r
     .unwrap();
 
     let host = format!("127.0.0.1:{}", bridge.addr.port());
-    for raw_path in ["/api/../healthz", "/api/%2e%2e/healthz"] {
+    for raw_path in [
+        "/api/../healthz",
+        "/api/%2e%2e/healthz",
+        "/api/%2e%2e%2fhealthz",
+    ] {
         let raw_req = format!("GET {raw_path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
         let mut sock = TcpStream::connect(bridge.addr).await.unwrap();
         sock.write_all(raw_req.as_bytes()).await.unwrap();
@@ -2165,6 +2232,24 @@ async fn hardens_prefix_escape_origin_mutations_canonical_index_delete_framing_r
         .await
         .unwrap();
     assert!(redir_js.headers().get(header::LOCATION).is_none());
+
+    for path in [
+        "/api/redirect-unspecified",
+        "/api/redirect-mapped",
+        "/api/redirect-sublocal",
+        "/api/redirect-nonutf8",
+    ] {
+        let res = client
+            .get(format!("{}{path}", bridge.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            res.headers().get(header::LOCATION).is_none(),
+            "expected disallowed redirect Location stripped for {path}: {:?}",
+            res.headers().get(header::LOCATION)
+        );
+    }
 
     // Disk-backed /__client/download removes temp file after consume
     let staged_res = client
