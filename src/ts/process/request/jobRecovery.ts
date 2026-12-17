@@ -62,6 +62,8 @@ export interface ModelJobRecord {
     createdAt?: number
     endedAt?: number
     streaming?: boolean
+    decoupledStreaming?: boolean
+    escapeOutput?: boolean
     status: 'running' | 'done' | 'failed' | 'aborted'
     upstreamStatus?: number | null
     error?: string
@@ -454,6 +456,58 @@ function fillPartialMessage(loc: LocatedChat, index: number, text: string): bool
     return true
 }
 
+function shouldPostProcessRecoveredJob(job: ModelJobRecord): boolean {
+    return !job.streaming || job.decoupledStreaming === true
+}
+
+// Mirrors requestChatData's live post-processing for non-streaming and
+// decoupled-streaming responses: optional risuEscape followed by plugin
+// afterRequest replacers. Every step is isolated so a failing plugin never
+// drops the recovered response — on failure the last valid (or raw) text is
+// preserved.
+async function postProcessRecoveredText(rawText: string, job: ModelJobRecord): Promise<string> {
+    if (!shouldPostProcessRecoveredJob(job)) {
+        return rawText
+    }
+    let text = rawText
+    if (job.escapeOutput) {
+        try {
+            const { risuEscape } = await import('src/ts/parser/parser.svelte')
+            text = risuEscape(text)
+        } catch (err) {
+            console.error('[ModelJobRecovery] risuEscape failed, preserving raw text', err)
+            return rawText
+        }
+    }
+    let hadError = false
+    try {
+        const { pluginV2 } = await import('src/ts/plugins/plugins.svelte')
+        if (pluginV2?.replacerafterRequest?.size > 0) {
+            for (const replacer of pluginV2.replacerafterRequest) {
+                try {
+                    const replaced = await replacer(text, 'model')
+                    if (typeof replaced === 'string') {
+                        text = replaced
+                    } else {
+                        hadError = true
+                        console.warn('[ModelJobRecovery] afterRequest replacer returned non-string, preserving text')
+                    }
+                } catch (err) {
+                    hadError = true
+                    console.error('[ModelJobRecovery] afterRequest replacer failed, preserving text', err)
+                }
+            }
+        }
+    } catch (err) {
+        hadError = true
+        console.error('[ModelJobRecovery] failed to load afterRequest replacers, preserving text', err)
+    }
+    if (hadError && text.trim().length === 0 && rawText.trim().length > 0) {
+        return rawText
+    }
+    return text
+}
+
 // Slot one terminal job into its chat. Idempotent (design §4 safety rule 2):
 // an existing message with this generationId is never duplicated — it is either
 // left alone or filled in from the journal (see fillPartialMessage).
@@ -505,13 +559,20 @@ export async function recoverTerminalJob(job: ModelJobRecord): Promise<void> {
     let mutated = false
     if (result.ok === true) {
         if (existingIdx === -1) {
-            insertRecoveredMessage(loc, job, result.text, result.usage)
+            const finalText = await postProcessRecoveredText(result.text, job)
+            insertRecoveredMessage(loc, job, finalText, result.usage)
             mutated = true
-            diag(`recover ${job.id.slice(0, 8)}: inserted len=${result.text.length}`)
+            diag(`recover ${job.id.slice(0, 8)}: inserted len=${finalText.length}`)
         } else {
             const before = loc.chat.message[existingIdx]?.data?.length ?? 0
             const metadataChanged = mergeRecoveredGenerationInfo(loc.chat.message[existingIdx], job, result.usage)
-            const textChanged = fillPartialMessage(loc, existingIdx, result.text)
+            // Non-streaming and decoupled-streaming jobs only insert a message
+            // after post-processing has already run (either on the live path or
+            // on a prior recovery pass whose save failed). Never re-run
+            // post-processing or overwrite that message with raw journal text.
+            const textChanged = shouldPostProcessRecoveredJob(job)
+                ? false
+                : fillPartialMessage(loc, existingIdx, result.text)
             mutated = metadataChanged || textChanged
             const after = loc.chat.message[existingIdx]?.data?.length ?? 0
             // Independent read-back through a FRESH proxied lookup: proves the
