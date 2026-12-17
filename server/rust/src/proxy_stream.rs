@@ -193,9 +193,11 @@ pub fn build_reverse_proxy_headers(
     Ok(header)
 }
 
+const MAX_PROXY_REQUEST_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
+
 pub fn get_request_timeout_ms(timeout_header: Option<&str>) -> Option<u64> {
     let parsed: i64 = timeout_header?.trim().parse().ok()?;
-    if parsed > 0 { Some(parsed as u64) } else { None }
+    if parsed > 0 { Some((parsed as u64).min(MAX_PROXY_REQUEST_TIMEOUT_MS)) } else { None }
 }
 
 // ── Target URL rules ─────────────────────────────────────────────────────────
@@ -685,11 +687,20 @@ pub async fn validate_outbound_target_url(raw_url: &str, policy: &SsrfPolicy<'_>
     let resolved: Vec<IpAddr> = if !needs_dns {
         Vec::new()
     } else {
-        tokio::net::lookup_host((host.as_str(), port))
-            .await
-            .map_err(|_| SsrfError { status: StatusCode::BAD_GATEWAY, message: "Failed to resolve proxy target host".to_string() })?
-            .map(|socket| socket.ip())
-            .collect()
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tokio::net::lookup_host((host.as_str(), port)),
+        )
+        .await
+        {
+            Ok(Ok(addrs)) => addrs.map(|socket| socket.ip()).collect(),
+            Ok(Err(_)) => {
+                return Err(SsrfError { status: StatusCode::BAD_GATEWAY, message: "Failed to resolve proxy target host".to_string() });
+            }
+            Err(_) => {
+                return Err(SsrfError { status: StatusCode::GATEWAY_TIMEOUT, message: "Timed out resolving proxy target host".to_string() });
+            }
+        }
     };
     validate_outbound_target_with(raw, policy, &resolved, &local_interface_addresses())
 }
@@ -894,7 +905,7 @@ fn relay_response(resp: reqwest::Response, strip: &[&str], extra: &[(&'static st
         let lower = name.as_str().to_ascii_lowercase();
         if strip.contains(&lower.as_str())
             || is_hop_by_hop_header(&lower, &connection_tokens)
-            || (is_bodyless && lower == "content-length")
+            || (is_bodyless && (lower == "content-length" || lower == "content-encoding"))
         {
             continue;
         }
@@ -958,9 +969,9 @@ pub async fn reverse_proxy(
     };
     let reject_redirects = headers.get("risu-redirect").and_then(|v| v.to_str().ok()) == Some("manual");
     let timeout_ms = get_request_timeout_ms(headers.get("risu-timeout-ms").and_then(|v| v.to_str().ok()));
-    let idle_ms = timeout_ms.map(|ms| ms.min(PROXY_IDLE_TIMEOUT_MS)).unwrap_or(PROXY_IDLE_TIMEOUT_MS);
+    let idle_ms = timeout_ms.map(|ms| ms.max(PROXY_IDLE_TIMEOUT_MS)).unwrap_or(PROXY_IDLE_TIMEOUT_MS);
     let idle_timeout = std::time::Duration::from_millis(idle_ms);
-    let deadline = timeout_ms.map(|ms| tokio::time::Instant::now() + std::time::Duration::from_millis(ms));
+    let deadline = timeout_ms.and_then(|ms| tokio::time::Instant::now().checked_add(std::time::Duration::from_millis(ms)));
     let self_port = state.port.load(std::sync::atomic::Ordering::Relaxed);
     // Redirects are followed one hop at a time, each hop re-validated and pinned
     // (server.cjs `requestSafeUpstreamStream`), because hop N may name a host
@@ -1047,7 +1058,9 @@ pub async fn reverse_proxy(
         if next.origin() != current.origin() {
             current_headers = cross_origin_forward_headers(current_headers);
         }
-        if status == 303 || ((status == 301 || status == 302) && current_method == Method::POST) {
+        if (status == 303 && current_method != Method::GET && current_method != Method::HEAD)
+            || ((status == 301 || status == 302) && current_method == Method::POST)
+        {
             current_method = Method::GET;
             current_body = None;
             current_headers.retain(|(k, _)| !BODY_RELATED_HEADERS.contains(&k.to_lowercase().as_str()));
@@ -1104,6 +1117,7 @@ pub async fn hub_proxy(State(state): State<Arc<AppState>>, method: Method, heade
     let mut current = external;
     let mut current_method = method.clone();
     let mut current_body = body_bytes;
+    let mut strip_body_headers = false;
     loop {
         let mut req = state
             .proxy_http
@@ -1115,6 +1129,7 @@ pub async fn hub_proxy(State(state): State<Arc<AppState>>, method: Method, heade
                 lower.as_str(),
                 "host" | "connection" | "content-length" | "x-risu-node-path" | "risu-auth" | "cookie" | "origin" | "content-encoding" | "transfer-encoding"
             ) || (needs_password && lower == "authorization")
+                || (strip_body_headers && BODY_RELATED_HEADERS.contains(&lower.as_str()))
             {
                 continue;
             }
@@ -1164,9 +1179,12 @@ pub async fn hub_proxy(State(state): State<Arc<AppState>>, method: Method, heade
         if next.origin() != hub.origin() {
             return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "Hub redirected to a different origin" }))).into_response();
         }
-        if status == 303 || ((status == 301 || status == 302) && current_method == Method::POST) {
+        if (status == 303 && current_method != Method::GET && current_method != Method::HEAD)
+            || ((status == 301 || status == 302) && current_method == Method::POST)
+        {
             current_method = Method::GET;
             current_body = None;
+            strip_body_headers = true;
         }
         current = next;
         hop += 1;
@@ -1191,6 +1209,7 @@ pub async fn sionyw_access_token(state: &AppState) -> Result<String, String> {
     let resp = state
         .client
         .post("https://account.sionyw.com/account/api/oauth/token")
+        .timeout(std::time::Duration::from_secs(30))
         .header("content-type", "application/x-www-form-urlencoded")
         .body(format!(
             "grant_type=refresh_token&refresh_token={}&client_id={}&client_secret={}",
@@ -1220,10 +1239,17 @@ pub async fn sionyw_access_token(state: &AppState) -> Result<String, String> {
             let mut merged = obj.clone();
             merged.insert("refresh_token".into(), json!(new_refresh));
             if let Ok(bytes) = serde_json::to_vec(&merged) {
-                let tmp = state.save_dir.join(format!(".__sionyw_client_data.{}.tmp", uuid::Uuid::new_v4()));
-                if tokio::fs::write(&tmp, &bytes).await.is_ok() {
-                    let _ = tokio::fs::rename(&tmp, &path).await;
-                }
+                let save_dir = state.save_dir.clone();
+                let dest = path.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let tmp = save_dir.join(format!(".__sionyw_client_data.{}.tmp", uuid::Uuid::new_v4()));
+                    if crate::state::write_private_file_new(&tmp, &bytes).is_ok()
+                        && std::fs::rename(&tmp, &dest).is_err()
+                    {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                })
+                .await;
             }
         }
     }
@@ -1504,7 +1530,7 @@ pub async fn proxy_stream_ws(State(state): State<Arc<AppState>>, ws: WebSocketUp
     };
     ws.on_upgrade(move |socket| async move {
         let (mut sink, mut stream) = socket.split();
-        let (tx, mut rx) = mpsc::channel::<String>(64);
+        let (tx, mut rx) = mpsc::channel::<String>(1024);
         let pending = {
             let mut inner = job.inner.lock().await;
             inner.clients.push(tx);
@@ -1686,5 +1712,16 @@ mod tests {
         h.insert("origin", HeaderValue::from_static("http://127.0.0.1:16177"));
         h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
         assert!(!is_same_host_ws_request(&h));
+    }
+
+    #[test]
+    fn request_timeout_clamps_to_24h() {
+        assert_eq!(get_request_timeout_ms(None), None);
+        assert_eq!(get_request_timeout_ms(Some("0")), None);
+        assert_eq!(get_request_timeout_ms(Some("500")), Some(500));
+        assert_eq!(
+            get_request_timeout_ms(Some("9000000000000000")),
+            Some(MAX_PROXY_REQUEST_TIMEOUT_MS)
+        );
     }
 }

@@ -201,15 +201,57 @@ fn is_backup_filename(name: &str) -> bool {
 
 // ── Glue helpers ─────────────────────────────────────────────────────────────
 
-async fn drain_body(body: Body) -> Vec<u8> {
-    axum::body::to_bytes(body, 2 * 1024 * 1024 * 1024).await.map(|b| b.to_vec()).unwrap_or_default()
+fn read_body_limit_resp() -> Response {
+    payload_too_large_response()
+}
+
+async fn read_body_limited(headers: &HeaderMap, body: Body, limit: usize) -> Result<Vec<u8>, Response> {
+    use http_body_util::BodyExt;
+    let limit_u64 = limit as u64;
+    let drain_ceiling = (3u64.saturating_mul(limit_u64)).max(1024 * 1024);
+    let mut parsed_content_length: Option<u64> = None;
+    for value in headers.get_all(header::CONTENT_LENGTH) {
+        let Ok(raw) = value.to_str() else {
+            return Err(err_json(StatusCode::BAD_REQUEST, "Invalid Content-Length header"));
+        };
+        let Ok(len) = raw.trim().parse::<u64>() else {
+            return Err(err_json(StatusCode::BAD_REQUEST, "Invalid Content-Length header"));
+        };
+        if let Some(prev) = parsed_content_length {
+            if prev != len {
+                return Err(err_json(StatusCode::BAD_REQUEST, "Conflicting Content-Length headers"));
+            }
+        }
+        parsed_content_length = Some(len);
+    }
+    if let Some(len) = parsed_content_length {
+        if len > limit_u64 {
+            drain_bounded(body, drain_ceiling).await;
+            return Err(read_body_limit_resp());
+        }
+    }
+    let mut body = body;
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let Ok(frame) = frame else {
+            return Err(err_json(StatusCode::BAD_REQUEST, "Failed to read request body"));
+        };
+        if let Some(data) = frame.data_ref() {
+            if (buf.len() as u64).saturating_add(data.len() as u64) > limit_u64 {
+                drain_bounded(body, drain_ceiling).await;
+                return Err(read_body_limit_resp());
+            }
+            buf.extend_from_slice(data);
+        }
+    }
+    Ok(buf)
 }
 
 /// POST bodies without content-type (fetch defaults) still parse as JSON.
-async fn lenient_json(raw: Body) -> Value {
-    let bytes = drain_body(raw).await;
-    if bytes.is_empty() { return json!({}); }
-    serde_json::from_slice(&bytes).unwrap_or(json!({}))
+async fn lenient_json(headers: &HeaderMap, raw: Body) -> Result<Value, Response> {
+    let bytes = read_body_limited(headers, raw, httpx::JSON_LIMIT).await?;
+    if bytes.is_empty() { return Ok(json!({})); }
+    Ok(serde_json::from_slice(&bytes).unwrap_or(json!({})))
 }
 
 fn auth_resp(fail: auth::AuthFail) -> Response {
@@ -1054,25 +1096,37 @@ fn serve_asset(
     if_none_match: Option<&str>,
 ) -> Response {
     // Exact-case walk: macOS/Windows FS are case-insensitive, but aliases like
-    // /API/leak.txt must not resolve to dist/api/leak.txt.
+    // /API/leak.txt must not resolve to dist/api/leak.txt. Reject symlinks and
+    // verify canonical containment within dist_dir.
+    let Ok(canonical_root) = std::fs::canonicalize(dist_dir) else {
+        return err_json(StatusCode::NOT_FOUND, "Not found");
+    };
     let mut dir = dist_dir.to_path_buf();
     let mut found = false;
     let segments: Vec<&str> = relative.split('/').collect();
     for (i, seg) in segments.iter().enumerate() {
         let Ok(rd) = std::fs::read_dir(&dir) else { return err_json(StatusCode::NOT_FOUND, "Not found") };
-        let exact = rd.filter_map(|e| e.ok()).any(|e| e.file_name() == OsStr::new(seg));
-        if !exact {
+        let matched = rd.filter_map(|e| e.ok()).find(|e| e.file_name() == OsStr::new(seg));
+        let Some(entry) = matched else {
+            return err_json(StatusCode::NOT_FOUND, "Not found");
+        };
+        if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
             return err_json(StatusCode::NOT_FOUND, "Not found");
         }
         dir = dir.join(seg);
         if i + 1 == segments.len() {
-            found = dir.is_file();
+            found = entry.file_type().map(|t| t.is_file()).unwrap_or(false);
         }
     }
     if !found {
         return err_json(StatusCode::NOT_FOUND, "Not found");
     }
-    let candidate = dir;
+    let Ok(candidate) = std::fs::canonicalize(&dir) else {
+        return err_json(StatusCode::NOT_FOUND, "Not found");
+    };
+    if !candidate.starts_with(&canonical_root) {
+        return err_json(StatusCode::NOT_FOUND, "Not found");
+    }
     let Ok(meta) = std::fs::metadata(&candidate) else {
         return err_json(StatusCode::NOT_FOUND, "Not found");
     };
@@ -1250,8 +1304,10 @@ async fn login(
     remote: httpx::MaybeConnectInfo,
     raw: Body,
 ) -> Response {
-    let body = lenient_json(raw).await;
-    let mut res = login_inner(&state, &headers, remote.0, body);
+    let mut res = match lenient_json(&headers, raw).await {
+        Ok(body) => login_inner(&state, &headers, remote.0, body),
+        Err(resp) => resp,
+    };
     // server.cjs /api/login: res.setHeader('cache-control', 'no-store') — on
     // every response the handler produces, errors included.
     res.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
@@ -1392,7 +1448,7 @@ async fn session_post(
 
 async fn set_password(
     State(state): State<Arc<AppState>>,
-    _headers: HeaderMap,
+    headers: HeaderMap,
     remote: httpx::MaybeConnectInfo,
     raw: Body,
 ) -> Response {
@@ -1400,7 +1456,10 @@ async fn set_password(
     if let Some((_, limit)) = auth::rate_limit(&state, "login", remote.0, 10, 30_000) {
         return err_json_with(StatusCode::TOO_MANY_REQUESTS, "Too many attempts. Please wait and try again later.", json!({ "ratelimitLimit": limit }));
     }
-    let body = lenient_json(raw).await;
+    let body = match lenient_json(&headers, raw).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let password = password_of(&state);
     if !password.is_empty() {
         return err_json(StatusCode::BAD_REQUEST, "already set");
@@ -1512,6 +1571,7 @@ async fn google_token_route(State(state): State<Arc<AppState>>, headers: HeaderM
     let resp = state
         .client
         .post(token_uri)
+        .timeout(std::time::Duration::from_secs(30))
         .header("content-type", "application/x-www-form-urlencoded")
         .header("accept", "application/json")
         .body(format!("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={assertion}"))
@@ -1758,7 +1818,10 @@ async fn write_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
     let Some(key) = httpx::hex_to_string(&file_path) else {
         return err_json(StatusCode::BAD_REQUEST, "Invaild Path");
     };
-    let content = drain_body(body).await;
+    let content = match read_body_limited(&headers, body, httpx::JSON_LIMIT).await {
+        Ok(bytes) => bytes,
+        Err(resp) => return resp,
+    };
     if key.starts_with("inlay/") {
         let id = key.strip_prefix("inlay/").unwrap().to_string();
         if !inlay::is_safe_inlay_id(&id) {
@@ -2023,7 +2086,10 @@ async fn patch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
     let Some(decoded_key) = httpx::hex_to_string(&file_path) else {
         return err_json(StatusCode::BAD_REQUEST, "Invaild Path");
     };
-    let content = drain_body(body).await;
+    let content = match read_body_limited(&headers, body, httpx::JSON_LIMIT).await {
+        Ok(bytes) => bytes,
+        Err(resp) => return resp,
+    };
     let body_json: Value = serde_json::from_slice(&content).unwrap_or(Value::Null);
     let patch = body_json.get("patch").cloned().filter(|p| !p.is_null());
     let expected_hash = body_json.get("expectedHash").and_then(|v| v.as_str()).unwrap_or("");
@@ -2339,16 +2405,39 @@ async fn logs_post_route(State(state): State<Arc<AppState>>, headers: HeaderMap,
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let content = drain_body(body).await;
+    let content = match read_body_limited(&headers, body, httpx::JSON_LIMIT).await {
+        Ok(bytes) => bytes,
+        Err(resp) => return resp,
+    };
     let parsed: Value = serde_json::from_slice(&content).unwrap_or(Value::Null);
-    let entries: Vec<Value> = if let Some(array) = parsed.as_array() { array.clone() } else { vec![parsed] };
+    let entries: Vec<Value> = if let Some(array) = parsed.as_array() {
+        array.clone()
+    } else if parsed.is_object() {
+        vec![parsed]
+    } else {
+        Vec::new()
+    };
     if entries.is_empty() {
         return Json(json!({ "success": true, "written": 0 })).into_response();
     }
     if entries.len() > 1000 {
         return err_json(StatusCode::PAYLOAD_TOO_LARGE, "too many entries (max 1000)");
     }
-    let written = state.log_store.add_log_batch(&entries).unwrap_or(0);
+    let prepared: Vec<Value> = entries
+        .into_iter()
+        .filter_map(|e| {
+            let mut obj = e.as_object()?.clone();
+            if !obj.get("message").is_some_and(Value::is_string) {
+                return None;
+            }
+            obj.insert("origin".into(), json!("client"));
+            Some(Value::Object(obj))
+        })
+        .collect();
+    if prepared.is_empty() {
+        return Json(json!({ "success": true, "written": 0 })).into_response();
+    }
+    let written = state.log_store.add_log_batch(&prepared).unwrap_or(0);
     Json(json!({ "success": true, "written": written })).into_response()
 }
 
@@ -2396,7 +2485,10 @@ async fn request_logs_post_route(State(state): State<Arc<AppState>>, headers: He
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let content = drain_body(body).await;
+    let content = match read_body_limited(&headers, body, httpx::JSON_LIMIT).await {
+        Ok(bytes) => bytes,
+        Err(resp) => return resp,
+    };
     let parsed: Value = serde_json::from_slice(&content).unwrap_or(Value::Null);
     let entries: Vec<Value> = if let Some(array) = parsed.as_array() { array.clone() } else { vec![parsed] };
     let written = state.request_log_store.add_batch(&entries).unwrap_or(0);
@@ -2771,7 +2863,10 @@ async fn bulk_read_route(State(state): State<Arc<AppState>>, headers: HeaderMap,
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let content = drain_body(body).await;
+    let content = match read_body_limited(&headers, body, httpx::JSON_LIMIT).await {
+        Ok(bytes) => bytes,
+        Err(resp) => return resp,
+    };
     let Ok(parsed_keys) = serde_json::from_slice::<Value>(&content) else {
         return err_json(StatusCode::BAD_REQUEST, "Body must be a JSON array of keys");
     };
@@ -2854,7 +2949,10 @@ async fn bulk_write_route(State(state): State<Arc<AppState>>, headers: HeaderMap
     if let Some(resp) = import_gate(&state) {
         return resp;
     }
-    let content = drain_body(body).await;
+    let content = match read_body_limited(&headers, body, httpx::JSON_LIMIT).await {
+        Ok(bytes) => bytes,
+        Err(resp) => return resp,
+    };
     let Ok(parsed_entries) = serde_json::from_slice::<Value>(&content) else {
         return err_json(StatusCode::BAD_REQUEST, "Body must be a JSON array of {key, value}");
     };
@@ -3769,6 +3867,55 @@ async fn backup_server_path_get_route(State(state): State<Arc<AppState>>, header
     Json(json!({ "path": dir.to_string_lossy(), "default": state.backups_dir.to_string_lossy(), "isDefault": dir == state.backups_dir })).into_response()
 }
 
+fn normalize_lexical(path: &std::path::Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(std::path::Component::Normal(_))) {
+                    out.pop();
+                } else if !path.is_absolute() {
+                    out.push(comp);
+                }
+            }
+            std::path::Component::CurDir => {}
+            _ => out.push(comp),
+        }
+    }
+    out
+}
+
+fn resolve_real_ancestor_path(path: &std::path::Path) -> PathBuf {
+    let normalized = normalize_lexical(path);
+    let mut cur = normalized.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else { break };
+        let Some(parent) = cur.parent() else { break };
+        tail.push(name.to_os_string());
+        cur = parent;
+    }
+    let mut resolved = std::fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+    for seg in tail.into_iter().rev() {
+        resolved.push(seg);
+    }
+    resolved
+}
+
+fn is_managed_backup_path(cwd: &std::path::Path, target: &std::path::Path) -> bool {
+    let cwd_real = resolve_real_ancestor_path(cwd);
+    let target_real = resolve_real_ancestor_path(target);
+    match target_real.strip_prefix(&cwd_real) {
+        Ok(rel) => {
+            let first = rel.components().next().map(|c| c.as_os_str().to_string_lossy().into_owned());
+            first
+                .map(|f| matches!(f.as_str(), "server" | "dist" | "scripts" | "bin" | "node_modules" | ".update-tmp" | "save"))
+                .unwrap_or(true)
+        }
+        Err(_) => false,
+    }
+}
+
 async fn backup_server_path_put_route(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Json<Value>) -> Response {
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
@@ -3778,46 +3925,51 @@ async fn backup_server_path_put_route(State(state): State<Arc<AppState>>, header
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
-    let next = body.get("path").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+    let next = body.get("path").and_then(|v| v.as_str()).map(str::trim).unwrap_or("").to_string();
     if next.is_empty() {
         return err_json(StatusCode::BAD_REQUEST, "Path required");
     }
-    let resolved = std::path::Path::new(next).to_path_buf();
-    if !resolved.is_absolute() {
-        return err_json(StatusCode::BAD_REQUEST, "Path must be absolute");
-    }
-    // server.cjs isManagedBackupPath: first relative segment under cwd in MANAGED_BACKUP_PATH_ROOTS.
-    let managed = || {
-        let cwd = std::env::current_dir().unwrap_or_default();
-        let rel = resolved.strip_prefix(&cwd);
-        match rel {
-            Ok(rel) => {
-                let first = rel.components().next().map(|c| c.as_os_str().to_string_lossy().into_owned());
-                first.map(|f| matches!(f.as_str(), "server" | "dist" | "scripts" | "bin" | "node_modules" | ".update-tmp" | "save")).unwrap_or(true)
-            }
-            // Outside cwd entirely (rel starts with ..): not managed.
-            Err(_) => false,
-        }
-    };
-    if managed() {
-        return err_json(StatusCode::BAD_REQUEST, "Backup path cannot be inside PocketRisu app files. Choose a separate folder such as data/backups.");
-    }
-    if resolved.exists() {
-        if !resolved.is_dir() {
-            return err_json(StatusCode::BAD_REQUEST, "Path is not a directory");
-        }
-    } else if std::fs::create_dir_all(&resolved).is_err() {
-        return err_json(StatusCode::BAD_REQUEST, "Path is not writable");
-    }
-    let probe = resolved.join(format!(".risu-write-probe-{}", now_ms()));
-    if std::fs::write(&probe, "").and_then(|_| std::fs::remove_file(&probe)).is_err() {
-        return err_json(StatusCode::BAD_REQUEST, "Path is not writable");
-    }
     let previous = backups_dir(&state).await;
-    *state.backups_dir_config.lock().await = Some(resolved.to_string_lossy().to_string());
-    let _ = state.db.kv_set(BACKUP_PATH_CONFIG_KEY, resolved.to_string_lossy().as_bytes());
-    // server.cjs writeBackupPathMarker: plaintext marker the updater reads.
-    let _ = std::fs::write(state.save_dir.join("__backup_path"), resolved.to_string_lossy().as_ref());
+    let state2 = state.clone();
+    let work = tokio::task::spawn_blocking(move || -> Result<(PathBuf, String), Response> {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| state2.save_dir.clone());
+        let raw_path = std::path::Path::new(&next);
+        let resolved = normalize_lexical(&if raw_path.is_absolute() {
+            raw_path.to_path_buf()
+        } else {
+            cwd.join(raw_path)
+        });
+        // server.cjs isManagedBackupPath: resolve deepest real ancestors against symlink/.. escapes.
+        if is_managed_backup_path(&cwd, &resolved) {
+            return Err(err_json(
+                StatusCode::BAD_REQUEST,
+                "Backup path cannot be inside PocketRisu app files. Choose a separate folder such as data/backups.",
+            ));
+        }
+        if resolved.exists() {
+            if !resolved.is_dir() {
+                return Err(err_json(StatusCode::BAD_REQUEST, "Path is not a directory"));
+            }
+        } else if std::fs::create_dir_all(&resolved).is_err() {
+            return Err(err_json(StatusCode::BAD_REQUEST, "Path is not writable"));
+        }
+        let probe = resolved.join(format!(".risu-write-probe-{}", now_ms()));
+        if std::fs::write(&probe, "").and_then(|_| std::fs::remove_file(&probe)).is_err() {
+            return Err(err_json(StatusCode::BAD_REQUEST, "Path is not writable"));
+        }
+        let resolved_str = resolved.to_string_lossy().to_string();
+        let _ = state2.db.kv_set(BACKUP_PATH_CONFIG_KEY, resolved_str.as_bytes());
+        // server.cjs writeBackupPathMarker: plaintext marker the updater reads.
+        let _ = std::fs::write(state2.save_dir.join("__backup_path"), &resolved_str);
+        Ok((resolved, resolved_str))
+    })
+    .await;
+    let (_resolved, resolved_str) = match work {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(resp)) => return resp,
+        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
+    };
+    *state.backups_dir_config.lock().await = Some(resolved_str);
     let dir = backups_dir(&state).await;
     Json(json!({ "path": dir.to_string_lossy(), "previous": previous.to_string_lossy(), "default": state.backups_dir.to_string_lossy(), "isDefault": dir == state.backups_dir })).into_response()
 }
@@ -3859,6 +4011,9 @@ async fn backup_server_list_route(State(state): State<Arc<AppState>>, headers: H
             continue;
         }
         let Ok(stat) = std::fs::metadata(entry.path()) else { continue };
+        if !stat.is_file() {
+            continue;
+        }
         let created = name
             .strip_prefix("risu-backup-")
             .and_then(|s| s.strip_suffix(".bin"))
@@ -3917,6 +4072,13 @@ async fn backup_server_delete_route(State(state): State<Arc<AppState>>, headers:
     }
 }
 
+struct ServerBackupFlag(Arc<AppState>);
+impl Drop for ServerBackupFlag {
+    fn drop(&mut self) {
+        self.0.server_backup_in_progress.store(false, Ordering::Release);
+    }
+}
+
 async fn backup_server_save_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
@@ -3926,6 +4088,17 @@ async fn backup_server_save_route(State(state): State<Arc<AppState>>, headers: H
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
+    if let Some(resp) = import_gate(&state) {
+        return resp;
+    }
+    if state
+        .server_backup_in_progress
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return err_json(StatusCode::CONFLICT, "Another server backup save is already in progress");
+    }
+    let server_backup_flag = ServerBackupFlag(state.clone());
     let dir = backups_dir(&state).await;
     let state_preflight = state.clone();
     let dir_preflight = dir.clone();
@@ -3942,17 +4115,34 @@ async fn backup_server_save_route(State(state): State<Arc<AppState>>, headers: H
         Ok(v) => v,
         Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
     };
-    if estimate > 0 && free.unwrap_or(0) < required {
+    if estimate > 0 && free.unwrap_or(i64::MAX) < required {
         return err_json_with(StatusCode::BAD_REQUEST, &format!("Insufficient disk space (need ~{} MB, free {} MB)", required / 1024 / 1024, free.unwrap_or(0) / 1024 / 1024), json!({ "code": "insufficient_space", "required": required, "free": free }));
     }
-    let filename = format!("risu-backup-{}.bin", now_ms());
+    let stamp = now_ms();
+    let filename = (0..1000)
+        .map(|i| {
+            if i == 0 {
+                format!("risu-backup-{stamp}.bin")
+            } else {
+                format!("risu-backup-{}.bin", stamp.saturating_add(i))
+            }
+        })
+        .find(|name| !dir.join(name).exists() && !dir.join(format!("{name}.tmp")).exists())
+        .unwrap_or_else(|| format!("risu-backup-{}.bin", stamp));
     let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
     let state2 = state.clone();
     let dir2 = dir.clone();
     let filename2 = filename.clone();
     tokio::spawn(async move {
+        let _backup_flag = server_backup_flag;
         let _ = tokio::task::spawn_blocking(move || {
             let _session_guard = session_guard;
+            let _patch_guard = state2.patch_lock.blocking_lock();
+            if state2.import_in_progress.load(Ordering::Relaxed) {
+                let ndjson = |frame: Value| format!("{}\n", serde_json::to_string(&frame).unwrap());
+                let _ = tx.blocking_send(ndjson(json!({ "type": "error", "message": "Another import is already in progress" })));
+                return;
+            }
             // Same reassembly as /api/backup/export (server.cjs:6430): the database
             // entry is a full-export reassembly (lazy chat bodies + plugin storage
             // ride inside database.risudat), and assets/coldstorage/inlay_meta/
@@ -3966,7 +4156,11 @@ async fn backup_server_save_route(State(state): State<Arc<AppState>>, headers: H
                 let total_entries = entries.len() + usize::from(db_value.is_some());
                 let total_bytes: u64 = entries.iter().map(|entry| entry.size).sum::<u64>()
                     + db_value.as_ref().map(|value| value.len() as u64).unwrap_or(0);
-                let file = std::fs::File::create(&tmp).map_err(|err| format!("Backup write failed: {err}"))?;
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp)
+                    .map_err(|err| format!("Backup write failed: {err}"))?;
                 let mut out = std::io::BufWriter::new(file);
                 let mut written: usize = 0;
                 let mut bytes_written: u64 = 0;
@@ -3977,24 +4171,40 @@ async fn backup_server_save_route(State(state): State<Arc<AppState>>, headers: H
                         backups::EntryKind::File(path) => std::fs::read(path).ok(),
                     };
                     if let Some(data) = data {
-                        out.write_all(&backups::encode_backup_entry(&entry.backup_name, &data))
+                        let encoded = backups::try_encode_backup_entry(&entry.backup_name, &data)
+                            .map_err(|err| format!("Backup write failed: {err}"))?;
+                        out.write_all(&encoded)
                             .map_err(|err| format!("Backup write failed: {err}"))?;
                         bytes_written += data.len() as u64;
                     }
                     written += 1;
-                    if written.is_multiple_of(50) || written == entries.len() {
-                        let _ = tx.blocking_send(ndjson(json!({ "type": "progress", "current": written, "total": total_entries, "bytes": bytes_written, "totalBytes": total_bytes })));
+                    if (written.is_multiple_of(50) || written == entries.len())
+                        && tx
+                            .blocking_send(ndjson(json!({ "type": "progress", "current": written, "total": total_entries, "bytes": bytes_written, "totalBytes": total_bytes })))
+                            .is_err()
+                    {
+                        return Err("Client disconnected during backup save".into());
                     }
                 }
                 if let Some(db_value) = &db_value {
-                    out.write_all(&backups::encode_backup_entry("database.risudat", db_value))
+                    let encoded = backups::try_encode_backup_entry("database.risudat", db_value)
+                        .map_err(|err| format!("Backup write failed: {err}"))?;
+                    out.write_all(&encoded)
                         .map_err(|err| format!("Backup write failed: {err}"))?;
                     bytes_written += db_value.len() as u64;
                 }
-                let _ = tx.blocking_send(ndjson(json!({ "type": "progress", "current": total_entries, "total": total_entries, "bytes": bytes_written, "totalBytes": total_bytes })));
-                out.flush().map_err(|err| format!("Backup write failed: {err}"))?;
-                drop(out);
-                // Atomic rename: only expose the file after a successful write.
+                if tx
+                    .blocking_send(ndjson(json!({ "type": "progress", "current": total_entries, "total": total_entries, "bytes": bytes_written, "totalBytes": total_bytes })))
+                    .is_err()
+                {
+                    return Err("Client disconnected during backup save".into());
+                }
+                let file = out
+                    .into_inner()
+                    .map_err(|err| format!("Backup write failed: {}", err.error()))?;
+                file.sync_all().map_err(|err| format!("Backup sync failed: {err}"))?;
+                drop(file);
+                // Atomic rename: only expose the file after a successful write + fsync.
                 std::fs::rename(&tmp, &final_path).map_err(|err| format!("Backup rename failed: {err}"))?;
                 let size = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
                 let _ = tx.blocking_send(ndjson(json!({ "type": "done", "ok": true, "filename": filename2, "size": size, "dir": dir2.to_string_lossy() })));
@@ -4038,35 +4248,67 @@ async fn backup_server_restore_route(State(state): State<Arc<AppState>>, headers
         let Ok(stat) = std::fs::metadata(&path_check) else {
             return Err(err_json(StatusCode::NOT_FOUND, "Backup file not found"));
         };
-        let required = stat.len() * 2;
+        let total_bytes = stat.len();
+        let required = total_bytes.saturating_mul(2);
         let (ok, free) = check_disk_space(&save_dir, required);
         if !ok {
             return Err(err_json_with(StatusCode::INSUFFICIENT_STORAGE, "Insufficient disk space", json!({ "available": free, "required": required })));
         }
-        Ok(())
+        Ok(total_bytes)
     })
     .await;
-    match space {
-        Ok(Ok(())) => {}
+    let total_bytes = match space {
+        Ok(Ok(n)) => n,
         Ok(Err(resp)) => return resp,
         Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
-    }
+    };
     let import_flag = match try_acquire_import_flag(&state) {
         Ok(flag) => flag,
         Err(resp) => return resp,
     };
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
     let state2 = state.clone();
     let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
     tokio::spawn(async move {
         let _session_guard = session_guard;
         let _import_flag = import_flag;
+        let tx_h = tx.clone();
+        let ticker = AbortOnDrop(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                if tx_h.send("{\"type\":\"heartbeat\"}\n".to_string()).await.is_err() {
+                    break;
+                }
+            }
+        }));
+        let tx_p = tx.clone();
+        let last_emit_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let last_emit_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let on_progress: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |bytes| {
+            let now = now_ms();
+            let prev_ms = last_emit_ms.load(Ordering::Relaxed);
+            let prev_bytes = last_emit_bytes.load(Ordering::Relaxed);
+            let done = total_bytes > 0 && bytes >= total_bytes;
+            if !done && now.saturating_sub(prev_ms) < 100 && bytes.saturating_sub(prev_bytes) < 256 * 1024 {
+                return;
+            }
+            last_emit_ms.store(now, Ordering::Relaxed);
+            last_emit_bytes.store(bytes, Ordering::Relaxed);
+            let _ = tx_p.try_send(format!("{{\"type\":\"progress\",\"bytes\":{bytes},\"totalBytes\":{total_bytes}}}\n"));
+        });
         let outcome = match tokio::fs::File::open(&path).await {
             Ok(file) => {
                 let body = Body::from_stream(tokio_util::io::ReaderStream::new(file));
-                backups::import_backup_from_source(&state2, body, backups::backup_import_max_bytes()).await
+                backups::import_backup_from_source_with_options(&state2, body, 0, None, Some(on_progress)).await
             }
             Err(_) => Err(backups::ImportError { status: StatusCode::NOT_FOUND, message: "Backup file not found".into(), code: "BACKUP_NOT_FOUND".into() }),
         };
+        drop(ticker);
         match outcome {
             Ok(summary) => {
                 let _ = tx
@@ -4157,7 +4399,10 @@ async fn chat_content_post_route(
         return resp;
     }
     let expected_chat_id = headers.get("x-chat-id").and_then(|v| v.to_str().ok()).map(str::to_string);
-    let bytes = drain_body(body).await;
+    let bytes = match read_body_limited(&headers, body, httpx::JSON_LIMIT).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
     // content-encoding: gzip — the client compresses big saves.
     let bytes = if headers.get("content-encoding").and_then(|v| v.to_str().ok()) == Some("gzip") {
         const CHAT_MAX_GUNZIP_BYTES: usize = 256 * 1024 * 1024;
@@ -4188,9 +4433,16 @@ async fn chat_content_post_route(
     if chat_data.get("message").and_then(|m| m.as_array()).is_none() && chat_data.get("name").is_none() {
         return err_json(StatusCode::BAD_REQUEST, "Chat data and x-chat-id required");
     }
+    let delta_base = read_chat_delta_base(&headers);
+    if delta_base.is_some() && chat_data.get("message").and_then(|m| m.as_array()).is_none() {
+        return err_json_with(StatusCode::CONFLICT, "Chat delta base does not match", json!({ "code": "CHAT_DELTA_BASE_MISMATCH" }));
+    }
     let _patch_guard = state.patch_lock.lock().await;
+    if let Some(resp) = import_gate(&state) {
+        return resp;
+    }
     ensure_chat_store(&state);
-    if let Some((count, fp)) = read_chat_delta_base(&headers) {
+    if let Some((count, fp)) = delta_base {
         let stored = state.chat_store.get_chat(&cha_id, &expected);
         let stored = match stored {
             Some(mut s) => {
@@ -4208,8 +4460,12 @@ async fn chat_content_post_route(
             return err_json_with(StatusCode::CONFLICT, "Chat delta base does not match", json!({ "code": "CHAT_DELTA_BASE_MISMATCH" }));
         }
         let prefix: Vec<Value> = stored.get("message").and_then(|m| m.as_array()).unwrap().iter().take(count as usize).cloned().collect();
-        let incoming: Vec<Value> = chat_data.get("message").and_then(|m| m.as_array()).cloned().unwrap_or_default();
-        chat_data.as_object_mut().unwrap().insert("message".into(), Value::Array(prefix.into_iter().chain(incoming).collect()));
+        let Some(incoming) = chat_data.get("message").and_then(|m| m.as_array()).cloned() else {
+            return err_json_with(StatusCode::CONFLICT, "Chat delta base does not match", json!({ "code": "CHAT_DELTA_BASE_MISMATCH" }));
+        };
+        if let Some(obj) = chat_data.as_object_mut() {
+            obj.insert("message".into(), Value::Array(prefix.into_iter().chain(incoming).collect()));
+        }
     }
     state.chat_store.set_chat(&cha_id, &expected, chat_data);
     // recordChatPost reads dbCache as it stands — a cold load here would
@@ -4223,6 +4479,18 @@ async fn chat_content_post_route(
 
 // ── Save-folder migration ────────────────────────────────────────────────────
 
+const HEX_IMPORT_CLEAR_PREFIXES: &[&str] = &[
+    "assets/",
+    "inlay/",
+    "inlay_thumb/",
+    "inlay_meta/",
+    "inlay_info/",
+    "drafts/",
+    "remotes/",
+    "coldstorage/",
+    crate::plugin_storage::PREFIX,
+];
+
 fn scan_hex_files_in_dir(dir: &std::path::Path) -> (usize, i64, bool) {
     let Ok(entries) = std::fs::read_dir(dir) else { return (0, 0, false) };
     let re = hex_re();
@@ -4231,7 +4499,7 @@ fn scan_hex_files_in_dir(dir: &std::path::Path) -> (usize, i64, bool) {
     let mut has_database = false;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !entry.path().is_file() || !re.is_match(&name) {
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) || !re.is_match(&name) {
             continue;
         }
         count += 1;
@@ -4245,14 +4513,14 @@ fn scan_hex_files_in_dir(dir: &std::path::Path) -> (usize, i64, bool) {
     (count, total, has_database)
 }
 
-fn clear_existing_data(state: &AppState) {
-    for prefix in ["assets/", "inlay/", "inlay_thumb/", "inlay_meta/", "inlay_info/", "drafts/", "remotes/", "coldstorage/"] {
-        let _ = state.db.clear_entities(&[prefix]);
-    }
-    let _ = PluginStorage::remove_all(&state.db);
-    // server.cjs clearExistingData: the imported database.bin usually carries
-    // REMOTE blocks, so the migration has to run again on it.
-    let _ = state.db.kv_del(REMOTE_MIGRATION_MARKER_KEY);
+fn finalize_hex_import(state: &AppState, imported: usize) -> Value {
+    state.session_lock.revoke_all();
+    let _ = std::fs::remove_dir_all(inlay::inlay_dir(&state.save_dir));
+    inlay::migrate_inlays_to_filesystem(&state.db, &state.save_dir);
+    let marker = state.save_dir.join(".migrated_to_sqlite");
+    let _ = std::fs::write(&marker, format!("{}", now_ms()));
+    invalidate_db_cache(state);
+    json!({ "ok": true, "imported": imported })
 }
 
 fn import_hex_entries(state: &AppState, entries: &[(String, Vec<u8>)]) -> Result<Value, String> {
@@ -4267,20 +4535,61 @@ fn import_hex_entries(state: &AppState, entries: &[(String, Vec<u8>)]) -> Result
     // server.cjs importHexEntries snapshots the PRE-import database first.
     let _ = state.db.create_backup_and_rotate(false);
     invalidate_db_cache(state);
-    clear_existing_data(state);
-    let mut imported = 0;
-    for (key, value) in entries {
-        if state.db.kv_set(key, value).is_ok() {
-            imported += 1;
+    let imported = state
+        .db
+        .import_hex_entries_atomic(
+            HEX_IMPORT_CLEAR_PREFIXES,
+            &[REMOTE_MIGRATION_MARKER_KEY],
+            entries.iter().map(|(k, v)| Ok((k.clone(), v.clone()))),
+        )
+        .map_err(|err| format!("Failed to import entries: {err}"))?;
+    Ok(finalize_hex_import(state, imported))
+}
+
+fn import_hex_dir(state: &AppState, dir: &std::path::Path) -> Result<Value, String> {
+    let re = hex_re();
+    let mut keys_and_paths: Vec<(String, PathBuf)> = Vec::new();
+    let mut has_database = false;
+    for entry in std::fs::read_dir(dir).map_err(|err| format!("Cannot access directory: {err}"))? {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) || !re.is_match(&name) {
+            continue;
         }
+        let Some(key) = httpx::hex_to_string(&name) else { continue };
+        if MIGRATE_RESERVED_PREFIXES.iter().any(|prefix| key.starts_with(prefix)) {
+            continue;
+        }
+        if key == DB_BLOB_KEY {
+            has_database = true;
+        }
+        keys_and_paths.push((key, entry.path()));
     }
-    state.session_lock.revoke_all();
-    let _ = std::fs::remove_dir_all(inlay::inlay_dir(&state.save_dir));
-    inlay::migrate_inlays_to_filesystem(&state.db, &state.save_dir);
-    let marker = state.save_dir.join(".migrated_to_sqlite");
-    let _ = std::fs::write(&marker, format!("{}", now_ms()));
+    if keys_and_paths.is_empty() {
+        return Ok(json!({ "ok": true, "imported": 0 }));
+    }
+    if !has_database {
+        return Err("Data does not contain database/database.bin".to_string());
+    }
+    let _patch_guard = state.patch_lock.blocking_lock();
+    let _ = flush_pending_db_unlocked(state);
+    let _ = state.db.create_backup_and_rotate(false);
     invalidate_db_cache(state);
-    Ok(json!({ "ok": true, "imported": imported }))
+    let imported = state
+        .db
+        .import_hex_entries_atomic(
+            HEX_IMPORT_CLEAR_PREFIXES,
+            &[REMOTE_MIGRATION_MARKER_KEY],
+            keys_and_paths.into_iter().map(|(key, path)| {
+                let value = std::fs::read(&path).map_err(|err| format!("Failed to read {}: {err}", path.display()))?;
+                Ok((key, value))
+            }),
+        )
+        .map_err(|err| format!("Failed to import entries: {err}"))?;
+    Ok(finalize_hex_import(state, imported))
 }
 
 async fn migrate_scan_route(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Json<Value>) -> Response {
@@ -4335,19 +4644,7 @@ async fn migrate_execute_route(State(state): State<Arc<AppState>>, headers: Head
         if !stat.is_dir() {
             return err_json(StatusCode::BAD_REQUEST, "Path is not a directory");
         }
-        let re = hex_re();
-        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-        for entry in std::fs::read_dir(&resolved).into_iter().flatten().flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !entry.path().is_file() || !re.is_match(&name) {
-                continue;
-            }
-            let Ok(value) = std::fs::read(entry.path()) else { continue };
-            if let Some(key) = httpx::hex_to_string(&name) {
-                entries.push((key, value));
-            }
-        }
-        match import_hex_entries(&state2, &entries) {
+        match import_hex_dir(&state2, &resolved) {
             Ok(out) => Json(out).into_response(),
             Err(message) => err_json(StatusCode::BAD_REQUEST, &message),
         }
@@ -4387,50 +4684,71 @@ async fn migrate_upload_route(State(state): State<Arc<AppState>>, headers: Heade
     };
     let state2 = state.clone();
     let res = tokio::task::spawn_blocking(move || {
+        const SAVE_FOLDER_ZIP_MAX_ENTRIES: usize = 100_000;
+        const SAVE_FOLDER_ZIP_MAX_RAW_DIR_ENTRIES: usize = 500_000;
         let _guard = session_guard;
         let _flag = import_flag;
         let re = hex_re();
         let result = match zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)) {
             Ok(mut reader) => {
-                let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-                let mut total_uncompressed = 0u64;
-                let cap = if max_bytes > 0 { max_bytes } else { 2 * 1024 * 1024 * 1024 };
-                let mut over = false;
-                let mut bad = false;
-                for i in 0..reader.len() {
-                    let mut file = match reader.by_index(i) { Ok(f) => f, Err(_) => continue };
-                    let name = file.name().to_owned();
-                    let basename = name.rsplit('/').next().unwrap_or(&name).to_string();
-                    if !re.is_match(&basename) {
-                        continue;
-                    }
-                    let mut buffer = Vec::new();
-                    if file.read_to_end(&mut buffer).is_err() {
-                        bad = true;
-                        break;
-                    }
-                    total_uncompressed += buffer.len() as u64;
-                    if total_uncompressed > cap {
-                        over = true;
-                        break;
-                    }
-                    if buffer.is_empty() {
-                        continue;
-                    }
-                    let Some(key) = httpx::hex_to_string(&basename) else { continue };
-                    if MIGRATE_RESERVED_PREFIXES.iter().any(|prefix| key.starts_with(prefix)) {
-                        continue;
-                    }
-                    entries.push((key, buffer));
-                }
-                if over {
-                    Err("Decompressed zip exceeds max allowed size".to_string())
-                } else if bad {
-                    Err("Invalid zip entry size".to_string())
-                } else if entries.is_empty() {
-                    Err("No compatible hex files found in zip".to_string())
+                if reader.len() > SAVE_FOLDER_ZIP_MAX_RAW_DIR_ENTRIES {
+                    Err("Zip archive exceeds maximum entry count".to_string())
                 } else {
-                    Ok(entries)
+                    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+                    let mut hex_entry_count = 0usize;
+                    let mut total_uncompressed = 0u64;
+                    let cap = if max_bytes > 0 { max_bytes } else { 512 * 1024 * 1024 };
+                    let mut err_msg: Option<String> = None;
+                    for i in 0..reader.len() {
+                        let file = match reader.by_index(i) { Ok(f) => f, Err(_) => continue };
+                        let name = file.name().to_owned();
+                        let basename = name.rsplit('/').next().unwrap_or(&name).to_string();
+                        if !re.is_match(&basename) {
+                            continue;
+                        }
+                        hex_entry_count += 1;
+                        if hex_entry_count > SAVE_FOLDER_ZIP_MAX_ENTRIES {
+                            err_msg = Some("Zip archive exceeds maximum entry count".to_string());
+                            break;
+                        }
+                        let remaining = cap.saturating_sub(total_uncompressed);
+                        if file.size() > remaining {
+                            err_msg = Some("Decompressed zip exceeds max allowed size".to_string());
+                            break;
+                        }
+                        let mut buffer = Vec::new();
+                        if file.take(remaining.saturating_add(1)).read_to_end(&mut buffer).is_err() {
+                            err_msg = Some("Invalid zip entry size".to_string());
+                            break;
+                        }
+                        let actual_len = buffer.len() as u64;
+                        if actual_len > remaining {
+                            err_msg = Some("Decompressed zip exceeds max allowed size".to_string());
+                            break;
+                        }
+                        match total_uncompressed.checked_add(actual_len) {
+                            Some(next) if next <= cap => total_uncompressed = next,
+                            _ => {
+                                err_msg = Some("Decompressed zip exceeds max allowed size".to_string());
+                                break;
+                            }
+                        }
+                        if buffer.is_empty() {
+                            continue;
+                        }
+                        let Some(key) = httpx::hex_to_string(&basename) else { continue };
+                        if MIGRATE_RESERVED_PREFIXES.iter().any(|prefix| key.starts_with(prefix)) {
+                            continue;
+                        }
+                        entries.push((key, buffer));
+                    }
+                    if let Some(msg) = err_msg {
+                        Err(msg)
+                    } else if entries.is_empty() {
+                        Err("No compatible hex files found in zip".to_string())
+                    } else {
+                        Ok(entries)
+                    }
                 }
             }
             Err(_) => Err("Invalid or corrupted zip file".to_string()),
@@ -4438,7 +4756,7 @@ async fn migrate_upload_route(State(state): State<Arc<AppState>>, headers: Heade
         let result = match result {
             Ok(entries) => import_hex_entries(&state2, &entries).map_err(|message| (StatusCode::BAD_REQUEST, message)),
             Err(message) => {
-                let status = if message.contains("max allowed size") {
+                let status = if message.contains("max allowed size") || message.contains("maximum entry count") {
                     StatusCode::PAYLOAD_TOO_LARGE
                 } else {
                     StatusCode::BAD_REQUEST
@@ -4497,7 +4815,7 @@ async fn migrate_cleanup_execute_route(State(state): State<Arc<AppState>>, heade
         let mut freed = 0i64;
         for entry in std::fs::read_dir(&save_dir).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !entry.path().is_file() || !re.is_match(&name) {
+            if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) || !re.is_match(&name) {
                 continue;
             }
             if let Ok(stat) = std::fs::metadata(entry.path()) {
@@ -4701,7 +5019,10 @@ async fn character_archive_route(State(state): State<Arc<AppState>>, headers: He
     if !is_archivable_cha_id(&cha_id) {
         return err_json_with(StatusCode::BAD_REQUEST, "Invalid character id", json!({ "code": "ARCHIVE_BAD_ID" }));
     }
-    let body = lenient_json(raw).await;
+    let body = match lenient_json(&headers, raw).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let _patch_guard = state.patch_lock.lock().await;
     if let Err(fail) = flush_pending_db_unlocked(&state) {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
@@ -4772,7 +5093,10 @@ async fn character_activate_route(State(state): State<Arc<AppState>>, headers: H
     if !is_archivable_cha_id(&cha_id) {
         return err_json_with(StatusCode::BAD_REQUEST, "Invalid character id", json!({ "code": "ARCHIVE_BAD_ID" }));
     }
-    let body = lenient_json(raw).await;
+    let body = match lenient_json(&headers, raw).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let _patch_guard = state.patch_lock.lock().await;
     if let Err(fail) = flush_pending_db_unlocked(&state) {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
@@ -5125,11 +5449,11 @@ async fn tunnel_start_route(State(state): State<Arc<AppState>>, headers: HeaderM
     let app_bin = app_root_dir(&state).join("bin").join(bin_name);
     let cwd_bin = std::env::current_dir().ok().map(|d| d.join("bin").join(bin_name));
     let save_bin = state.save_dir.join("bin").join(bin_name);
-    let cf = if app_bin.exists() {
+    let cf = if app_bin.is_file() {
         Some(app_bin)
-    } else if cwd_bin.as_ref().is_some_and(|p| p.exists()) {
+    } else if cwd_bin.as_ref().is_some_and(|p| p.is_file()) {
         cwd_bin
-    } else if save_bin.exists() {
+    } else if save_bin.is_file() {
         Some(save_bin)
     } else {
         which_cloudflared()
@@ -5142,6 +5466,7 @@ async fn tunnel_start_route(State(state): State<Arc<AppState>>, headers: HeaderM
     let args = cloudflared_tunnel_args(port, state.is_https.load(Ordering::Relaxed));
     let child = tokio::process::Command::new(&cf)
         .args(&args)
+        .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .spawn();
@@ -5166,7 +5491,10 @@ async fn tunnel_start_route(State(state): State<Arc<AppState>>, headers: HeaderM
                     break;
                 }
                 if let Some(m) = url_re.find(&line) {
-                    if state3.tunnel_gen.load(Ordering::SeqCst) == my_gen {
+                    let _guard = state3.tunnel_lock.lock().await;
+                    if state3.tunnel_gen.load(Ordering::SeqCst) == my_gen
+                        && state3.tunnel_status.load(Ordering::SeqCst) == 1
+                    {
                         *state3.tunnel_url.lock().await = Some(m.as_str().to_string());
                         state3.tunnel_status.store(2, Ordering::SeqCst);
                     }
@@ -5196,6 +5524,7 @@ async fn tunnel_start_route(State(state): State<Arc<AppState>>, headers: HeaderM
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            let _tunnel_guard = state2.tunnel_lock.lock().await;
             if state2.tunnel_gen.load(Ordering::SeqCst) != my_gen {
                 break;
             }
@@ -5241,7 +5570,7 @@ fn which_cloudflared() -> Option<std::path::PathBuf> {
     let path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {
         let candidate = dir.join(bin_name);
-        if candidate.exists() {
+        if candidate.is_file() {
             return Some(candidate);
         }
     }

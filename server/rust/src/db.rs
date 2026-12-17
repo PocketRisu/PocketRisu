@@ -535,6 +535,146 @@ impl Db {
         self.with(|c| put_value_prepared(c, key, value, chunks.as_deref(), now_ms()))
     }
 
+    pub fn kv_del_prefix(&self, prefix: &str) -> rusqlite::Result<usize> {
+        self.with(|c| {
+            let (lo, hi) = prefix_range(prefix);
+            let tx = c.transaction()?;
+            tx.execute(
+                "DELETE FROM manifest_chunks WHERE manifest_key >= ?1 AND manifest_key < ?2",
+                params![lo, hi],
+            )?;
+            let n = tx.execute("DELETE FROM kv WHERE key >= ?1 AND key < ?2", params![lo, hi])?;
+            tx.commit()?;
+            Ok(n)
+        })
+    }
+
+    /// Atomically commit staged backup KV entries, clear prior namespaces/entities,
+    /// and persist the validated `database/database.bin` inside a single SQLite transaction.
+    pub fn commit_staged_backup_entries(
+        &self,
+        stage_prefix: &str,
+        replaced_prefixes: &[&str],
+        extra_clear_prefixes: &[&str],
+        delete_keys: &[&str],
+        database_bytes: &[u8],
+    ) -> rusqlite::Result<()> {
+        if test_flag("fail-db-persist") {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let now = now_ms();
+        let db_chunks = maybe_prepare_chunks(DB_BLOB_KEY, database_bytes);
+        let (stage_lo, stage_hi) = prefix_range(stage_prefix);
+        let strip_start = stage_prefix.len() as i64 + 1;
+        self.with(|c| {
+            let tx = c.transaction()?;
+            for tbl in ["characters", "chats", "settings", "presets", "modules"] {
+                let _ = tx.execute(&format!("DELETE FROM {tbl}"), []);
+            }
+            for prefix in replaced_prefixes.iter().chain(extra_clear_prefixes.iter()) {
+                let (lo, hi) = prefix_range(prefix);
+                tx.execute(
+                    "DELETE FROM manifest_chunks WHERE manifest_key >= ?1 AND manifest_key < ?2",
+                    params![lo, hi],
+                )?;
+                tx.execute("DELETE FROM kv WHERE key >= ?1 AND key < ?2", params![lo, hi])?;
+            }
+            for key in delete_keys {
+                tx.execute("DELETE FROM manifest_chunks WHERE manifest_key = ?1", params![key])?;
+                tx.execute("DELETE FROM kv WHERE key = ?1", params![key])?;
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO kv(key, value, updated_at)
+                 SELECT substr(key, ?1), value, updated_at FROM kv WHERE key >= ?2 AND key < ?3",
+                params![strip_start, stage_lo, stage_hi],
+            )?;
+            tx.execute("DELETE FROM kv WHERE key >= ?1 AND key < ?2", params![stage_lo, stage_hi])?;
+            tx.execute("DELETE FROM manifest_chunks WHERE manifest_key = ?1", params![DB_BLOB_KEY])?;
+            if let Some(chunks) = db_chunks.as_deref() {
+                {
+                    let mut ins_chunk = tx.prepare_cached("INSERT OR IGNORE INTO chunks(hash, data) VALUES(?,?)")?;
+                    for (hash, data) in chunks {
+                        ins_chunk.execute(params![hash, data])?;
+                    }
+                }
+                {
+                    let mut ins_manifest =
+                        tx.prepare_cached("INSERT INTO manifest_chunks(manifest_key, seq, hash) VALUES(?,?,?)")?;
+                    for (seq, (hash, _)) in chunks.iter().enumerate() {
+                        ins_manifest.execute(params![DB_BLOB_KEY, seq as i64, hash])?;
+                    }
+                }
+                set_kv(&tx, DB_BLOB_KEY, CHUNK_MARKER, now)?;
+            } else {
+                set_kv(&tx, DB_BLOB_KEY, database_bytes, now)?;
+            }
+            tx.commit()
+        })
+    }
+
+    /// Atomically wipe prior save-folder prefixes/entities and stream
+    /// `(key, value)` pairs one entry at a time inside a single SQLite transaction.
+    pub fn import_hex_entries_atomic<I>(
+        &self,
+        clear_prefixes: &[&str],
+        delete_keys: &[&str],
+        entries: I,
+    ) -> Result<usize, String>
+    where
+        I: IntoIterator<Item = Result<(String, Vec<u8>), String>>,
+    {
+        let now = now_ms();
+        self.with(|c| {
+            let tx = c.transaction().map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+            for tbl in ["characters", "chats", "settings", "presets", "modules"] {
+                let _ = tx.execute(&format!("DELETE FROM {tbl}"), []);
+            }
+            for prefix in clear_prefixes {
+                let (lo, hi) = prefix_range(prefix);
+                tx.execute(
+                    "DELETE FROM manifest_chunks WHERE manifest_key >= ?1 AND manifest_key < ?2",
+                    params![lo, hi],
+                )?;
+                tx.execute("DELETE FROM kv WHERE key >= ?1 AND key < ?2", params![lo, hi])?;
+            }
+            for key in delete_keys {
+                tx.execute("DELETE FROM manifest_chunks WHERE manifest_key = ?1", params![key])?;
+                tx.execute("DELETE FROM kv WHERE key = ?1", params![key])?;
+            }
+            let mut count = 0usize;
+            {
+                let mut del_manifest = tx.prepare_cached("DELETE FROM manifest_chunks WHERE manifest_key = ?1")?;
+                let mut ins_chunk = tx.prepare_cached("INSERT OR IGNORE INTO chunks(hash, data) VALUES(?,?)")?;
+                let mut ins_manifest =
+                    tx.prepare_cached("INSERT INTO manifest_chunks(manifest_key, seq, hash) VALUES(?,?,?)")?;
+                let mut set_stmt =
+                    tx.prepare_cached("INSERT OR REPLACE INTO kv(key, value, updated_at) VALUES(?,?,?)")?;
+                for item in entries {
+                    let (key, value) = item.map_err(|msg| {
+                        rusqlite::Error::ToSqlConversionFailure(std::io::Error::other(msg).into())
+                    })?;
+                    let chunks = maybe_prepare_chunks(&key, &value);
+                    del_manifest.execute(params![&key])?;
+                    if let Some(chunks) = chunks {
+                        for (hash, data) in &chunks {
+                            ins_chunk.execute(params![hash, data])?;
+                        }
+                        for (seq, (hash, _)) in chunks.iter().enumerate() {
+                            ins_manifest.execute(params![&key, seq as i64, hash])?;
+                        }
+                        set_stmt.execute(params![&key, CHUNK_MARKER, now as i64])?;
+                    } else {
+                        set_stmt.execute(params![&key, &value, now as i64])?;
+                    }
+                    count += 1;
+                }
+            }
+            tx.commit()?;
+            Ok(count)
+        })
+        .map_err(|e| e.to_string())
+    }
+
     pub fn kv_del(&self, key: &str) -> rusqlite::Result<usize> {
         self.with(|c| drop_value(c, key))
     }

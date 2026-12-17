@@ -1560,7 +1560,8 @@ impl RisuAccountImport {
         let producer = tokio::task::spawn_blocking(move || -> Result<(), AccountError> {
             let send_entry = |entry_name: &str, data: Vec<u8>, done_inc: u64| -> Result<(), AccountError> {
                 let raw_len = data.len() as u64;
-                let frame = backups::encode_backup_entry(entry_name, &data);
+                let frame = backups::try_encode_backup_entry(entry_name, &data)
+                    .map_err(|msg| AccountError::new(&msg, "ACCOUNT_STAGING", 400))?;
                 let frame_len = frame.len() as u64;
                 if tx.blocking_send(Ok(bytes::Bytes::from(frame))).is_err() {
                     return Ok(());
@@ -1614,7 +1615,7 @@ impl RisuAccountImport {
         });
 
         let body = axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
-        let outcome = backups::import_backup_from_source(&state, body, backups::backup_import_max_bytes()).await;
+        let outcome = backups::import_backup_from_source(&state, body, 0).await;
         let producer_res = producer.await.ok();
         let outcome_summary = outcome.as_ref().map(|s| json!({
             "ok": true,

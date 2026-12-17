@@ -96,6 +96,13 @@ async fn async_main(config: pocketrisu_server::routes::Config) {
 
     let _ = tokio::fs::create_dir_all(&save_dir).await;
     sweep_stale_backup_tmp(&state.backups_dir);
+    if let Some(configured) = state.backups_dir_config.lock().await.clone() {
+        let configured_path = PathBuf::from(configured);
+        if configured_path != state.backups_dir {
+            sweep_stale_backup_tmp(&configured_path);
+        }
+    }
+    let _ = state.db.kv_del_prefix("__import_stage/");
     let model_gc = tokio::spawn(pocketrisu_server::model_jobs::cleanup_loop(state.clone())).abort_handle();
     let proxy_gc = tokio::spawn(pocketrisu_server::proxy_stream::gc_proxy_stream_jobs(state.clone())).abort_handle();
     let wal_gc = tokio::spawn({
@@ -149,12 +156,33 @@ async fn async_main(config: pocketrisu_server::routes::Config) {
     let _ = std::io::stdout().flush();
 }
 
+fn is_stale_backup_tmp_name(name: &str) -> bool {
+    let Some(mid) = name.strip_prefix("risu-backup-").and_then(|s| s.strip_suffix(".bin.tmp")) else {
+        return false;
+    };
+    !mid.is_empty() && mid.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn sweep_stale_backup_tmp(backups_dir: &std::path::Path) {
+    const STALE_MS: std::time::Duration = std::time::Duration::from_secs(60 * 60);
     let Ok(entries) = std::fs::read_dir(backups_dir) else { return };
+    let now = std::time::SystemTime::now();
     for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_stale_backup_tmp_name(&name) {
+            continue;
+        }
         let path = entry.path();
-        let is_tmp = path.extension().and_then(|e| e.to_str()) == Some("tmp");
-        if is_tmp && entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age >= STALE_MS);
+        if stale {
             let _ = std::fs::remove_file(path);
         }
     }

@@ -2473,3 +2473,133 @@ fn wave3_stats_queries_non_db_patch_bulk_and_streaming_plugin_storage() {
     );
     assert_eq!(bad_cl_status, 400);
 }
+
+#[test]
+fn wave1_hardening_logs_backup_path_zip_bomb_and_chat_delta() {
+    use std::io::Write as _;
+    use pocketrisu_server::hash::calculate_hash;
+    use pocketrisu_server::risu_save::encode_risu_save_legacy;
+
+    let temp = TempDir::new("wave1-hardening");
+    let save = temp.path().join("save");
+    fs::create_dir_all(&save).unwrap();
+    {
+        let db = pocketrisu_server::db::open_db(&save).unwrap();
+        let doc = serde_json::json!({
+            "formatversion": 2,
+            "characters": [{
+                "chaId": "c1",
+                "name": "Alice",
+                "chats": [{ "id": "chat-1", "name": "c1", "message": [{ "role": "user", "data": "hello" }] }],
+                "chatPage": 0
+            }]
+        });
+        db.kv_set("database/database.bin", &encode_risu_save_legacy(&doc)).unwrap();
+    }
+    let jwt = jwt_for(&save);
+    let server = RunningServer::spawn_with(
+        &["--port", "0", "--save", save.to_str().unwrap()],
+        Some(temp.path()),
+        &[("RISU_BACKUP_IMPORT_MAX_BYTES", "65536")],
+    );
+
+    let sess = http_json(
+        &server.addr,
+        "POST",
+        "/api/session",
+        &[("risu-auth", jwt.as_str()), ("x-session-id", "w1-sess")],
+        b"{}",
+    );
+    assert_eq!(sess["ok"], true);
+    let auth_sess = [("risu-auth", jwt.as_str()), ("x-session-id", "w1-sess"), ("content-type", "application/json")];
+
+    // 1. POST /api/logs forces origin = "client" and ignores non-object/non-string-message rows.
+    let log_res = http_json(
+        &server.addr,
+        "POST",
+        "/api/logs",
+        &auth_sess,
+        br#"[{"origin":"server","message":"spoofed"},{"message":123},null]"#,
+    );
+    assert_eq!(log_res["written"], 1, "{log_res}");
+    let logs_list = http_json(&server.addr, "GET", "/api/logs?origin=client", &[("risu-auth", jwt.as_str())], b"");
+    let log_rows = logs_list["content"].as_array().expect("logs content array");
+    assert_eq!(log_rows.len(), 1);
+    assert_eq!(log_rows[0]["origin"], "client");
+    assert_eq!(log_rows[0]["message"], "spoofed");
+    let server_logs = http_json(&server.addr, "GET", "/api/logs?origin=server", &[("risu-auth", jwt.as_str())], b"");
+    assert_eq!(server_logs["content"].as_array().unwrap().len(), 0);
+
+    // 2. PUT /api/backup/server/path rejects lexical "safe/../save" escape and accepts relative "data/backups".
+    let esc_res = http_exchange(
+        &server.addr,
+        "PUT",
+        "/api/backup/server/path",
+        &auth_sess,
+        br#"{"path":"safe/../save/bad"}"#,
+    );
+    assert_eq!(esc_res.status, 400, "{}", String::from_utf8_lossy(&esc_res.body));
+    let rel_res = http_json(
+        &server.addr,
+        "PUT",
+        "/api/backup/server/path",
+        &auth_sess,
+        br#"{"path":"data/backups"}"#,
+    );
+    assert!(rel_res["path"].as_str().unwrap_or("").ends_with("data/backups") || rel_res["path"].as_str().unwrap_or("").ends_with(r"data\backups"), "{rel_res}");
+
+    // 3. POST /api/migrate/save-folder/upload rejects deflate zip bomb above cap (64 KiB) with 413.
+    let mut zip_buf = Vec::new();
+    {
+        let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_buf));
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        zw.start_file(hex_str("database/database.bin"), opts).unwrap();
+        zw.write_all(&vec![b'0'; 256 * 1024]).unwrap();
+        zw.finish().unwrap();
+    }
+    assert!(zip_buf.len() < 4096, "zip payload expected compact, got {}", zip_buf.len());
+    let zip_res = http_exchange(
+        &server.addr,
+        "POST",
+        "/api/migrate/save-folder/upload",
+        &[("risu-auth", jwt.as_str()), ("x-session-id", "w1-sess"), ("content-type", "application/zip")],
+        &zip_buf,
+    );
+    assert_eq!(zip_res.status, 413, "zip bomb must fail with 413: {}", String::from_utf8_lossy(&zip_res.body));
+
+    // 4. POST /api/chat-content/* delta missing `message` array must return 409 CHAT_DELTA_BASE_MISMATCH and keep existing messages.
+    let initial_chat = serde_json::json!({ "id": "chat-1", "name": "c1", "message": [{ "role": "user", "data": "hello" }] });
+    let fp = calculate_hash(&serde_json::json!({ "role": "user", "data": "hello" })).to_string();
+    let _seed_chat = http_json(
+        &server.addr,
+        "POST",
+        "/api/chat-content/c1/0",
+        &[("risu-auth", jwt.as_str()), ("x-session-id", "w1-sess"), ("x-chat-id", "chat-1"), ("content-type", "application/json")],
+        initial_chat.to_string().as_bytes(),
+    );
+    let delta_bad = http_exchange(
+        &server.addr,
+        "POST",
+        "/api/chat-content/c1/0",
+        &[
+            ("risu-auth", jwt.as_str()),
+            ("x-session-id", "w1-sess"),
+            ("x-chat-id", "chat-1"),
+            ("x-chat-base-count", "1"),
+            ("x-chat-base-fp", fp.as_str()),
+            ("content-type", "application/json"),
+        ],
+        br#"{"name":"renamed-only"}"#,
+    );
+    assert_eq!(delta_bad.status, 409, "{}", String::from_utf8_lossy(&delta_bad.body));
+    let chat_after = http_exchange(
+        &server.addr,
+        "GET",
+        "/api/chat-content/c1/0",
+        &[("risu-auth", jwt.as_str()), ("x-chat-id", "chat-1")],
+        b"",
+    );
+    assert_eq!(chat_after.status, 200);
+    let decoded_after = pocketrisu_server::risu_save::decode_risu_save(&chat_after.body).unwrap();
+    assert_eq!(decoded_after["message"][0]["data"], "hello");
+}

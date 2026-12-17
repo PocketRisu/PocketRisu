@@ -22,6 +22,10 @@ fn flat_name_re() -> &'static Regex {
     })
 }
 
+pub fn is_flat_cold_storage_name(name: &str) -> bool {
+    flat_name_re().is_match(name)
+}
+
 pub fn is_invalid_backup_path_segment(segment: &str) -> bool {
     segment.is_empty()
         || segment.contains('\0')
@@ -151,7 +155,11 @@ pub fn read_cold_storage_json_entry(
 }
 
 pub fn list_cold_storage_backup_entries(db: &Db) -> Result<Vec<ColdBackupEntry>, String> {
-    let mut canonical: Vec<String> = db.kv_list("coldstorage/").unwrap_or_default();
+    let mut canonical: Vec<String> = Vec::new();
+    for raw_key in db.kv_list("coldstorage/").unwrap_or_default() {
+        let normalized = normalize_cold_storage_storage_key(&raw_key)?;
+        canonical.push(normalized);
+    }
     canonical.sort();
     canonical.dedup();
     let mut out = Vec::new();

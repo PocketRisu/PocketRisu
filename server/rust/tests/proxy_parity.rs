@@ -811,3 +811,71 @@ fn proxy2_preserves_gzip_content_encoding_and_honors_short_timeout() {
     stop.store(true, Ordering::SeqCst);
     let _ = worker.join();
 }
+
+#[test]
+fn proxy2_303_preserves_head_and_204_strips_content_encoding() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let t_stop = Arc::clone(&stop);
+    let saw_methods = Arc::new(Mutex::new(Vec::<String>::new()));
+    let t_methods = Arc::clone(&saw_methods);
+    let worker = thread::spawn(move || {
+        while !t_stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let Some((req_line, _, _)) = read_request(&mut s) else { continue };
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("/");
+                    t_methods.lock().unwrap().push(format!("{method} {path}"));
+                    if path == "/303" {
+                        let head = "HTTP/1.1 303 See Other\r\nLocation: /target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = s.write_all(head.as_bytes());
+                    } else if path == "/target" {
+                        let head = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = s.write_all(head.as_bytes());
+                    } else if path == "/no-content-ce" {
+                        let head = "HTTP/1.1 204 No Content\r\nContent-Encoding: gzip\r\nContent-Length: 10\r\nConnection: close\r\n\r\n";
+                        let _ = s.write_all(head.as_bytes());
+                    }
+                    let _ = s.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+    });
+
+    let server = PocketRisu::start("proxy-303-head-204-ce", None, Some(addr.port()));
+
+    let url_303 = pct_encode(&format!("http://{addr}/303"));
+    let head_reply = server.request(
+        "HEAD",
+        "/proxy2",
+        &[("risu-auth", server.token.as_str()), ("risu-url", url_303.as_str())],
+        b"",
+    );
+    assert_eq!(head_reply.status, 200);
+    let recorded = saw_methods.lock().unwrap().clone();
+    assert_eq!(recorded, vec!["HEAD /303".to_string(), "HEAD /target".to_string()], "303 must preserve HEAD: {recorded:?}");
+
+    let url_204 = pct_encode(&format!("http://{addr}/no-content-ce"));
+    let reply_204 = server.request(
+        "GET",
+        "/proxy2",
+        &[("risu-auth", server.token.as_str()), ("risu-url", url_204.as_str())],
+        b"",
+    );
+    assert_eq!(reply_204.status, 204);
+    assert!(
+        !reply_204.headers.iter().any(|(k, _)| k == "content-encoding" || k == "content-length"),
+        "204 must strip content-encoding and content-length: {:?}",
+        reply_204.headers
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = worker.join();
+}

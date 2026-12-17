@@ -58,8 +58,21 @@ fn char_boundary(value: &str, target: usize) -> usize {
     end
 }
 
+fn slice_chars(value: &str, max_chars: usize) -> String {
+    if value.len() <= max_chars {
+        return value.to_string();
+    }
+    match value.char_indices().nth(max_chars) {
+        Some((idx, _)) => value[..idx].to_string(),
+        None => value.to_string(),
+    }
+}
+
 fn str_value(value: Option<&Value>, max: Option<usize>) -> Option<String> {
     let raw = value?;
+    if raw.is_null() {
+        return None;
+    }
     let text = match raw {
         Value::String(s) => s.clone(),
         other => other.to_string(),
@@ -68,14 +81,7 @@ fn str_value(value: Option<&Value>, max: Option<usize>) -> Option<String> {
         return Some(text);
     }
     match max {
-        Some(max) => {
-            let chars: Vec<char> = text.chars().collect();
-            if chars.len() > max {
-                Some(chars[..max].iter().collect())
-            } else {
-                Some(text)
-            }
-        }
+        Some(max) => Some(slice_chars(&text, max)),
         None => Some(text),
     }
 }
@@ -90,10 +96,11 @@ fn to_int(value: Option<&Value>) -> Option<i64> {
     value.and_then(|v| v.as_f64()).map(|f| f.round() as i64)
 }
 
-fn day_key(timestamp: u64) -> String {
-    let when = std::time::UNIX_EPOCH + std::time::Duration::from_millis(timestamp);
-    let local = chrono::DateTime::<chrono::Local>::from(when);
-    local.format("%Y-%m-%d").to_string()
+fn day_key(timestamp: i64) -> String {
+    let dt = chrono::DateTime::from_timestamp_millis(timestamp)
+        .unwrap_or_else(chrono::Utc::now)
+        .with_timezone(&chrono::Local);
+    dt.format("%Y-%m-%d").to_string()
 }
 
 pub struct NormalizedEntry {
@@ -197,7 +204,7 @@ fn normalize_entry(entry: &Value) -> NormalizedEntry {
     ];
     let usage = vec![
         (timestamp).into(),
-        day_key(timestamp.max(0) as u64).into(),
+        day_key(timestamp.max(0)).into(),
         category.to_string().into(),
         source.to_string().into(),
         str_value(entry.get("model"), Some(128)).map(Into::into).unwrap_or(rusqlite::types::Value::Null),
@@ -214,18 +221,13 @@ fn normalize_entry(entry: &Value) -> NormalizedEntry {
 }
 
 fn js_slice(value: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = value.chars().collect();
-    if chars.len() <= max_chars {
-        value.to_string()
-    } else {
-        chars[..max_chars].iter().collect()
-    }
+    slice_chars(value, max_chars)
 }
 
 impl RequestLogs {
     pub fn open(save_dir: &std::path::Path) -> rusqlite::Result<Self> {
         let _ = std::fs::create_dir_all(save_dir);
-        let conn = rusqlite::Connection::open(save_dir.join("request-logs.db"))?;
+        let mut conn = rusqlite::Connection::open(save_dir.join("request-logs.db"))?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -279,6 +281,26 @@ impl RequestLogs {
         conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_day ON usage(day)", [])?;
         conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_timestamp ON usage(timestamp DESC)", [])?;
         conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_model ON usage(model)", [])?;
+        // request-logs.cjs 649-662: idempotent startup re-masking of cleartext query credentials.
+        if let Ok(leaky) = (|| -> rusqlite::Result<Vec<(i64, String)>> {
+            let mut stmt = conn.prepare("SELECT id, url FROM requests WHERE url LIKE '%key=%' OR url LIKE '%token=%'")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            rows.collect()
+        })() {
+            if !leaky.is_empty() {
+                if let Ok(tx) = conn.transaction() {
+                    if let Ok(mut fix) = tx.prepare("UPDATE requests SET url = ? WHERE id = ?") {
+                        for (id, url) in leaky {
+                            let masked = mask_sensitive(&url);
+                            if masked != url {
+                                let _ = fix.execute(params![masked, id]);
+                            }
+                        }
+                    }
+                    let _ = tx.commit();
+                }
+            }
+        }
         let store = Self { conn: Mutex::new(conn), inserted_since_rotate: Mutex::new(0) };
         store.rotate_now();
         Ok(store)
@@ -495,7 +517,7 @@ impl RequestLogs {
     }
 
     pub fn get(&self, id: i64) -> Option<Value> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare("SELECT * FROM requests WHERE id = ?").ok()?;
         let mut rows = stmt.query(params![id]).ok()?;
         rows.next().ok().and_then(|r| r).map(|row| row_to_value(row, true))
@@ -505,9 +527,9 @@ impl RequestLogs {
         // request-logs.cjs clearRequestLogs: the statistics outlive the bodies,
         // so this never touches the usage table — DELETE /api/request-logs
         // clears usage only with ?usage=1 (clear_usage).
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute("DELETE FROM requests", [])?;
-        *self.inserted_since_rotate.lock().unwrap() = 0;
+        *self.inserted_since_rotate.lock().unwrap_or_else(|e| e.into_inner()) = 0;
         // Without this the file keeps its old size and "clear all" reclaims
         // nothing the user can see in the storage gauge (reclaimFreePages).
         let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
@@ -515,13 +537,13 @@ impl RequestLogs {
     }
 
     pub fn clear_bodies(&self) -> rusqlite::Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute("DELETE FROM requests", [])?;
         Ok(())
     }
 
     pub fn clear_usage(&self) -> rusqlite::Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute("DELETE FROM usage", [])?;
         let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
         Ok(())
@@ -572,7 +594,7 @@ impl RequestLogs {
         // tokens, avg duration) — the field names the client reads are the
         // camelCase keys zero_fill() produces there.
         const SUMS: &str = "COUNT(*), SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END), SUM(input_tokens), SUM(output_tokens), SUM(cached_tokens), SUM(reasoning_tokens), AVG(duration_ms)";
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let zero_fill = || json!({
             "requests": 0, "failed": 0, "inputTokens": 0, "outputTokens": 0,
             "cachedTokens": 0, "reasoningTokens": 0, "avgDurationMs": Value::Null,
@@ -636,7 +658,7 @@ impl RequestLogs {
     }
 
     pub fn storage_stats(&self) -> Value {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let (request_count, request_bytes) = conn
             .query_row(
                 "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM requests",
@@ -660,7 +682,7 @@ impl RequestLogs {
     /// usageDimensions) — drives the filter chips without the client having
     /// to page through every row first.
     pub fn usage_dimensions(&self) -> Value {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let distinct = |sql: &str| -> Vec<String> {
             conn.prepare(sql)
                 .and_then(|mut stmt| Ok(stmt.query_map([], |r| r.get::<_, String>(0))?.filter_map(|r| r.ok()).collect()))
@@ -928,5 +950,46 @@ mod tests {
         assert!(truncated);
         assert!(text.len() < MAX_BODY_BYTES + 100);
         assert!(text.contains("omitted"));
+    }
+
+    #[test]
+    fn handles_huge_timestamp_null_dimensions_and_startup_url_remasking() {
+        let dir = std::env::temp_dir().join(format!("prust-reqlogs-w1-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("request-logs.db");
+        {
+            let logs = RequestLogs::open(&dir).unwrap();
+            logs.add_batch(&[json!({
+                "timestamp": 1e18,
+                "category": "llm",
+                "source": "main",
+                "model": Value::Null,
+                "provider": Value::Null,
+                "url": "https://example.test/v1",
+                "inputTokens": 3
+            })])
+            .unwrap();
+            let dims = logs.usage_dimensions();
+            assert_eq!(dims["models"], json!([]), "null model must stay SQL NULL, not literal \"null\": {dims}");
+        }
+        // Seed a legacy cleartext URL key row and reopen to test startup migration.
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO requests (timestamp, category, source, url, success) VALUES (1000, 'llm', 'main', 'https://generativelanguage.googleapis.com/v1?key=AIzaSySecretCanary123456789012345678901', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let reopened = RequestLogs::open(&dir).unwrap();
+        let rows = reopened.query(&json!({}), false);
+        let leaked = rows.as_array().unwrap().iter().any(|r| {
+            r["url"]
+                .as_str()
+                .unwrap_or("")
+                .contains("AIzaSySecretCanary")
+        });
+        assert!(!leaked, "startup URL re-masking failed: {rows}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

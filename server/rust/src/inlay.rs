@@ -337,7 +337,11 @@ pub fn delete_inlay_raw_file(save_dir: &Path, id: &str) {
     let Some(file_path) = resolve_inlay_file_path(save_dir, id) else { return };
     if let Ok(stat) = std::fs::metadata(&file_path) {
         let version = inlay_source_version(
-            stat.modified().ok().map(|t| t.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64).unwrap_or(0),
+            stat.modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
             stat.len(),
         );
         if let Some(thumb) = inlay_thumb_path(save_dir, id, &version) {

@@ -383,6 +383,7 @@ pub struct AppState {
     pub db_etag: std::sync::Mutex<Option<String>>,
     pub import_in_progress: AtomicBool,
     pub inlay_compress: AtomicBool,
+    pub server_backup_in_progress: AtomicBool,
     pub supporters_cache: TokioMutex<(u64, Option<Value>)>,
     pub proxy_http: reqwest::Client,
     pub log_store: Arc<crate::logs::LogStore>,
@@ -552,7 +553,11 @@ impl AppState {
             },
             log_level: AtomicU8::new(2),
             started_at_ms: now_ms(),
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .timeout(std::time::Duration::from_secs(60))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
             tunnel_child: TokioMutex::new(None),
             tunnel_url: TokioMutex::new(None),
             patch_lock: Arc::new(TokioMutex::new(())),
@@ -565,6 +570,7 @@ impl AppState {
             db_etag: std::sync::Mutex::new(None),
             import_in_progress: AtomicBool::new(false),
             inlay_compress: AtomicBool::new(false),
+            server_backup_in_progress: AtomicBool::new(false),
             supporters_cache: TokioMutex::new((0, None)),
             proxy_http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
