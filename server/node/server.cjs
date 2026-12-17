@@ -1697,30 +1697,36 @@ function validateBackupDirPath(rawPath) {
         return { error: 'Backup path cannot contain parent traversal segments' };
     }
     const candidate = path.resolve(trimmed);
-    const realCandidate = resolveRealAncestorPath(candidate);
-    if (isManagedBackupPath(candidate) || isManagedBackupPath(realCandidate)) {
-        return {
-            error: 'Backup path cannot be inside PocketRisu app files. Choose a separate folder such as data/backups.',
-        };
-    }
-    if (isRestrictedSystemDir(candidate) || isRestrictedSystemDir(realCandidate)) {
-        return { error: 'Backup path cannot point to a system or root directory.' };
-    }
     for (const root of getAllowedBackupRoots()) {
         const allowEqual = root !== resolvedServerRoot;
         const rel = path.relative(root, candidate);
         if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
             continue;
         }
-        const resolved = rel ? path.resolve(root, rel) : root;
         const rootPrefix = root.endsWith(path.sep) ? root : root + path.sep;
-        if (resolved !== root && !resolved.startsWith(rootPrefix)) {
+        let safeTarget;
+        if (!rel) {
+            safeTarget = root;
+        } else {
+            const resolved = path.resolve(root, rel);
+            if (!resolved.startsWith(rootPrefix)) {
+                continue;
+            }
+            safeTarget = resolved;
+        }
+        const realTarget = resolveRealAncestorPath(safeTarget);
+        if (isManagedBackupPath(safeTarget) || isManagedBackupPath(realTarget)) {
+            return {
+                error: 'Backup path cannot be inside PocketRisu app files. Choose a separate folder such as data/backups.',
+            };
+        }
+        if (isRestrictedSystemDir(safeTarget) || isRestrictedSystemDir(realTarget)) {
+            return { error: 'Backup path cannot point to a system or root directory.' };
+        }
+        if (!isPathInsideDir(root, safeTarget, { allowEqual, checkRealpath: true })) {
             continue;
         }
-        if (!isPathInsideDir(root, resolved, { allowEqual, checkRealpath: true })) {
-            continue;
-        }
-        return { path: resolved, root };
+        return { path: safeTarget, root };
     }
     return {
         error: 'Backup path must be inside the PocketRisu directory (or a directory listed in POCKETRISU_ALLOWED_BACKUP_ROOTS).',
