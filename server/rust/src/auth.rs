@@ -225,31 +225,86 @@ pub fn is_loopback_remote(addr: Option<std::net::SocketAddr>) -> bool {
 }
 
 pub fn is_same_host_browser_request(headers: &HeaderMap, host: Option<&str>) -> bool {
-    let Some(host) = host else { return false };
-    let host_only = host.split(':').next().unwrap_or(host);
-    let origin = headers
-        .get("origin")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| url::Url::parse(v).ok())
-        .and_then(|u| u.host_str().map(|h| h.to_string()));
-    let referer = headers
-        .get("referer")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| url::Url::parse(v).ok())
-        .and_then(|u| u.host_str().map(|h| h.to_string()));
-    let sec_fetch_site = headers
+    if headers
         .get("sec-fetch-site")
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-    if let Some(fetch) = &sec_fetch_site {
-        if fetch == "same-origin" {
-            return true;
-        }
-        if fetch == "same-site" {
-            return true;
-        }
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("cross-site"))
+    {
+        return false;
     }
-    origin.as_deref() == Some(host_only) || referer.as_deref() == Some(host_only)
+    let mut origin_values = headers.get_all("origin").iter();
+    let Some(origin_header) = origin_values.next() else {
+        return true;
+    };
+    if origin_values.next().is_some() {
+        return false;
+    }
+    let Ok(origin) = origin_header.to_str().map(str::trim) else {
+        return false;
+    };
+    if origin.is_empty() {
+        return true;
+    }
+    let req_host_raw = match host {
+        Some(h) => h,
+        None => {
+            let mut host_values = headers.get_all("host").iter();
+            let Some(h) = host_values.next() else {
+                return false;
+            };
+            if host_values.next().is_some() {
+                return false;
+            }
+            let Ok(s) = h.to_str() else {
+                return false;
+            };
+            s
+        }
+    };
+    let req_host = req_host_raw.trim();
+    if req_host.is_empty()
+        || req_host.ends_with(':')
+        || req_host
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'@'))
+    {
+        return false;
+    }
+    let Ok(parsed_origin) = url::Url::parse(origin) else {
+        return false;
+    };
+    let scheme = parsed_origin.scheme();
+    if scheme != "http" && scheme != "https" {
+        return false;
+    }
+    if !parsed_origin.username().is_empty()
+        || parsed_origin.password().is_some()
+        || parsed_origin.path() != "/"
+        || parsed_origin.query().is_some()
+        || parsed_origin.fragment().is_some()
+    {
+        return false;
+    }
+    let Ok(parsed_host) = url::Url::parse(&format!("{scheme}://{req_host}")) else {
+        return false;
+    };
+    if !parsed_host.username().is_empty()
+        || parsed_host.password().is_some()
+        || parsed_host.path() != "/"
+        || parsed_host.query().is_some()
+        || parsed_host.fragment().is_some()
+    {
+        return false;
+    }
+    match (
+        parsed_origin.host_str(),
+        parsed_origin.port_or_known_default(),
+        parsed_host.host_str(),
+        parsed_host.port_or_known_default(),
+    ) {
+        (Some(oh), Some(op), Some(rh), Some(rp)) => oh.eq_ignore_ascii_case(rh) && op == rp,
+        _ => false,
+    }
 }
 
 pub fn set_session_cookie(headers: &mut HeaderMap, token: &str, expires_at: u64, secure: bool) {
@@ -304,5 +359,101 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("cookie", HeaderValue::from_str("__Host-risu-session=abc; other=1").unwrap());
         assert_eq!(parse_session_cookie(&headers).unwrap(), "abc");
+    }
+
+    #[test]
+    fn same_host_browser_request_normalizes_default_ports() {
+        let make = |origin: Option<&str>, host: Option<&str>| -> HeaderMap {
+            let mut h = HeaderMap::new();
+            if let Some(o) = origin {
+                h.insert("origin", HeaderValue::from_str(o).unwrap());
+            }
+            if let Some(host_val) = host {
+                h.insert("host", HeaderValue::from_str(host_val).unwrap());
+            }
+            h
+        };
+
+        // Absent Origin is allowed (non-browser client).
+        assert!(is_same_host_browser_request(&make(None, None), None));
+
+        // Default HTTP/HTTPS port normalization and case-insensitivity.
+        assert!(is_same_host_browser_request(&make(Some("https://example.com"), Some("example.com:443")), None));
+        assert!(is_same_host_browser_request(&make(Some("https://example.com:443"), Some("example.com")), None));
+        assert!(is_same_host_browser_request(&make(Some("http://example.com"), Some("example.com:80")), None));
+        assert!(is_same_host_browser_request(&make(Some("http://example.com:80"), Some("example.com")), None));
+        assert!(is_same_host_browser_request(&make(Some("https://EXAMPLE.COM"), Some("example.com:443")), None));
+        assert!(is_same_host_browser_request(&make(Some("https://example.com"), None), Some("example.com:443")));
+
+        // IPv6 default port normalization & canonicalization.
+        assert!(is_same_host_browser_request(&make(Some("https://[::1]"), Some("[::1]:443")), None));
+        assert!(is_same_host_browser_request(&make(Some("https://[0:0:0:0:0:0:0:1]"), Some("[::1]:443")), None));
+        assert!(is_same_host_browser_request(&make(Some("http://[::1]:80"), Some("[::1]")), None));
+
+        // Mismatched ports and hosts are rejected.
+        assert!(!is_same_host_browser_request(&make(Some("https://example.com"), Some("example.com:8443")), None));
+        assert!(!is_same_host_browser_request(&make(Some("https://example.com"), Some("example.com:80")), None));
+        assert!(!is_same_host_browser_request(&make(Some("http://example.com"), Some("example.com:443")), None));
+        assert!(!is_same_host_browser_request(&make(Some("https://[::1]"), Some("[::1]:8443")), None));
+        assert!(!is_same_host_browser_request(&make(Some("https://evil.example"), Some("example.com:443")), None));
+    }
+
+    #[test]
+    fn same_host_browser_request_rejects_malformed_and_cross_site() {
+        let make = |origin: &str, host: &str| -> HeaderMap {
+            let mut h = HeaderMap::new();
+            h.insert("origin", HeaderValue::from_str(origin).unwrap());
+            if !host.is_empty() {
+                h.insert("host", HeaderValue::from_str(host).unwrap());
+            }
+            h
+        };
+
+        // Non-http(s) or opaque origins.
+        for bad_origin in [
+            "ftp://example.com",
+            "file:///etc/passwd",
+            "ws://example.com",
+            "null",
+            "https://user@example.com",
+            "https://example.com/path",
+            "https://example.com?q=1",
+            "https://example.com#frag",
+        ] {
+            assert!(
+                !is_same_host_browser_request(&make(bad_origin, "example.com"), None),
+                "expected rejection for origin {bad_origin}"
+            );
+        }
+
+        // Malformed Host values.
+        for bad_host in [
+            "",
+            "user@example.com",
+            "example.com/path",
+            "example.com?q=1",
+            "example.com#frag",
+            "example.com:",
+            "example.com\\evil",
+        ] {
+            assert!(
+                !is_same_host_browser_request(&make("https://example.com", bad_host), None),
+                "expected rejection for host {bad_host:?}"
+            );
+        }
+
+        // Sec-Fetch-Site: cross-site rejected even with matching origin/host.
+        let mut cross_site = make("https://example.com", "example.com:443");
+        cross_site.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(!is_same_host_browser_request(&cross_site, None));
+
+        // Duplicate Origin or duplicate Host headers rejected.
+        let mut dup_origin = make("https://example.com", "example.com");
+        dup_origin.append("origin", HeaderValue::from_static("https://example.com"));
+        assert!(!is_same_host_browser_request(&dup_origin, None));
+
+        let mut dup_host = make("https://example.com", "example.com");
+        dup_host.append("host", HeaderValue::from_static("example.com"));
+        assert!(!is_same_host_browser_request(&dup_host, None));
     }
 }

@@ -290,7 +290,7 @@ fn apply_blocks(
     }
 
     let mut db = Value::Object(db);
-    if !db.get("characters").and_then(|c| c.as_array()).is_some() {
+    if db.get("characters").and_then(|c| c.as_array()).is_none() {
         db.as_object_mut().unwrap().insert("characters".into(), Value::Array(Vec::new()));
     }
     let needs_preset = db

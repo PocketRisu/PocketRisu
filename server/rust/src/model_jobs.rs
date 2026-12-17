@@ -3,12 +3,17 @@
 //! appends them to `save/model-jobs/<id>.journal`; clients recover via HTTP
 //! or WS replay. Pending-sends tombstones live beside the jobs table.
 
-use crate::proxy_stream::normalize_forward_headers;
-use crate::state::{now_ms, ModelJobHandle, AppState};
+use crate::proxy_stream::{
+    canonical_origin_from_url, get_trusted_local_network_origins, is_blocked_proxy_metadata_host,
+    is_local_hostname, is_private_or_loopback_ip, is_self_server_target_url,
+    normalize_forward_headers, parse_ip_literal, send_safe_upstream_request,
+    validate_outbound_target_url, SafeUpstreamError, SafeUpstreamRequest, ValidatedOutboundTarget,
+};
+use crate::state::{now_ms, AppState, ModelJobHandle};
 use axum::{
     body::Body,
     extract::{State, WebSocketUpgrade},
-    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -178,17 +183,21 @@ pub fn cleanup_terminal_jobs(state: &AppState) {
 
 fn is_blocked_job_target(state: &AppState, parsed: &url::Url) -> bool {
     let host = parsed.host_str().unwrap_or("");
-    let h = host.to_lowercase().trim_matches(|c| c == '[' || c == ']').split('%').next().unwrap().to_string();
-    if crate::proxy_stream::is_blocked_proxy_metadata_host(&h) {
+    if is_blocked_proxy_metadata_host(host) {
         return true;
     }
-    let own_port = state.port.load(std::sync::atomic::Ordering::Relaxed);
-    let target_port = parsed.port_or_known_default().unwrap_or(0);
-    if own_port == 0 || target_port != own_port {
-        return false;
+    let own_port = state.port.load(Ordering::Relaxed);
+    if is_self_server_target_url(own_port, parsed) {
+        return true;
     }
-    h == "localhost" || h == "::1" || h == "0.0.0.0" || h == "::" || h == "::ffff:127.0.0.1" || crate::proxy_stream::is_private_ipv4_host(&h)
-        || if_addrs::get_if_addrs().map(|a| a.iter().any(|addr| addr.ip().to_string() == h)).unwrap_or(false)
+    let allowed_origins = get_trusted_local_network_origins(state);
+    let allow_private = canonical_origin_from_url(parsed, false)
+        .as_ref()
+        .is_some_and(|origin| allowed_origins.contains(origin));
+    if let Some(ip) = parse_ip_literal(host) {
+        return !allow_private && is_private_or_loopback_ip(ip);
+    }
+    !allow_private && is_local_hostname(host)
 }
 
 pub struct CreateJobArgs<'a> {
@@ -298,13 +307,37 @@ pub fn create_job(state: &AppState, args: &CreateJobArgs) -> CreateJobResult {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn spawn_run_job(state: Arc<AppState>, handle: Arc<ModelJobHandle>, job_id: String, target: String, method: String, headers: Vec<(String, String)>, body: Option<String>, timeout_ms: u64) {
+pub fn spawn_run_job(
+    state: Arc<AppState>,
+    handle: Arc<ModelJobHandle>,
+    job_id: String,
+    target: ValidatedOutboundTarget,
+    method: String,
+    headers: Vec<(String, String)>,
+    body: Option<String>,
+    timeout_ms: u64,
+    allow_private_origins: std::collections::HashSet<String>,
+    exclude_port: u16,
+) {
     let state = state.clone();
     let handle2 = handle.clone();
     let abort_token = tokio_util::sync::CancellationToken::new();
     let token2 = abort_token.clone();
     let task = tokio::spawn(async move {
-        run_job(&state, &handle2, &job_id, target, method, headers, body, timeout_ms, token2).await;
+        run_job(
+            &state,
+            &handle2,
+            &job_id,
+            target,
+            method,
+            headers,
+            body,
+            timeout_ms,
+            allow_private_origins,
+            exclude_port,
+            token2,
+        )
+        .await;
     });
     let mut slot = handle.abort.lock().unwrap_or_else(|e| e.into_inner());
     *slot = Some(task.abort_handle());
@@ -315,28 +348,40 @@ async fn run_job(
     state: &AppState,
     handle: &ModelJobHandle,
     job_id: &str,
-    target: String,
+    target: ValidatedOutboundTarget,
     method: String,
     headers: Vec<(String, String)>,
     body: Option<String>,
     timeout_ms: u64,
+    allow_private_origins: std::collections::HashSet<String>,
+    exclude_port: u16,
     abort: tokio_util::sync::CancellationToken,
 ) {
     let path = journal_path(state, job_id);
     let parsed_method = Method::from_bytes(method.as_bytes()).unwrap_or(Method::POST);
-    let mut req = state.client.request(parsed_method, &target).timeout(std::time::Duration::from_millis(timeout_ms));
-    for (k, v) in &headers {
-        if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
-            req = req.header(name, val);
-        }
-    }
-    if let Some(body) = body {
-        req = req.body(body);
-    }
-    let resp = req.send().await;
+    let resp = send_safe_upstream_request(
+        state,
+        SafeUpstreamRequest {
+            target,
+            method: parsed_method,
+            headers,
+            body: body.map(bytes::Bytes::from),
+            timeout: std::time::Duration::from_millis(timeout_ms),
+            max_redirects: 0,
+            reject_redirects: false,
+            allow_private_origins: Some(&allow_private_origins),
+            exclude_port,
+        },
+    )
+    .await;
     let resp = match resp {
         Ok(resp) => resp,
-        Err(_) => {
+        Err(SafeUpstreamError::Ssrf(err)) => {
+            finalize(state, job_id, "failed", Some(err.message), handle);
+            abort.cancel();
+            return;
+        }
+        Err(SafeUpstreamError::Request(_)) => {
             finalize(state, job_id, "failed", Some("Upstream request failed".into()), handle);
             abort.cancel();
             return;
@@ -543,7 +588,9 @@ fn journal_stream(state: Arc<AppState>, job_id: String) -> impl futures_util::St
 // ── Routes ───────────────────────────────────────────────────────────────────
 
 pub async fn create_model_job_route(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Json<Value>) -> Response {
-    let auth = crate::auth::check_auth(&state, &headers, false);
+    if let Err(fail) = crate::auth::check_auth(&state, &headers, false) {
+        return (fail.status, Json(fail.body)).into_response();
+    }
     let body = body.0;
     let args = CreateJobArgs {
         target_url: body.get("targetUrl").and_then(|v| v.as_str()).unwrap_or(""),
@@ -563,20 +610,40 @@ pub async fn create_model_job_route(State(state): State<Arc<AppState>>, headers:
         streaming: body.get("streaming").and_then(|v| v.as_bool()).unwrap_or(false),
         timeout_ms: body.get("timeoutMs").and_then(|v| v.as_f64()),
     };
-    if let Err(fail) = auth { return (fail.status, Json(fail.body)).into_response() }
+    if args.chat_id.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "chatId is required" }))).into_response();
+    }
+    if args.method.to_uppercase() != "POST" {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid method" }))).into_response();
+    }
+    let allow_private = get_trusted_local_network_origins(&state);
+    let exclude_port = state.port.load(Ordering::Relaxed);
+    let validated = match validate_outbound_target_url(
+        args.target_url,
+        Some(&allow_private),
+        exclude_port,
+        StatusCode::BAD_REQUEST,
+        "Disallowed target URL",
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(err) => return (err.status, Json(json!({ "error": err.message }))).into_response(),
+    };
     let result = create_job(&state, &args);
-    if result.job_id.is_some() {
-        let job_id = result.job_id.clone().unwrap();
+    if let Some(job_id) = result.job_id.clone() {
         if let Some(handle) = state.model_jobs.map.lock().unwrap_or_else(|e| e.into_inner()).get(&job_id[..]).cloned() {
             spawn_run_job(
                 state.clone(),
                 handle,
                 job_id,
-                args.target_url.trim().to_string(),
+                validated,
                 "POST".into(),
                 normalize_upstream_headers(&args.headers),
                 args.body.map(str::to_string),
                 normalize_timeout_ms(args.timeout_ms),
+                allow_private,
+                exclude_port,
             );
         }
     }
@@ -607,6 +674,16 @@ pub async fn get_model_job_route(State(state): State<Arc<AppState>>, headers: He
 
 pub async fn claim_model_job_route(State(state): State<Arc<AppState>>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>) -> Response {
     if let Err(fail) = crate::auth::check_auth(&state, &headers, false) {
+        return (fail.status, Json(fail.body)).into_response();
+    }
+    let opts = crate::auth::CheckActiveSessionOpts {
+        allow_expired: false,
+        max_expired_age_ms: None,
+        changes_data: false,
+        allow_during_import: false,
+        replaces_data: false,
+    };
+    if let Err(fail) = crate::auth::check_active_session(&state, &headers, opts) {
         return (fail.status, Json(fail.body)).into_response();
     }
     let (status, body) = claim_job(&state, &id);
