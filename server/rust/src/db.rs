@@ -22,6 +22,7 @@ pub struct Db {
     last_key: Mutex<Option<String>>,
     restoring_snapshot: Mutex<Option<String>>,
     pre_import_snapshot: Mutex<Option<String>>,
+    backup_rotate_lock: Mutex<()>,
 }
 
 pub const DB_BLOB_KEY: &str = "database/database.bin";
@@ -360,6 +361,7 @@ pub fn open_db(save_dir: &Path) -> rusqlite::Result<Db> {
         last_key: Mutex::new(None),
         restoring_snapshot: Mutex::new(None),
         pre_import_snapshot: Mutex::new(None),
+        backup_rotate_lock: Mutex::new(()),
     };
     Ok(db)
 }
@@ -783,6 +785,7 @@ impl Db {
     /// createBackupAndRotate({ force }): a `database/dbbackup-<stamp>.bin` kv
     /// row sharing the live blob's chunks, plus its plugin-storage half.
     pub fn create_backup_and_rotate(&self, force: bool) -> rusqlite::Result<Option<String>> {
+        let _rotate_guard = lock(&self.backup_rotate_lock);
         let now = now_ms();
         let interval = backup_interval_ms();
         {
@@ -796,9 +799,8 @@ impl Db {
             *lock(&self.last_backup_ms) = Some(now);
             return Ok(None);
         }
-        let stamp;
-        {
-            let held = lock(&self.last_snapshot_stamp);
+        let mut stamp = {
+            let mut held = lock(&self.last_snapshot_stamp);
             let mut highest = *held;
             if highest == 0 {
                 for key in self.list_snapshot_keys() {
@@ -810,17 +812,18 @@ impl Db {
                 }
             }
             let now_stamp = now / 100 + u64::from((now % 100) >= 50);
-            stamp = now_stamp.max(highest + 1);
-        }
-        let mut stamp = stamp;
+            let chosen = now_stamp.max(highest + 1);
+            *held = chosen;
+            chosen
+        };
         let mut key = format!("{SNAPSHOT_KEY_PREFIX}{stamp}.bin");
         while self.kv_size(&key).is_some() {
             stamp += 1;
             key = format!("{SNAPSHOT_KEY_PREFIX}{stamp}.bin");
         }
+        *lock(&self.last_snapshot_stamp) = stamp;
         self.with(|c| snapshot_value(c, DB_BLOB_KEY, &key, now))?;
         crate::plugin_storage::PluginStorage::snapshot_to(self, &stamp.to_string())?;
-        *lock(&self.last_snapshot_stamp) = stamp;
         *lock(&self.last_key) = Some(key.clone());
         *lock(&self.last_backup_ms) = Some(now);
         self.trim_snapshots_to_limits()?;
@@ -831,10 +834,11 @@ impl Db {
     /// newest is always kept; the restoring/pre-import snapshots never go.
     pub fn trim_snapshots_to_limits(&self) -> rusqlite::Result<(usize, usize)> {
         let (max_count, max_bytes) = self.snapshot_limits();
+        let plugin_sizes = crate::plugin_storage::PluginStorage::all_snapshot_sizes(self);
         let mut entries: Vec<(String, u64, i64)> = Vec::new();
         for key in self.list_snapshot_keys() {
             let size = self.snapshot_cost(&key).unwrap_or(0).saturating_add(
-                crate::plugin_storage::PluginStorage::snapshot_bytes(self, &snapshot_id_of(&key)),
+                plugin_sizes.get(&snapshot_id_of(&key)).map(|s| s.0).unwrap_or(0),
             );
             let ts = snapshot_stamp_of(&key).unwrap_or(0) as i64;
             entries.push((key, size, ts));

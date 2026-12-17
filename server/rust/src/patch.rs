@@ -108,21 +108,8 @@ impl Default for PatchCache {
 
 /// clonePatchSnapshot: root stays independent; untouched branches are shared
 /// (deep clone here — Rust shares nothing, so the result is always safe).
-pub fn clone_patch_snapshot(database: &Value, patch: &Value) -> Value {
-    let Value::Object(map) = database else {
-        return database.clone();
-    };
-    let (keys, touches_root) = collect_touched_top_level_keys(patch);
-    if touches_root {
-        return database.clone();
-    }
-    let mut snapshot = map.clone();
-    for key in &keys {
-        if let Some(value) = snapshot.get_mut(key) {
-            *value = value.clone();
-        }
-    }
-    Value::Object(snapshot)
+pub fn clone_patch_snapshot(database: &Value, _patch: &Value) -> Value {
+    database.clone()
 }
 
 pub fn use_hashmap() {

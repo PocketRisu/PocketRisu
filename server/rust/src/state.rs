@@ -20,6 +20,7 @@ pub struct SessionEntry {
 
 pub struct SessionStore {
     inner: std::sync::Mutex<Inner>,
+    persist_lock: std::sync::Mutex<()>,
     path: PathBuf,
 }
 
@@ -64,7 +65,11 @@ impl SessionStore {
                 }
             })
             .unwrap_or_else(|| Inner { sessions: Vec::new(), dirty: false });
-        Arc::new(Self { inner: std::sync::Mutex::new(sessions), path })
+        Arc::new(Self {
+            inner: std::sync::Mutex::new(sessions),
+            persist_lock: std::sync::Mutex::new(()),
+            path,
+        })
     }
 
     pub fn entries(&self) -> Vec<SessionEntry> {
@@ -124,23 +129,20 @@ impl SessionStore {
     }
 
     pub fn upsert_session(&self, token: String, expires_at: u64, now_ms_val: u64, max_sessions: usize) {
-        let payload = {
+        {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.sessions.retain(|s| s.expires_at > now_ms_val && s.token != token);
             while inner.sessions.len() >= max_sessions.max(1) {
                 inner.sessions.remove(0);
             }
             inner.sessions.push(SessionEntry { token, expires_at });
-            inner.dirty = false;
-            serde_json::to_string(
-                &inner.sessions.iter().map(|s| (s.token.clone(), s.expires_at)).collect::<Vec<_>>(),
-            )
-            .unwrap_or_else(|_| "[]".into())
-        };
-        Self::write_sessions_atomic(&self.path, payload.as_bytes());
+            inner.dirty = true;
+        }
+        self.persist();
     }
 
     pub fn persist(&self) {
+        let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let payload = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !inner.dirty {
@@ -691,7 +693,7 @@ pub fn write_log(
     }
     drop(lines);
     state.logs.notify.notify_one();
-    if state.log_level.load(std::sync::atomic::Ordering::SeqCst) >= level {
+    if level >= state.log_level.load(std::sync::atomic::Ordering::SeqCst) {
         println!("[{} {}] {masked}", format_level(level), masked.lines().next().unwrap_or(""));
     }
 }

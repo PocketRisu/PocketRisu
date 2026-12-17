@@ -205,14 +205,9 @@ impl ChatStore {
     /// pending activations across. Mutates the database (hybrid _stub strip,
     /// missing chat ids).
     pub fn init_from_disk(&self, db: &mut Value) {
-        // carryPendingActivations: the old store, read by both carries below.
-        // Nothing else survives a rebuild — a chat the database no longer
-        // lists is gone unless an unlisted post carries it back.
-        let previous = {
-            let mut inner = lock(&self.inner);
-            inner.chars.take()
-        };
-        // Extract payloads from the fresh database.
+        // Build `fresh` without holding `self.inner` and without clearing `inner.chars`
+        // so concurrent readers never observe an empty store mid-rebuild.
+        let mut fresh_opt: Option<IndexMap<String, IndexMap<String, Value>>> = None;
         if db.get("characters").and_then(|c| c.as_array()).is_some() {
             let mut fresh: IndexMap<String, IndexMap<String, Value>> = IndexMap::new();
             if let Some(chars) = db.get_mut("characters").and_then(|c| c.as_array_mut()) {
@@ -251,34 +246,36 @@ impl ChatStore {
                     }
                 }
             }
+            fresh_opt = Some(fresh);
+        }
+        let listed_chars: HashSet<String> = db
+            .get("characters")
+            .and_then(|c| c.as_array())
+            .map(|chars| chars.iter().filter_map(|c| c.get("chaId").and_then(|v| v.as_str()).map(|s| s.to_string())).collect())
+            .unwrap_or_default();
+        let archived_stubs: IndexMap<String, Value> = archived_stubs_of(db).into_iter().map(|s| (s.cha_id.clone(), s.archived_at)).collect();
+
+        let mut inner = lock(&self.inner);
+        let previous = inner.chars.take().unwrap_or_default();
+        if let Some(mut fresh) = fresh_opt {
             // carryPendingActivations: an activated character's chats are
             // registered before the client's save puts it back on the list.
-            let pending = self.pending_snapshot();
-            if !pending.is_empty() {
-                let listed: HashSet<String> = db
-                    .get("characters")
-                    .and_then(|c| c.as_array())
-                    .map(|chars| chars.iter().filter_map(|c| c.get("chaId").and_then(|v| v.as_str()).map(|s| s.to_string())).collect())
-                    .unwrap_or_default();
-                let stubs: IndexMap<String, Value> = archived_stubs_of(db).into_iter().map(|s| (s.cha_id.clone(), s.archived_at)).collect();
-                let kept: IndexMap<String, IndexMap<String, Value>> = pending
+            if !inner.pending_activations.is_empty() {
+                let kept: Vec<(String, IndexMap<String, Value>)> = inner
+                    .pending_activations
                     .iter()
-                    .filter(|(cha_id, archived_at)| !listed.contains(*cha_id) && stubs.get(*cha_id) == Some(*archived_at))
-                    .filter_map(|(cha_id, _)| previous.as_ref().and_then(|prev| prev.get(cha_id)).map(|chats| (cha_id.clone(), chats.clone())))
+                    .filter(|(cha_id, archived_at)| !listed_chars.contains(*cha_id) && archived_stubs.get(*cha_id) == Some(*archived_at))
+                    .filter_map(|(cha_id, _)| previous.get(cha_id).map(|chats| (cha_id.clone(), chats.clone())))
                     .collect();
                 for (cha_id, chats) in kept {
                     fresh.insert(cha_id, chats);
                 }
             }
-            let mut inner = lock(&self.inner);
             inner.chars = Some(fresh);
         }
         // carryUnlistedChatPosts
-        let previous = previous.unwrap_or_default();
-        let mut inner = lock(&self.inner);
         if !inner.unlisted.is_empty() {
             let now = now_ms();
-            let archived: HashSet<String> = archived_stubs_of(db).into_iter().map(|s| s.cha_id).collect();
             let mut carry: IndexMap<String, (Value, u64)> = IndexMap::new();
             let keys: Vec<String> = inner.unlisted.keys().cloned().collect();
             for key in keys {
@@ -291,7 +288,7 @@ impl ChatStore {
                     continue;
                 }
                 let body = previous.get(&cha_id).and_then(|chats| chats.get(&chat_id)).cloned();
-                if body.is_none() || archived.contains(&cha_id) {
+                if body.is_none() || archived_stubs.contains_key(&cha_id) {
                     continue;
                 }
                 carry.insert(key, (body.unwrap(), at));
@@ -317,8 +314,14 @@ impl ChatStore {
             return;
         }
         let mut inner = lock(&self.inner);
+        let key = format!("{cha_id}\0{chat_id}");
+        if !inner.unlisted.contains_key(&key) {
+            while inner.unlisted.len() >= 4096 {
+                inner.unlisted.shift_remove_index(0);
+            }
+        }
         inner.unlisted.insert(
-            format!("{cha_id}\0{chat_id}"),
+            key,
             UnlistedPost { cha_id: cha_id.to_string(), chat_id: chat_id.to_string(), at: now_ms() },
         );
     }
@@ -402,10 +405,6 @@ impl ChatStore {
         inner.chars.as_ref().map(|chars| chars.len()).unwrap_or(0)
     }
 
-    fn pending_snapshot(&self) -> IndexMap<String, Value> {
-        lock(&self.inner).pending_activations.clone()
-    }
-
     /// invalidateDbCache: the store goes with the database cache — a body
     /// kept across it would be written over whatever replaced the database.
     pub fn clear(&self) {
@@ -413,6 +412,7 @@ impl ChatStore {
         inner.chars = None;
         inner.unlisted.clear();
         inner.pending_activations.clear();
+        inner.reported.clear();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -430,6 +430,9 @@ impl ChatStore {
 
     pub fn reported_once(&self, cha_id: &str, chat_id: &str) -> bool {
         let mut inner = lock(&self.inner);
+        if inner.reported.len() >= 4096 {
+            inner.reported.clear();
+        }
         inner.reported.insert((cha_id.to_string(), chat_id.to_string()))
     }
 }
@@ -500,5 +503,13 @@ mod tests {
         assert_eq!(archived_stubs_of(&db).len(), 1);
         store.forget_character("c2");
         assert!(lock(&store.inner).unlisted.is_empty());
+
+        for i in 0..4105 {
+            store.record_chat_post(Some(&db), "c1", &format!("unlisted-{i}"));
+        }
+        assert!(lock(&store.inner).unlisted.len() <= 4096);
+        store.set_chat("c1", "unlisted-4104", serde_json::json!({ "id": "unlisted-4104", "message": [{"data": "kept"}] }));
+        store.init_from_disk(&mut db);
+        assert!(store.get_chat("c1", "unlisted-4104").is_some(), "unlisted chat body must survive atomic rebuild");
     }
 }

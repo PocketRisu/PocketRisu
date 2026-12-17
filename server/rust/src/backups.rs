@@ -1365,6 +1365,9 @@ pub async fn import_route(State(state): State<Arc<AppState>>, headers: HeaderMap
         Ok(auth) => auth,
         Err(fail) => return fail.into_response(),
     };
+    if state.inlay_compress.load(std::sync::atomic::Ordering::Acquire) {
+        return (StatusCode::CONFLICT, Json(json!({ "error": "Inlay compression or import is already in progress" }))).into_response();
+    }
     if state
         .import_in_progress
         .compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire)
@@ -1373,6 +1376,9 @@ pub async fn import_route(State(state): State<Arc<AppState>>, headers: HeaderMap
         return (StatusCode::CONFLICT, Json(json!({ "error": "Another import is already in progress" }))).into_response();
     }
     let import_flag = ImportFlag(state.clone());
+    if state.inlay_compress.load(std::sync::atomic::Ordering::Acquire) {
+        return (StatusCode::CONFLICT, Json(json!({ "error": "Inlay compression or import is already in progress" }))).into_response();
+    }
     let content_type = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     if !content_type.is_empty() && !content_type.contains("application/x-risu-backup") && !content_type.contains("application/octet-stream") {
         return (StatusCode::UNSUPPORTED_MEDIA_TYPE, Json(json!({ "error": "Unsupported backup content-type" }))).into_response();

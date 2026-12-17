@@ -222,24 +222,6 @@ impl PluginStorage {
         })
     }
 
-    fn list_snapshot_maps(db: &Db) -> rusqlite::Result<Vec<(String, u64, Value)>> {
-        let mut out = Vec::new();
-        for (key, size) in db.kv_list_with_sizes(SNAPSHOT_PREFIX)? {
-            let id = key.strip_prefix(SNAPSHOT_PREFIX).unwrap_or(&key).to_string();
-            if id.contains('/') {
-                continue;
-            }
-            let Some(raw) = db.kv_get(&key) else { continue };
-            let map: Value = serde_json::from_slice(&raw).map_err(|e| {
-                rusqlite::Error::ToSqlConversionFailure(
-                    format!("plugin-storage snapshot {id}: corrupt map JSON ({e})").into(),
-                )
-            })?;
-            out.push((id, size, map));
-        }
-        Ok(out)
-    }
-
     pub fn drop_snapshot(db: &Db, snapshot_id: &str) -> rusqlite::Result<usize> {
         let legacy_prefix = snapshot_prefix_for(snapshot_id);
         let (legacy_start, legacy_end) = prefix_range(&legacy_prefix);
@@ -247,51 +229,170 @@ impl PluginStorage {
             let tx = c.transaction()?;
             tx.execute("DELETE FROM kv WHERE key = ?1", rusqlite::params![snapshot_map_key_for(snapshot_id)])?;
             tx.execute("DELETE FROM kv WHERE key >= ?1 AND key < ?2", rusqlite::params![legacy_start, legacy_end])?;
+            let removed = Self::gc_blobs_in_tx(&tx)?;
             tx.commit()?;
-            Ok(())
-        })?;
-        Self::gc_blobs(db)
+            Ok(removed)
+        })
     }
 
     pub fn gc_blobs(db: &Db) -> rusqlite::Result<usize> {
-        let mut referenced: HashSet<String> = HashSet::new();
-        let maps = Self::list_snapshot_maps(db)?;
-        let mut drop_ids = Vec::new();
-        for (id, _, map) in &maps {
-            if !has_snapshot_blob(db, id) {
-                drop_ids.push(id.clone());
-                continue;
+        db.with(|c| {
+            let tx = c.transaction()?;
+            let removed = Self::gc_blobs_in_tx(&tx)?;
+            tx.commit()?;
+            Ok(removed)
+        })
+    }
+
+    fn gc_blobs_in_tx(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<usize> {
+        let (snap_start, snap_end) = prefix_range(SNAPSHOT_PREFIX);
+        let maps: Vec<(String, Value)> = {
+            let mut stmt = tx.prepare("SELECT key, value FROM kv WHERE key >= ?1 AND key < ?2")?;
+            let rows = stmt.query_map(rusqlite::params![snap_start, snap_end], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (key, raw) = row?;
+                let id = key.strip_prefix(SNAPSHOT_PREFIX).unwrap_or(&key);
+                if id.contains('/') {
+                    continue;
+                }
+                let map: Value = serde_json::from_slice(&raw).map_err(|e| {
+                    rusqlite::Error::ToSqlConversionFailure(
+                        format!("plugin-storage snapshot {id}: corrupt map JSON ({e})").into(),
+                    )
+                })?;
+                out.push((id.to_string(), map));
             }
-            let Some(entries) = map.get("entries").and_then(|e| e.as_array()) else {
-                return Err(rusqlite::Error::ToSqlConversionFailure(
-                    format!("plugin-storage snapshot {id}: malformed map (missing entries)").into(),
-                ));
-            };
-            for entry in entries {
-                let Some(arr) = entry.as_array().filter(|a| a.len() == 2) else {
+            out
+        };
+        let mut referenced: HashSet<String> = HashSet::new();
+        let mut drop_ids = Vec::new();
+        {
+            let mut has_blob_stmt = tx.prepare_cached("SELECT 1 FROM kv WHERE key = ?1 LIMIT 1")?;
+            for (id, map) in &maps {
+                let backup_key = format!("database/dbbackup-{id}.bin");
+                let exists = has_blob_stmt.query_row(rusqlite::params![backup_key], |_| Ok(())).is_ok();
+                if !exists {
+                    drop_ids.push(id.clone());
+                    continue;
+                }
+                let Some(entries) = map.get("entries").and_then(|e| e.as_array()) else {
                     return Err(rusqlite::Error::ToSqlConversionFailure(
-                        format!("plugin-storage snapshot {id}: malformed entry tuple").into(),
+                        format!("plugin-storage snapshot {id}: malformed map (missing entries)").into(),
                     ));
                 };
-                if let Some(sha) = arr[1].as_str() {
-                    referenced.insert(sha.to_string());
+                for entry in entries {
+                    let Some(arr) = entry.as_array().filter(|a| a.len() == 2) else {
+                        return Err(rusqlite::Error::ToSqlConversionFailure(
+                            format!("plugin-storage snapshot {id}: malformed entry tuple").into(),
+                        ));
+                    };
+                    if let Some(sha) = arr[1].as_str() {
+                        referenced.insert(sha.to_string());
+                    }
                 }
             }
         }
-        for id in &drop_ids {
-            db.kv_del(&snapshot_map_key_for(id))?;
-            db.clear_entities(&[&snapshot_prefix_for(id)])?;
-        }
-        let mut removed = 0;
-        for (key, _) in db.kv_list_with_sizes(BLOB_PREFIX)? {
-            let sha = key.strip_prefix(BLOB_PREFIX).unwrap_or(&key);
-            if referenced.contains(sha) {
-                continue;
+        {
+            let mut del_one = tx.prepare_cached("DELETE FROM kv WHERE key = ?1")?;
+            let mut del_range = tx.prepare_cached("DELETE FROM kv WHERE key >= ?1 AND key < ?2")?;
+            for id in &drop_ids {
+                del_one.execute(rusqlite::params![snapshot_map_key_for(id)])?;
+                let (legacy_start, legacy_end) = prefix_range(&snapshot_prefix_for(id));
+                del_range.execute(rusqlite::params![legacy_start, legacy_end])?;
             }
-            db.kv_del(&key)?;
-            removed += 1;
+        }
+        let (blob_start, blob_end) = prefix_range(BLOB_PREFIX);
+        let blob_keys: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT key FROM kv WHERE key >= ?1 AND key < ?2")?;
+            let rows = stmt.query_map(rusqlite::params![blob_start, blob_end], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut removed = 0;
+        {
+            let mut del_blob = tx.prepare_cached("DELETE FROM kv WHERE key = ?1")?;
+            for key in blob_keys {
+                let sha = key.strip_prefix(BLOB_PREFIX).unwrap_or(&key);
+                if referenced.contains(sha) {
+                    continue;
+                }
+                removed += del_blob.execute(rusqlite::params![key])?;
+            }
         }
         Ok(removed)
+    }
+
+    pub fn all_snapshot_sizes(db: &Db) -> HashMap<String, (u64, u64)> {
+        db.with(|c| {
+            let (snap_start, snap_end) = prefix_range(SNAPSHOT_PREFIX);
+            let mut snapshots: Vec<(String, u64, HashSet<String>, Vec<String>)> = Vec::new();
+            let mut legacy_totals: HashMap<String, u64> = HashMap::new();
+            let mut referrers: HashMap<String, usize> = HashMap::new();
+            {
+                let mut stmt = c.prepare("SELECT key, LENGTH(value), value FROM kv WHERE key >= ?1 AND key < ?2")?;
+                let rows = stmt.query_map(rusqlite::params![snap_start, snap_end], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?))
+                })?;
+                for row in rows {
+                    let (key, size, raw) = row?;
+                    let size = size.max(0) as u64;
+                    let rest = key.strip_prefix(SNAPSHOT_PREFIX).unwrap_or(&key);
+                    if let Some((id, _)) = rest.split_once('/') {
+                        let entry = legacy_totals.entry(id.to_string()).or_insert(0);
+                        *entry = entry.saturating_add(size);
+                        continue;
+                    }
+                    let Ok(map) = serde_json::from_slice::<Value>(&raw) else {
+                        continue;
+                    };
+                    let mut ordered = Vec::new();
+                    let mut uniq: HashSet<String> = HashSet::new();
+                    for entry in map.get("entries").and_then(|e| e.as_array()).unwrap_or(&Vec::new()) {
+                        if let Some(sha) = entry.get(1).and_then(|v| v.as_str()) {
+                            ordered.push(sha.to_string());
+                            if uniq.insert(sha.to_string()) {
+                                *referrers.entry(sha.to_string()).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                    snapshots.push((rest.to_string(), size, uniq, ordered));
+                }
+            }
+            let (blob_start, blob_end) = prefix_range(BLOB_PREFIX);
+            let mut blob_sizes: HashMap<String, u64> = HashMap::new();
+            {
+                let mut stmt = c.prepare("SELECT key, LENGTH(value) FROM kv WHERE key >= ?1 AND key < ?2")?;
+                let rows = stmt.query_map(rusqlite::params![blob_start, blob_end], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })?;
+                for row in rows {
+                    let (key, size) = row?;
+                    let sha = key.strip_prefix(BLOB_PREFIX).unwrap_or(&key).to_string();
+                    blob_sizes.insert(sha, size.max(0) as u64);
+                }
+            }
+            let mut out: HashMap<String, (u64, u64)> = HashMap::new();
+            for (id, map_size, uniq, ordered) in snapshots {
+                let mut bytes = map_size;
+                let mut logical = map_size;
+                for sha in &ordered {
+                    logical = logical.saturating_add(blob_sizes.get(sha).copied().unwrap_or(0));
+                }
+                for sha in &uniq {
+                    if referrers.get(sha) == Some(&1) {
+                        bytes = bytes.saturating_add(blob_sizes.get(sha).copied().unwrap_or(0));
+                    }
+                }
+                out.insert(id, (bytes, logical));
+            }
+            for (id, total) in legacy_totals {
+                out.entry(id).or_insert((total, total));
+            }
+            Ok(out)
+        })
+        .unwrap_or_default()
     }
 
     pub fn snapshot_bytes(db: &Db, snapshot_id: &str) -> u64 {
@@ -305,50 +406,7 @@ impl PluginStorage {
     }
 
     fn snapshot_size(db: &Db, snapshot_id: &str) -> (u64, u64) {
-        let maps = Self::list_snapshot_maps(db).unwrap_or_default();
-        let mut sizes: HashMap<String, u64> = HashMap::new();
-        for (key, size) in db.kv_list_with_sizes(BLOB_PREFIX).unwrap_or_default() {
-            sizes.insert(key.strip_prefix(BLOB_PREFIX).unwrap_or(&key).to_string(), size);
-        }
-        let mut target: Option<(u64, HashSet<String>, Vec<String>)> = None;
-        let mut referrers: HashMap<String, usize> = HashMap::new();
-        for (id, size, map) in &maps {
-            let mut ordered = Vec::new();
-            let mut uniq: HashSet<String> = HashSet::new();
-            for entry in map.get("entries").and_then(|e| e.as_array()).unwrap_or(&Vec::new()) {
-                if let Some(sha) = entry.get(1).and_then(|v| v.as_str()) {
-                    ordered.push(sha.to_string());
-                    if uniq.insert(sha.to_string()) {
-                        *referrers.entry(sha.to_string()).or_insert(0) += 1;
-                    }
-                }
-            }
-            if id == snapshot_id {
-                target = Some((*size, uniq, ordered));
-            }
-        }
-        if let Some((map_size, uniq, ordered)) = target {
-            let mut bytes = map_size;
-            let mut logical = map_size;
-            for sha in &ordered {
-                logical = logical.saturating_add(sizes.get(sha).copied().unwrap_or(0));
-            }
-            for sha in &uniq {
-                if referrers.get(sha) == Some(&1) {
-                    bytes = bytes.saturating_add(sizes.get(sha).copied().unwrap_or(0));
-                }
-            }
-            return (bytes, logical);
-        }
-        // Legacy layout: size by copied rows.
-        let prefix = snapshot_prefix_for(snapshot_id);
-        let total: u64 = db
-            .kv_list_with_sizes(&prefix)
-            .unwrap_or_default()
-            .iter()
-            .map(|(_, size)| *size)
-            .fold(0u64, |acc, s| acc.saturating_add(s));
-        (total, total)
+        Self::all_snapshot_sizes(db).get(snapshot_id).copied().unwrap_or((0, 0))
     }
 
     pub fn migrate_from_db(
@@ -481,6 +539,38 @@ mod tests {
         assert!(PluginStorage::gc_blobs(&db).is_err());
         assert!(PluginStorage::restore_from(&db, "corrupt1").is_err());
         assert_eq!(PluginStorage::get(&db, "p-prefixed").unwrap(), "keep");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_gc_blobs_and_all_snapshot_sizes() {
+        let dir = std::env::temp_dir().join(format!("prust-plugin-wave2-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::open_db(&dir).unwrap();
+        let shared = serde_json::json!("shared-value-payload");
+        let uniq1 = serde_json::json!("unique-snap-100");
+        let uniq2 = serde_json::json!("unique-snap-200");
+        PluginStorage::set(&db, "shared", &shared).unwrap();
+        PluginStorage::set(&db, "uniq", &uniq1).unwrap();
+        db.kv_set("database/dbbackup-100.bin", b"db100").unwrap();
+        PluginStorage::snapshot_to(&db, "100").unwrap();
+
+        PluginStorage::set(&db, "uniq", &uniq2).unwrap();
+        db.kv_set("database/dbbackup-200.bin", b"db200").unwrap();
+        PluginStorage::snapshot_to(&db, "200").unwrap();
+
+        let sizes = PluginStorage::all_snapshot_sizes(&db);
+        assert_eq!(sizes.get("100").copied().unwrap(), (PluginStorage::snapshot_bytes(&db, "100"), PluginStorage::snapshot_logical_bytes(&db, "100")));
+        assert_eq!(sizes.get("200").copied().unwrap(), (PluginStorage::snapshot_bytes(&db, "200"), PluginStorage::snapshot_logical_bytes(&db, "200")));
+        assert!(sizes["100"].1 > sizes["100"].0, "shared blob makes logical > marginal: {:?}", sizes["100"]);
+
+        // Failing halfway in gc_blobs leaves orphan snapshot & orphan blob untouched (single tx rollback).
+        let orphan_sha = crate::risu_save::sha256_hex(b"\"keep-on-err\"");
+        db.kv_set(&blob_key_for(&orphan_sha), b"\"keep-on-err\"").unwrap();
+        db.kv_set("database/dbbackup-corrupt.bin", b"stub").unwrap();
+        db.kv_set(&snapshot_map_key_for("corrupt"), b"not-json").unwrap();
+        assert!(PluginStorage::gc_blobs(&db).is_err());
+        assert!(db.kv_get(&blob_key_for(&orphan_sha)).is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

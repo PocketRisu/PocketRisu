@@ -5,7 +5,7 @@
 
 use crate::auth::{check_active_session, CheckActiveSessionOpts};
 use crate::proxy_stream::{
-    normalize_forward_headers, trusted_local_network_origins, validate_outbound_target_url, SsrfPolicy, ValidatedTarget,
+    normalize_forward_headers, trusted_local_network_origins_async, validate_outbound_target_url, SsrfPolicy, ValidatedTarget,
 };
 use crate::state::{now_ms, AppState, ModelJobHandle};
 use axum::{
@@ -229,12 +229,12 @@ pub struct CreateJobResult {
     pub validated: Option<ValidatedTarget>,
 }
 
-pub async fn create_job(state: &AppState, args: &CreateJobArgs<'_>) -> CreateJobResult {
+pub async fn create_job(state: &Arc<AppState>, args: &CreateJobArgs<'_>) -> CreateJobResult {
     let fail = |status, body| CreateJobResult { status, body, job_id: None, validated: None };
     if args.chat_id.is_empty() {
         return fail(StatusCode::BAD_REQUEST, json!({ "error": "chatId is required" }));
     }
-    let allow_private_origins = trusted_local_network_origins(state);
+    let allow_private_origins = trusted_local_network_origins_async(state).await;
     let policy = SsrfPolicy {
         allow_private_origins: &allow_private_origins,
         self_port: state.port.load(Ordering::Relaxed),
@@ -354,7 +354,7 @@ impl Drop for FinalizeGuard<'_> {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_job(
-    state: &AppState,
+    state: &Arc<AppState>,
     handle: &ModelJobHandle,
     job_id: &str,
     initial_validated: ValidatedTarget,
@@ -369,7 +369,7 @@ async fn run_job(
     let parsed_method = Method::from_bytes(method.as_bytes()).unwrap_or(Method::POST);
     // Re-validate & re-pin at send time because Local Network Mode settings or DNS
     // can have changed since job creation.
-    let allow_private_origins = trusted_local_network_origins(state);
+    let allow_private_origins = trusted_local_network_origins_async(state).await;
     let policy = SsrfPolicy {
         allow_private_origins: &allow_private_origins,
         self_port: state.port.load(Ordering::Relaxed),
@@ -392,7 +392,7 @@ async fn run_job(
             return;
         }
     };
-    let mut req = client.request(parsed_method, validated.url.as_str()).timeout(idle_dur);
+    let mut req = client.request(parsed_method, validated.url.as_str());
     for (k, v) in &headers {
         if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
             req = req.header(name, val);
@@ -402,7 +402,14 @@ async fn run_job(
         req = req.body(body);
     }
     let resp = tokio::select! {
-        res = req.send() => res,
+        res = tokio::time::timeout(idle_dur, req.send()) => match res {
+            Ok(inner) => inner,
+            Err(_) => {
+                finalize(state, job_id, "failed", Some(format!("Upstream stream timed out after {timeout_ms}ms")), handle);
+                guard.finalized = true;
+                return;
+            }
+        },
         _ = abort.cancelled() => {
             finalize(state, job_id, "aborted", None, handle);
             guard.finalized = true;
@@ -428,6 +435,11 @@ async fn run_job(
             "UPDATE model_jobs SET upstream_status = ?1, content_type = ?2 WHERE id = ?3",
             params![resp.status().as_u16() as i64, content_type, job_id],
         );
+    }
+    if abort.is_cancelled() {
+        finalize(state, job_id, "aborted", None, handle);
+        guard.finalized = true;
+        return;
     }
     handle.updated_at.store(now_ms(), Ordering::Relaxed);
     handle.notify.notify_waiters();
@@ -534,13 +546,8 @@ pub fn delete_job(state: &AppState, job_id: &str) -> (StatusCode, Value) {
     (StatusCode::OK, json!({ "success": true, "deleted": true }))
 }
 
-async fn wait_for_job_event(state: &AppState, job_id: &str, timeout_ms: u64) {
-    let handle = state.model_jobs.map.lock().unwrap_or_else(|e| e.into_inner()).get(job_id).cloned();
-    let Some(handle) = handle else { return };
-    tokio::select! {
-        _ = handle.notify.notified() => {}
-        _ = tokio::time::sleep(std::time::Duration::from_millis(timeout_ms)) => {}
-    }
+fn job_handle(state: &AppState, job_id: &str) -> Option<Arc<ModelJobHandle>> {
+    state.model_jobs.map.lock().unwrap_or_else(|e| e.into_inner()).get(job_id).cloned()
 }
 
 fn job_headers(_state: &AppState, job: &Value, extra_status: Option<i64>) -> HeaderMap {
@@ -569,11 +576,28 @@ pub async fn stream_job(state: Arc<AppState>, job_id: String) -> Response {
     // Wait for upstream response headers (bounded by the job's own timeout).
     let mut job = job;
     while job.get("status").and_then(|v| v.as_str()) == Some("running") && job.get("upstreamStatus").is_none() {
-        wait_for_job_event(&state, &job_id, 25).await;
+        let handle = job_handle(&state, &job_id);
+        let notified = handle.as_ref().map(|h| h.notify.notified());
+        tokio::pin!(notified);
+        if let Some(n) = notified.as_mut().as_pin_mut() {
+            n.enable();
+        }
         let next = get_job(&state, &job_id);
         match next {
             Some(next) => job = next,
             None => return (StatusCode::NOT_FOUND, Json(json!({ "error": "Job not found" }))).into_response(),
+        }
+        if job.get("status").and_then(|v| v.as_str()) != Some("running") || job.get("upstreamStatus").is_some() {
+            break;
+        }
+        match notified.as_pin_mut() {
+            Some(n) => {
+                tokio::select! {
+                    _ = n => {}
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+                }
+            }
+            None => tokio::time::sleep(std::time::Duration::from_millis(25)).await,
         }
     }
     let headers = job_headers(&state, &job, None);
@@ -592,18 +616,33 @@ fn journal_stream(state: Arc<AppState>, job_id: String) -> impl futures_util::St
         let mut saw_terminal = false;
         let mut buf = vec![0u8; 64 * 1024];
         loop {
+            let handle = job_handle(&state, &job_id);
+            let notified = handle.as_ref().map(|h| h.notify.notified());
+            tokio::pin!(notified);
+            if let Some(n) = notified.as_mut().as_pin_mut() {
+                n.enable();
+            }
             match file.read(&mut buf).await {
                 Ok(0) => {
                     if saw_terminal {
                         break;
                     }
-                    if !state.model_jobs.map.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&job_id) {
+                    if job_handle(&state, &job_id).is_none() {
                         saw_terminal = true;
                         continue;
                     }
-                    tokio::select! {
-                        _ = wait_for_job_event(&state, &job_id, MODEL_JOB_TAIL_FALLBACK_MS) => {}
-                        _ = tx.closed() => break,
+                    match notified.as_pin_mut() {
+                        Some(n) => {
+                            tokio::select! {
+                                _ = n => {}
+                                _ = tokio::time::sleep(std::time::Duration::from_millis(MODEL_JOB_TAIL_FALLBACK_MS)) => {}
+                                _ = tx.closed() => break,
+                            }
+                        }
+                        None => {
+                            saw_terminal = true;
+                            continue;
+                        }
                     }
                 }
                 Ok(n) => {
@@ -781,8 +820,35 @@ async fn stream_job_ws(state: Arc<AppState>, job_id: String, start_offset: u64, 
     ping_tick.tick().await;
     let mut awaiting_pong = false;
     while job.get("status").and_then(|v| v.as_str()) == Some("running") && job.get("upstreamStatus").is_none() {
+        let handle = job_handle(&state, &job_id);
+        let notified = handle.as_ref().map(|h| h.notify.notified());
+        tokio::pin!(notified);
+        if let Some(n) = notified.as_mut().as_pin_mut() {
+            n.enable();
+        }
+        let next = get_job(&state, &job_id);
+        match next {
+            Some(next) => job = next,
+            None => {
+                let _ = sink.send(axum::extract::ws::Message::Text(serde_json::to_string(&json!({ "type": "end", "status": "failed", "error": "Job not found" })).unwrap().into())).await;
+                close_ws_cleanly(sink, stream).await;
+                return;
+            }
+        }
+        if job.get("status").and_then(|v| v.as_str()) != Some("running") || job.get("upstreamStatus").is_some() {
+            break;
+        }
         tokio::select! {
-            _ = wait_for_job_event(&state, &job_id, 25) => {}
+            _ = async {
+                if let Some(n) = notified.as_pin_mut() {
+                    tokio::select! {
+                        _ = n => {}
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+                    }
+                } else {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            } => {}
             _ = ping_tick.tick() => {
                 if awaiting_pong || sink.send(axum::extract::ws::Message::Ping(bytes::Bytes::new())).await.is_err() {
                     return;
@@ -802,15 +868,6 @@ async fn stream_job_ws(state: Arc<AppState>, job_id: String, start_offset: u64, 
                 }
                 None | Some(Err(_)) => return,
                 _ => continue,
-            }
-        }
-        let next = get_job(&state, &job_id);
-        match next {
-            Some(next) => job = next,
-            None => {
-                let _ = sink.send(axum::extract::ws::Message::Text(serde_json::to_string(&json!({ "type": "end", "status": "failed", "error": "Job not found" })).unwrap().into())).await;
-                close_ws_cleanly(sink, stream).await;
-                return;
             }
         }
     }
@@ -859,6 +916,12 @@ async fn stream_job_ws(state: Arc<AppState>, job_id: String, start_offset: u64, 
     let mut saw_terminal = false;
     let mut buf = vec![0u8; 64 * 1024];
     loop {
+        let handle = job_handle(&state, &job_id);
+        let notified = handle.as_ref().map(|h| h.notify.notified());
+        tokio::pin!(notified);
+        if let Some(n) = notified.as_mut().as_pin_mut() {
+            n.enable();
+        }
         match file.read(&mut buf).await {
             Ok(n) if n > 0 => {
                 let bytes = bytes::Bytes::copy_from_slice(&buf[..n]);
@@ -870,13 +933,16 @@ async fn stream_job_ws(state: Arc<AppState>, job_id: String, start_offset: u64, 
                 if saw_terminal {
                     break;
                 }
-                let running = state.model_jobs.map.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&job_id);
-                if !running {
+                if job_handle(&state, &job_id).is_none() {
                     saw_terminal = true;
                     continue;
                 }
+                let Some(n) = notified.as_pin_mut() else {
+                    saw_terminal = true;
+                    continue;
+                };
                 tokio::select! {
-                    _ = wait_for_job_event(&state, &job_id, MODEL_JOB_TAIL_FALLBACK_MS) => {}
+                    _ = tokio::time::timeout(std::time::Duration::from_millis(MODEL_JOB_TAIL_FALLBACK_MS), n) => {}
                     _ = ping_tick.tick() => {
                         if awaiting_pong || sink.send(axum::extract::ws::Message::Ping(bytes::Bytes::new())).await.is_err() {
                             return;

@@ -289,12 +289,19 @@ impl Drop for RouteImportFlag {
 }
 
 fn try_acquire_import_flag(state: &Arc<AppState>) -> Result<RouteImportFlag, Response> {
+    if state.inlay_compress.load(Ordering::Acquire) {
+        return Err(err_json(StatusCode::CONFLICT, "Inlay compression or import is already in progress"));
+    }
     if state
         .import_in_progress
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
         return Err(err_json(StatusCode::CONFLICT, "Another import is already in progress"));
+    }
+    if state.inlay_compress.load(Ordering::Acquire) {
+        state.import_in_progress.store(false, Ordering::Release);
+        return Err(err_json(StatusCode::CONFLICT, "Inlay compression or import is already in progress"));
     }
     Ok(RouteImportFlag(state.clone()))
 }
@@ -742,12 +749,13 @@ fn snapshot_usage(state: &AppState) -> (i64, i64, i64) {
     let mut count = 0;
     let mut bytes = 0i64;
     let mut logical = 0i64;
+    let plugin_sizes = PluginStorage::all_snapshot_sizes(&state.db);
     for key in state.db.list_snapshot_keys() {
         count += 1;
         let footprint = state.db.snapshot_cost(&key).unwrap_or(0) as i64;
-        let plugin = PluginStorage::snapshot_bytes(&state.db, &snapshot_plugin_id(&key)) as i64;
-        bytes += footprint + plugin;
-        logical += state.db.kv_size(&key).unwrap_or(0) as i64 + PluginStorage::snapshot_logical_bytes(&state.db, &snapshot_plugin_id(&key)) as i64;
+        let (plugin_marginal, plugin_logical) = plugin_sizes.get(&snapshot_plugin_id(&key)).copied().unwrap_or((0, 0));
+        bytes += footprint + plugin_marginal as i64;
+        logical += state.db.kv_size(&key).unwrap_or(0) as i64 + plugin_logical as i64;
     }
     (count, bytes, logical)
 }
@@ -1648,9 +1656,11 @@ async fn asset_handler(State(state): State<Arc<AppState>>, headers: HeaderMap, P
         return res;
     }
     let if_none = headers.get("if-none-match").and_then(|v| v.to_str().ok()).map(str::to_string);
-    if key.starts_with("inlay/") {
-        let id = key.strip_prefix("inlay/").unwrap();
-        let Some(file) = inlay::read_inlay_file(&state.save_dir, id) else { return none_store() };
+    if let Some(id) = key.strip_prefix("inlay/") {
+        let save_dir = state.save_dir.clone();
+        let id = id.to_string();
+        let file = tokio::task::spawn_blocking(move || inlay::read_inlay_file(&save_dir, &id)).await.ok().flatten();
+        let Some(file) = file else { return none_store() };
         let etag = file.mtime_ms.to_string();
         // Node compares the quoted ETag (server.cjs:4437-4438).
         if if_none.as_deref() == Some(format!("\"{etag}\"").as_str()) {
@@ -1666,16 +1676,24 @@ async fn asset_handler(State(state): State<Arc<AppState>>, headers: HeaderMap, P
         }
         return res;
     }
-    if key.starts_with("inlay_thumb/") {
-        let id = key.strip_prefix("inlay_thumb/").unwrap().to_string();
-        let Some(sidecar) = inlay::read_inlay_sidecar(&state.save_dir, &id) else { return none_store() };
-        if sidecar.r#type != "image"
-            || !matches!(sidecar.ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
-        {
-            return none_store();
-        }
-        let Some(path) = inlay::resolve_inlay_file_path(&state.save_dir, &id) else { return none_store() };
-        let etag = format!("thumb-{}", stat_mtime_ms(&path).unwrap_or(0.0) as u64);
+    if let Some(id) = key.strip_prefix("inlay_thumb/") {
+        let id = id.to_string();
+        let save_dir = state.save_dir.clone();
+        let id_check = id.clone();
+        let pre = tokio::task::spawn_blocking(move || {
+            let sidecar = inlay::read_inlay_sidecar(&save_dir, &id_check)?;
+            if sidecar.r#type != "image"
+                || !matches!(sidecar.ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
+            {
+                return None;
+            }
+            let path = inlay::resolve_inlay_file_path(&save_dir, &id_check)?;
+            Some(format!("thumb-{}", stat_mtime_ms(&path).unwrap_or(0.0) as u64))
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(etag) = pre else { return none_store() };
         if if_none.as_deref() == Some(format!("\"{etag}\"").as_str()) {
             return cached_headers(&etag);
         }
@@ -1700,22 +1718,40 @@ async fn asset_handler(State(state): State<Arc<AppState>>, headers: HeaderMap, P
         }
         return none_store();
     }
-    let Some(updated_at) = state.db.kv_get_updated_at(&key) else { return none_store() };
-    let etag = updated_at.to_string();
-    if if_none.as_deref() == Some(format!("\"{etag}\"").as_str()) {
-        return cached_headers(&etag);
+    enum AssetLookup {
+        NotModified(String),
+        Payload { binary: Vec<u8>, content_type: String, etag: String },
     }
-    let Some(data) = state.db.kv_get(&key) else { return none_store() };
-    let (binary, content_type) = resolve_asset_payload(&state, &key, &data);
-    let mut res = Response::new(Body::from(binary));
-    res.headers_mut().insert("content-type", HeaderValue::from_str(&httpx::safe_asset_mime(&content_type)).unwrap());
-    res.headers_mut().insert("cache-control", HeaderValue::from_static("private, max-age=31536000, immutable"));
-    res.headers_mut().insert("x-content-type-options", HeaderValue::from_static("nosniff"));
-    res.headers_mut().insert("content-security-policy", HeaderValue::from_static("default-src 'none'; sandbox"));
-    if let Ok(v) = HeaderValue::from_str(&format!("\"{etag}\"")) {
-        res.headers_mut().insert("etag", v);
+    let state2 = state.clone();
+    let if_none_bg = if_none.clone();
+    let resolved = tokio::task::spawn_blocking(move || -> Option<AssetLookup> {
+        let updated_at = state2.db.kv_get_updated_at(&key)?;
+        let etag = updated_at.to_string();
+        if if_none_bg.as_deref() == Some(format!("\"{etag}\"").as_str()) {
+            return Some(AssetLookup::NotModified(etag));
+        }
+        let data = state2.db.kv_get(&key)?;
+        let (binary, content_type) = resolve_asset_payload(&state2, &key, &data);
+        Some(AssetLookup::Payload { binary, content_type, etag })
+    })
+    .await
+    .ok()
+    .flatten();
+    match resolved {
+        None => none_store(),
+        Some(AssetLookup::NotModified(etag)) => cached_headers(&etag),
+        Some(AssetLookup::Payload { binary, content_type, etag }) => {
+            let mut res = Response::new(Body::from(binary));
+            res.headers_mut().insert("content-type", HeaderValue::from_str(&httpx::safe_asset_mime(&content_type)).unwrap());
+            res.headers_mut().insert("cache-control", HeaderValue::from_static("private, max-age=31536000, immutable"));
+            res.headers_mut().insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+            res.headers_mut().insert("content-security-policy", HeaderValue::from_static("default-src 'none'; sandbox"));
+            if let Ok(v) = HeaderValue::from_str(&format!("\"{etag}\"")) {
+                res.headers_mut().insert("etag", v);
+            }
+            res
+        }
     }
-    res
 }
 // ── KV read / write / patch / flush / remove / list ──────────────────────────
 
@@ -2355,48 +2391,73 @@ async fn remove_route(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
     if key.starts_with("assets/") || key.starts_with("remotes/") {
         return err_json(StatusCode::CONFLICT, "asset removal must go through server-side cleanup");
     }
-    if key == DB_BLOB_KEY {
-        invalidate_db_cache(&state);
-    }
-    if key.starts_with("inlay/") {
-        let id = key.strip_prefix("inlay/").unwrap();
-        inlay::delete_inlay_file(&state.save_dir, id);
-        let _ = state.db.kv_del(&key);
-        let _ = state.db.kv_del(&format!("inlay_thumb/{id}"));
-        let _ = state.db.kv_del(&format!("inlay_info/{id}"));
-        return Json(json!({ "success": true })).into_response();
-    }
-    if key.starts_with("inlay_info/") {
-        if let Some(sidecar) = inlay::inlay_sidecar_path(&state.save_dir, key.strip_prefix("inlay_info/").unwrap()) {
-            let _ = std::fs::remove_file(sidecar);
+    match tokio::spawn(async move {
+        let _session_guard = _session_guard;
+        let _patch_guard = state.patch_lock.lock().await;
+        if let Some(resp) = import_gate(&state) {
+            return resp;
         }
+        let state2 = state.clone();
+        match tokio::task::spawn_blocking(move || {
+            if key == DB_BLOB_KEY {
+                invalidate_db_cache(&state2);
+            }
+            if let Some(id) = key.strip_prefix("inlay/") {
+                inlay::delete_inlay_file(&state2.save_dir, id);
+                let _ = state2.db.kv_del(&key);
+                let _ = state2.db.kv_del(&format!("inlay_thumb/{id}"));
+                let _ = state2.db.kv_del(&format!("inlay_info/{id}"));
+                return;
+            }
+            if let Some(id) = key.strip_prefix("inlay_info/") {
+                if let Some(sidecar) = inlay::inlay_sidecar_path(&state2.save_dir, id) {
+                    let _ = std::fs::remove_file(sidecar);
+                }
+            }
+            if is_snapshot_key(&key) {
+                let _ = state2.db.delete_snapshot(&key);
+                return;
+            }
+            let _ = state2.db.kv_del(&key);
+        })
+        .await
+        {
+            Ok(()) => Json(json!({ "success": true })).into_response(),
+            Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
     }
-    if is_snapshot_key(&key) {
-        let _ = PluginStorage::drop_snapshot(&state.db, &snapshot_plugin_id(&key));
-        let _ = state.db.kv_del(&key);
-        return Json(json!({ "success": true })).into_response();
-    }
-    let _ = state.db.kv_del(&key);
-    Json(json!({ "success": true })).into_response()
 }
 
 async fn list_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let key_prefix = headers.get("key-prefix").and_then(|v| v.to_str().ok()).unwrap_or("");
-    let data = if key_prefix == "inlay/" {
-        let mut keys: Vec<String> = inlay::list_inlay_files(&state.save_dir).into_iter().map(|entry| format!("inlay/{}", entry.id)).collect();
-        for key in state.db.kv_list("inlay/").unwrap_or_default() {
-            if !keys.contains(&key) {
-                keys.push(key);
+    let key_prefix = headers.get("key-prefix").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let state2 = state.clone();
+    match tokio::task::spawn_blocking(move || {
+        if key_prefix == "inlay/" {
+            let mut keys: Vec<String> = inlay::list_inlay_files(&state2.save_dir).into_iter().map(|entry| format!("inlay/{}", entry.id)).collect();
+            let mut seen: HashSet<String> = keys.iter().cloned().collect();
+            for key in state2.db.kv_list("inlay/").unwrap_or_default() {
+                if seen.insert(key.clone()) {
+                    keys.push(key);
+                }
             }
+            keys
+        } else {
+            state2.db.kv_list(&key_prefix).unwrap_or_default()
         }
-        keys
-    } else {
-        state.db.kv_list(key_prefix).unwrap_or_default()
-    };
-    Json(json!({ "success": true, "content": data })).into_response()
+    })
+    .await
+    {
+        Ok(data) => Json(json!({ "success": true, "content": data })).into_response(),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
+    }
 }
 
 // ── Server logs ──────────────────────────────────────────────────────────────
@@ -2409,62 +2470,78 @@ async fn logs_post_route(State(state): State<Arc<AppState>>, headers: HeaderMap,
         Ok(bytes) => bytes,
         Err(resp) => return resp,
     };
-    let parsed: Value = serde_json::from_slice(&content).unwrap_or(Value::Null);
-    let entries: Vec<Value> = if let Some(array) = parsed.as_array() {
-        array.clone()
-    } else if parsed.is_object() {
-        vec![parsed]
-    } else {
-        Vec::new()
-    };
-    if entries.is_empty() {
-        return Json(json!({ "success": true, "written": 0 })).into_response();
+    let state2 = state.clone();
+    match tokio::task::spawn_blocking(move || {
+        let parsed: Value = serde_json::from_slice(&content).unwrap_or(Value::Null);
+        let entries: Vec<Value> = if let Some(array) = parsed.as_array() {
+            array.clone()
+        } else if parsed.is_object() {
+            vec![parsed]
+        } else {
+            Vec::new()
+        };
+        if entries.is_empty() {
+            return Ok(Json(json!({ "success": true, "written": 0 })).into_response());
+        }
+        if entries.len() > 1000 {
+            return Err(err_json(StatusCode::PAYLOAD_TOO_LARGE, "too many entries (max 1000)"));
+        }
+        let prepared: Vec<Value> = entries
+            .into_iter()
+            .filter_map(|e| {
+                let mut obj = e.as_object()?.clone();
+                if !obj.get("message").is_some_and(Value::is_string) {
+                    return None;
+                }
+                obj.insert("origin".into(), json!("client"));
+                Some(Value::Object(obj))
+            })
+            .collect();
+        if prepared.is_empty() {
+            return Ok(Json(json!({ "success": true, "written": 0 })).into_response());
+        }
+        let written = state2.log_store.add_log_batch(&prepared).unwrap_or(0);
+        Ok(Json(json!({ "success": true, "written": written })).into_response())
+    })
+    .await
+    {
+        Ok(Ok(resp)) | Ok(Err(resp)) => resp,
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
     }
-    if entries.len() > 1000 {
-        return err_json(StatusCode::PAYLOAD_TOO_LARGE, "too many entries (max 1000)");
-    }
-    let prepared: Vec<Value> = entries
-        .into_iter()
-        .filter_map(|e| {
-            let mut obj = e.as_object()?.clone();
-            if !obj.get("message").is_some_and(Value::is_string) {
-                return None;
-            }
-            obj.insert("origin".into(), json!("client"));
-            Some(Value::Object(obj))
-        })
-        .collect();
-    if prepared.is_empty() {
-        return Json(json!({ "success": true, "written": 0 })).into_response();
-    }
-    let written = state.log_store.add_log_batch(&prepared).unwrap_or(0);
-    Json(json!({ "success": true, "written": written })).into_response()
 }
 
 async fn logs_get_route(State(state): State<Arc<AppState>>, headers: HeaderMap, query: RawQuery) -> Response {
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let q = httpx::query_json(&query);
-    let csv = |name: &str| -> Vec<String> {
-        q.get(name)
-            .and_then(|v| v.as_str())
-            .map(|v| v.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect())
-            .unwrap_or_default()
-    };
-    let filter = LogFilter {
-        level: q.get("level").and_then(|v| v.as_str()).map(str::to_string),
-        origin: q.get("origin").and_then(|v| v.as_str()).map(str::to_string),
-        since: query_param_u64(&q, "since"),
-        exclude_levels: csv("exclude_levels"),
-        exclude_origins: csv("exclude_origins"),
-        exclude_background: q.get("exclude_background").and_then(|v| v.as_str()) == Some("1"),
-        before_id: query_param_i64(&q, "before_id").or_else(|| query_param_i64(&q, "beforeId")),
-        limit: query_param_i64(&q, "limit"),
-    };
-    let content = logs::query_logs(&state.log_store, &filter);
-    let total = logs::count_logs(&state.log_store, &filter);
-    Json(json!({ "success": true, "content": content, "total": total })).into_response()
+    let state2 = state.clone();
+    match tokio::task::spawn_blocking(move || {
+        let q = httpx::query_json(&query);
+        let csv = |name: &str| -> Vec<String> {
+            q.get(name)
+                .and_then(|v| v.as_str())
+                .map(|v| v.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect())
+                .unwrap_or_default()
+        };
+        let filter = LogFilter {
+            level: q.get("level").and_then(|v| v.as_str()).map(str::to_string),
+            origin: q.get("origin").and_then(|v| v.as_str()).map(str::to_string),
+            since: query_param_u64(&q, "since"),
+            exclude_levels: csv("exclude_levels"),
+            exclude_origins: csv("exclude_origins"),
+            exclude_background: q.get("exclude_background").and_then(|v| v.as_str()) == Some("1"),
+            before_id: query_param_i64(&q, "before_id").or_else(|| query_param_i64(&q, "beforeId")),
+            limit: query_param_i64(&q, "limit"),
+        };
+        let content = logs::query_logs(&state2.log_store, &filter);
+        let total = logs::count_logs(&state2.log_store, &filter);
+        json!({ "success": true, "content": content, "total": total })
+    })
+    .await
+    {
+        Ok(val) => Json(val).into_response(),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
+    }
 }
 
 async fn logs_delete_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -2475,8 +2552,15 @@ async fn logs_delete_route(State(state): State<Arc<AppState>>, headers: HeaderMa
     if let Err(fail) = auth::check_active_session(&state, &headers, opts) {
         return auth_resp(fail);
     }
-    let _ = state.log_store.clear();
-    Json(json!({ "success": true })).into_response()
+    let state2 = state.clone();
+    match tokio::task::spawn_blocking(move || {
+        let _ = state2.log_store.clear();
+    })
+    .await
+    {
+        Ok(()) => Json(json!({ "success": true })).into_response(),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
+    }
 }
 
 // ── Request logs ─────────────────────────────────────────────────────────────
@@ -2489,54 +2573,88 @@ async fn request_logs_post_route(State(state): State<Arc<AppState>>, headers: He
         Ok(bytes) => bytes,
         Err(resp) => return resp,
     };
-    let parsed: Value = serde_json::from_slice(&content).unwrap_or(Value::Null);
-    let entries: Vec<Value> = if let Some(array) = parsed.as_array() { array.clone() } else { vec![parsed] };
-    let written = state.request_log_store.add_batch(&entries).unwrap_or(0);
-    Json(json!({ "success": true, "written": written })).into_response()
+    let state2 = state.clone();
+    match tokio::task::spawn_blocking(move || {
+        let parsed: Value = serde_json::from_slice(&content).unwrap_or(Value::Null);
+        let entries: Vec<Value> = if let Some(array) = parsed.as_array() { array.clone() } else { vec![parsed] };
+        let written = state2.request_log_store.add_batch(&entries).unwrap_or(0);
+        json!({ "success": true, "written": written })
+    })
+    .await
+    {
+        Ok(val) => Json(val).into_response(),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
+    }
 }
 
 async fn request_logs_get_route(State(state): State<Arc<AppState>>, headers: HeaderMap, query: RawQuery) -> Response {
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let q = httpx::query_json(&query);
-    let with_bodies = q.get("bodies").and_then(|v| v.as_str()) == Some("1");
-    let content = state.request_log_store.query(&q, with_bodies);
-    let total = state.request_log_store.count(&q);
-    Json(json!({ "success": true, "content": content, "total": total })).into_response()
+    let state2 = state.clone();
+    match tokio::task::spawn_blocking(move || {
+        let q = httpx::query_json(&query);
+        let with_bodies = q.get("bodies").and_then(|v| v.as_str()) == Some("1");
+        let content = state2.request_log_store.query(&q, with_bodies);
+        let total = state2.request_log_store.count(&q);
+        json!({ "success": true, "content": content, "total": total })
+    })
+    .await
+    {
+        Ok(val) => Json(val).into_response(),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
+    }
 }
 
 async fn request_logs_usage_route(State(state): State<Arc<AppState>>, headers: HeaderMap, query: RawQuery) -> Response {
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let q = httpx::query_json(&query);
-    let mut usage = state.request_log_store.usage(&q);
-    if let Some(map) = usage.as_object_mut() {
-        map.insert("dimensions".into(), state.request_log_store.usage_dimensions());
-        map.insert("success".into(), json!(true));
+    let state2 = state.clone();
+    match tokio::task::spawn_blocking(move || {
+        let q = httpx::query_json(&query);
+        let mut usage = state2.request_log_store.usage(&q);
+        if let Some(map) = usage.as_object_mut() {
+            map.insert("dimensions".into(), state2.request_log_store.usage_dimensions());
+            map.insert("success".into(), json!(true));
+        }
+        usage
+    })
+    .await
+    {
+        Ok(usage) => Json(usage).into_response(),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
     }
-    Json(usage).into_response()
 }
 
 async fn request_logs_stats_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let mut out = state.request_log_store.storage_stats();
-    if let Some(map) = out.as_object_mut() {
-        map.insert("success".into(), json!(true));
+    let state2 = state.clone();
+    match tokio::task::spawn_blocking(move || {
+        let mut out = state2.request_log_store.storage_stats();
+        if let Some(map) = out.as_object_mut() {
+            map.insert("success".into(), json!(true));
+        }
+        out
+    })
+    .await
+    {
+        Ok(out) => Json(out).into_response(),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
     }
-    Json(out).into_response()
 }
 
 async fn request_logs_get_one_route(State(state): State<Arc<AppState>>, headers: HeaderMap, Path(id): Path<i64>) -> Response {
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    match state.request_log_store.get(id) {
-        Some(entry) => Json(json!({ "success": true, "content": entry })).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
+    let state2 = state.clone();
+    match tokio::task::spawn_blocking(move || state2.request_log_store.get(id)).await {
+        Ok(Some(entry)) => Json(json!({ "success": true, "content": entry })).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
     }
 }
 
@@ -2551,12 +2669,20 @@ async fn request_logs_delete_route(State(state): State<Arc<AppState>>, headers: 
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
-    let _ = state.request_log_store.clear();
-    // Statistics outlive the bodies, so wiping them is opt-in (usage=1).
-    if httpx::query_json(&query).get("usage").and_then(|v| v.as_str()) == Some("1") {
-        let _ = state.request_log_store.clear_usage();
+    let state2 = state.clone();
+    match tokio::task::spawn_blocking(move || {
+        let _session_guard = _session_guard;
+        let _ = state2.request_log_store.clear();
+        // Statistics outlive the bodies, so wiping them is opt-in (usage=1).
+        if httpx::query_json(&query).get("usage").and_then(|v| v.as_str()) == Some("1") {
+            let _ = state2.request_log_store.clear_usage();
+        }
+    })
+    .await
+    {
+        Ok(()) => Json(json!({ "success": true })).into_response(),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
     }
-    Json(json!({ "success": true })).into_response()
 }
 
 // ── Plugin storage ───────────────────────────────────────────────────────────
@@ -2565,11 +2691,19 @@ async fn plugin_storage_index_route(State(state): State<Arc<AppState>>, headers:
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let entries: Vec<Value> = PluginStorage::list(&state.db)
-        .into_iter()
-        .map(|(key, size)| json!({ "key": key, "size": size }))
-        .collect();
-    Json(json!({ "entries": entries, "migrated": PluginStorage::is_migrated(&state.db) })).into_response()
+    let state2 = state.clone();
+    match tokio::task::spawn_blocking(move || {
+        let entries: Vec<Value> = PluginStorage::list(&state2.db)
+            .into_iter()
+            .map(|(key, size)| json!({ "key": key, "size": size }))
+            .collect();
+        json!({ "entries": entries, "migrated": PluginStorage::is_migrated(&state2.db) })
+    })
+    .await
+    {
+        Ok(val) => Json(val).into_response(),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
+    }
 }
 
 async fn plugin_storage_all_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -2636,8 +2770,8 @@ async fn manifests_stats_route(State(state): State<Arc<AppState>>, headers: Head
         return auth_resp(fail);
     }
     let state2 = state.clone();
-    let runtime = db_cache_cached(&state).map(|db| manifests::asset_manifest_summary(&db));
     let out = tokio::task::spawn_blocking(move || {
+        let runtime = db_cache_cached(&state2).map(|db| manifests::asset_manifest_summary(&db));
         let mut out = state2.manifests.stats();
         if let Some(map) = out.as_object_mut() {
             map.insert("migration".into(), Value::Array(state2.manifests.list_migration_state()));
@@ -2657,15 +2791,15 @@ async fn manifests_owner_get_route(State(state): State<Arc<AppState>>, headers: 
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let Some(descriptor) = state.manifests.get_live_descriptor(&kind, &owner_id) else {
+    let state2 = state.clone();
+    let descriptor = tokio::task::spawn_blocking(move || state2.manifests.get_live_descriptor(&kind, &owner_id))
+        .await
+        .ok()
+        .flatten();
+    let Some(descriptor) = descriptor else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "Asset manifest owner not found" }))).into_response();
     };
-    let mut value = descriptor_to_value(&descriptor);
-    if let Some(map) = value.as_object_mut() {
-        map.insert("ownerKind".into(), json!(kind));
-        map.insert("ownerId".into(), json!(owner_id));
-    }
-    Json(value).into_response()
+    Json(descriptor_to_value(&descriptor)).into_response()
 }
 
 fn descriptor_to_value(descriptor: &Descriptor) -> Value {
@@ -2683,11 +2817,18 @@ async fn manifests_page_route(State(state): State<Arc<AppState>>, headers: Heade
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let q = httpx::query_json(&query);
-    let offset = query_param_i64(&q, "offset").unwrap_or(0);
-    let limit = query_param_i64(&q, "limit").unwrap_or(200);
-    let search = q.get("search").and_then(|v| v.as_str()).unwrap_or("");
-    match state.manifests.get_page(&manifest_id, offset, limit, search) {
+    let state2 = state.clone();
+    let page = tokio::task::spawn_blocking(move || {
+        let q = httpx::query_json(&query);
+        let offset = query_param_i64(&q, "offset").unwrap_or(0);
+        let limit = query_param_i64(&q, "limit").unwrap_or(200);
+        let search = q.get("search").and_then(|v| v.as_str()).unwrap_or("");
+        state2.manifests.get_page(&manifest_id, offset, limit, search)
+    })
+    .await
+    .ok()
+    .flatten();
+    match page {
         Some(page) => {
             let mut res = Json(page).into_response();
             res.headers_mut().insert("cache-control", HeaderValue::from_static("private, max-age=31536000, immutable"));
@@ -2712,12 +2853,15 @@ async fn manifests_resolve_route(State(state): State<Arc<AppState>>, headers: He
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|v| v.as_str()).map(str::to_string).collect())
         .unwrap_or_default();
-    if owners.len() > 200 || names.len() > 1000 {
-        return err_json(StatusCode::PAYLOAD_TOO_LARGE, "Too many asset manifest owners or names");
+    if owners.len() > 200 || names.len() > 1000 || names.iter().any(|n| n.len() > 512) {
+        return err_json(StatusCode::PAYLOAD_TOO_LARGE, "Too many or oversized asset manifest owners or names");
     }
-    let max_distance = body.get("maxDistance").and_then(|v| v.as_u64()).unwrap_or(4) as u32;
-    let (resolved, fuzzy) = state.manifests.resolve_names(&owners, &names, max_distance);
-    Json(json!({ "resolved": resolved, "fuzzy": fuzzy })).into_response()
+    let max_distance = body.get("maxDistance").and_then(|v| v.as_u64()).unwrap_or(4).min(64) as u32;
+    let state2 = state.clone();
+    match tokio::task::spawn_blocking(move || state2.manifests.resolve_names(&owners, &names, max_distance)).await {
+        Ok((resolved, fuzzy)) => Json(json!({ "resolved": resolved, "fuzzy": fuzzy })).into_response(),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
+    }
 }
 
 async fn manifests_owner_patch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, Path((kind, owner_id)): Path<(String, String)>, body: Json<Value>) -> Response {
@@ -2729,74 +2873,101 @@ async fn manifests_owner_patch_route(State(state): State<Arc<AppState>>, headers
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
-    let _patch_guard = state.patch_lock.lock().await;
-    // ensureDatabaseCache(): the canonical cache loads (and flushes what the
-    // store holds ahead of it) before the owner is looked up.
-    if let Err(fail) = load_db_cache_if_missing(&state) {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
-    }
-    let current = db_cache_view(&state).unwrap_or_else(|| Arc::new(json!({})));
-    // locateAssetManifestOwner(): the owner must exist in the client view
-    // before the SQLite live pointer advances.
-    let Some((collection_key, index, descriptor_key, nested)) = locate_asset_manifest_owner(&current, &kind, &owner_id) else {
-        return err_json(
-            StatusCode::BAD_REQUEST,
-            &format!("Asset manifest owner not found: {kind}/{owner_id}"),
-        );
-    };
-    let expected = body.get("expectedManifestId").and_then(|v| v.as_str());
+    let expected = body.get("expectedManifestId").and_then(|v| v.as_str()).map(str::to_string);
     let operations = body.get("operations").cloned().unwrap_or(Value::Null);
-    let descriptor = match state.manifests.apply_operations(&kind, &owner_id, expected, &operations) {
-        Ok(descriptor) => descriptor,
-        Err(err) => {
-            let message = err.to_string();
-            if message.starts_with("Asset manifest revision conflict") {
-                let live = state.manifests.get_live_descriptor(&kind, &owner_id);
-                let current_json = live.as_ref().map(descriptor_to_value).map(|mut v| {
-                    if let Some(map) = v.as_object_mut() {
-                        map.insert("ownerKind".into(), json!(kind));
-                        map.insert("ownerId".into(), json!(owner_id));
-                    }
-                    v
-                });
-                return err_json_with(
-                    StatusCode::CONFLICT,
-                    &message,
-                    json!({ "current": current_json.unwrap_or(Value::Null) }),
-                );
+    match tokio::spawn(async move {
+        let _session_guard = _session_guard;
+        let _patch_guard = state.patch_lock.lock().await;
+        if let Some(resp) = import_gate(&state) {
+            return resp;
+        }
+        let state2 = state.clone();
+        let kind2 = kind.clone();
+        let owner_id2 = owner_id.clone();
+        let blocking_out = tokio::task::spawn_blocking(move || -> Result<(Arc<Value>, Value, Value, Value), Response> {
+            // ensureDatabaseCache(): the canonical cache loads (and flushes what the
+            // store holds ahead of it) before the owner is looked up.
+            if let Err(fail) = load_db_cache_if_missing(&state2) {
+                return Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail));
             }
-            return err_json(StatusCode::BAD_REQUEST, &message);
-        }
-    };
-    let enriched = {
-        let mut value = descriptor_to_value(&descriptor);
-        if let Some(map) = value.as_object_mut() {
-            map.insert("ownerKind".into(), json!(kind));
-            map.insert("ownerId".into(), json!(owner_id));
-        }
-        value
-    };
-    // replaceCachedAssetManifestDescriptor(): the client view carries the new
-    // descriptor, so a stale patch and a stale full write both conflict.
-    let Some(next) = replace_cached_asset_manifest_descriptor(&current, &collection_key, index, &descriptor_key, nested, &enriched) else {
-        return err_json(
-            StatusCode::BAD_REQUEST,
-            &format!("Asset manifest owner not found in database cache: {kind}/{owner_id}"),
-        );
-    };
-    let patch = json!([{ "op": "replace", "path": format!("/{collection_key}"), "value": next[&collection_key].clone() }]);
-    let prev_gen = state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).gen;
-    state.patch_cache.lock().await.update(&current, &next, &patch, prev_gen);
-    let next_gen = {
-        let mut cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.set_db(next.clone());
-        cache.gen
-    };
-    state.patch_cache.lock().await.adopt_gen(next_gen);
-    let etag = compute_db_etag(&state, &next);
-    *state.db_etag.lock().unwrap_or_else(|e| e.into_inner()) = Some(etag);
-    schedule_db_persist(state.clone(), "asset-manifest");
-    Json(enriched).into_response()
+            let current = db_cache_view(&state2).unwrap_or_else(|| Arc::new(json!({})));
+            // locateAssetManifestOwner(): the owner must exist in the client view
+            // before the SQLite live pointer advances.
+            let Some((collection_key, index, descriptor_key, nested)) = locate_asset_manifest_owner(&current, &kind2, &owner_id2) else {
+                return Err(err_json(
+                    StatusCode::BAD_REQUEST,
+                    &format!("Asset manifest owner not found: {kind2}/{owner_id2}"),
+                ));
+            };
+            let descriptor = match state2.manifests.apply_operations(&kind2, &owner_id2, expected.as_deref(), &operations) {
+                Ok(descriptor) => descriptor,
+                Err(err) => {
+                    let message = err.to_string();
+                    if message.starts_with("Asset manifest revision conflict") {
+                        let live = state2.manifests.get_live_descriptor(&kind2, &owner_id2);
+                        let current_json = live.as_ref().map(descriptor_to_value).map(|mut v| {
+                            if let Some(map) = v.as_object_mut() {
+                                map.insert("ownerKind".into(), json!(kind2));
+                                map.insert("ownerId".into(), json!(owner_id2));
+                            }
+                            v
+                        });
+                        return Err(err_json_with(
+                            StatusCode::CONFLICT,
+                            &message,
+                            json!({ "current": current_json.unwrap_or(Value::Null) }),
+                        ));
+                    }
+                    return Err(err_json(StatusCode::BAD_REQUEST, &message));
+                }
+            };
+            let enriched = {
+                let mut value = descriptor_to_value(&descriptor);
+                if let Some(map) = value.as_object_mut() {
+                    map.insert("ownerKind".into(), json!(kind2));
+                    map.insert("ownerId".into(), json!(owner_id2));
+                }
+                value
+            };
+            // replaceCachedAssetManifestDescriptor(): the client view carries the new
+            // descriptor, so a stale patch and a stale full write both conflict.
+            let Some(next) = replace_cached_asset_manifest_descriptor(&current, &collection_key, index, &descriptor_key, nested, &enriched) else {
+                return Err(err_json(
+                    StatusCode::BAD_REQUEST,
+                    &format!("Asset manifest owner not found in database cache: {kind2}/{owner_id2}"),
+                ));
+            };
+            let patch = json!([{ "op": "replace", "path": format!("/{collection_key}"), "value": next[&collection_key].clone() }]);
+            Ok((current, next, patch, enriched))
+        })
+        .await;
+        let (current, next, patch, enriched) = match blocking_out {
+            Ok(Ok(ok)) => ok,
+            Ok(Err(resp)) => return resp,
+            Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
+        };
+        let prev_gen = state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).gen;
+        state.patch_cache.lock().await.update(&current, &next, &patch, prev_gen);
+        let next_gen = {
+            let mut cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.set_db(next.clone());
+            cache.gen
+        };
+        state.patch_cache.lock().await.adopt_gen(next_gen);
+        let state_bg = state.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let etag = compute_db_etag(&state_bg, &next);
+            *state_bg.db_etag.lock().unwrap_or_else(|e| e.into_inner()) = Some(etag);
+            schedule_db_persist(state_bg, "asset-manifest");
+        })
+        .await;
+        Json(enriched).into_response()
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
+    }
 }
 
 /// locateAssetManifestOwner: which collection entry holds this owner and
@@ -3184,12 +3355,13 @@ async fn db_stats_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         let mut prefixes = serde_json::Map::new();
         prefixes.insert(DB_BLOB_KEY.into(), json!({ "totalSize": db_blob_size, "count": if db_blob_size > 0 { 1 } else { 0 } }));
         let backup_keys = state.db.kv_list(DB_BACKUP_PREFIX).unwrap_or_default();
+        let plugin_sizes = PluginStorage::all_snapshot_sizes(&state.db);
         let mut backup_total = 0i64;
         let mut backup_oldest: Option<i64> = None;
         let mut backup_newest: Option<i64> = None;
         for key in &backup_keys {
             let logical = if is_snapshot_key(key) {
-                PluginStorage::snapshot_logical_bytes(&state.db, &snapshot_plugin_id(key)) as i64
+                plugin_sizes.get(&snapshot_plugin_id(key)).map(|s| s.1).unwrap_or(0) as i64
             } else { 0 };
             let size = state.db.kv_size(key).unwrap_or(0) as i64 + logical;
             backup_total += size;
@@ -3625,6 +3797,7 @@ async fn db_snapshots_route(State(state): State<Arc<AppState>>, headers: HeaderM
     }
     let state2 = state.clone();
     match tokio::task::spawn_blocking(move || {
+        let plugin_sizes = PluginStorage::all_snapshot_sizes(&state2.db);
         let mut out: Vec<Value> = state2
             .db
             .kv_list(DB_BACKUP_PREFIX)
@@ -3633,7 +3806,8 @@ async fn db_snapshots_route(State(state): State<Arc<AppState>>, headers: HeaderM
             .filter(|key| is_snapshot_key(key))
             .map(|key| {
                 let ts = key.strip_prefix(DB_BACKUP_PREFIX).and_then(|s| s.strip_suffix(".bin")).and_then(|s| s.parse::<i64>().ok()).map(|s| s * 100);
-                let size = state2.db.kv_size(key).unwrap_or(0) as i64 + PluginStorage::snapshot_logical_bytes(&state2.db, &snapshot_plugin_id(key)) as i64;
+                let size = state2.db.kv_size(key).unwrap_or(0) as i64
+                    + plugin_sizes.get(&snapshot_plugin_id(key)).map(|s| s.1).unwrap_or(0) as i64;
                 json!({ "key": key, "size": size, "timestamp": ts })
             })
             .collect();
@@ -3663,9 +3837,27 @@ async fn db_snapshot_delete_route(State(state): State<Arc<AppState>>, headers: H
     if !is_snapshot_key(&key) {
         return err_json(StatusCode::BAD_REQUEST, "Invalid snapshot key");
     }
-    let _ = PluginStorage::drop_snapshot(&state.db, &snapshot_plugin_id(&key));
-    let _ = state.db.kv_del(&key);
-    Json(json!({ "ok": true })).into_response()
+    match tokio::spawn(async move {
+        let _session_guard = _session_guard;
+        let _patch_guard = state.patch_lock.lock().await;
+        if let Some(resp) = import_gate(&state) {
+            return resp;
+        }
+        let state2 = state.clone();
+        match tokio::task::spawn_blocking(move || {
+            let _ = state2.db.delete_snapshot(&key);
+        })
+        .await
+        {
+            Ok(()) => Json(json!({ "ok": true })).into_response(),
+            Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
+    }
 }
 
 fn snapshot_limits(state: &AppState) -> (i64, i64) {
@@ -4001,28 +4193,33 @@ async fn backup_server_list_route(State(state): State<Arc<AppState>>, headers: H
         return auth_resp(fail);
     }
     let dir = backups_dir(&state).await;
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Json(json!({ "backups": [] })).into_response();
-    };
-    let mut backups: Vec<Value> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !is_backup_filename(&name) {
-            continue;
+    let backups = tokio::task::spawn_blocking(move || {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut backups: Vec<Value> = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !is_backup_filename(&name) {
+                continue;
+            }
+            let Ok(stat) = std::fs::metadata(entry.path()) else { continue };
+            if !stat.is_file() {
+                continue;
+            }
+            let created = name
+                .strip_prefix("risu-backup-")
+                .and_then(|s| s.strip_suffix(".bin"))
+                .and_then(|s| s.parse::<i64>().ok())
+                .map(|v| v as f64)
+                .or_else(|| stat_mtime_ms(&entry.path()));
+            backups.push(json!({ "filename": name, "size": stat.len(), "createdAt": created }));
         }
-        let Ok(stat) = std::fs::metadata(entry.path()) else { continue };
-        if !stat.is_file() {
-            continue;
-        }
-        let created = name
-            .strip_prefix("risu-backup-")
-            .and_then(|s| s.strip_suffix(".bin"))
-            .and_then(|s| s.parse::<i64>().ok())
-            .map(|v| v as f64)
-            .or_else(|| stat_mtime_ms(&entry.path()));
-        backups.push(json!({ "filename": name, "size": stat.len(), "createdAt": created }));
-    }
-    backups.sort_by(|a, b| (b["createdAt"].as_f64().unwrap_or(0.0)).total_cmp(&a["createdAt"].as_f64().unwrap_or(0.0)));
+        backups.sort_by(|a, b| (b["createdAt"].as_f64().unwrap_or(0.0)).total_cmp(&a["createdAt"].as_f64().unwrap_or(0.0)));
+        backups
+    })
+    .await
+    .unwrap_or_default();
     Json(json!({ "backups": backups })).into_response()
 }
 
@@ -4065,10 +4262,16 @@ async fn backup_server_delete_route(State(state): State<Arc<AppState>>, headers:
     if !is_backup_filename(&filename) {
         return err_json(StatusCode::BAD_REQUEST, "Invalid backup filename");
     }
-    match std::fs::remove_file(backups_dir(&state).await.join(&filename)) {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => err_json(StatusCode::NOT_FOUND, "Backup file not found"),
-        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Delete failed"),
+    let path = backups_dir(&state).await.join(&filename);
+    match tokio::task::spawn_blocking(move || {
+        let _session_guard = _session_guard;
+        std::fs::remove_file(path)
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => err_json(StatusCode::NOT_FOUND, "Backup file not found"),
+        Ok(Err(_)) | Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Delete failed"),
     }
 }
 
@@ -4342,43 +4545,51 @@ async fn chat_content_get_route(
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    ensure_chat_store(&state);
     let expected_chat_id = headers.get("x-chat-id").and_then(|v| v.to_str().ok()).map(str::to_string);
     let chat_index: usize = chat_index.parse().unwrap_or(usize::MAX);
-    if let Some(expected) = &expected_chat_id {
-        if let Some(char_chats) = state.chat_store.chats_of(&cha_id) {
-            if let Some(chat) = char_chats.get(expected).cloned() {
-                let mut chat = chat;
-                if !restore_cold_storage_chat(&state.db, &mut chat) {
-                    return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Cold storage restore failed");
+    let state2 = state.clone();
+    match tokio::task::spawn_blocking(move || {
+        ensure_chat_store(&state2);
+        if let Some(expected) = &expected_chat_id {
+            if let Some(char_chats) = state2.chat_store.chats_of(&cha_id) {
+                if let Some(chat) = char_chats.get(expected).cloned() {
+                    let mut chat = chat;
+                    if !restore_cold_storage_chat(&state2.db, &mut chat) {
+                        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Cold storage restore failed");
+                    }
+                    return send_chat_content(&headers, chat);
                 }
-                return send_chat_content(&headers, chat);
             }
         }
-    }
-    let Some(raw) = state.db.kv_get(DB_BLOB_KEY) else {
-        return err_json(StatusCode::NOT_FOUND, "Database not found");
-    };
-    let Ok(db_obj) = decode_risu_save(&raw) else {
-        return err_json(StatusCode::NOT_FOUND, "Database not found");
-    };
-    let character = db_obj
-        .get("characters")
-        .and_then(|c| c.as_array())
-        .and_then(|chars| chars.iter().find(|c| c.get("chaId").and_then(|v| v.as_str()) == Some(cha_id.as_str())));
-    let Some(chat) = character.and_then(|c| c.get("chats").and_then(|c| c.as_array())).and_then(|chats| chats.get(chat_index).cloned()) else {
-        return err_json(StatusCode::NOT_FOUND, "Chat not found");
-    };
-    if let Some(expected) = &expected_chat_id {
-        if chat.get("id").and_then(|v| v.as_str()) != Some(expected.as_str()) {
-            return err_json(StatusCode::CONFLICT, "Chat ID mismatch — index may have shifted");
+        let Some(raw) = state2.db.kv_get(DB_BLOB_KEY) else {
+            return err_json(StatusCode::NOT_FOUND, "Database not found");
+        };
+        let Ok(db_obj) = decode_risu_save(&raw) else {
+            return err_json(StatusCode::NOT_FOUND, "Database not found");
+        };
+        let character = db_obj
+            .get("characters")
+            .and_then(|c| c.as_array())
+            .and_then(|chars| chars.iter().find(|c| c.get("chaId").and_then(|v| v.as_str()) == Some(cha_id.as_str())));
+        let Some(chat) = character.and_then(|c| c.get("chats").and_then(|c| c.as_array())).and_then(|chats| chats.get(chat_index).cloned()) else {
+            return err_json(StatusCode::NOT_FOUND, "Chat not found");
+        };
+        if let Some(expected) = &expected_chat_id {
+            if chat.get("id").and_then(|v| v.as_str()) != Some(expected.as_str()) {
+                return err_json(StatusCode::CONFLICT, "Chat ID mismatch — index may have shifted");
+            }
         }
+        let mut chat = chat;
+        if !restore_cold_storage_chat(&state2.db, &mut chat) {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Cold storage restore failed");
+        }
+        send_chat_content(&headers, chat)
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
     }
-    let mut chat = chat;
-    if !restore_cold_storage_chat(&state.db, &mut chat) {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Cold storage restore failed");
-    }
-    send_chat_content(&headers, chat)
 }
 
 async fn chat_content_post_route(
@@ -4399,82 +4610,99 @@ async fn chat_content_post_route(
         return resp;
     }
     let expected_chat_id = headers.get("x-chat-id").and_then(|v| v.to_str().ok()).map(str::to_string);
+    let is_gzip = headers.get("content-encoding").and_then(|v| v.to_str().ok()) == Some("gzip");
+    let delta_base = read_chat_delta_base(&headers);
     let bytes = match read_body_limited(&headers, body, httpx::JSON_LIMIT).await {
         Ok(b) => b,
         Err(resp) => return resp,
     };
-    // content-encoding: gzip — the client compresses big saves.
-    let bytes = if headers.get("content-encoding").and_then(|v| v.to_str().ok()) == Some("gzip") {
-        const CHAT_MAX_GUNZIP_BYTES: usize = 256 * 1024 * 1024;
-        let mut inflated = Vec::new();
-        match flate2::read::MultiGzDecoder::new(bytes.as_slice())
-            .take((CHAT_MAX_GUNZIP_BYTES + 1) as u64)
-            .read_to_end(&mut inflated)
-        {
-            Ok(_) if inflated.len() > CHAT_MAX_GUNZIP_BYTES => {
-                return err_json(StatusCode::PAYLOAD_TOO_LARGE, "Compressed chat payload exceeds maximum allowed size");
-            }
-            Ok(_) => inflated,
-            Err(_) => return err_json(StatusCode::BAD_REQUEST, "Invalid binary chat data"),
+    let _ = chat_index;
+    match tokio::spawn(async move {
+        let _session_guard = _session_guard;
+        let _patch_guard = state.patch_lock.lock().await;
+        if let Some(resp) = import_gate(&state) {
+            return resp;
         }
-    } else {
-        bytes
-    };
-    let mut chat_data: Value = match decode_risu_save(&bytes) {
-        Ok(v) => normalize_json(&v),
-        Err(_) => match serde_json::from_slice(&bytes) {
-            Ok(v) => normalize_json(&v),
-            Err(_) => return err_json(StatusCode::BAD_REQUEST, "Invalid binary chat data"),
-        },
-    };
-    let Some(expected) = expected_chat_id else {
-        return err_json(StatusCode::BAD_REQUEST, "Chat data and x-chat-id required");
-    };
-    if chat_data.get("message").and_then(|m| m.as_array()).is_none() && chat_data.get("name").is_none() {
-        return err_json(StatusCode::BAD_REQUEST, "Chat data and x-chat-id required");
-    }
-    let delta_base = read_chat_delta_base(&headers);
-    if delta_base.is_some() && chat_data.get("message").and_then(|m| m.as_array()).is_none() {
-        return err_json_with(StatusCode::CONFLICT, "Chat delta base does not match", json!({ "code": "CHAT_DELTA_BASE_MISMATCH" }));
-    }
-    let _patch_guard = state.patch_lock.lock().await;
-    if let Some(resp) = import_gate(&state) {
-        return resp;
-    }
-    ensure_chat_store(&state);
-    if let Some((count, fp)) = delta_base {
-        let stored = state.chat_store.get_chat(&cha_id, &expected);
-        let stored = match stored {
-            Some(mut s) => {
-                if restore_cold_storage_chat(&state.db, &mut s) {
-                    s
-                } else {
-                    return err_json_with(StatusCode::CONFLICT, "Chat delta base does not match", json!({ "code": "CHAT_DELTA_BASE_MISMATCH" }));
+        let state2 = state.clone();
+        match tokio::task::spawn_blocking(move || {
+            // content-encoding: gzip — the client compresses big saves.
+            let bytes = if is_gzip {
+                const CHAT_MAX_GUNZIP_BYTES: usize = 256 * 1024 * 1024;
+                let mut inflated = Vec::new();
+                match flate2::read::MultiGzDecoder::new(bytes.as_slice())
+                    .take((CHAT_MAX_GUNZIP_BYTES + 1) as u64)
+                    .read_to_end(&mut inflated)
+                {
+                    Ok(_) if inflated.len() > CHAT_MAX_GUNZIP_BYTES => {
+                        return err_json(StatusCode::PAYLOAD_TOO_LARGE, "Compressed chat payload exceeds maximum allowed size");
+                    }
+                    Ok(_) => inflated,
+                    Err(_) => return err_json(StatusCode::BAD_REQUEST, "Invalid binary chat data"),
                 }
+            } else {
+                bytes
+            };
+            let mut chat_data: Value = match decode_risu_save(&bytes) {
+                Ok(v) => normalize_json(&v),
+                Err(_) => match serde_json::from_slice(&bytes) {
+                    Ok(v) => normalize_json(&v),
+                    Err(_) => return err_json(StatusCode::BAD_REQUEST, "Invalid binary chat data"),
+                },
+            };
+            let Some(expected) = expected_chat_id else {
+                return err_json(StatusCode::BAD_REQUEST, "Chat data and x-chat-id required");
+            };
+            if chat_data.get("message").and_then(|m| m.as_array()).is_none() && chat_data.get("name").is_none() {
+                return err_json(StatusCode::BAD_REQUEST, "Chat data and x-chat-id required");
             }
-            None => {
+            if delta_base.is_some() && chat_data.get("message").and_then(|m| m.as_array()).is_none() {
                 return err_json_with(StatusCode::CONFLICT, "Chat delta base does not match", json!({ "code": "CHAT_DELTA_BASE_MISMATCH" }));
             }
-        };
-        if !chat_prefix_matches(&stored, &(count, fp.clone())) {
-            return err_json_with(StatusCode::CONFLICT, "Chat delta base does not match", json!({ "code": "CHAT_DELTA_BASE_MISMATCH" }));
+            ensure_chat_store(&state2);
+            if let Some((count, fp)) = delta_base {
+                let stored = state2.chat_store.get_chat(&cha_id, &expected);
+                let stored = match stored {
+                    Some(mut s) => {
+                        if restore_cold_storage_chat(&state2.db, &mut s) {
+                            s
+                        } else {
+                            return err_json_with(StatusCode::CONFLICT, "Chat delta base does not match", json!({ "code": "CHAT_DELTA_BASE_MISMATCH" }));
+                        }
+                    }
+                    None => {
+                        return err_json_with(StatusCode::CONFLICT, "Chat delta base does not match", json!({ "code": "CHAT_DELTA_BASE_MISMATCH" }));
+                    }
+                };
+                if !chat_prefix_matches(&stored, &(count, fp)) {
+                    return err_json_with(StatusCode::CONFLICT, "Chat delta base does not match", json!({ "code": "CHAT_DELTA_BASE_MISMATCH" }));
+                }
+                let prefix: Vec<Value> = stored.get("message").and_then(|m| m.as_array()).unwrap().iter().take(count as usize).cloned().collect();
+                let Some(incoming) = chat_data.get("message").and_then(|m| m.as_array()).cloned() else {
+                    return err_json_with(StatusCode::CONFLICT, "Chat delta base does not match", json!({ "code": "CHAT_DELTA_BASE_MISMATCH" }));
+                };
+                if let Some(obj) = chat_data.as_object_mut() {
+                    obj.insert("message".into(), Value::Array(prefix.into_iter().chain(incoming).collect()));
+                }
+            }
+            state2.chat_store.set_chat(&cha_id, &expected, chat_data);
+            // recordChatPost reads dbCache as it stands — a cold load here would
+            // rebuild the store and drop the body just posted.
+            let listed_in = db_cache_cached(&state2);
+            state2.chat_store.record_chat_post(listed_in.as_deref(), &cha_id, &expected);
+            schedule_db_persist(state2, "chat-content");
+            Json(json!({ "success": true })).into_response()
+        })
+        .await
+        {
+            Ok(resp) => resp,
+            Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
         }
-        let prefix: Vec<Value> = stored.get("message").and_then(|m| m.as_array()).unwrap().iter().take(count as usize).cloned().collect();
-        let Some(incoming) = chat_data.get("message").and_then(|m| m.as_array()).cloned() else {
-            return err_json_with(StatusCode::CONFLICT, "Chat delta base does not match", json!({ "code": "CHAT_DELTA_BASE_MISMATCH" }));
-        };
-        if let Some(obj) = chat_data.as_object_mut() {
-            obj.insert("message".into(), Value::Array(prefix.into_iter().chain(incoming).collect()));
-        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
     }
-    state.chat_store.set_chat(&cha_id, &expected, chat_data);
-    // recordChatPost reads dbCache as it stands — a cold load here would
-    // rebuild the store and drop the body just posted.
-    let listed_in = db_cache_cached(&state);
-    state.chat_store.record_chat_post(listed_in.as_deref(), &cha_id, &expected);
-    let _ = chat_index;
-    schedule_db_persist(state.clone(), "chat-content");
-    Json(json!({ "success": true })).into_response()
 }
 
 // ── Save-folder migration ────────────────────────────────────────────────────
@@ -4837,70 +5065,79 @@ async fn inlay_references_route(State(state): State<Arc<AppState>>, headers: Hea
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    ensure_chat_store(&state);
-    let mut ref_counts: Map<String, Value> = Map::new();
-    let mut total_messages = 0usize;
-    let mut chats = 0usize;
-    for (_, char_chats) in state.chat_store.all_chats() {
-        let list: Vec<Value> = char_chats.values().cloned().collect();
-        chats += list.len();
-        let counts = add_inlay_ref_counts(&list);
-        total_messages += list.iter().filter_map(|c| c.get("message").and_then(|m| m.as_array())).map(|m| m.len()).sum::<usize>();
-        if let Value::Object(map) = counts {
-            for (id, value) in map {
-                let slot = ref_counts.entry(id).or_insert(json!(0));
-                *slot = json!(slot.as_i64().unwrap_or(0) + value.as_i64().unwrap_or(0));
-            }
-        }
-    }
-    let mut archived = 0usize;
-    let metas = match list_archive_metas(&state.db) {
-        Ok(metas) => metas,
-        Err(err) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, &format!("Inlay reference scan failed: {err}")),
-    };
-    for meta in &metas {
-        archived += 1;
-        let cha_id = meta.get("chaId").and_then(|v| v.as_str()).unwrap_or("");
-        let archived_at = meta.get("archivedAt").and_then(crate::hash::as_i64).unwrap_or(0);
-        let mut refs = meta.get("inlayRefs").cloned().unwrap_or(Value::Null);
-        let version = meta.get("inlayRefsVersion").and_then(|v| v.as_i64()).unwrap_or(0);
-        if refs.as_object().is_none() {
-            return err_json(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("archive index lacks inlay references: {}", crate::archive::archive_row_id(cha_id, archived_at)),
-            );
-        }
-        if version != INLAY_REFS_VERSION {
-            if let Ok(Some((payload, _))) = decode_archive_payload(&state.db, cha_id, archived_at) {
-                if let Some(chats) = payload.get("character").and_then(|c| c.get("chats")).and_then(|c| c.as_array()).cloned() {
-                    let counted = add_inlay_ref_counts(&chats);
-                    if counted.as_object().is_some() {
-                        let mut next = meta.as_object().unwrap().clone();
-                        next.insert("inlayRefs".into(), counted);
-                        next.insert("inlayRefsVersion".into(), json!(INLAY_REFS_VERSION));
-                        refs = next["inlayRefs"].clone();
-                        let _ = state.db.kv_set(
-                            &archive_meta_key(cha_id, archived_at),
-                            serde_json::to_string(&Value::Object(next)).unwrap().as_bytes(),
-                        );
-                    }
+    let _patch_guard = state.patch_lock.lock().await;
+    let state2 = state.clone();
+    match tokio::task::spawn_blocking(move || {
+        ensure_chat_store(&state2);
+        let mut ref_counts: Map<String, Value> = Map::new();
+        let mut total_messages = 0usize;
+        let mut chats = 0usize;
+        for (_, char_chats) in state2.chat_store.all_chats() {
+            let list: Vec<Value> = char_chats.values().cloned().collect();
+            chats += list.len();
+            let counts = add_inlay_ref_counts(&list);
+            total_messages += list.iter().filter_map(|c| c.get("message").and_then(|m| m.as_array())).map(|m| m.len()).sum::<usize>();
+            if let Value::Object(map) = counts {
+                for (id, value) in map {
+                    let slot = ref_counts.entry(id).or_insert(json!(0));
+                    *slot = json!(slot.as_i64().unwrap_or(0) + value.as_i64().unwrap_or(0));
                 }
             }
         }
-        if let Some(map) = refs.as_object() {
-            for (id, count) in map {
-                let slot = ref_counts.entry(id.clone()).or_insert(json!(0));
-                *slot = json!(slot.as_i64().unwrap_or(0) + count.as_i64().unwrap_or(0));
+        let mut archived = 0usize;
+        let metas = match list_archive_metas(&state2.db) {
+            Ok(metas) => metas,
+            Err(err) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, &format!("Inlay reference scan failed: {err}")),
+        };
+        for meta in &metas {
+            archived += 1;
+            let cha_id = meta.get("chaId").and_then(|v| v.as_str()).unwrap_or("");
+            let archived_at = meta.get("archivedAt").and_then(crate::hash::as_i64).unwrap_or(0);
+            let mut refs = meta.get("inlayRefs").cloned().unwrap_or(Value::Null);
+            let version = meta.get("inlayRefsVersion").and_then(|v| v.as_i64()).unwrap_or(0);
+            if refs.as_object().is_none() {
+                return err_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("archive index lacks inlay references: {}", crate::archive::archive_row_id(cha_id, archived_at)),
+                );
+            }
+            if version != INLAY_REFS_VERSION {
+                if let Ok(Some((payload, _))) = decode_archive_payload(&state2.db, cha_id, archived_at) {
+                    if let Some(chats) = payload.get("character").and_then(|c| c.get("chats")).and_then(|c| c.as_array()).cloned() {
+                        let counted = add_inlay_ref_counts(&chats);
+                        if counted.as_object().is_some() {
+                            let mut next = meta.as_object().unwrap().clone();
+                            next.insert("inlayRefs".into(), counted);
+                            next.insert("inlayRefsVersion".into(), json!(INLAY_REFS_VERSION));
+                            refs = next["inlayRefs"].clone();
+                            let _ = state2.db.kv_set(
+                                &archive_meta_key(cha_id, archived_at),
+                                serde_json::to_string(&Value::Object(next)).unwrap().as_bytes(),
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(map) = refs.as_object() {
+                for (id, count) in map {
+                    let slot = ref_counts.entry(id.clone()).or_insert(json!(0));
+                    *slot = json!(slot.as_i64().unwrap_or(0) + count.as_i64().unwrap_or(0));
+                }
             }
         }
+        Json(json!({
+            "scannedAt": now_ms(),
+            "totalMessages": total_messages,
+            "refCounts": Value::Object(ref_counts),
+            "sources": { "chats": chats, "archived": archived },
+        }))
+        .into_response()
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
     }
-    Json(json!({
-        "scannedAt": now_ms(),
-        "totalMessages": total_messages,
-        "refCounts": Value::Object(ref_counts),
-        "sources": { "chats": chats, "archived": archived },
-    }))
-    .into_response()
 }
 
 async fn inlays_compress_route(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Json<Value>) -> Response {
@@ -5023,22 +5260,37 @@ async fn character_archive_route(State(state): State<Arc<AppState>>, headers: He
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let _patch_guard = state.patch_lock.lock().await;
-    if let Err(fail) = flush_pending_db_unlocked(&state) {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
-    }
-    if let Err(fail) = load_db_cache_if_missing(&state) {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
-    }
-    if state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).db.is_none() {
-        return err_json_with(StatusCode::NOT_FOUND, "No database", json!({ "code": "ARCHIVE_NO_DB" }));
-    }
-    let db = db_cache_view(&state).unwrap();
     let accept_lost_chats = body.get("acceptLostChats").and_then(|v| v.as_bool()) == Some(true);
-    // server.cjs writeArchiveRow leaves fullChatStore alone: the next persist
-    // rebuilds it from the database and the character drops out there.
-    let result = write_archive_row(&state, &db, &cha_id, accept_lost_chats);
-    archive_result_response(result)
+    match tokio::spawn(async move {
+        let _session_guard = _session_guard;
+        let _patch_guard = state.patch_lock.lock().await;
+        let state2 = state.clone();
+        match tokio::task::spawn_blocking(move || {
+            if let Err(fail) = flush_pending_db_unlocked(&state2) {
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
+            }
+            if let Err(fail) = load_db_cache_if_missing(&state2) {
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
+            }
+            let Some(db) = db_cache_view(&state2) else {
+                return err_json_with(StatusCode::NOT_FOUND, "No database", json!({ "code": "ARCHIVE_NO_DB" }));
+            };
+            // server.cjs writeArchiveRow leaves fullChatStore alone: the next persist
+            // rebuilds it from the database and the character drops out there.
+            let result = write_archive_row(&state2, &db, &cha_id, accept_lost_chats);
+            archive_result_response(result)
+        })
+        .await
+        {
+            Ok(resp) => resp,
+            Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
+    }
 }
 
 async fn character_archive_batch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Json<Value>) -> Response {
@@ -5050,35 +5302,62 @@ async fn character_archive_batch_route(State(state): State<Arc<AppState>>, heade
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
-    let cha_ids: Vec<String> = body.get("chaIds").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str()).map(str::to_string).collect()).unwrap_or_default();
+    let Some(raw_ids) = body.get("chaIds").and_then(|v| v.as_array()) else {
+        return err_json_with(StatusCode::BAD_REQUEST, &format!("chaIds must be 1-{ARCHIVE_BATCH_MAX} distinct character ids"), json!({ "code": "ARCHIVE_BAD_BATCH" }));
+    };
+    if raw_ids.is_empty() || raw_ids.len() > ARCHIVE_BATCH_MAX || raw_ids.iter().any(|v| !v.is_string()) {
+        return err_json_with(StatusCode::BAD_REQUEST, &format!("chaIds must be 1-{ARCHIVE_BATCH_MAX} distinct character ids"), json!({ "code": "ARCHIVE_BAD_BATCH" }));
+    }
+    let cha_ids: Vec<String> = raw_ids.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
     let unique: HashSet<&str> = cha_ids.iter().map(String::as_str).collect();
-    if cha_ids.is_empty() || cha_ids.len() > ARCHIVE_BATCH_MAX || unique.len() != cha_ids.len() {
+    if unique.len() != cha_ids.len() {
         return err_json_with(StatusCode::BAD_REQUEST, &format!("chaIds must be 1-{ARCHIVE_BATCH_MAX} distinct character ids"), json!({ "code": "ARCHIVE_BAD_BATCH" }));
     }
     let accept_lost_chats = body.get("acceptLostChats").and_then(|v| v.as_bool()) == Some(true);
-    let _patch_guard = state.patch_lock.lock().await;
-    if let Err(fail) = flush_pending_db_unlocked(&state) {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
-    }
-    if let Err(fail) = load_db_cache_if_missing(&state) {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
-    }
-    if state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).db.is_none() {
-        return err_json_with(StatusCode::NOT_FOUND, "No database", json!({ "code": "ARCHIVE_NO_DB" }));
-    }
-    let db = db_cache_view(&state).unwrap();
-    let mut results = Vec::new();
-    for cha_id in &cha_ids {
-        if !is_archivable_cha_id(cha_id) {
-            results.push(json!({ "chaId": cha_id, "ok": false, "error": "Invalid character id", "code": "ARCHIVE_BAD_ID" }));
-            continue;
+    match tokio::spawn(async move {
+        let _session_guard = _session_guard;
+        let _patch_guard = state.patch_lock.lock().await;
+        let state2 = state.clone();
+        match tokio::task::spawn_blocking(move || {
+            if let Err(fail) = flush_pending_db_unlocked(&state2) {
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
+            }
+            if let Err(fail) = load_db_cache_if_missing(&state2) {
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
+            }
+            let Some(db) = db_cache_view(&state2) else {
+                return err_json_with(StatusCode::NOT_FOUND, "No database", json!({ "code": "ARCHIVE_NO_DB" }));
+            };
+            let mut results = Vec::new();
+            for cha_id in &cha_ids {
+                if !is_archivable_cha_id(cha_id) {
+                    results.push(json!({ "chaId": cha_id, "ok": false, "error": "Invalid character id", "code": "ARCHIVE_BAD_ID" }));
+                    continue;
+                }
+                match write_archive_row(&state2, &db, cha_id, accept_lost_chats) {
+                    Ok(stub) => results.push(json!({ "chaId": cha_id, "ok": true, "stub": stub })),
+                    Err(err) => {
+                        let mut entry = json!({ "chaId": cha_id, "ok": false, "error": err.error, "code": err.code });
+                        if !err.chats.is_empty() {
+                            entry.as_object_mut().unwrap().insert("chats".into(), json!(err.chats));
+                        }
+                        results.push(entry);
+                    }
+                }
+            }
+            Json(json!({ "ok": true, "results": results })).into_response()
+        })
+        .await
+        {
+            Ok(resp) => resp,
+            Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
         }
-        match write_archive_row(&state, &db, cha_id, accept_lost_chats) {
-            Ok(stub) => results.push(json!({ "chaId": cha_id, "ok": true, "stub": stub })),
-            Err(err) => results.push(json!({ "chaId": cha_id, "ok": false, "error": err.error, "code": err.code })),
-        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
     }
-    Json(json!({ "ok": true, "results": results })).into_response()
 }
 
 async fn character_activate_route(State(state): State<Arc<AppState>>, headers: HeaderMap, Path(cha_id): Path<String>, raw: Body) -> Response {
@@ -5097,92 +5376,110 @@ async fn character_activate_route(State(state): State<Arc<AppState>>, headers: H
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let _patch_guard = state.patch_lock.lock().await;
-    if let Err(fail) = flush_pending_db_unlocked(&state) {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
-    }
-    if let Err(fail) = load_db_cache_if_missing(&state) {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
-    }
-    if state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).db.is_none() {
-        return err_json_with(StatusCode::NOT_FOUND, "No database", json!({ "code": "ARCHIVE_NO_DB" }));
-    }
-    let db = db_cache_view(&state).unwrap();
-    if db
-        .get("characters")
-        .and_then(|c| c.as_array())
-        .map(|chars| chars.iter().any(|c| c.get("chaId").and_then(|v| v.as_str()) == Some(cha_id.as_str())))
-        .unwrap_or(false)
-    {
-        return err_json_with(StatusCode::CONFLICT, "Character is already active", json!({ "code": "ARCHIVE_ALREADY_ACTIVE" }));
-    }
-    let requested = body.get("archivedAt").and_then(crate::hash::as_i64);
-    let stub_archived = archived_stubs_of(&db).into_iter().find(|s| s.cha_id == cha_id).map(|s| s.archived_at);
-    let archived_at = requested.or(stub_archived);
-    let Some(archived_at) = archived_at.filter(|v| *v > 0) else {
-        return err_json_with(StatusCode::NOT_FOUND, "Character is not deactivated", json!({ "code": "ARCHIVE_PAYLOAD_MISSING" }));
-    };
-    let decoded = match decode_archive_payload(&state.db, &cha_id, archived_at) {
-        Ok(Some((payload, _))) => payload,
-        Ok(None) => return err_json_with(StatusCode::NOT_FOUND, "Deactivated character data is missing", json!({ "code": "ARCHIVE_PAYLOAD_MISSING" })),
-        Err(err) => return err_json_with(StatusCode::BAD_REQUEST, &err, json!({ "code": "ARCHIVE_PAYLOAD_INVALID" })),
-    };
-    let mut full = decoded.get("character").cloned().unwrap_or(Value::Null);
-    if full.get("characters").is_none() && full.is_object() {
-        // Assign missing chat ids inline (backups::assign_missing_chat_ids).
-        if let Some(chats) = full.get_mut("chats").and_then(|c| c.as_array_mut()) {
-            for chat in chats.iter_mut() {
-                let keep = chat.get("_stub").and_then(|v| v.as_bool()) == Some(true) || chat.get("id").and_then(|v| v.as_str()).is_some();
-                if !keep {
-                    chat.as_object_mut().unwrap().insert("id".into(), json!(uuid::Uuid::new_v4().to_string()));
-                }
+    match tokio::spawn(async move {
+        let _session_guard = _session_guard;
+        let _patch_guard = state.patch_lock.lock().await;
+        let state2 = state.clone();
+        match tokio::task::spawn_blocking(move || {
+            if let Err(fail) = flush_pending_db_unlocked(&state2) {
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
             }
-        }
-    }
-    let mut live_ids: HashSet<String> = HashSet::new();
-    if let Some(chars) = db.get("characters").and_then(|c| c.as_array()) {
-        for c in chars {
-            if let Some(id) = c.get("chaId").and_then(|v| v.as_str()) {
-                live_ids.insert(id.to_string());
+            if let Err(fail) = load_db_cache_if_missing(&state2) {
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
             }
-            if let Some(chats) = c.get("chats").and_then(|c| c.as_array()) {
-                for ch in chats {
-                    if let Some(id) = ch.get("id").and_then(|v| v.as_str()) {
-                        live_ids.insert(id.to_string());
+            let Some(db) = db_cache_view(&state2) else {
+                return err_json_with(StatusCode::NOT_FOUND, "No database", json!({ "code": "ARCHIVE_NO_DB" }));
+            };
+            if db
+                .get("characters")
+                .and_then(|c| c.as_array())
+                .map(|chars| chars.iter().any(|c| c.get("chaId").and_then(|v| v.as_str()) == Some(cha_id.as_str())))
+                .unwrap_or(false)
+            {
+                return err_json_with(StatusCode::CONFLICT, "Character is already active", json!({ "code": "ARCHIVE_ALREADY_ACTIVE" }));
+            }
+            let requested = body.get("archivedAt").and_then(crate::hash::as_i64);
+            let stub_archived = archived_stubs_of(&db).into_iter().find(|s| s.cha_id == cha_id).map(|s| s.archived_at);
+            let archived_at = requested.or(stub_archived);
+            let Some(archived_at) = archived_at.filter(|v| *v > 0) else {
+                return err_json_with(StatusCode::NOT_FOUND, "Character is not deactivated", json!({ "code": "ARCHIVE_PAYLOAD_MISSING" }));
+            };
+            let decoded = match decode_archive_payload(&state2.db, &cha_id, archived_at) {
+                Ok(Some((payload, _))) => payload,
+                Ok(None) => return err_json_with(StatusCode::NOT_FOUND, "Deactivated character data is missing", json!({ "code": "ARCHIVE_PAYLOAD_MISSING" })),
+                Err(err) => return err_json_with(StatusCode::BAD_REQUEST, &err, json!({ "code": "ARCHIVE_PAYLOAD_INVALID" })),
+            };
+            let mut full = decoded.get("character").cloned().unwrap_or(Value::Null);
+            if full.get("characters").is_none() && full.is_object() {
+                // Assign missing chat ids inline (backups::assign_missing_chat_ids).
+                if let Some(chats) = full.get_mut("chats").and_then(|c| c.as_array_mut()) {
+                    for chat in chats.iter_mut() {
+                        let Some(obj) = chat.as_object_mut() else { continue };
+                        let keep = obj.get("_stub").and_then(|v| v.as_bool()) == Some(true) || obj.get("id").and_then(|v| v.as_str()).is_some();
+                        if !keep {
+                            obj.insert("id".into(), json!(uuid::Uuid::new_v4().to_string()));
+                        }
                     }
                 }
             }
+            let mut live_ids: HashSet<String> = HashSet::new();
+            if let Some(chars) = db.get("characters").and_then(|c| c.as_array()) {
+                for c in chars {
+                    if let Some(id) = c.get("chaId").and_then(|v| v.as_str()) {
+                        live_ids.insert(id.to_string());
+                    }
+                    if let Some(chats) = c.get("chats").and_then(|c| c.as_array()) {
+                        for ch in chats {
+                            if let Some(id) = ch.get("id").and_then(|v| v.as_str()) {
+                                live_ids.insert(id.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            let mut own_ids: HashSet<String> = HashSet::new();
+            own_ids.insert(cha_id.clone());
+            if let Some(chats) = full.get_mut("chats").and_then(|c| c.as_array_mut()) {
+                for chat in chats.iter_mut() {
+                    let Some(obj) = chat.as_object_mut() else { continue };
+                    let taken = obj.get("id").and_then(|v| v.as_str()).map(|id| live_ids.contains(id) || own_ids.contains(id)).unwrap_or(true);
+                    if taken {
+                        let next = uuid::Uuid::new_v4().to_string();
+                        obj.insert("id".into(), json!(next));
+                    }
+                    if let Some(id) = obj.get("id").and_then(|v| v.as_str()) {
+                        own_ids.insert(id.to_string());
+                    }
+                }
+            }
+            ensure_chat_store(&state2);
+            state2.chat_store.forget_character(&cha_id);
+            if let Some(chats) = full.get("chats").and_then(|c| c.as_array()).cloned() {
+                for chat in chats {
+                    if chat.get("_stub").and_then(|v| v.as_bool()) == Some(true) || chat.get("message").and_then(|m| m.as_array()).is_none() {
+                        continue;
+                    }
+                    if let Some(id) = chat.get("id").and_then(|v| v.as_str()) {
+                        state2.chat_store.set_chat(&cha_id, id, chat.clone());
+                    }
+                }
+            }
+            state2.chat_store.remember_activation(&cha_id, json!(archived_at));
+            let client_view = strip_for_client(&state2, &json!({ "characters": [full] }), true);
+            let character = client_view.get("characters").and_then(|c| c.as_array()).and_then(|a| a.first()).cloned().unwrap_or(json!({}));
+            Json(json!({ "ok": true, "character": normalize_json(&character) })).into_response()
+        })
+        .await
+        {
+            Ok(resp) => resp,
+            Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
         }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
     }
-    let mut own_ids: HashSet<String> = HashSet::new();
-    own_ids.insert(cha_id.clone());
-    if let Some(chats) = full.get_mut("chats").and_then(|c| c.as_array_mut()) {
-        for chat in chats.iter_mut() {
-            let taken = chat.get("id").and_then(|v| v.as_str()).map(|id| live_ids.contains(id) || own_ids.contains(id)).unwrap_or(true);
-            if taken {
-                let next = uuid::Uuid::new_v4().to_string();
-                chat.as_object_mut().unwrap().insert("id".into(), json!(next.clone()));
-            }
-            if let Some(id) = chat.get("id").and_then(|v| v.as_str()) {
-                own_ids.insert(id.to_string());
-            }
-        }
-    }
-    ensure_chat_store(&state);
-    if let Some(chats) = full.get("chats").and_then(|c| c.as_array()).cloned() {
-        for chat in chats {
-            if chat.get("_stub").and_then(|v| v.as_bool()) == Some(true) || chat.get("message").and_then(|m| m.as_array()).is_none() {
-                continue;
-            }
-            if let Some(id) = chat.get("id").and_then(|v| v.as_str()) {
-                state.chat_store.set_chat(&cha_id, id, chat.clone());
-            }
-        }
-    }
-    state.chat_store.remember_activation(&cha_id, json!(archived_at));
-    let client_view = strip_for_client(&state, &json!({ "characters": [full] }), true);
-    let character = client_view.get("characters").and_then(|c| c.as_array()).and_then(|a| a.first()).cloned().unwrap_or(json!({}));
-    Json(json!({ "ok": true, "character": normalize_json(&character) })).into_response()
 }
 
 async fn character_archived_inline_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -5190,21 +5487,29 @@ async fn character_archived_inline_route(State(state): State<Arc<AppState>>, hea
         return auth_resp(fail);
     }
     let _patch_guard = state.patch_lock.lock().await;
-    let _ = flush_pending_db_unlocked(&state);
-    let view = db_cache_view(&state);
-    let stubs: Vec<Value> = view.as_deref().map(archived_stubs_of).unwrap_or_default().into_iter().map(|s| json!({ "chaId": s.cha_id, "name": s.name, "archivedAt": s.archived_at, "stub": s.stub })).collect();
-    let mut shell = json!({ "characters": [], "nodeOnlyArchivedCharacters": stubs });
-    if let Err(err) = inline_archived_characters(&state, &mut shell) {
-        if err.contains("missing") {
-            return err_json_with(StatusCode::CONFLICT, &err, json!({ "code": "ARCHIVE_PAYLOAD_MISSING" }));
+    let state2 = state.clone();
+    match tokio::task::spawn_blocking(move || {
+        let _ = flush_pending_db_unlocked(&state2);
+        let view = db_cache_view(&state2);
+        let stubs: Vec<Value> = view.as_deref().map(archived_stubs_of).unwrap_or_default().into_iter().map(|s| json!({ "chaId": s.cha_id, "name": s.name, "archivedAt": s.archived_at, "stub": s.stub })).collect();
+        let mut shell = json!({ "characters": [], "nodeOnlyArchivedCharacters": stubs });
+        if let Err(err) = inline_archived_characters(&state2, &mut shell) {
+            if err.contains("missing") {
+                return err_json_with(StatusCode::CONFLICT, &err, json!({ "code": "ARCHIVE_PAYLOAD_MISSING" }));
+            }
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, &err);
         }
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, &err);
+        let characters = shell.get("characters").cloned().unwrap_or(Value::Null);
+        let out = json!({ "characters": characters });
+        let mut res = Response::new(Body::from(encode_risu_save_legacy(&out)));
+        res.headers_mut().insert("content-type", HeaderValue::from_static("application/octet-stream"));
+        res
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
     }
-    let characters = shell.get("characters").cloned().unwrap_or(Value::Null);
-    let out = json!({ "characters": characters });
-    let mut res = Response::new(Body::from(encode_risu_save_legacy(&out)));
-    res.headers_mut().insert("content-type", HeaderValue::from_static("application/octet-stream"));
-    res
 }
 
 async fn character_archive_delete_route(State(state): State<Arc<AppState>>, headers: HeaderMap, Path(cha_id): Path<String>) -> Response {
@@ -5219,35 +5524,62 @@ async fn character_archive_delete_route(State(state): State<Arc<AppState>>, head
     if !is_archivable_cha_id(&cha_id) {
         return err_json_with(StatusCode::BAD_REQUEST, "Invalid character id", json!({ "code": "ARCHIVE_BAD_ID" }));
     }
-    let _patch_guard = state.patch_lock.lock().await;
-    if let Err(fail) = flush_pending_db_unlocked(&state) {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
-    }
-    if let Err(fail) = load_db_cache_if_missing(&state) {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
-    }
-    if state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).db.is_none() {
-        return err_json_with(StatusCode::NOT_FOUND, "No database", json!({ "code": "ARCHIVE_NO_DB" }));
-    }
-    let db = db_cache_view(&state).unwrap();
-    if db
-        .get("characters")
-        .and_then(|c| c.as_array())
-        .map(|chars| chars.iter().any(|c| c.get("chaId").and_then(|v| v.as_str()) == Some(cha_id.as_str())))
-        .unwrap_or(false)
+    match tokio::spawn(async move {
+        let _session_guard = _session_guard;
+        let _patch_guard = state.patch_lock.lock().await;
+        let state2 = state.clone();
+        match tokio::task::spawn_blocking(move || {
+            if let Err(fail) = flush_pending_db_unlocked(&state2) {
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
+            }
+            if let Err(fail) = load_db_cache_if_missing(&state2) {
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
+            }
+            let Some(db) = db_cache_view(&state2) else {
+                return err_json_with(StatusCode::NOT_FOUND, "No database", json!({ "code": "ARCHIVE_NO_DB" }));
+            };
+            if db
+                .get("characters")
+                .and_then(|c| c.as_array())
+                .map(|chars| chars.iter().any(|c| c.get("chaId").and_then(|v| v.as_str()) == Some(cha_id.as_str())))
+                .unwrap_or(false)
+            {
+                return err_json_with(StatusCode::CONFLICT, "Character is active", json!({ "code": "ARCHIVE_ALREADY_ACTIVE" }));
+            }
+            let payload_keys = list_archive_payload_keys_for(&state2.db, &cha_id);
+            let meta_keys = state2.db.kv_list(&format!("{ARCHIVE_META_PREFIX}{cha_id}/")).unwrap_or_default();
+            let bytes: u64 = payload_keys.iter().map(|key| state2.db.kv_size(key).unwrap_or(0)).fold(0u64, u64::saturating_add);
+            if let Err(err) = state2.db.with(|c| {
+                let tx = c.transaction()?;
+                {
+                    let mut del_manifest = tx.prepare_cached("DELETE FROM manifest_chunks WHERE manifest_key = ?1")?;
+                    let mut del_kv = tx.prepare_cached("DELETE FROM kv WHERE key = ?1")?;
+                    for key in &payload_keys {
+                        del_manifest.execute(rusqlite::params![key])?;
+                        del_kv.execute(rusqlite::params![key])?;
+                    }
+                    for key in &meta_keys {
+                        del_kv.execute(rusqlite::params![key])?;
+                    }
+                }
+                tx.commit()?;
+                Ok(())
+            }) {
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, &format!("Archive delete failed: {err}"));
+            }
+            Json(json!({ "ok": true, "deleted": payload_keys.len(), "metas": meta_keys.len(), "bytes": bytes })).into_response()
+        })
+        .await
+        {
+            Ok(resp) => resp,
+            Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
+        }
+    })
+    .await
     {
-        return err_json_with(StatusCode::CONFLICT, "Character is active", json!({ "code": "ARCHIVE_ALREADY_ACTIVE" }));
+        Ok(resp) => resp,
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
     }
-    let payload_keys = list_archive_payload_keys_for(&state.db, &cha_id);
-    let meta_keys = state.db.kv_list(&format!("{ARCHIVE_META_PREFIX}{cha_id}/")).unwrap_or_default();
-    let bytes: u64 = payload_keys.iter().map(|key| state.db.kv_size(key).unwrap_or(0)).fold(0u64, u64::saturating_add);
-    for key in &payload_keys {
-        let _ = state.db.kv_del(key);
-    }
-    for key in &meta_keys {
-        let _ = state.db.kv_del(key);
-    }
-    Json(json!({ "ok": true, "deleted": payload_keys.len(), "metas": meta_keys.len(), "bytes": bytes })).into_response()
 }
 
 // ── Public endpoints ─────────────────────────────────────────────────────────

@@ -206,14 +206,15 @@ fn decode_blocks(data: &[u8], on_block_error: &mut dyn FnMut(String, u8, String)
             data[offset + 3],
         ]) as usize;
         offset += 4;
-        if offset + length > data.len() {
+        if offset.checked_add(length).is_none_or(|end| end > data.len()) {
             on_block_error(name.clone(), block_type, "Truncated block payload".into());
             break;
         }
         let block_data = &data[offset..offset + length];
         offset += length;
+        let remaining = MAX_EXPANDED_BYTES.saturating_sub(decoded_bytes);
         let content_bytes = if compression {
-            match gunzip_auto(block_data, MAX_EXPANDED_BYTES) {
+            match gunzip_auto(block_data, remaining) {
                 Ok(bytes) => bytes,
                 // utils.cjs: a block whose gunzip hit maxOutputLength aborts
                 // the whole decode; only other failures are reported + skipped.
@@ -618,8 +619,8 @@ fn decode_risu_save_fallback(data: &[u8], first: String) -> Result<Value, String
         if buf.len() > MAX_EXPANDED_BYTES {
             return Err(too_large());
         }
-        if let Ok(text) = String::from_utf8(buf.clone()) {
-            if let Ok(v) = serde_json::from_str::<Value>(&text) {
+        if let Ok(text) = std::str::from_utf8(&buf) {
+            if let Ok(v) = serde_json::from_str::<Value>(text) {
                 return Ok(v);
             }
         }

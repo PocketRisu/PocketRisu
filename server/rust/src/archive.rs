@@ -387,11 +387,25 @@ pub fn restore_unmerged_archived_chats(state: &crate::state::AppState, full_db: 
 static REPORTED_UNRESOLVED: std::sync::LazyLock<RwLock<HashSet<String>>> = std::sync::LazyLock::new(|| RwLock::new(HashSet::new()));
 // lazy init to avoid const ctor issues
 
+const MAX_REPORTED_UNRESOLVED: usize = 4096;
+
 pub fn restore_archived_chats_for_disk(state: &crate::state::AppState, full_db: &Value) -> Value {
     let r = restore_unmerged_archived_chats(state, full_db);
-    let fresh: Vec<String> = r.unresolved.iter().filter(|key| !REPORTED_UNRESOLVED.read().unwrap().contains(*key)).cloned().collect();
+    let fresh: Vec<String> = {
+        let guard = REPORTED_UNRESOLVED.read().unwrap_or_else(|e| e.into_inner());
+        r.unresolved.iter().filter(|key| !guard.contains(*key)).cloned().collect()
+    };
     if !fresh.is_empty() {
-        REPORTED_UNRESOLVED.write().unwrap().extend(fresh.iter().cloned());
+        let mut guard = REPORTED_UNRESOLVED.write().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_REPORTED_UNRESOLVED {
+            guard.clear();
+        }
+        for key in fresh {
+            if guard.len() >= MAX_REPORTED_UNRESOLVED {
+                break;
+            }
+            guard.insert(key);
+        }
     }
     r.db
 }

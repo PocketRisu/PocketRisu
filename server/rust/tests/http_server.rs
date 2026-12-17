@@ -2603,3 +2603,135 @@ fn wave1_hardening_logs_backup_path_zip_bomb_and_chat_delta() {
     let decoded_after = pocketrisu_server::risu_save::decode_risu_save(&chat_after.body).unwrap();
     assert_eq!(decoded_after["message"][0]["data"], "hello");
 }
+
+#[test]
+fn wave2_model_job_long_stream_and_route_hardening() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let worker = thread::spawn(move || {
+        while !stop2.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf);
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+                    let _ = s.flush();
+                    for chunk in [b"c1-".as_slice(), b"c2-".as_slice(), b"c3-".as_slice(), b"c4".as_slice()] {
+                        thread::sleep(Duration::from_millis(120));
+                        let _ = s.write_all(chunk);
+                        let _ = s.flush();
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+    });
+
+    let temp = TempDir::new("wave2-hardening");
+    let save = temp.path().join("save");
+    fs::create_dir_all(&save).unwrap();
+    {
+        let db = pocketrisu_server::db::open_db(&save).unwrap();
+        let doc = serde_json::json!({
+            "formatversion": 2,
+            "localNetworkMode": true,
+            "forceReplaceUrl": format!("http://{mock_addr}/v1"),
+            "characters": []
+        });
+        db.kv_set("database/database.bin", &pocketrisu_server::risu_save::encode_risu_save_legacy(&doc)).unwrap();
+    }
+    let jwt = jwt_for(&save);
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+    let sess = http_json(
+        &server.addr,
+        "POST",
+        "/api/session",
+        &[("risu-auth", jwt.as_str()), ("x-session-id", "w2-sess")],
+        b"{}",
+    );
+    assert_eq!(sess["ok"], true);
+    let auth_sess = [("risu-auth", jwt.as_str()), ("x-session-id", "w2-sess"), ("content-type", "application/json")];
+
+    // 1. Active stream lasting ~480ms > timeoutMs(250) finishes cleanly because inactivity gap is ~120ms.
+    let job = http_json(
+        &server.addr,
+        "POST",
+        "/api/model-jobs",
+        &auth_sess,
+        serde_json::json!({
+            "targetUrl": format!("http://{mock_addr}/v1"),
+            "chatId": "long-stream-chat",
+            "characterId": "long-stream-char",
+            "kind": "main",
+            "timeoutMs": 250,
+            "body": "stream"
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let job_id = job["jobId"].as_str().unwrap();
+    let stream_res = http_exchange(
+        &server.addr,
+        "GET",
+        &format!("/api/model-jobs/{job_id}/stream"),
+        &[("risu-auth", jwt.as_str())],
+        b"",
+    );
+    assert_eq!(stream_res.status, 200);
+    assert_eq!(stream_res.body, b"c1-c2-c3-c4");
+    for _ in 0..30 {
+        let st = http_json(&server.addr, "GET", &format!("/api/model-jobs/{job_id}"), &[("risu-auth", jwt.as_str())], b"");
+        if st.get("status").and_then(|v| v.as_str()) == Some("done") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let st = http_json(&server.addr, "GET", &format!("/api/model-jobs/{job_id}"), &[("risu-auth", jwt.as_str())], b"");
+    assert_eq!(st["status"], "done", "{st}");
+
+    // 2. Archive batch rejects non-string entries in chaIds with 400 ARCHIVE_BAD_BATCH.
+    let bad_batch = http_exchange(
+        &server.addr,
+        "POST",
+        "/api/characters/archive-batch",
+        &auth_sess,
+        br#"{"chaIds":["c1",123]}"#,
+    );
+    assert_eq!(bad_batch.status, 400, "{}", String::from_utf8_lossy(&bad_batch.body));
+    let bad_json: serde_json::Value = serde_json::from_slice(&bad_batch.body).unwrap();
+    assert_eq!(bad_json["code"], "ARCHIVE_BAD_BATCH");
+
+    // 3. Asset manifest resolve rejects oversized names (>512 bytes) with 413 and accepts high maxDistance safely.
+    let big_name = "a".repeat(600);
+    let big_res = http_exchange(
+        &server.addr,
+        "POST",
+        "/api/asset-manifests/resolve",
+        &auth_sess,
+        serde_json::json!({ "owners": [], "names": [big_name] }).to_string().as_bytes(),
+    );
+    assert_eq!(big_res.status, 413);
+    let clamped_res = http_exchange(
+        &server.addr,
+        "POST",
+        "/api/asset-manifests/resolve",
+        &auth_sess,
+        br#"{"owners":[],"names":["hero.png"],"maxDistance":99999}"#,
+    );
+    assert_eq!(clamped_res.status, 200);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = worker.join();
+}

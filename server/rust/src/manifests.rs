@@ -723,8 +723,13 @@ impl ManifestStore {
                 return Err(format!("Asset manifest revision conflict: {}", current.id).into());
             }
         }
-        let source = self.load_items(&current.id).unwrap_or_else(|| Value::Array(Vec::new()));
-        let mut next = source.as_array().unwrap().to_vec();
+        let Some(source) = self.load_items(&current.id) else {
+            return Err(StoreError(format!("Asset manifest payload not found: {}", current.id)));
+        };
+        let Some(source_arr) = source.as_array() else {
+            return Err(StoreError(format!("Asset manifest payload is malformed: {}", current.id)));
+        };
+        let mut next = source_arr.to_vec();
         for operation in ops {
             let op_type = operation.get("type").and_then(|v| v.as_str()).unwrap_or("");
             if op_type == "append" {
@@ -906,18 +911,7 @@ pub fn strip_asset_manifests(
     let mut migrated: Vec<Descriptor> = Vec::new();
 
     let put_canonical = |kind: &str, owner_id: &str, items: &Value| -> Result<Descriptor, StoreError> {
-        match activate {
-            Activate::Reconcile => {
-                let candidate = store.put_manifest(kind, owner_id, items, Activate::No)?;
-                if let Some(live) = store.get_live_descriptor(kind, owner_id) {
-                    if live.id == candidate.id {
-                        return Ok(live);
-                    }
-                }
-                store.put_manifest(kind, owner_id, items, Activate::Yes)
-            }
-            _ => store.put_manifest(kind, owner_id, items, activate.clone()),
-        }
+        store.put_manifest(kind, owner_id, items, activate.clone())
     };
 
     if let Some(modules) = out.get("modules").and_then(|m| m.as_array()).cloned() {
@@ -1024,8 +1018,10 @@ pub fn hydrate_asset_manifests(store: &ManifestStore, db_obj: &Value) -> Result<
     if let Some(modules) = out.get("modules").and_then(|m| m.as_array()).cloned() {
         let mut next_modules = Vec::new();
         for module in modules {
-            if let Some(descriptor) = module.get("assetManifest") {
-                let mut next = module.as_object().unwrap().clone();
+            if let (Some(descriptor), Some(mut next)) = (
+                module.get("assetManifest").filter(|v| v.is_object()),
+                module.as_object().cloned(),
+            ) {
                 next.insert("assets".into(), load_descriptor_items(store, descriptor)?);
                 next.remove("assetManifest");
                 next_modules.push(Value::Object(next));
@@ -1038,8 +1034,10 @@ pub fn hydrate_asset_manifests(store: &ManifestStore, db_obj: &Value) -> Result<
     if let Some(characters) = out.get("characters").and_then(|m| m.as_array()).cloned() {
         let mut next_characters = Vec::new();
         for character in characters {
-            if let Some(descriptor) = character.get("additionalAssetManifest") {
-                let mut next = character.as_object().unwrap().clone();
+            if let (Some(descriptor), Some(mut next)) = (
+                character.get("additionalAssetManifest").filter(|v| v.is_object()),
+                character.as_object().cloned(),
+            ) {
                 next.insert("additionalAssets".into(), load_descriptor_items(store, descriptor)?);
                 next.remove("additionalAssetManifest");
                 next_characters.push(Value::Object(next));
@@ -1052,14 +1050,14 @@ pub fn hydrate_asset_manifests(store: &ManifestStore, db_obj: &Value) -> Result<
     if let Some(personas) = out.get("personas").and_then(|m| m.as_array()).cloned() {
         let mut next_personas = Vec::new();
         for persona in personas {
-            let has = persona.get("embeddedModule").and_then(|e| e.get("assetManifest")).is_some();
-            if has {
-                let embedded = persona.get("embeddedModule").unwrap();
+            if let (Some(embedded), Some(mut next)) = (
+                persona.get("embeddedModule").filter(|e| e.get("assetManifest").is_some_and(Value::is_object)),
+                persona.as_object().cloned(),
+            ) {
                 let descriptor = embedded.get("assetManifest").unwrap();
                 let mut next_embedded = embedded.as_object().unwrap().clone();
                 next_embedded.insert("assets".into(), load_descriptor_items(store, descriptor)?);
                 next_embedded.remove("assetManifest");
-                let mut next = persona.as_object().unwrap().clone();
                 next.insert("embeddedModule".into(), Value::Object(next_embedded));
                 next_personas.push(Value::Object(next));
             } else {
@@ -1144,7 +1142,7 @@ pub fn find_asset_manifest_loss_owners(prev_db: &Value, next_db: &Value) -> Vec<
         prev_db.get("modules"),
         next_db.get("modules"),
         module_owner_id,
-        |m| m.get("assetManifest").is_some(),
+        |m| m.get("assetManifest").is_some_and(Value::is_object),
         |m| m.get("assets").and_then(|a| a.as_array()).is_some(),
         &mut losses,
     );
@@ -1153,7 +1151,7 @@ pub fn find_asset_manifest_loss_owners(prev_db: &Value, next_db: &Value) -> Vec<
         prev_db.get("characters"),
         next_db.get("characters"),
         character_owner_id,
-        |c| c.get("additionalAssetManifest").is_some(),
+        |c| c.get("additionalAssetManifest").is_some_and(Value::is_object),
         |c| c.get("additionalAssets").and_then(|a| a.as_array()).is_some(),
         &mut losses,
     );
@@ -1162,7 +1160,7 @@ pub fn find_asset_manifest_loss_owners(prev_db: &Value, next_db: &Value) -> Vec<
         prev_db.get("personas"),
         next_db.get("personas"),
         persona_owner_id,
-        |p| p.get("embeddedModule").and_then(|e| e.get("assetManifest")).is_some(),
+        |p| p.get("embeddedModule").and_then(|e| e.get("assetManifest")).is_some_and(Value::is_object),
         |p| p.get("embeddedModule").and_then(|e| e.get("assets").and_then(|a| a.as_array())).is_some(),
         &mut losses,
     );
@@ -1262,6 +1260,30 @@ mod tests {
             "ownerKind": "character", "ownerId": "m1"
         });
         assert!(load_descriptor_items(&store, &bad).is_err());
+
+        // Null descriptors must be ignored in hydrate_asset_manifests and find_asset_manifest_loss_owners.
+        let db_nulls = serde_json::json!({
+            "modules": [{ "id": "m-null", "assetManifest": null }],
+            "characters": [{ "chaId": "c-null", "additionalAssetManifest": null }],
+            "personas": [{ "id": "p-null", "embeddedModule": { "assetManifest": null } }]
+        });
+        let hydrated = hydrate_asset_manifests(&store, &db_nulls).unwrap();
+        assert!(hydrated["modules"][0]["assetManifest"].is_null());
+        assert!(find_asset_manifest_loss_owners(&db_nulls, &serde_json::json!({})).is_empty());
+
+        // Corrupt/unreadable manifest payload fails closed in apply_operations rather than resetting to empty.
+        store.cache_evict(&[live.id.clone()]);
+        store.db.with(|c| {
+            c.execute("UPDATE asset_manifests SET payload = X'deadbeef' WHERE manifest_id = ?1", params![live.id])?;
+            Ok(())
+        }).unwrap();
+        let err = store.apply_operations(
+            "module",
+            "m1",
+            None,
+            &serde_json::json!([{ "type": "append", "item": ["extra.png", "p", "png"] }]),
+        );
+        assert!(err.is_err(), "apply_operations must fail closed when manifest payload cannot be loaded");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

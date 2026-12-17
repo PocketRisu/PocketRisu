@@ -792,27 +792,31 @@ pub fn extract_configured_local_origins(db: &Value, self_port: u16) -> HashSet<S
     origins
 }
 
+fn try_cached_local_network_origins(state: &AppState) -> Option<Arc<HashSet<String>>> {
+    let self_port = state.port.load(Ordering::Relaxed);
+    let cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
+    let db_ref = cache.db.as_ref()?;
+    let gen = cache.gen;
+    {
+        let origins_cache = state.local_origins_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_gen, cached_port, ref set)) = *origins_cache {
+            if cached_gen == gen && cached_port == self_port {
+                return Some(Arc::clone(set));
+            }
+        }
+    }
+    let set = Arc::new(extract_configured_local_origins(db_ref, self_port));
+    *state.local_origins_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen, self_port, Arc::clone(&set)));
+    Some(set)
+}
+
 /// server.cjs `getTrustedLocalNetworkOrigins` (zero-clone read from cached DB
 /// snapshot + memoized by `(db_cache.gen, self_port)` on AppState).
 pub fn trusted_local_network_origins(state: &AppState) -> Arc<HashSet<String>> {
-    let self_port = state.port.load(Ordering::Relaxed);
-    {
-        let cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(db_ref) = cache.db.as_ref() {
-            let gen = cache.gen;
-            {
-                let origins_cache = state.local_origins_cache.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some((cached_gen, cached_port, ref set)) = *origins_cache {
-                    if cached_gen == gen && cached_port == self_port {
-                        return Arc::clone(set);
-                    }
-                }
-            }
-            let set = Arc::new(extract_configured_local_origins(db_ref, self_port));
-            *state.local_origins_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen, self_port, Arc::clone(&set)));
-            return set;
-        }
+    if let Some(set) = try_cached_local_network_origins(state) {
+        return set;
     }
+    let self_port = state.port.load(Ordering::Relaxed);
     let Some(raw) = state.db.kv_get(crate::db::DB_BLOB_KEY) else {
         return Arc::new(HashSet::new());
     };
@@ -820,6 +824,16 @@ pub fn trusted_local_network_origins(state: &AppState) -> Arc<HashSet<String>> {
         return Arc::new(HashSet::new());
     };
     Arc::new(extract_configured_local_origins(&decoded, self_port))
+}
+
+pub async fn trusted_local_network_origins_async(state: &Arc<AppState>) -> Arc<HashSet<String>> {
+    if let Some(set) = try_cached_local_network_origins(state) {
+        return set;
+    }
+    let state_bg = Arc::clone(state);
+    tokio::task::spawn_blocking(move || trusted_local_network_origins(&state_bg))
+        .await
+        .unwrap_or_default()
 }
 
 fn ssrf_response(err: SsrfError) -> Response {
@@ -963,7 +977,7 @@ pub async fn reverse_proxy(
     // server.cjs: `/proxy` is default-deny; only `/proxy2` may reach the local
     // origins the user configured while Local Network Mode is on.
     let allow_private_origins: Arc<HashSet<String>> = if uri.path() == "/proxy2" {
-        trusted_local_network_origins(&state)
+        trusted_local_network_origins_async(&state).await
     } else {
         Arc::new(HashSet::new())
     };
@@ -1409,7 +1423,7 @@ pub async fn create_proxy_stream_job_route(
     let Some(url) = sanitize_target_url(raw_url) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid target URL. Only local/private network http(s) endpoints are allowed." }))).into_response();
     };
-    let allow_private_origins = trusted_local_network_origins(&state);
+    let allow_private_origins = trusted_local_network_origins_async(&state).await;
     let policy = SsrfPolicy {
         allow_private_origins: &allow_private_origins,
         self_port: state.port.load(Ordering::Relaxed),
