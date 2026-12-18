@@ -7,11 +7,11 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use pocketrisu_desktop_lib::bridge::{
-    start_bridge, AssetSource, BridgeOptions, DESKTOP_TOKEN_HEADER,
+    start_bridge, AssetSource, BridgeOptions, BRIDGE_HOP_HEADER, DESKTOP_TOKEN_HEADER,
 };
 use pocketrisu_desktop_lib::config::{
-    backend_cookie_prefix, deterministic_port_for_backend, load_saved_config, persist_backend_port,
-    save_config,
+    backend_cookie_prefix, backend_cookie_prefix_with_salt, deterministic_port_for_backend,
+    load_saved_config, persist_backend_port, save_config,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -409,7 +409,10 @@ async fn switches_backend_via_protected_setup_api_and_proxies_auth_assets_sse_an
         .to_str()
         .unwrap()
         .to_string();
-    let expected_prefix = backend_cookie_prefix(&backend_url);
+    let cookie_salt = load_saved_config(config_dir.path())
+        .and_then(|cfg| cfg.cookie_salt)
+        .unwrap();
+    let expected_prefix = backend_cookie_prefix_with_salt(&cookie_salt, &backend_url);
     assert!(set_cookie.starts_with(&format!(
         "{expected_prefix}risu-session=mock-session-cookie-value"
     )));
@@ -1093,7 +1096,10 @@ async fn drops_malformed_set_cookie_and_rewrites_ws_origin_and_addr_file() {
         .iter()
         .filter_map(|v| v.to_str().ok().map(str::to_string))
         .collect();
-    let prefix = backend_cookie_prefix(&backend_a_url);
+    let cookie_salt = load_saved_config(config_dir.path())
+        .and_then(|cfg| cfg.cookie_salt)
+        .unwrap();
+    let prefix = backend_cookie_prefix_with_salt(&cookie_salt, &backend_a_url);
     assert_eq!(set_cookies, vec![format!("{prefix}good=ok; Path=/")]);
 
     // WS loopback Origin rewritten to backend origin & x-session-id forwarded
@@ -2303,4 +2309,587 @@ async fn hardens_prefix_escape_origin_mutations_canonical_index_delete_framing_r
     assert_eq!(fs::read_to_string(&addr_file).unwrap().trim(), bridge.active_base_url());
 
     bridge.shutdown();
+}
+
+#[tokio::test]
+async fn strips_tab_obfuscated_and_subpath_tab_redirect_locations() {
+    let root_router = Router::new()
+        .route(
+            "/api/test_auth",
+            get(|| async { Json(json!({ "status": "success" })) }),
+        )
+        .route(
+            "/api/redirect-tab-loopback",
+            get(|| async {
+                Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(
+                        header::LOCATION,
+                        axum::http::HeaderValue::from_static("/\t/127.0.0.1:9999/steal"),
+                    )
+                    .body(Body::empty())
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/api/redirect-tab-backslash",
+            get(|| async {
+                Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(
+                        header::LOCATION,
+                        axum::http::HeaderValue::from_static("/\t\\evil.example/phish"),
+                    )
+                    .body(Body::empty())
+                    .unwrap()
+            }),
+        );
+
+    let subpath_router = Router::new()
+        .route(
+            "/subpath/api/test_auth",
+            get(|| async { Json(json!({ "status": "success" })) }),
+        )
+        .route(
+            "/subpath/api/redirect-subpath-tab",
+            get(|| async {
+                Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(
+                        header::LOCATION,
+                        axum::http::HeaderValue::from_static("/subpath/\t/127.0.0.1:9999/steal"),
+                    )
+                    .body(Body::empty())
+                    .unwrap()
+            }),
+        );
+
+    let root_addr = spawn_mock_server(root_router).await;
+    let subpath_addr = spawn_mock_server(subpath_router).await;
+    let dist_dir = create_temp_dist();
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    let cfg_root = tempfile::tempdir().unwrap();
+    let mut bridge_root = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: cfg_root.path().to_path_buf(),
+        env_backend_url: Some(format!("http://{root_addr}")),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.19.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    for path in ["/api/redirect-tab-loopback", "/api/redirect-tab-backslash"] {
+        let resp = client
+            .get(format!("{}{path}", bridge_root.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        assert!(
+            resp.headers().get(header::LOCATION).is_none(),
+            "expected tab-obfuscated Location stripped for {path}: {:?}",
+            resp.headers().get(header::LOCATION)
+        );
+    }
+    bridge_root.shutdown();
+
+    let cfg_sub = tempfile::tempdir().unwrap();
+    let mut bridge_sub = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: cfg_sub.path().to_path_buf(),
+        env_backend_url: Some(format!("http://{subpath_addr}/subpath")),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.19.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    let sub_resp = client
+        .get(format!("{}/api/redirect-subpath-tab", bridge_sub.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub_resp.status(), StatusCode::FOUND);
+    assert!(
+        sub_resp.headers().get(header::LOCATION).is_none(),
+        "expected subpath tab-obfuscated Location stripped: {:?}",
+        sub_resp.headers().get(header::LOCATION)
+    );
+    bridge_sub.shutdown();
+}
+
+#[tokio::test]
+async fn rejects_self_proxy_loops_and_attaches_hop_header() {
+    let seen_http_hop = Arc::new(std::sync::Mutex::new(None::<String>));
+    let seen_ws_hop = Arc::new(std::sync::Mutex::new(None::<String>));
+    let http_hop_capture = Arc::clone(&seen_http_hop);
+    let ws_hop_capture = Arc::clone(&seen_ws_hop);
+
+    let router = Router::new()
+        .route(
+            "/api/test_auth",
+            get(move |headers: HeaderMap| {
+                let cap = Arc::clone(&http_hop_capture);
+                async move {
+                    let val = headers
+                        .get(BRIDGE_HOP_HEADER)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    *cap.lock().unwrap() = val;
+                    Json(json!({ "status": "success" }))
+                }
+            }),
+        )
+        .route(
+            "/proxy-stream-jobs/{id}/ws",
+            get(move |headers: HeaderMap, ws: WebSocketUpgrade| {
+                let cap = Arc::clone(&ws_hop_capture);
+                async move {
+                    let val = headers
+                        .get(BRIDGE_HOP_HEADER)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    *cap.lock().unwrap() = val;
+                    ws.on_upgrade(|mut socket| async move {
+                        let _ = socket.send(Message::Text("ok".into())).await;
+                    })
+                }
+            }),
+        );
+
+    let backend_addr = spawn_mock_server(router).await;
+    let config_dir = tempfile::tempdir().unwrap();
+    let dist_dir = create_temp_dist();
+
+    let mut bridge = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: Some(format!("http://{backend_addr}")),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.19.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::new();
+
+    // Normal outbound HTTP & WS proxy requests attach x-pocketrisu-bridge-hop: 1
+    let ok_resp = client
+        .get(format!("{}/api/test_auth", bridge.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    assert_eq!(seen_http_hop.lock().unwrap().as_deref(), Some("1"));
+
+    let ws_req = format!("ws://127.0.0.1:{}/proxy-stream-jobs/j1/ws", bridge.addr.port())
+        .into_client_request()
+        .unwrap();
+    let (mut ws_stream, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
+    let _ = ws_stream.next().await;
+    assert_eq!(seen_ws_hop.lock().unwrap().as_deref(), Some("1"));
+
+    // Incoming HTTP request carrying x-pocketrisu-bridge-hop: 1 returns 508 Loop Detected
+    let hop_http_resp = client
+        .get(format!("{}/api/test_auth", bridge.base_url))
+        .header(BRIDGE_HOP_HEADER, "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hop_http_resp.status(), StatusCode::LOOP_DETECTED);
+
+    // Incoming WS upgrade carrying x-pocketrisu-bridge-hop: 1 returns 508 Loop Detected
+    let mut hop_ws_req = format!("ws://127.0.0.1:{}/proxy-stream-jobs/j1/ws", bridge.addr.port())
+        .into_client_request()
+        .unwrap();
+    hop_ws_req
+        .headers_mut()
+        .insert(BRIDGE_HOP_HEADER, "1".parse().unwrap());
+    let ws_err = tokio_tungstenite::connect_async(hop_ws_req)
+        .await
+        .unwrap_err();
+    match ws_err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status().as_u16(), 508);
+        }
+        other => panic!("expected HTTP 508 rejection for WS hop header, got {other:?}"),
+    }
+
+    // Switching backend target to bridge's own control port rejects proxy attempts with 508 Loop Detected
+    let ctrl_port = bridge.control_addr.port();
+    let switch_resp = client
+        .post(format!("{}/__desktop/api/config", bridge.control_base_url))
+        .header(DESKTOP_TOKEN_HEADER, &bridge.desktop_token)
+        .header(header::ORIGIN, &bridge.control_base_url)
+        .json(&json!({ "backendUrl": format!("http://localhost:{ctrl_port}") }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(switch_resp.status(), StatusCode::OK);
+    let self_target_origin = switch_resp.json::<Value>().await.unwrap()["targetOrigin"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let self_http = client
+        .get(format!("{self_target_origin}/api/test_auth"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(self_http.status(), StatusCode::LOOP_DETECTED);
+
+    let self_ws_url = format!(
+        "ws://{}/proxy-stream-jobs/j1/ws",
+        self_target_origin.trim_start_matches("http://")
+    );
+    let self_ws_err = tokio_tungstenite::connect_async(self_ws_url)
+        .await
+        .unwrap_err();
+    match self_ws_err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status().as_u16(), 508);
+        }
+        other => panic!("expected HTTP 508 rejection for self-targeted WS, got {other:?}"),
+    }
+
+    bridge.shutdown();
+}
+
+#[tokio::test]
+async fn canonical_dot_and_uppercase_index_paths_inject_desktop_globals_with_no_store() {
+    let backend_addr = spawn_mock_server(build_mock_pocketrisu_backend("sess-index")).await;
+    let config_dir = tempfile::tempdir().unwrap();
+    let dist_dir = create_temp_dist();
+
+    let mut bridge = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: Some(format!("http://{backend_addr}")),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.19.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    // Use raw TCP so Url::parse does not collapse `/./` before sending over the wire.
+    let host = format!("127.0.0.1:{}", bridge.addr.port());
+    for raw_path in ["/./index.html", "/INDEX.HTML"] {
+        let raw_req =
+            format!("GET {raw_path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        let mut sock = TcpStream::connect(bridge.addr).await.unwrap();
+        sock.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut raw_resp = Vec::new();
+        sock.read_to_end(&mut raw_resp).await.unwrap();
+        let text = String::from_utf8_lossy(&raw_resp);
+        let (head, body) = text
+            .split_once("\r\n\r\n")
+            .unwrap_or_else(|| panic!("invalid HTTP response for {raw_path}: {text}"));
+        assert!(
+            head.starts_with("HTTP/1.1 200 OK"),
+            "expected 200 OK for {raw_path}, got:\n{head}"
+        );
+        assert!(
+            head.to_ascii_lowercase().contains("cache-control: no-store"),
+            "missing Cache-Control: no-store for {raw_path}:\n{head}"
+        );
+        assert!(
+            body.contains("globalThis.__POCKETRISU_DESKTOP__ = true;"),
+            "missing desktop globals injection for {raw_path}:\n{body}"
+        );
+    }
+
+    bridge.shutdown();
+}
+
+#[tokio::test]
+async fn distinct_installations_derive_different_persisted_salted_cookie_prefixes() {
+    let backend_addr = spawn_mock_server(build_mock_pocketrisu_backend("sess-salt")).await;
+    let backend_url = format!("http://{backend_addr}");
+    let dist_dir = create_temp_dist();
+    let config_dir_1 = tempfile::tempdir().unwrap();
+    let config_dir_2 = tempfile::tempdir().unwrap();
+
+    let mut bridge_1 = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir_1.path().to_path_buf(),
+        env_backend_url: Some(backend_url.clone()),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.19.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    let mut bridge_2 = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir_2.path().to_path_buf(),
+        env_backend_url: Some(backend_url.clone()),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.19.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::new();
+    let resp_1 = client
+        .post(format!("{}/api/session", bridge_1.base_url))
+        .header(header::ORIGIN, &bridge_1.base_url)
+        .header("risu-auth", "valid-jwt")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_1.status(), StatusCode::OK);
+    let pair_1 = extract_cookie_pair(
+        resp_1
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    );
+    let prefix_1 = pair_1.strip_suffix("risu-session=sess-salt").unwrap().to_string();
+
+    let resp_2 = client
+        .post(format!("{}/api/session", bridge_2.base_url))
+        .header(header::ORIGIN, &bridge_2.base_url)
+        .header("risu-auth", "valid-jwt")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_2.status(), StatusCode::OK);
+    let pair_2 = extract_cookie_pair(
+        resp_2
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    );
+    let prefix_2 = pair_2.strip_suffix("risu-session=sess-salt").unwrap().to_string();
+
+    assert!(prefix_1.starts_with("__pr_") && prefix_1.ends_with('_'));
+    assert!(prefix_2.starts_with("__pr_") && prefix_2.ends_with('_'));
+    assert_ne!(prefix_1, prefix_2);
+    assert_ne!(prefix_1, backend_cookie_prefix(&backend_url));
+    assert_ne!(prefix_2, backend_cookie_prefix(&backend_url));
+
+    // Installation 1 cookie must be rejected by Installation 2 bridge
+    let cross_install_resp = client
+        .get(format!("{}/api/asset/00", bridge_2.base_url))
+        .header(header::COOKIE, &pair_1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_install_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Restart Installation 1 and verify the exact same salt & cookie prefix persist
+    bridge_1.shutdown();
+    drop(bridge_1);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let mut bridge_1_restarted = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir_1.path().to_path_buf(),
+        env_backend_url: Some(backend_url),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.19.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    let resp_1_restarted = client
+        .post(format!("{}/api/session", bridge_1_restarted.base_url))
+        .header(header::ORIGIN, &bridge_1_restarted.base_url)
+        .header("risu-auth", "valid-jwt")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_1_restarted.status(), StatusCode::OK);
+    let pair_1_restarted = extract_cookie_pair(
+        resp_1_restarted
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    );
+    assert_eq!(pair_1_restarted, pair_1);
+
+    // Previously issued cookie still authenticates after restart
+    let auth_after_restart = client
+        .get(format!("{}/api/asset/00", bridge_1_restarted.base_url))
+        .header(header::COOKIE, &pair_1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auth_after_restart.status(), StatusCode::OK);
+
+    bridge_1_restarted.shutdown();
+    bridge_2.shutdown();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sets_restrictive_unix_permissions_on_staged_download_dir_and_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let backend_addr = spawn_mock_server(build_mock_pocketrisu_backend("sess-perm")).await;
+    let config_dir = tempfile::tempdir().unwrap();
+    let dist_dir = create_temp_dist();
+
+    let mut bridge = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: Some(format!("http://{backend_addr}")),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.19.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::new();
+    let stage_resp = client
+        .post(format!("{}/__client/download", bridge.base_url))
+        .header(header::ORIGIN, &bridge.base_url)
+        .header("sec-fetch-site", "same-origin")
+        .header("x-download-filename", "secret-export.risubackup")
+        .body(b"sensitive-backup-payload".to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stage_resp.status(), StatusCode::OK);
+    let staged: Value = stage_resp.json().await.unwrap();
+    let dl_path = staged["url"].as_str().unwrap();
+
+    let staged_dir = config_dir.path().join(".staged-downloads");
+    assert_eq!(
+        fs::metadata(&staged_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let entries: Vec<_> = fs::read_dir(&staged_dir)
+        .unwrap()
+        .map(|res| res.unwrap())
+        .collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0].metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let fetch_resp = client
+        .get(format!("{}{dl_path}", bridge.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fetch_resp.status(), StatusCode::OK);
+    assert_eq!(
+        fetch_resp.bytes().await.unwrap().as_ref(),
+        b"sensitive-backup-payload"
+    );
+
+    bridge.shutdown();
+}
+
+#[tokio::test]
+async fn chunked_response_cancellation_aborts_stream_without_clean_eof() {
+    let chunk_sent = Arc::new(tokio::sync::Notify::new());
+    let chunk_sent_route = Arc::clone(&chunk_sent);
+    let hold_open = Arc::new(tokio::sync::Notify::new());
+    let hold_open_route = Arc::clone(&hold_open);
+
+    let router = Router::new()
+        .route(
+            "/api/test_auth",
+            get(|| async { Json(json!({ "status": "success" })) }),
+        )
+        .route(
+            "/api/slow-stream",
+            get(move || {
+                let sent = Arc::clone(&chunk_sent_route);
+                let hold = Arc::clone(&hold_open_route);
+                async move {
+                    let stream = futures_util::stream::unfold(0u8, move |step| {
+                        let sent = Arc::clone(&sent);
+                        let hold = Arc::clone(&hold);
+                        async move {
+                            match step {
+                                0 => {
+                                    sent.notify_one();
+                                    Some((
+                                        Ok::<_, std::io::Error>(axum::body::Bytes::from(
+                                            "data: first-chunk\n\n",
+                                        )),
+                                        1,
+                                    ))
+                                }
+                                _ => {
+                                    hold.notified().await;
+                                    None
+                                }
+                            }
+                        }
+                    });
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }
+            }),
+        );
+
+    let backend_addr = spawn_mock_server(router).await;
+    let config_dir = tempfile::tempdir().unwrap();
+    let dist_dir = create_temp_dist();
+
+    let mut bridge = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: Some(format!("http://{backend_addr}")),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.19.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::new();
+    let mut resp = client
+        .get(format!("{}/api/slow-stream", bridge.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let first_chunk = tokio::time::timeout(std::time::Duration::from_secs(3), resp.chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_chunk.as_ref(), b"data: first-chunk\n\n");
+
+    // Trigger listener cancellation while the upstream chunked stream is still open
+    bridge.shutdown();
+
+    let next_res = tokio::time::timeout(std::time::Duration::from_secs(3), resp.chunk())
+        .await
+        .expect("cancelled stream must fail promptly rather than hang");
+    assert!(
+        next_res.is_err(),
+        "expected connection/incomplete-body error on cancelled chunked response, got: {next_res:?}"
+    );
+
+    hold_open.notify_waiters();
 }

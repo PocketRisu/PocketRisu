@@ -1,8 +1,9 @@
 use crate::config::{
-    backend_cookie_prefix, clear_saved_config_and_persist_port, deterministic_port_for_backend,
-    load_saved_config, persist_backend_port, resolve_backend_config, save_config_and_port,
-    validate_and_normalize_backend_url, ConfigSource, DEFAULT_BACKEND_URL, ENV_BRIDGE_PORT,
-    STABLE_ORIGIN_PORT_BASE, STABLE_ORIGIN_PORT_SPAN,
+    backend_cookie_prefix_with_salt, clear_saved_config_and_persist_port,
+    deterministic_port_for_backend, ensure_cookie_salt, load_saved_config, persist_backend_port,
+    resolve_backend_config, save_config_and_port, validate_and_normalize_backend_url, ConfigSource,
+    ResolvedBackendConfig, DEFAULT_BACKEND_URL, ENV_BRIDGE_PORT, STABLE_ORIGIN_PORT_BASE,
+    STABLE_ORIGIN_PORT_SPAN,
 };
 use crate::probe::{
     build_probe_client_with_ca_list, load_custom_ca_bundle_from_env, probe_backend, ProbeOutcome,
@@ -39,6 +40,7 @@ use url::Url;
 use uuid::Uuid;
 
 pub const DESKTOP_TOKEN_HEADER: &str = "x-desktop-token";
+pub const BRIDGE_HOP_HEADER: &str = "x-pocketrisu-bridge-hop";
 const CONTROL_LISTENER_KEY: &str = "__control__";
 const STAGED_DOWNLOAD_TTL: Duration = Duration::from_secs(180);
 const MAX_STAGED_DOWNLOADS: usize = 4;
@@ -120,6 +122,7 @@ struct SharedBridgeCore {
     probe_client: reqwest::Client,
     ws_connector: Option<WsConnector>,
     desktop_token: String,
+    cookie_salt: String,
     app_version: String,
     addr_file: Option<PathBuf>,
     active: StdRwLock<ActiveSelection>,
@@ -260,6 +263,20 @@ struct ErrorResponse {
     error: String,
 }
 
+fn collect_control_reserved_ports(resolved: &ResolvedBackendConfig) -> HashSet<u16> {
+    let mut reserved: HashSet<u16> = resolved.backend_ports.values().copied().collect();
+    reserved.insert(deterministic_port_for_backend(&resolved.backend_url));
+    reserved.extend(loopback_port_of(&resolved.backend_url));
+    reserved.extend(resolved.saved_url.as_deref().and_then(loopback_port_of));
+    reserved.extend(
+        resolved
+            .backend_ports
+            .keys()
+            .filter_map(|url| loopback_port_of(url)),
+    );
+    reserved
+}
+
 async fn bind_control_listener(
     fixed_port: Option<u16>,
     reserved_ports: &HashSet<u16>,
@@ -372,8 +389,18 @@ fn build_ws_connector(ca_pem: Option<&[u8]>) -> Result<Option<WsConnector>, Stri
 pub async fn start_bridge(options: BridgeOptions) -> Result<BridgeHandle, String> {
     let config_dir_resolve = options.config_dir.clone();
     let env_url_resolve = options.env_backend_url.clone();
-    let resolved = tokio::task::spawn_blocking(move || {
-        resolve_backend_config(&config_dir_resolve, env_url_resolve.as_deref())
+    let (resolved, cookie_salt) = tokio::task::spawn_blocking(move || {
+        let resolved = resolve_backend_config(&config_dir_resolve, env_url_resolve.as_deref());
+        let cookie_salt = match ensure_cookie_salt(&config_dir_resolve) {
+            Ok(salt) => salt,
+            Err(err) => {
+                eprintln!(
+                    "[PocketRisu Desktop] Failed to persist cookie salt ({err}); using ephemeral salt"
+                );
+                format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+            }
+        };
+        (resolved, cookie_salt)
     })
     .await
     .map_err(|err| format!("Failed to load backend config: {err}"))?;
@@ -387,8 +414,7 @@ pub async fn start_bridge(options: BridgeOptions) -> Result<BridgeHandle, String
     let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(staged_cleanup)).await;
 
     let fixed_port = options.fixed_port.filter(|p| *p > 0);
-    let mut reserved_for_control: HashSet<u16> = resolved.backend_ports.values().copied().collect();
-    reserved_for_control.insert(deterministic_port_for_backend(&resolved.backend_url));
+    let reserved_for_control = collect_control_reserved_ports(&resolved);
     let (control_tcp, control_addr, control_origin) =
         bind_control_listener(fixed_port, &reserved_for_control).await?;
 
@@ -433,6 +459,7 @@ pub async fn start_bridge(options: BridgeOptions) -> Result<BridgeHandle, String
         probe_client,
         ws_connector,
         desktop_token: desktop_token.clone(),
+        cookie_salt,
         app_version: options.app_version,
         addr_file: options.addr_file,
         active: StdRwLock::new(ActiveSelection {
@@ -713,7 +740,7 @@ async fn switch_backend_listener(
 
         let target = ListenerTarget::Pinned {
             backend_url: normalized.clone(),
-            cookie_prefix: backend_cookie_prefix(&normalized),
+            cookie_prefix: backend_cookie_prefix_with_salt(&core.cookie_salt, &normalized),
         };
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -2070,6 +2097,7 @@ async fn handle_fallback(State(state): State<ListenerState>, req: Request) -> Re
             req,
             Some(&cookie_prefix),
             state.listen_port,
+            state.core.control_port,
             Some(state.cancel_rx.clone()),
         )
         .await;
@@ -2128,6 +2156,10 @@ fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
 }
 
 async fn handle_websocket_proxy(state: ListenerState, req: Request) -> Response {
+    if req.headers().contains_key(BRIDGE_HOP_HEADER) {
+        return json_error(StatusCode::LOOP_DETECTED, "Self-proxy loop detected");
+    }
+
     let path = req.uri().path().to_string();
     let path_and_query = req
         .uri()
@@ -2150,6 +2182,17 @@ async fn handle_websocket_proxy(state: ListenerState, req: Request) -> Response 
             }
         }
     };
+
+    if is_self_proxy_target(
+        &upstream_http_base,
+        state.listen_port,
+        state.core.control_port,
+    ) {
+        return json_error(
+            StatusCode::LOOP_DETECTED,
+            "Target backend port matches local bridge listener",
+        );
+    }
 
     let upstream_ws_url = match build_ws_target_url(&upstream_http_base, &path_and_query, is_backend_ws) {
         Ok(url) => url,
@@ -2246,6 +2289,9 @@ async fn handle_websocket_proxy(state: ListenerState, req: Request) -> Response 
                 .headers_mut()
                 .insert("sec-websocket-protocol", val);
         }
+    }
+    if let Ok(val) = "1".parse() {
+        upstream_req.headers_mut().insert(BRIDGE_HOP_HEADER, val);
     }
 
     let connector = if is_wss {
@@ -2639,14 +2685,30 @@ fn is_disallowed_external_redirect(parsed: &Url) -> bool {
     }
 }
 
+fn is_self_proxy_target(target_base: &str, listen_port: u16, control_port: u16) -> bool {
+    loopback_port_of(target_base)
+        .is_some_and(|port| port > 0 && (port == listen_port || port == control_port))
+}
+
 async fn proxy_http_request(
     client: &reqwest::Client,
     target_base: &str,
     req: Request,
     backend_cookie_prefix: Option<&str>,
     listen_port: u16,
+    control_port: u16,
     mut cancel_rx: Option<watch::Receiver<bool>>,
 ) -> Response {
+    if req.headers().contains_key(BRIDGE_HOP_HEADER) {
+        return json_error(StatusCode::LOOP_DETECTED, "Self-proxy loop detected");
+    }
+    if is_self_proxy_target(target_base, listen_port, control_port) {
+        return json_error(
+            StatusCode::LOOP_DETECTED,
+            "Target backend port matches local bridge listener",
+        );
+    }
+
     let is_backend = backend_cookie_prefix.is_some();
     let backend_base_path = if is_backend {
         extract_backend_base_path(target_base)
@@ -2715,6 +2777,7 @@ async fn proxy_http_request(
     if !combined_cookies.is_empty() {
         outgoing = outgoing.header(header::COOKIE.as_str(), combined_cookies.join("; "));
     }
+    outgoing = outgoing.header(BRIDGE_HOP_HEADER, "1");
 
     if !is_get_or_head {
         let hint = body.size_hint();
@@ -2905,6 +2968,7 @@ async fn serve_frontend(state: &ListenerState, req: Request, inject_globals: boo
                 req,
                 None,
                 state.listen_port,
+                state.core.control_port,
                 Some(state.cancel_rx.clone()),
             )
             .await
@@ -3112,7 +3176,11 @@ fn normalize_asset_path(raw_path: &str) -> Option<String> {
     if segments.is_empty() {
         return Some("index.html".to_string());
     }
-    Some(segments.join("/"))
+    let joined = segments.join("/");
+    if joined.eq_ignore_ascii_case("index.html") {
+        return Some("index.html".to_string());
+    }
+    Some(joined)
 }
 
 fn resolve_safe_file(root: &Path, rel: &str) -> Option<PathBuf> {
@@ -3226,6 +3294,7 @@ fn build_static_asset_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::backend_cookie_prefix;
 
     #[test]
     fn relative_redirect_resolution_and_loopback_ports() {
@@ -3242,9 +3311,80 @@ mod tests {
     #[test]
     fn asset_paths_canonicalize_dot_segments() {
         assert_eq!(normalize_asset_path("/./index.html").as_deref(), Some("index.html"));
+        assert_eq!(normalize_asset_path("/INDEX.HTML").as_deref(), Some("index.html"));
         assert_eq!(normalize_asset_path("//a/./b").as_deref(), Some("a/b"));
         assert_eq!(normalize_asset_path("/./").as_deref(), Some("index.html"));
         assert!(normalize_asset_path("/a/../b").is_none());
+    }
+
+    #[test]
+    fn detects_self_proxy_loopback_targets() {
+        assert!(is_self_proxy_target("http://127.0.0.1:18001", 18001, 49000));
+        assert!(is_self_proxy_target("http://localhost:49000/sub", 18001, 49000));
+        assert!(is_self_proxy_target("http://[::1]:18001", 18001, 49000));
+        assert!(is_self_proxy_target("http://127.0.0.2:80", 80, 49000));
+        assert!(is_self_proxy_target("http://localhost", 80, 49000));
+        assert!(!is_self_proxy_target("http://127.0.0.1:6001", 18001, 49000));
+        assert!(!is_self_proxy_target("https://example.com:18001", 18001, 49000));
+    }
+
+    #[test]
+    fn control_reserved_ports_exclude_active_and_saved_loopback_backends() {
+        let mut backend_ports = std::collections::BTreeMap::new();
+        backend_ports.insert("http://localhost:41002".to_string(), 19002);
+        let resolved = ResolvedBackendConfig {
+            backend_url: "http://127.0.0.1:41001".to_string(),
+            source: ConfigSource::Env,
+            env_override: Some("http://127.0.0.1:41001".to_string()),
+            env_override_error: None,
+            saved_url: Some("http://[::1]:41003".to_string()),
+            backend_ports,
+        };
+        let reserved = collect_control_reserved_ports(&resolved);
+        assert!(reserved.contains(&41001));
+        assert!(reserved.contains(&41002));
+        assert!(reserved.contains(&41003));
+        assert!(reserved.contains(&19002));
+        assert!(reserved.contains(&deterministic_port_for_backend("http://127.0.0.1:41001")));
+    }
+
+    #[tokio::test]
+    async fn proxy_http_request_rejects_self_listen_port_and_hop_header_with_508() {
+        let client = reqwest::Client::new();
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/test_auth")
+            .body(Body::empty())
+            .unwrap();
+        let resp = proxy_http_request(
+            &client,
+            "http://127.0.0.1:18001",
+            req,
+            Some("__pr_test_"),
+            18001,
+            49000,
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::LOOP_DETECTED);
+
+        let hop_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/test_auth")
+            .header(BRIDGE_HOP_HEADER, "1")
+            .body(Body::empty())
+            .unwrap();
+        let hop_resp = proxy_http_request(
+            &client,
+            "http://127.0.0.1:6001",
+            hop_req,
+            Some("__pr_test_"),
+            18001,
+            49000,
+            None,
+        )
+        .await;
+        assert_eq!(hop_resp.status(), StatusCode::LOOP_DETECTED);
     }
 
     #[tokio::test]
@@ -3648,6 +3788,7 @@ mod tests {
             control_origin: "http://127.0.0.1:0".to_string(),
             control_port: 0,
             desktop_token: "tok".to_string(),
+            cookie_salt: "0".repeat(64),
             proxy_client: reqwest::Client::new(),
             probe_client: reqwest::Client::new(),
             ws_connector: None,

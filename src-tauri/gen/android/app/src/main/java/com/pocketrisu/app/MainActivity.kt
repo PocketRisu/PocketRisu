@@ -30,7 +30,7 @@ import java.net.URL
 import java.util.concurrent.Executors
 
 class MainActivity : TauriActivity() {
-  private val downloadExecutor = Executors.newSingleThreadExecutor()
+  private val downloadExecutor = Executors.newFixedThreadPool(2)
   private val pendingDownloads = mutableListOf<() -> Unit>()
   private val localNetworkPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
     if (!granted) {
@@ -335,18 +335,56 @@ class MainActivity : TauriActivity() {
     return sanitizeDownloadName(URLUtil.guessFileName(url, contentDisposition, mimeType))
   }
 
-  private fun sanitizeDownloadName(raw: String): String {
-    val leaf = raw.substringAfterLast('/').substringAfterLast('\\')
-    val cleaned = leaf.map { ch ->
-      if (ch.code < 0x20 || ch in charArrayOf('<', '>', ':', '"', '/', '\\', '|', '?', '*')) {
-        '_'
-      } else {
-        ch
-      }
-    }.joinToString("").trim().trimEnd('.')
-    return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") "download.bin" else cleaned
-  }
+}
 
+internal fun truncateFilenameUtf8(name: String, maxBytes: Int = 200): String {
+  if (name.toByteArray(Charsets.UTF_8).size <= maxBytes) {
+    return name
+  }
+  val dotIdx = name.lastIndexOf('.')
+  val (stem, ext) = if (dotIdx > 0 && name.substring(dotIdx).toByteArray(Charsets.UTF_8).size <= 32) {
+    name.substring(0, dotIdx) to name.substring(dotIdx)
+  } else {
+    name to ""
+  }
+  val extBytes = ext.toByteArray(Charsets.UTF_8).size
+  val stemBudget = (maxBytes - extBytes).coerceAtLeast(0)
+  val sb = StringBuilder()
+  var usedBytes = 0
+  var i = 0
+  while (i < stem.length) {
+    val cp = stem.codePointAt(i)
+    val charCount = Character.charCount(cp)
+    val chunk = stem.substring(i, i + charCount)
+    val chunkBytes = chunk.toByteArray(Charsets.UTF_8).size
+    if (usedBytes + chunkBytes > stemBudget) {
+      break
+    }
+    sb.append(chunk)
+    usedBytes += chunkBytes
+    i += charCount
+  }
+  val truncatedStem = sb.toString().trimEnd('.', ' ')
+  return if (truncatedStem.isEmpty()) {
+    if (ext.isEmpty()) "download.bin" else "download$ext"
+  } else {
+    "$truncatedStem$ext"
+  }
+}
+
+internal fun sanitizeDownloadName(raw: String): String {
+  val leaf = raw.substringAfterLast('/').substringAfterLast('\\')
+  val cleaned = leaf.map { ch ->
+    if (ch.code < 0x20 || ch.code == 0x7F || ch.isISOControl() || ch in "<>:\"/\\|?*") {
+      '_'
+    } else {
+      ch
+    }
+  }.joinToString("").trim().trimEnd('.', ' ').trim()
+  if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") {
+    return "download.bin"
+  }
+  return truncateFilenameUtf8(cleaned, 200)
 }
 
 internal fun uniqueDownloadFile(dir: File, fileName: String): File {

@@ -308,8 +308,34 @@ pub fn render_setup_page(app_version: &str, csp_nonce: &str) -> String {
     const envWarning = document.getElementById('env-warning');
     const envWarningDetail = document.getElementById('env-warning-detail');
     const input = document.getElementById('backend-url');
+    const headlessAuth = document.getElementById('headless-auth');
     const tokenInput = document.getElementById('headless-token');
-    document.getElementById('headless-auth').hidden = Boolean(globalThis.__POCKETRISU_SETUP_TOKEN__);
+    function syncHeadlessAuth() {{
+      const hasToken = Boolean(globalThis.__POCKETRISU_SETUP_TOKEN__);
+      headlessAuth.hidden = hasToken;
+      if (hasToken) {{
+        tokenInput.value = '';
+      }}
+      return hasToken;
+    }}
+    if (!syncHeadlessAuth()) {{
+      const recheckToken = () => {{
+        if (syncHeadlessAuth()) {{
+          document.removeEventListener('DOMContentLoaded', recheckToken);
+          window.removeEventListener('load', recheckToken);
+          window.removeEventListener('focus', recheckToken);
+          document.removeEventListener('pointerdown', recheckToken, true);
+          document.removeEventListener('keydown', recheckToken, true);
+        }}
+      }};
+      document.addEventListener('DOMContentLoaded', recheckToken);
+      window.addEventListener('load', recheckToken);
+      window.addEventListener('focus', recheckToken);
+      document.addEventListener('pointerdown', recheckToken, true);
+      document.addEventListener('keydown', recheckToken, true);
+      setTimeout(recheckToken, 0);
+      setTimeout(recheckToken, 150);
+    }}
     const sourceHint = document.getElementById('config-source-hint');
     const form = document.getElementById('backend-form');
     const btnSave = document.getElementById('btn-save');
@@ -389,9 +415,11 @@ pub fn render_setup_page(app_version: &str, csp_nonce: &str) -> String {
     }}
 
     async function loadStatus(autoOpenIfReady) {{
+      syncHeadlessAuth();
       if (autoOpenIfReady) setBusy(true);
       try {{
         const res = await fetch('/__desktop/api/status', {{ cache: 'no-store' }});
+        syncHeadlessAuth();
         const data = await res.json();
         if (!inputDirty && !input.value) {{
           input.value = data.backendUrl || DEFAULT_BACKEND_URL;
@@ -410,6 +438,7 @@ pub fn render_setup_page(app_version: &str, csp_nonce: &str) -> String {
     }}
 
     async function postDesktop(path, payload) {{
+      syncHeadlessAuth();
       const res = await fetch(path, {{
         method: 'POST',
         headers: {{
@@ -500,4 +529,19 @@ pub(crate) fn escape_html(input: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_setup_page_with_async_token_recheck_and_escaped_fields() {
+        let html = render_setup_page("1.19.0<test>", "nonce\"123");
+        assert!(html.contains("v1.19.0&lt;test&gt;"));
+        assert!(html.contains("<script nonce=\"nonce&quot;123\">"));
+        assert!(html.contains("function syncHeadlessAuth()"));
+        assert!(html.contains("document.addEventListener('DOMContentLoaded', recheckToken)"));
+        assert!(html.contains("globalThis.__POCKETRISU_SETUP_TOKEN__"));
+    }
 }
