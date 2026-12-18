@@ -48,6 +48,8 @@ const MAX_STAGED_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_TOTAL_STAGED_BYTES: u64 = 256 * 1024 * 1024;
 const STAGED_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const SMALL_PROXY_BODY_LIMIT: u64 = 64 * 1024;
+const WS_RELAY_SEND_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_RELAY_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 
 fn setup_page_csp(nonce: &str) -> String {
     format!(
@@ -2373,7 +2375,7 @@ async fn pump_websockets<S>(
                 }
                 AxumWsMessage::Binary(bin) => TungsteniteMessage::Binary(bin),
                 AxumWsMessage::Ping(payload) => TungsteniteMessage::Ping(payload),
-                AxumWsMessage::Pong(_) => continue,
+                AxumWsMessage::Pong(payload) => TungsteniteMessage::Pong(payload),
                 AxumWsMessage::Close(frame) => {
                     let mapped_frame = frame.and_then(|cf| {
                         is_wire_close_code(cf.code).then(|| TungsteniteCloseFrame {
@@ -2381,14 +2383,19 @@ async fn pump_websockets<S>(
                             reason: cf.reason.as_str().to_owned().into(),
                         })
                     });
-                    let _ = upstream_tx
-                        .send(TungsteniteMessage::Close(mapped_frame))
-                        .await;
-                    let _ = upstream_tx.flush().await;
+                    let _ = tokio::time::timeout(
+                        WS_RELAY_CLOSE_TIMEOUT,
+                        upstream_tx.send(TungsteniteMessage::Close(mapped_frame)),
+                    )
+                    .await;
+                    let _ = tokio::time::timeout(WS_RELAY_CLOSE_TIMEOUT, upstream_tx.flush()).await;
                     break;
                 }
             };
-            if upstream_tx.send(mapped).await.is_err() {
+            if !matches!(
+                tokio::time::timeout(WS_RELAY_SEND_TIMEOUT, upstream_tx.send(mapped)).await,
+                Ok(Ok(()))
+            ) {
                 break;
             }
         }
@@ -2406,7 +2413,7 @@ async fn pump_websockets<S>(
                 }
                 TungsteniteMessage::Binary(bin) => AxumWsMessage::Binary(bin),
                 TungsteniteMessage::Ping(payload) => AxumWsMessage::Ping(payload),
-                TungsteniteMessage::Pong(_) => continue,
+                TungsteniteMessage::Pong(payload) => AxumWsMessage::Pong(payload),
                 TungsteniteMessage::Close(frame) => {
                     let mapped_frame = frame.and_then(|cf| {
                         let code: u16 = cf.code.into();
@@ -2415,13 +2422,20 @@ async fn pump_websockets<S>(
                             reason: cf.reason.as_str().to_owned().into(),
                         })
                     });
-                    let _ = client_tx.send(AxumWsMessage::Close(mapped_frame)).await;
-                    let _ = client_tx.flush().await;
+                    let _ = tokio::time::timeout(
+                        WS_RELAY_CLOSE_TIMEOUT,
+                        client_tx.send(AxumWsMessage::Close(mapped_frame)),
+                    )
+                    .await;
+                    let _ = tokio::time::timeout(WS_RELAY_CLOSE_TIMEOUT, client_tx.flush()).await;
                     break;
                 }
                 TungsteniteMessage::Frame(_) => continue,
             };
-            if client_tx.send(mapped).await.is_err() {
+            if !matches!(
+                tokio::time::timeout(WS_RELAY_SEND_TIMEOUT, client_tx.send(mapped)).await,
+                Ok(Ok(()))
+            ) {
                 break;
             }
         }
@@ -2459,8 +2473,8 @@ async fn pump_websockets<S>(
             }
         }
     }
-    let _ = client_tx.close().await;
-    let _ = upstream_tx.close().await;
+    let _ = tokio::time::timeout(WS_RELAY_CLOSE_TIMEOUT, client_tx.close()).await;
+    let _ = tokio::time::timeout(WS_RELAY_CLOSE_TIMEOUT, upstream_tx.close()).await;
 }
 
 fn check_subpath_containment(base_path: &str, raw_path: &str) -> Result<String, String> {

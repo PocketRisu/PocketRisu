@@ -2893,3 +2893,134 @@ async fn chunked_response_cancellation_aborts_stream_without_clean_eof() {
 
     hold_open.notify_waiters();
 }
+
+#[tokio::test]
+async fn websocket_proxy_forwards_ping_and_pong_end_to_end() {
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<(bool, bool)>();
+    let done_tx = Arc::new(std::sync::Mutex::new(Some(done_tx)));
+    let done_tx_route = Arc::clone(&done_tx);
+
+    let router = Router::new()
+        .route(
+            "/api/test_auth",
+            get(|| async { Json(json!({ "status": "success" })) }),
+        )
+        .route(
+            "/api/hb-ws",
+            get(move |ws: WebSocketUpgrade| {
+                let done_tx_route = Arc::clone(&done_tx_route);
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        socket
+                            .send(Message::Ping(b"hb-1".to_vec().into()))
+                            .await
+                            .unwrap();
+                        let got_hb_pong =
+                            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                                while let Some(Ok(msg)) = socket.recv().await {
+                                    if let Message::Pong(payload) = msg {
+                                        if payload.as_ref() == b"hb-1" {
+                                            return true;
+                                        }
+                                    }
+                                }
+                                false
+                            })
+                            .await
+                            .unwrap_or(false);
+                        socket
+                            .send(Message::Text("alive-after-pong".into()))
+                            .await
+                            .unwrap();
+                        socket
+                            .send(Message::Pong(b"u2c-pong".to_vec().into()))
+                            .await
+                            .unwrap();
+                        let got_c2u_pong =
+                            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                                while let Some(Ok(msg)) = socket.recv().await {
+                                    if let Message::Pong(payload) = msg {
+                                        if payload.as_ref() == b"c2u-pong" {
+                                            return true;
+                                        }
+                                    }
+                                }
+                                false
+                            })
+                            .await
+                            .unwrap_or(false);
+                        if let Some(tx) = done_tx_route.lock().unwrap().take() {
+                            let _ = tx.send((got_hb_pong, got_c2u_pong));
+                        }
+                        let _ = socket.close().await;
+                    })
+                }
+            }),
+        );
+
+    let backend_addr = spawn_mock_server(router).await;
+    let config_dir = tempfile::tempdir().unwrap();
+    let dist_dir = create_temp_dist();
+
+    let mut bridge = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: Some(format!("http://{backend_addr}")),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.19.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    let ws_url = format!(
+        "{}/api/hb-ws",
+        bridge.base_url.replacen("http://", "ws://", 1)
+    );
+    let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+
+    let mut saw_ping = false;
+    let mut saw_alive = false;
+    let mut saw_u2c_pong = false;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(Ok(msg)) = ws_stream.next().await {
+            match msg {
+                TungsteniteMsg::Ping(payload) if payload.as_ref() == b"hb-1" => {
+                    saw_ping = true;
+                    ws_stream
+                        .send(TungsteniteMsg::Pong(payload))
+                        .await
+                        .unwrap();
+                }
+                TungsteniteMsg::Text(text) if text.as_str() == "alive-after-pong" => {
+                    saw_alive = true;
+                }
+                TungsteniteMsg::Pong(payload) if payload.as_ref() == b"u2c-pong" => {
+                    saw_u2c_pong = true;
+                    ws_stream
+                        .send(TungsteniteMsg::Pong(b"c2u-pong".to_vec().into()))
+                        .await
+                        .unwrap();
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("WS ping/pong exchange timed out");
+
+    let (got_hb_pong, got_c2u_pong) = tokio::time::timeout(std::time::Duration::from_secs(4), done_rx)
+        .await
+        .expect("server pong verification timed out")
+        .expect("server task dropped result channel");
+
+    assert!(saw_ping, "client must receive Ping(hb-1)");
+    assert!(got_hb_pong, "upstream must receive Pong(hb-1) forwarded from client");
+    assert!(saw_alive, "client must receive alive-after-pong");
+    assert!(saw_u2c_pong, "client must receive unsolicited Pong(u2c-pong)");
+    assert!(got_c2u_pong, "upstream must receive unsolicited Pong(c2u-pong) forwarded from client");
+
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ws_stream.close(None)).await;
+    bridge.shutdown();
+}
