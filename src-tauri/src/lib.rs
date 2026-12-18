@@ -152,6 +152,23 @@ pub fn is_allowed_webview_navigation(url: &str, active_origin: &str, control_ori
     false
 }
 
+/// Desktop downloads: the active bridge origin, a `blob:` URL that origin
+/// minted, or a self-contained `data:` URL. Anything else (another site, a
+/// different loopback port) is refused instead of saved silently.
+pub fn is_allowed_download_url(url: &str, active_origin: &str) -> bool {
+    let Ok(active) = url::Url::parse(active_origin) else {
+        return false;
+    };
+    if url.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
+        return true;
+    }
+    let inner = match url.get(..5) {
+        Some(p) if p.eq_ignore_ascii_case("blob:") => &url[5..],
+        _ => url,
+    };
+    url::Url::parse(inner).is_ok_and(|parsed| is_loopback_same_port(&parsed, &active))
+}
+
 pub fn is_allowed_external_url(raw: &str) -> bool {
     if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return false;
@@ -423,7 +440,20 @@ pub fn run() {
                     NewWindowResponse::Deny
                 })
                 .on_download(|webview, event| {
-                    if let DownloadEvent::Requested { destination, .. } = event {
+                    if let DownloadEvent::Requested { url, destination } = event {
+                        // Only the active bridge origin (or a blob: URL it
+                        // minted) may write into Downloads; a link or redirect
+                        // to any other site must not save silently.
+                        let active = webview
+                            .app_handle()
+                            .try_state::<DesktopBridgeState>()
+                            .and_then(|state| state.handle.lock().ok().map(|g| g.active_base_url()));
+                        let allowed = active
+                            .as_deref()
+                            .is_some_and(|base| is_allowed_download_url(url.as_str(), base));
+                        if !allowed {
+                            return false;
+                        }
                         let target_dir = webview
                             .app_handle()
                             .path()
@@ -435,9 +465,8 @@ pub fn run() {
                                     .filter(|p| !p.as_os_str().is_empty())
                                     .map(Path::to_path_buf)
                             })
-                            .unwrap_or_else(|| {
-                                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-                            });
+                            .or_else(|| webview.app_handle().path().home_dir().ok())
+                            .unwrap_or_else(std::env::temp_dir);
                         let abs_dir = if target_dir.is_absolute() {
                             target_dir
                         } else {
@@ -520,6 +549,17 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_urls_are_limited_to_the_active_bridge_origin() {
+        let active = "http://127.0.0.1:23000";
+        assert!(is_allowed_download_url("http://127.0.0.1:23000/api/backup/export", active));
+        assert!(is_allowed_download_url("blob:http://127.0.0.1:23000/4f0c", active));
+        assert!(is_allowed_download_url("data:text/plain,hi", active));
+        assert!(!is_allowed_download_url("https://evil.example/payload.exe", active));
+        assert!(!is_allowed_download_url("http://127.0.0.1:23001/x", active));
+        assert!(!is_allowed_download_url("blob:https://evil.example/1", active));
+    }
 
     #[test]
     fn sanitizes_download_filenames_and_deduplicates_collisions() {

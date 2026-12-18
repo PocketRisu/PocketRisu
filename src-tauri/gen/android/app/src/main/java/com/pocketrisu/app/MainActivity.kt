@@ -102,10 +102,22 @@ class MainActivity : TauriActivity() {
       if (!url.startsWith("http://") && !url.startsWith("https://")) {
         return@setDownloadListener
       }
+      // Only the active loopback bridge origin may download: the cookie jar is
+      // per host (127.0.0.1), so any other port would receive every backend's
+      // session cookies.
+      if (!isBridgeOrigin(url, webView.url)) {
+        return@setDownloadListener
+      }
       val cookie = CookieManager.getInstance().getCookie(url)
       val download = {
-        downloadExecutor.execute {
-          saveHttpDownload(url, userAgent, contentDisposition, mimetype, cookie)
+        try {
+          if (!downloadExecutor.isShutdown) {
+            downloadExecutor.execute {
+              saveHttpDownload(url, userAgent, contentDisposition, mimetype, cookie)
+            }
+          }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+          // Activity is being destroyed; drop the download.
         }
         Unit
       }
@@ -137,6 +149,18 @@ class MainActivity : TauriActivity() {
       effectivePort(a) == effectivePort(b)
   }
 
+  private fun isBridgeOrigin(target: String, pageUrl: String?): Boolean {
+    if (pageUrl.isNullOrEmpty()) return false
+    return try {
+      val t = URL(target)
+      val p = URL(pageUrl)
+      val loopback = t.host.equals("127.0.0.1") || t.host.equals("localhost", ignoreCase = true)
+      loopback && isSameOrigin(t, p)
+    } catch (_: Exception) {
+      false
+    }
+  }
+
   private fun openFollowingSafeRedirects(
     initialUrl: String,
     userAgent: String?,
@@ -149,7 +173,10 @@ class MainActivity : TauriActivity() {
         instanceFollowRedirects = false
         connectTimeout = 15_000
         readTimeout = 300_000
-        setRequestProperty("X-PocketRisu-Consume", "1")
+        // Only the staged-download route consumes its token on fetch.
+        if (currentUrl.path.startsWith("/__client/download/")) {
+          setRequestProperty("X-PocketRisu-Consume", "1")
+        }
         if (!cookie.isNullOrEmpty() && isSameOrigin(originUrl, currentUrl)) {
           setRequestProperty("Cookie", cookie)
         }
@@ -169,6 +196,12 @@ class MainActivity : TauriActivity() {
           !nextUrl.protocol.equals("https", ignoreCase = true)
         ) {
           throw IllegalStateException("Unsupported redirect scheme: ${nextUrl.protocol}")
+        }
+        // Every legitimate download stays on the bridge origin; a redirect
+        // elsewhere would bypass the WebView navigation allowlist and save an
+        // arbitrary file into Downloads.
+        if (!isSameOrigin(originUrl, nextUrl)) {
+          throw IllegalStateException("Cross-origin download redirect refused")
         }
         currentUrl = nextUrl
         continue

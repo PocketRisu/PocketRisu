@@ -541,6 +541,25 @@ impl SwitchError {
     }
 }
 
+/// The TCP port of `url` when its host is a loopback address
+/// (`localhost`, `127.0.0.0/8`, `::1`), else `None`.
+fn loopback_port_of(url: &str) -> Option<u16> {
+    let parsed = Url::parse(url).ok()?;
+    let is_loopback = match parsed.host()? {
+        url::Host::Domain(d) => {
+            let d = d.trim_end_matches('.');
+            d.eq_ignore_ascii_case("localhost") || d.to_ascii_lowercase().ends_with(".localhost")
+        }
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+    };
+    if is_loopback {
+        parsed.port_or_known_default()
+    } else {
+        None
+    }
+}
+
 async fn bind_stable_loopback_port(
     config_dir: &Path,
     normalized_backend_url: &str,
@@ -555,13 +574,17 @@ async fn bind_stable_loopback_port(
     })
     .await
     .map_err(|err| format!("Failed to load saved desktop config: {err}"))?;
+    // A loopback backend's own port must never become its bridge origin port:
+    // the bridge would occupy the port the backend needs and then proxy to
+    // itself forever.
+    let own_backend_port = loopback_port_of(normalized_backend_url);
 
     // If this backend already has a persisted origin port, bind that exact port.
     // Never silently replace an occupied persisted port, because switching origins would
     // silently orphan the backend's WebView localStorage/IndexedDB state.
     if let Some(&persisted_port) = saved_ports
         .get(normalized_backend_url)
-        .filter(|port| Some(**port) != fixed_port)
+        .filter(|port| Some(**port) != fixed_port && Some(**port) != own_backend_port)
     {
         return TcpListener::bind(("127.0.0.1", persisted_port))
             .await
@@ -589,6 +612,9 @@ async fn bind_stable_loopback_port(
     if let Some(port) = fixed_port {
         reserved_ports.insert(port);
     }
+    // Every loopback backend's listening port (this one and any saved one).
+    reserved_ports.extend(own_backend_port);
+    reserved_ports.extend(saved_ports.keys().filter_map(|url| loopback_port_of(url)));
 
     let base_port = deterministic_port_for_backend(normalized_backend_url);
     let mut bind_attempts = 0usize;
@@ -1726,9 +1752,19 @@ async fn handle_stage_client_download(state: ListenerState, req: Request) -> Res
             "Failed to create download staging directory",
         );
     }
+    // Staged exports (backups, cards, presets) are owner-only.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(&staged_dir, std::fs::Permissions::from_mode(0o700)).await;
+    }
     let file_path = staged_dir.join(&id);
     let mut temp_guard = StagedPathGuard::acquire(&state.core, file_path.clone());
-    let mut file = match tokio::fs::File::create(&file_path).await {
+    let mut open_opts = tokio::fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    open_opts.mode(0o600);
+    let mut file = match open_opts.open(&file_path).await {
         Ok(f) => f,
         Err(_) => {
             return json_error(
@@ -2003,7 +2039,7 @@ async fn handle_fallback(State(state): State<ListenerState>, req: Request) -> Re
     let is_ws = is_websocket_upgrade(req.headers());
     let is_root_document = !is_ws
         && matches!(*req.method(), Method::GET | Method::HEAD)
-        && normalize_asset_path(&path).as_deref() == Some("index.html");
+        && normalize_asset_path(&path).is_some_and(|p| p.eq_ignore_ascii_case("index.html"));
     let open_setup = is_root_document
         && req
             .uri()
@@ -2573,6 +2609,15 @@ fn rewrite_loopback_origin_header(
     None
 }
 
+/// True when `loc` (a relative reference) resolves, per the WHATWG URL
+/// parser the WebView uses, to this bridge's own loopback origin.
+fn is_same_origin_relative_redirect(loc: &str, listen_port: u16) -> bool {
+    let Ok(base) = Url::parse(&format!("http://127.0.0.1:{listen_port}/")) else {
+        return false;
+    };
+    base.join(loc).map(|resolved| resolved.origin() == base.origin()).unwrap_or(false)
+}
+
 fn is_disallowed_external_redirect(parsed: &Url) -> bool {
     if !matches!(parsed.scheme(), "http" | "https") {
         return true;
@@ -2755,6 +2800,13 @@ async fn proxy_http_request(
             }
             if status.is_redirection() && name == header::LOCATION && is_backend {
                 if let Ok(raw_loc) = value.to_str() {
+                    // WHATWG URL parsing strips ASCII tab/newline before it
+                    // resolves, so `/\t/127.0.0.1:<port>` becomes a
+                    // protocol-relative URL in the WebView. Never forward a
+                    // Location carrying control bytes.
+                    if raw_loc.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                        continue;
+                    }
                     if let Some(rewritten) =
                         rewrite_backend_redirect_location(raw_loc, target_base, &backend_base_path)
                     {
@@ -2779,6 +2831,10 @@ async fn proxy_http_request(
                         if is_disallowed_external_redirect(&parsed_loc) {
                             continue;
                         }
+                    } else if !is_same_origin_relative_redirect(trimmed_loc, listen_port) {
+                        // A relative reference that a WHATWG parser would
+                        // resolve off this bridge origin is never forwarded.
+                        continue;
                     }
                 } else {
                     continue;
@@ -2790,17 +2846,30 @@ async fn proxy_http_request(
 
     let response_body = if let Some(rx) = cancel_rx {
         let stream = upstream_resp.bytes_stream();
+        // On listener teardown end the body with an error rather than a clean
+        // EOF: a clean end writes the terminating chunk, and the client would
+        // take a truncated SSE stream or export for a complete one.
         Body::from_stream(futures_util::stream::unfold(
-            (stream, rx),
-            |(mut stream, mut rx)| async move {
-                if *rx.borrow() {
+            (stream, rx, false),
+            |(mut stream, mut rx, ended)| async move {
+                if ended {
                     return None;
                 }
+                let aborted = || {
+                    Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "Bridge listener closed"))
+                };
+                if *rx.borrow() {
+                    return Some((aborted(), (stream, rx, true)));
+                }
                 let next_item = tokio::select! {
-                    item = stream.next() => item,
+                    item = stream.next() => Some(item),
                     _ = rx.wait_for(|v| *v) => None,
                 };
-                next_item.map(|res| (res, (stream, rx)))
+                match next_item {
+                    Some(Some(res)) => Some((res.map_err(std::io::Error::other), (stream, rx, false))),
+                    Some(None) => None,
+                    None => Some((aborted(), (stream, rx, true))),
+                }
             },
         ))
     } else {
@@ -3029,12 +3098,21 @@ fn normalize_asset_path(raw_path: &str) -> Option<String> {
     if trimmed.is_empty() {
         return Some("index.html".to_string());
     }
+    // Canonicalize `.` and empty segments so `/./index.html` is the same
+    // document as `/index.html` (it must get the desktop globals and
+    // no-store headers too); `..` is never allowed.
+    let mut segments: Vec<&str> = Vec::new();
     for segment in trimmed.split('/') {
-        if segment == ".." {
-            return None;
+        match segment {
+            ".." => return None,
+            "" | "." => {}
+            other => segments.push(other),
         }
     }
-    Some(trimmed.to_string())
+    if segments.is_empty() {
+        return Some("index.html".to_string());
+    }
+    Some(segments.join("/"))
 }
 
 fn resolve_safe_file(root: &Path, rel: &str) -> Option<PathBuf> {
@@ -3148,6 +3226,34 @@ fn build_static_asset_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_redirect_resolution_and_loopback_ports() {
+        assert!(is_same_origin_relative_redirect("/api/x?y=1", 23000));
+        assert!(is_same_origin_relative_redirect("next", 23000));
+        // Tab/newline would be stripped by the WebView's WHATWG parser.
+        assert!(!is_same_origin_relative_redirect("/\t/127.0.0.1:9/x", 23000));
+        assert_eq!(loopback_port_of("http://127.0.0.1:23707"), Some(23707));
+        assert_eq!(loopback_port_of("http://localhost:6001/sub"), Some(6001));
+        assert_eq!(loopback_port_of("http://[::1]:7000"), Some(7000));
+        assert_eq!(loopback_port_of("https://example.com:6001"), None);
+    }
+
+    #[test]
+    fn asset_paths_canonicalize_dot_segments() {
+        assert_eq!(normalize_asset_path("/./index.html").as_deref(), Some("index.html"));
+        assert_eq!(normalize_asset_path("//a/./b").as_deref(), Some("a/b"));
+        assert_eq!(normalize_asset_path("/./").as_deref(), Some("index.html"));
+        assert!(normalize_asset_path("/a/../b").is_none());
+    }
+
+    #[tokio::test]
+    async fn loopback_backend_own_port_is_never_bound_as_bridge_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = "http://127.0.0.1:23707";
+        let listener = bind_stable_loopback_port(dir.path(), backend, None, 0).await.unwrap();
+        assert_ne!(listener.local_addr().unwrap().port(), 23707);
+    }
 
     #[tokio::test]
     async fn legacy_fixed_port_is_not_reused_for_new_backend_origin() {
