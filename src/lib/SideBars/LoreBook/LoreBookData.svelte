@@ -57,9 +57,15 @@
         const seq = ++tokenSeq
         if (tokenTimer) clearTimeout(tokenTimer)
         tokenTimer = setTimeout(() => {
-            tokenizeAccurate(content).then(result => { if (seq === tokenSeq) tokens = result })
+            tokenTimer = null
+            tokenizeAccurate(content).then(result => { if (seq === tokenSeq) tokens = result }).catch(() => {})
         }, 400)
-        return () => { if (tokenTimer) clearTimeout(tokenTimer) }
+        return () => {
+            if (tokenTimer) {
+                clearTimeout(tokenTimer)
+                tokenTimer = null
+            }
+        }
     })
 
     function isLocallyActivated(book: loreBook){

@@ -67,6 +67,64 @@ import isEqual from "lodash/isEqual";
         - Note that Class or Callbacks inside arrays or objects are not supported
 */
 
+const PLUGIN_HTML_SANITIZE_CONFIG = {
+    FORBID_TAGS: ['style', 'iframe', 'object', 'embed', 'form', 'base', 'meta', 'link'],
+};
+
+function isValidCssColor(value: unknown): value is string {
+    if (typeof value !== 'string') return false;
+    const trimmed = value.trim();
+    if (!trimmed || /[;{}@\\"'<>]|url\s*\(|expression\s*\(/i.test(trimmed)) {
+        return false;
+    }
+    if (/^#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(trimmed)) {
+        return true;
+    }
+    if (/^rgba?\(\s*(?:[\d.]+%?\s*,\s*){2}[\d.]+%?(?:\s*,\s*[\d.]+%?)?\s*\)$/i.test(trimmed)) {
+        return true;
+    }
+    if (/^rgba?\(\s*[\d.]+%?\s+[\d.]+%?\s+[\d.]+%?(?:\s*\/\s*[\d.]+%?)?\s*\)$/i.test(trimmed)) {
+        return true;
+    }
+    if (/^hsla?\(\s*[\d.]+(?:deg|rad|grad|turn)?\s*,\s*[\d.]+%\s*,\s*[\d.]+%(?:\s*,\s*[\d.]+%?)?\s*\)$/i.test(trimmed)) {
+        return true;
+    }
+    if (/^hsla?\(\s*[\d.]+(?:deg|rad|grad|turn)?\s+[\d.]+%\s+[\d.]+%(?:\s*\/\s*[\d.]+%?)?\s*\)$/i.test(trimmed)) {
+        return true;
+    }
+    return /^[a-zA-Z]{3,24}$/.test(trimmed);
+}
+
+function sanitizeChatPanelClassName(raw: unknown): string | undefined {
+    if (typeof raw !== 'string') return undefined;
+    const tokens = raw.trim().split(/\s+/).filter(Boolean);
+    const safeTokens = tokens.filter((token) => {
+        if (!/^-?[a-zA-Z0-9_][a-zA-Z0-9_.:/-]*$/.test(token)) {
+            return false;
+        }
+        const base = (token.split(':').pop() ?? '').replace(/^-+/, '').toLowerCase();
+        if (
+            base === 'fixed' ||
+            base === 'absolute' ||
+            base === 'sticky' ||
+            base === 'w-screen' ||
+            base === 'h-screen' ||
+            base === 'size-screen' ||
+            base.startsWith('min-w-screen') ||
+            base.startsWith('min-h-screen') ||
+            base.startsWith('max-w-screen') ||
+            base.startsWith('max-h-screen') ||
+            /^(?:w|h|min-w|min-h|max-w|max-h|size)-(?:dvw|lvw|svw|dvh|lvh|svh)$/.test(base) ||
+            /^(?:inset(?:-[xy])?|top|right|bottom|left|start|end)-(?:\d|(?:px|auto|full)(?:$|\/))/.test(base) ||
+            /^z-(?:\d+|auto)$/.test(base)
+        ) {
+            return false;
+        }
+        return true;
+    });
+    return safeTokens.length > 0 ? safeTokens.join(' ') : undefined;
+}
+
 const pluginChannel = new Map<string, Function>();
 type TrackedEventListener = {
     pluginName: string
@@ -77,7 +135,7 @@ type TrackedEventListener = {
 };
 const pluginEventListeners: TrackedEventListener[] = [];
 
-class SafeElement {
+export class SafeElement {
     #element: HTMLElement;
     #eventTarget: EventTarget;  // Differs from #element for SafeDocument
     protected readonly pluginName: string;
@@ -253,11 +311,11 @@ class SafeElement {
         return this.#element.getBoundingClientRect();
     }
     public setInnerHTML(value: string) {
-        const san = DOMPurify.sanitize(value);
+        const san = DOMPurify.sanitize(value, PLUGIN_HTML_SANITIZE_CONFIG);
         this.#element.innerHTML = san;
     }
     public setOuterHTML(value: string) {
-        const san = DOMPurify.sanitize(value);
+        const san = DOMPurify.sanitize(value, PLUGIN_HTML_SANITIZE_CONFIG);
         this.#element.outerHTML = san;
     }
     public scrollIntoView(options?: boolean | ScrollIntoViewOptions) {
@@ -703,7 +761,7 @@ const authorizationHeaders = [
     'proxy-authorization',
 ]
 
-const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
+export const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
 
     const oldApis = getV2PluginAPIs();
     const getPluginScriptHash = createPluginScriptHashGetter(plugin.script, hasher)
@@ -932,18 +990,31 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             changeColorScheme(name)
         },
         setColorScheme: (scheme: ColorScheme) => {
-            const requiredKeys = ['bgcolor','darkbg','borderc','selected','draculared','textcolor','textcolor2','darkBorderc','darkbutton','type'] as const
-            for (const key of requiredKeys) {
-                if (typeof (scheme as any)[key] !== 'string') {
-                    throw new Error(`Invalid color scheme: missing or invalid '${key}'`)
+            if (!scheme || typeof scheme !== 'object') {
+                throw new Error('Invalid color scheme: expected object');
+            }
+            const colorKeys = ['bgcolor','darkbg','borderc','selected','draculared','textcolor','textcolor2','darkBorderc','darkbutton'] as const
+            const sanitizedScheme: Record<string, string> = {}
+            for (const key of colorKeys) {
+                const val = (scheme as any)[key];
+                if (!isValidCssColor(val)) {
+                    throw new Error(`Invalid color scheme: invalid CSS color for '${key}'`)
                 }
+                sanitizedScheme[key] = val.trim();
+            }
+            if ((scheme as any).primary !== undefined) {
+                if (!isValidCssColor((scheme as any).primary)) {
+                    throw new Error(`Invalid color scheme: invalid CSS color for 'primary'`)
+                }
+                sanitizedScheme.primary = (scheme as any).primary.trim();
             }
             if (scheme.type !== 'light' && scheme.type !== 'dark') {
                 throw new Error('Invalid color scheme type: must be "light" or "dark"')
             }
+            sanitizedScheme.type = scheme.type;
             const db = DBState.db
             db.colorSchemeName = 'custom'
-            db.colorScheme = scheme
+            db.colorScheme = sanitizedScheme as unknown as ColorScheme
             updateColorScheme()
         },
         getColorScheme: () => {
@@ -971,15 +1042,21 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             FontColorQuote1: string,
             FontColorQuote2: string
         }) => {
+            if (!theme || typeof theme !== 'object') {
+                throw new Error('Invalid text theme: expected object');
+            }
             const requiredKeys = ['FontColorStandard','FontColorBold','FontColorItalic','FontColorItalicBold','FontColorQuote1','FontColorQuote2'] as const
+            const sanitizedTheme = {} as Record<typeof requiredKeys[number], string>
             for (const key of requiredKeys) {
-                if (typeof (theme as any)[key] !== 'string') {
-                    throw new Error(`Invalid text theme: missing or invalid '${key}'`)
+                const val = (theme as any)[key];
+                if (!isValidCssColor(val)) {
+                    throw new Error(`Invalid text theme: invalid CSS color for '${key}'`)
                 }
+                sanitizedTheme[key] = val.trim();
             }
             const db = DBState.db
             db.textTheme = 'custom'
-            db.customTextTheme = theme
+            db.customTextTheme = sanitizedTheme
             updateTextThemeAndCSS()
         },
         getTextTheme: () => {
@@ -1025,16 +1102,20 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
         //New APIs for v3
         getArgument: async (key:string) => {
             const db = getDatabase()
-            for (const p of db.plugins) {
+            for (const p of db.plugins ?? []) {
                 if (p.name === plugin.name) {
-                    return p.realArg[key];
+                    return p.realArg?.[key];
                 }
             }
         },
         setArgument: async (key:string, value:string) => {
+            if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+                return;
+            }
             const db = getDatabase();
-            for (const p of db.plugins) {
+            for (const p of db.plugins ?? []) {
                 if (p.name === plugin.name) {
+                    p.realArg ??= {};
                     p.realArg[key] = value;
                 }
             }
@@ -1390,6 +1471,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
                 className?: string,
             } = {}
         ) => {
+            options = options ?? {};
             const id = options.id || `${plugin.name}:default`;
 
             const existingIndex = chatPanelStore.findIndex(item => item.id === id);
@@ -1409,10 +1491,8 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             const panel = {
                 id,
                 pluginName: plugin.name,
-                html: DOMPurify.sanitize(content),
-                className: typeof options.className === 'string'
-                    ? DOMPurify.sanitize(options.className, {ALLOWED_TAGS: [], ALLOWED_ATTR: []})
-                    : undefined,
+                html: DOMPurify.sanitize(content, PLUGIN_HTML_SANITIZE_CONFIG),
+                className: sanitizeChatPanelClassName(options.className),
             }
 
             if(existingIndex !== -1){

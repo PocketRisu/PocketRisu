@@ -105,4 +105,43 @@ describe('NodeStorage bulk getItems & authenticatedFetch hardening', () => {
             window.removeEventListener('risu-session-deactivated', listener)
         }
     })
+
+    test('authenticatedFetch retries on Invalid Token error', async () => {
+        const fetchMock = vi
+            .fn()
+            .mockResolvedValueOnce(jsonResponse(401, { error: 'Invalid Token' }))
+            .mockResolvedValueOnce(jsonResponse(200, { ok: true }))
+        const { storage } = setUpStorage(fetchMock)
+        const checkAuthSpy = vi.spyOn(storage as any, 'checkAuth').mockResolvedValue(undefined)
+
+        const res = await storage.authenticatedFetch('/api/db/wal-checkpoint', { method: 'POST' })
+        expect(res.status).toBe(200)
+        expect(fetchMock).toHaveBeenCalledTimes(2)
+        expect(checkAuthSpy).toHaveBeenCalledTimes(3)
+    })
+
+    test('getPluginStorageAll cancels NDJSON reader and releases lock when callback throws', async () => {
+        const encoder = new TextEncoder()
+        let cancelled = false
+        const body = new ReadableStream<Uint8Array>({
+            pull(controller) {
+                controller.enqueue(encoder.encode('["k1","v1"]\n["k2","v2"]\n'))
+            },
+            cancel() {
+                cancelled = true
+            },
+        })
+        const fetchMock = vi.fn().mockResolvedValue(new Response(body, { status: 200 }))
+        const { storage } = setUpStorage(fetchMock)
+        vi.spyOn(storage as any, 'checkAuth').mockResolvedValue(undefined)
+
+        await expect(
+            storage.getPluginStorageAll(() => {
+                throw new Error('entry failed')
+            })
+        ).rejects.toThrow('entry failed')
+
+        expect(cancelled).toBe(true)
+        expect(body.locked).toBe(false)
+    })
 })

@@ -51,7 +51,7 @@ DOMPurify.addHook("uponSanitizeElement", (node: HTMLElement, data) => {
     if (data.tagName === "iframe") {
        const src = node.getAttribute("src") || "";
        if (!src.startsWith("https://www.youtube.com/embed/")) {
-          return node.parentNode.removeChild(node);
+          return node.parentNode?.removeChild(node);
        }
     }
     if(data.tagName === 'img'){

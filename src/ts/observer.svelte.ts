@@ -1,4 +1,4 @@
-import { globalFetch } from "./globalApi.svelte";
+import { downloadFile, globalFetch } from "./globalApi.svelte";
 
 let bgmElement:HTMLAudioElement|null = null;
 let domObserver: MutationObserver | null = null;
@@ -36,12 +36,7 @@ function nodeObserve(node:HTMLElement){
             downloadOption.textContent = 'Download';
             downloadOption.setAttribute('class', 'px-4 py-2 text-sm text-gray-300 hover:bg-gray-700 cursor-pointer')
             downloadOption.addEventListener('click', ()=>{
-                const a = document.createElement('a')
-                const url = URL.createObjectURL(new Blob([node.textContent ?? ''], {type: 'text/plain'}))
-                a.href = url
-                a.download = 'code.' + hlLang
-                a.click()
-                setTimeout(() => URL.revokeObjectURL(url), 1000)
+                void downloadFile('code.' + hlLang, node.textContent ?? '').catch(() => {})
                 menu.remove()
             })
 

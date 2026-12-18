@@ -872,6 +872,7 @@ export class SandboxHost {
         const messageHandler = async (event: MessageEvent) => {
             if (event.source !== this.iframe.contentWindow) return;
             const data = event.data as RpcMessage;
+            if (!data || typeof data !== 'object') return;
 
 
             if (data.type === 'CALLBACK_RETURN') {
@@ -966,8 +967,6 @@ export class SandboxHost {
                     if (!streamCleanups.length) releaseSignals();
                 }
 
-                console.log("Original request:", data);
-                console.log('Original response:', response, transferables);
                 try {
                     this.iframe.contentWindow?.postMessage(response, '*', transferables);
                 } catch (error) {

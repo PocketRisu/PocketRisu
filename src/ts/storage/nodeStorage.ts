@@ -488,6 +488,7 @@ export class NodeStorage{
             return [
                 'No auth header',
                 'Invalid Signature',
+                'Invalid Token',
                 'Token Expired'
             ].includes(data?.error)
         } catch {
@@ -1228,30 +1229,47 @@ export class NodeStorage{
         return await da.json()
     }
 
+    private async readNdjsonStream(
+        body: ReadableStream<Uint8Array>,
+        onLine: (line: string) => void
+    ): Promise<void> {
+        const reader = body.getReader()
+        const decoder = new TextDecoder()
+        let buffer = ''
+        let done = false
+        try {
+            while (true) {
+                const readResult = await reader.read()
+                done = readResult.done
+                if (done) break
+                buffer += decoder.decode(readResult.value, { stream: true })
+                const lines = buffer.split('\n')
+                buffer = lines.pop()!
+                for (const line of lines) {
+                    if (!line.trim()) continue
+                    onLine(line)
+                }
+            }
+            buffer += decoder.decode()
+            if (buffer.trim()) {
+                onLine(buffer)
+            }
+        } finally {
+            if (!done) {
+                await reader.cancel().catch(() => {})
+            }
+            reader.releaseLock()
+        }
+    }
+
     // Streams every plugin-storage value (NDJSON `[key, json]` per line).
     async getPluginStorageAll(onEntry: (key: string, text: string) => void): Promise<void> {
         const da = await this.authFetch('/api/plugin-storage/all', { method: 'GET' })
         if (da.status < 200 || da.status >= 300) throw await this.storageRequestError('pluginStorageAll', da)
-        const reader = da.body!.getReader()
-        const decoder = new TextDecoder()
-        let buffer = ''
-        while (true) {
-            const { done, value } = await reader.read()
-            if (done) break
-            buffer += decoder.decode(value, { stream: true })
-            const lines = buffer.split('\n')
-            buffer = lines.pop()!
-            for (const line of lines) {
-                if (!line) continue
-                const [key, text] = JSON.parse(line)
-                onEntry(key, text)
-            }
-        }
-        buffer += decoder.decode()
-        if (buffer.trim()) {
-            const [key, text] = JSON.parse(buffer)
+        await this.readNdjsonStream(da.body!, (line) => {
+            const [key, text] = JSON.parse(line)
             onEntry(key, text)
-        }
+        })
     }
 
     async settingsBackupEstimate(): Promise<SettingsBackupEstimate> {
@@ -1412,13 +1430,9 @@ export class NodeStorage{
             throw new Error(body.error || `server backup save error: ${da.status}`)
         }
 
-        const reader = da.body!.getReader()
-        const decoder = new TextDecoder()
-        let buffer = ''
         let result: {ok: boolean, filename: string, size: number, dir?: string} | null = null
 
-        const handleLine = (line: string) => {
-            if (!line.trim()) return
+        await this.readNdjsonStream(da.body!, (line) => {
             const msg = JSON.parse(line)
             if (msg.type === 'progress') {
                 onProgress?.(msg.current, msg.total, msg.bytes, msg.totalBytes)
@@ -1427,18 +1441,7 @@ export class NodeStorage{
             } else if (msg.type === 'error') {
                 throw new Error(msg.message)
             }
-        }
-
-        while (true) {
-            const { done, value } = await reader.read()
-            if (done) break
-            buffer += decoder.decode(value, { stream: true })
-            const lines = buffer.split('\n')
-            buffer = lines.pop()!
-            for (const line of lines) handleLine(line)
-        }
-        buffer += decoder.decode()
-        if (buffer.trim()) handleLine(buffer)
+        })
         if (!result) throw new Error('Server backup: no result received')
         return result
     }
@@ -1468,13 +1471,9 @@ export class NodeStorage{
             throw new Error(body.error || `server backup restore error: ${da.status}`)
         }
 
-        const reader = da.body!.getReader()
-        const decoder = new TextDecoder()
-        let buffer = ''
         let result: {ok: boolean, assetsRestored: number, coldStorageFailed?: number, pluginStorageColdFailed?: number} | null = null
 
-        const handleLine = (line: string) => {
-            if (!line.trim()) return
+        await this.readNdjsonStream(da.body!, (line) => {
             const msg = JSON.parse(line)
             if (msg.type === 'progress') {
                 onProgress?.(msg.bytes, msg.totalBytes)
@@ -1483,18 +1482,7 @@ export class NodeStorage{
             } else if (msg.type === 'error') {
                 throw new Error(msg.message)
             }
-        }
-
-        while (true) {
-            const { done, value } = await reader.read()
-            if (done) break
-            buffer += decoder.decode(value, { stream: true })
-            const lines = buffer.split('\n')
-            buffer = lines.pop()!
-            for (const line of lines) handleLine(line)
-        }
-        buffer += decoder.decode()
-        if (buffer.trim()) handleLine(buffer)
+        })
         if (!result) throw new Error('Server backup restore: no result received')
         return result
     }

@@ -2,7 +2,7 @@ import * as fflate from 'fflate'
 import { v4 } from 'uuid'
 import { alertConfirm, alertError, alertStore, alertWait, notifySuccess } from './alert'
 import { exportCharacterCard, importCharacterProcess } from './characterCards'
-import { LocalWriter, readImage, VirtualWriter } from './globalApi.svelte'
+import { LocalWriter, readImage, requestImmediateSave, trackCharacterForSave, trackChatForSave, VirtualWriter } from './globalApi.svelte'
 import { language } from 'src/lang'
 import { type character, getCharacterByIndex, getDatabase, setDatabase, saveImage, normalizeChat } from './storage/database.svelte'
 import type { Chat } from './storage/database.svelte'
@@ -273,15 +273,15 @@ function importChatsToCharacter(
     personaIdMap: Record<string, string>,
     progress: ProgressFn,
     mode: 'replace' | 'append' = 'replace'
-): void {
-    if (!manifest.chats) return
+): Chat[] {
+    if (!manifest.chats) return []
 
     progress(language.characterPackageProgressImportChats)
     const chatsBytes = unzipped[manifest.chats.file]
-    if (!chatsBytes) return
+    if (!chatsBytes) return []
 
     const chatsJson = JSON.parse(new TextDecoder().decode(chatsBytes))
-    if (chatsJson.type !== 'risuAllChats' || chatsJson.ver !== 2 || !Array.isArray(chatsJson.data)) return
+    if (chatsJson.type !== 'risuAllChats' || chatsJson.ver !== 2 || !Array.isArray(chatsJson.data)) return []
 
     const importedChats: Chat[] = chatsJson.data
 
@@ -314,13 +314,17 @@ function importChatsToCharacter(
             }
             targetChar.chatFolders = [...importedFolders, ...existingFolders]
         }
-        targetChar.chats.unshift(...importedChats.map(chat => normalizeChat(chat)))
+        const normalized = importedChats.map(chat => normalizeChat(chat))
+        targetChar.chats.unshift(...normalized)
+        return normalized
     } else {
-        targetChar.chats = importedChats.map(chat => normalizeChat(chat))
+        const normalized = importedChats.map(chat => normalizeChat(chat))
+        targetChar.chats = normalized
         if (chatsJson.folders && Array.isArray(chatsJson.folders)) {
             targetChar.chatFolders = chatsJson.folders
         }
         targetChar.chatPage = 0
+        return normalized
     }
 }
 
@@ -374,7 +378,11 @@ async function importInlays(
         })
 
         const meta = metaMap[id]
-        const blob = new Blob([fileBytes.buffer as ArrayBuffer], { type: `image/${ext}` })
+        const mediaType = meta?.type === 'video' ? 'video'
+            : meta?.type === 'audio' ? 'audio'
+            : 'image'
+        const mimeType = `${mediaType}/${meta?.ext || ext}`
+        const blob = new Blob([fileBytes as BlobPart], { type: mimeType })
 
         await setInlayAsset(id, {
             data: blob,
@@ -649,16 +657,14 @@ export async function importCharacterPackage(picked?: File): Promise<void> {
             })
         }
 
-        // Import character
-        let newCharIndex: number
+        // Import character before pushing into db.characters so autosave during
+        // async persona/inlay imports cannot persist a character with empty chats.
+        let newChar: character
         if (manifest.character.isEmpty || !manifest.character.file) {
             importProgress(language.characterPackageProgressImportChar)
-            const db = getDatabase()
             const blankChar = createBlankChar()
             blankChar.name = manifest.character.name || ''
-            db.characters.push(blankChar)
-            setDatabase(db)
-            newCharIndex = db.characters.length - 1
+            newChar = blankChar
         } else {
             importProgress(language.characterPackageProgressImportChar)
             const charxBytes = unzipped[manifest.character.file]
@@ -680,29 +686,27 @@ export async function importCharacterPackage(picked?: File): Promise<void> {
                 alertError('Failed to import character from package')
                 return
             }
-            const importDb = getDatabase()
-            importDb.characters.push(imported)
-            newCharIndex = importDb.characters.length - 1
+            newChar = imported
         }
 
-        let db = getDatabase()
-        const newChar = db.characters[newCharIndex] as character
+        const personaIdMap = await importPersonas(manifest, unzipped, importProgress)
+        importChatsToCharacter(manifest, unzipped, newChar, personaIdMap, importProgress)
+        await importInlays(manifest, unzipped, newChar.chaId, importCurrentStep, importTotalSteps, progressLabel)
 
-        try {
-            const personaIdMap = await importPersonas(manifest, unzipped, importProgress)
-            importChatsToCharacter(manifest, unzipped, newChar, personaIdMap, importProgress)
-            await importInlays(manifest, unzipped, newChar.chaId, importCurrentStep, importTotalSteps, progressLabel)
-
-            setDatabase(db)
-            checkCharOrder()
-            notifySuccess(language.characterPackageImportSuccess)
-        } catch (error) {
-            // By id: the list can change while personas and inlays import.
-            const index = db.characters.findIndex((c) => c.chaId === newChar.chaId)
-            if (index !== -1) db.characters.splice(index, 1)
-            setDatabase(db)
-            throw error
+        const db = getDatabase()
+        db.characters.push(newChar)
+        setDatabase(db)
+        if (newChar.chaId) {
+            trackCharacterForSave(newChar.chaId)
+            for (const chat of newChar.chats ?? []) {
+                if (chat?.id) {
+                    trackChatForSave(newChar.chaId, chat.id)
+                }
+            }
         }
+        checkCharOrder()
+        void requestImmediateSave()
+        notifySuccess(language.characterPackageImportSuccess)
     } catch (error) {
         alertError(error)
     }
@@ -719,15 +723,17 @@ export async function importPackageToCharacter(charIndex: number): Promise<void>
         if (!parsed) return
         const { unzipped, manifest } = parsed
 
-        const db = getDatabase()
-        const targetChar = db.characters[charIndex] as character
-        if (!targetChar) {
+        const initialDb = getDatabase()
+        const initialChar = initialDb.characters[charIndex] as character
+        if (!initialChar) {
             alertError('Character not found')
             return
         }
+        const targetChaId = initialChar.chaId
+        const initialCharName = initialChar.name
 
         // Warn if character names differ
-        if (!manifest.character.isEmpty && manifest.character.name !== targetChar.name) {
+        if (!manifest.character.isEmpty && manifest.character.name !== initialCharName) {
             const nameConfirmed = await alertConfirm(language.characterPackageNameMismatch)
             if (!nameConfirmed) return
         }
@@ -736,6 +742,11 @@ export async function importPackageToCharacter(charIndex: number): Promise<void>
         const summary = buildImportSummary(manifest)
         const confirmed = await alertConfirm(summary)
         if (!confirmed) return
+
+        if (!getDatabase().characters.some((c) => c?.chaId === targetChaId)) {
+            alertError('Character not found')
+            return
+        }
 
         const progressLabel = language.characterPackageImportToChar
         const importTotalSteps =
@@ -757,10 +768,24 @@ export async function importPackageToCharacter(charIndex: number): Promise<void>
         }
 
         const personaIdMap = await importPersonas(manifest, unzipped, importProgress)
-        importChatsToCharacter(manifest, unzipped, targetChar, personaIdMap, importProgress, 'append')
+        const db = getDatabase()
+        const targetChar = db.characters.find((c) => c?.chaId === targetChaId) as character | undefined
+        if (!targetChar) {
+            alertError('Character not found')
+            return
+        }
+        const appendedChats = importChatsToCharacter(manifest, unzipped, targetChar, personaIdMap, importProgress, 'append')
+        for (const chat of appendedChats) {
+            if (chat?.id) {
+                trackChatForSave(targetChar.chaId, chat.id)
+            }
+        }
         await importInlays(manifest, unzipped, targetChar.chaId, importCurrentStep, importTotalSteps, progressLabel)
 
         setDatabase(db)
+        if (appendedChats.length > 0) {
+            void requestImmediateSave()
+        }
         notifySuccess(language.characterPackageImportSuccess)
     } catch (error) {
         alertError(error)

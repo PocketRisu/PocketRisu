@@ -102,4 +102,53 @@ describe('parseSseStream', () => {
         const events = await collect(parseSseStream(stream))
         expect(events.map((e) => e.data)).toEqual(['only'])
     })
+
+    test('cancels underlying reader and releases lock on early break', async () => {
+        const encoder = new TextEncoder()
+        let cancelCalled = false
+        let pulls = 0
+        const stream = new ReadableStream<Uint8Array>({
+            pull(controller) {
+                pulls++
+                if (pulls === 1) {
+                    controller.enqueue(encoder.encode('data: first\n\n'))
+                } else {
+                    controller.enqueue(encoder.encode('data: second\n\n'))
+                }
+            },
+            cancel() {
+                cancelCalled = true
+            },
+        })
+
+        for await (const ev of parseSseStream(stream)) {
+            expect(ev.data).toBe('first')
+            break
+        }
+
+        expect(cancelCalled).toBe(true)
+        expect(stream.locked).toBe(false)
+    })
+
+    test('cancels underlying reader and releases lock when consumer throws', async () => {
+        const encoder = new TextEncoder()
+        let cancelCalled = false
+        const stream = new ReadableStream<Uint8Array>({
+            pull(controller) {
+                controller.enqueue(encoder.encode('data: first\n\n'))
+            },
+            cancel() {
+                cancelCalled = true
+            },
+        })
+
+        await expect((async () => {
+            for await (const _ev of parseSseStream(stream)) {
+                throw new Error('consumer failed')
+            }
+        })()).rejects.toThrow('consumer failed')
+
+        expect(cancelCalled).toBe(true)
+        expect(stream.locked).toBe(false)
+    })
 })

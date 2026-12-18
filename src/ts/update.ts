@@ -97,6 +97,7 @@ export async function executeSelfUpdate(): Promise<void> {
         const reader = res.body!.getReader()
         const decoder = new TextDecoder()
         let buf = ''
+        let done = false
 
         const processLine = (line: string) => {
             if (!line.trim()) return
@@ -110,19 +111,27 @@ export async function executeSelfUpdate(): Promise<void> {
             }
         }
 
-        while (true) {
-            const { done, value } = await reader.read()
-            if (done) break
-            buf += decoder.decode(value, { stream: true })
-            const lines = buf.split('\n')
-            buf = lines.pop()! // keep incomplete line in buffer
-            for (const line of lines) {
-                processLine(line)
+        try {
+            while (true) {
+                const readResult = await reader.read()
+                done = readResult.done
+                if (done) break
+                buf += decoder.decode(readResult.value, { stream: true })
+                const lines = buf.split('\n')
+                buf = lines.pop()! // keep incomplete line in buffer
+                for (const line of lines) {
+                    processLine(line)
+                }
             }
-        }
-        buf += decoder.decode()
-        if (buf.trim()) {
-            processLine(buf)
+            buf += decoder.decode()
+            if (buf.trim()) {
+                processLine(buf)
+            }
+        } finally {
+            if (!done) {
+                await reader.cancel().catch(() => {})
+            }
+            reader.releaseLock()
         }
 
         // Server is restarting — poll until the new version is actually running

@@ -278,13 +278,18 @@
 
   const loadAssets = async () => {
     loading = true
-    const [items, index] = await Promise.all([
-      listInlayExplorerItems(),
-      Promise.resolve(getCharacterChatIndex()),
-    ])
-    allItems = items
-    characterIndex = index
-    loading = false
+    try {
+      const [items, index] = await Promise.all([
+        listInlayExplorerItems(),
+        Promise.resolve(getCharacterChatIndex()),
+      ])
+      allItems = items
+      characterIndex = index
+    } catch (err) {
+      console.error('Failed to load inlay explorer assets:', err)
+    } finally {
+      loading = false
+    }
   }
   loadAssets()
 </script>

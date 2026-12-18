@@ -724,5 +724,56 @@ describe('makeJobFetch', () => {
             expect(urls).toHaveLength(2)
             expect(urls[1]).toContain('offset=6')
         })
+
+        test('msgChain error closes wsConn cleanly without hanging', async () => {
+            setupServer({
+                create: { status: 200, body: { jobId: 'job-1', wsStream: true } },
+                job: { status: 'failed', error: 'ws frame error' },
+            })
+            installWsEnv((_url, ws) => {
+                ws.sendText({ type: 'headers', jobId: 'job-1', status: 'running', upstreamStatus: 200, contentType: 'text/plain' })
+                const badBlob = new Blob(['bad'])
+                Object.defineProperty(badBlob, 'arrayBuffer', {
+                    value: () => Promise.reject(new Error('corrupt blob')),
+                })
+                ws.onmessage?.({ data: badBlob } as MessageEvent)
+                ws.emitClose(1006)
+            })
+
+            const res = await makeJobFetch(makeOpts({ reconnectBaseDelayMs: 1 }))('https://provider.example/v1/chat', {
+                method: 'POST',
+                body: '{}',
+            })
+            await expect(res.text()).rejects.toThrow('ws frame error')
+        })
+
+        test('tryWsReattach closes nextConn when aborted while waiting for headers', async () => {
+            setupServer({
+                create: { status: 200, body: { jobId: 'job-1', wsStream: true } },
+                job: { status: 'running' },
+            })
+            const sockets: FakeWebSocket[] = []
+            const ac = new AbortController()
+            installWsEnv((_url, ws) => {
+                sockets.push(ws)
+                if (sockets.length === 1) {
+                    ws.sendText({ type: 'headers', jobId: 'job-1', status: 'running', upstreamStatus: 200, contentType: 'text/plain' })
+                    ws.sendBytes('part1 ')
+                    ws.emitClose(1006)
+                } else {
+                    // Abort while tryWsReattach is awaiting nextConn.next()
+                    queueMicrotask(() => ac.abort())
+                }
+            })
+
+            const res = await makeJobFetch(makeOpts({ reconnectBaseDelayMs: 1 }))('https://provider.example/v1/chat', {
+                method: 'POST',
+                body: '{}',
+                signal: ac.signal,
+            })
+            await expect(res.text()).rejects.toMatchObject({ name: 'AbortError' })
+            expect(sockets).toHaveLength(2)
+            expect(sockets[1].closeCalls).toBeGreaterThanOrEqual(1)
+        })
     })
 })

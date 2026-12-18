@@ -235,18 +235,25 @@ function buildTimeoutSignal(signal: AbortSignal | undefined, timeoutMs: number |
 
     const controller = new AbortController()
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs)
+    let onAbort: (() => void) | undefined
 
     if (signal) {
         if (signal.aborted) {
             controller.abort()
         } else {
-            signal.addEventListener('abort', () => controller.abort(), { once: true })
+            onAbort = () => controller.abort()
+            signal.addEventListener('abort', onAbort, { once: true })
         }
     }
 
     return {
         signal: controller.signal,
-        cleanup: () => clearTimeout(timeoutId)
+        cleanup: () => {
+            clearTimeout(timeoutId)
+            if (signal && onAbort) {
+                signal.removeEventListener('abort', onAbort)
+            }
+        }
     }
 }
 

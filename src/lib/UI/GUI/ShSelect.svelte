@@ -79,11 +79,18 @@
             ?.scrollIntoView({ block: 'nearest' });
     }
 
+    function coerceOptionValue(optValue: string): string | number {
+        if (typeof value === 'number' && optValue.trim() !== '' && Number.isFinite(Number(optValue))) {
+            return Number(optValue);
+        }
+        return optValue;
+    }
+
     function selectOption(optValue: string) {
         if (!selectEl) return;
+        value = coerceOptionValue(optValue);
         selectEl.value = optValue;
         selectEl.dispatchEvent(new Event('change', { bubbles: true }));
-        value = optValue;
         closeDropdown();
     }
 
@@ -213,7 +220,16 @@
         </select>
     </div>
 {:else}
-    <select bind:this={selectEl} bind:value {onchange} class="sr-only" tabindex={-1}>
+    <select
+        bind:this={selectEl}
+        value={String(value)}
+        onchange={(e) => {
+            value = coerceOptionValue(e.currentTarget.value);
+            onchange?.(e);
+        }}
+        class="sr-only"
+        tabindex={-1}
+    >
         {@render children?.()}
     </select>
 

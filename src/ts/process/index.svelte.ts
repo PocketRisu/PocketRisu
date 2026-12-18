@@ -1731,6 +1731,8 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         const reader = req.result.getReader()
         const streamStartTarget = getTarget()
         if(!streamStartTarget){
+            await reader.cancel().catch(() => {})
+            reader.releaseLock()
             clearOwnPendingSend()
             return false
         }
@@ -1915,7 +1917,8 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                     target.chat.activeStreamingDisplayOptimizationMode = undefined
                     target.char.reloadKeys += 1
                 }
-                void reader.cancel().catch(() => {})
+                await reader.cancel().catch(() => {})
+                try { reader.releaseLock() } catch {}
             }
         }
 

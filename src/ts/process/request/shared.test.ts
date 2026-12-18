@@ -43,4 +43,44 @@ describe('collectStreamingText', () => {
         const stream = streamOf([])
         expect(await collectStreamingText(stream)).toBe('')
     })
+
+    test('cancels reader and releases lock when stream read throws', async () => {
+        let pulls = 0
+        let cancelled = false
+        const stream = new ReadableStream<{ [key: string]: string }>({
+            pull(controller) {
+                pulls++
+                if (pulls === 1) {
+                    controller.enqueue({ '0': 'partial' })
+                    return
+                }
+                controller.error(new Error('stream read boom'))
+            },
+            cancel() {
+                cancelled = true
+            },
+        })
+
+        await expect(collectStreamingText(stream)).rejects.toThrow('stream read boom')
+        expect(stream.locked).toBe(false)
+        expect(cancelled).toBe(false)
+    })
+
+    test('cancels underlying reader if reading aborts with a non-closed stream error path', async () => {
+        let cancelCalled = false
+        const mockReader = {
+            read: vi.fn()
+                .mockResolvedValueOnce({ done: false, value: { '0': 'hi' } })
+                .mockRejectedValueOnce(new Error('aborted')),
+            cancel: vi.fn(async () => { cancelCalled = true }),
+            releaseLock: vi.fn(),
+        }
+        const mockStream = {
+            getReader: () => mockReader,
+        } as unknown as ReadableStream<{ [key: string]: string }>
+
+        await expect(collectStreamingText(mockStream)).rejects.toThrow('aborted')
+        expect(cancelCalled).toBe(true)
+        expect(mockReader.releaseLock).toHaveBeenCalledTimes(1)
+    })
 })

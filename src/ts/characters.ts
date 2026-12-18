@@ -1,4 +1,5 @@
 import { get, writable } from "svelte/store";
+import DOMPurify from "dompurify";
 import { saveImage, setDatabase, type character, type Chat, defaultSdDataFunc, type loreBook, getDatabase, getCharacterByIndex, setCharacterByIndex, getCurrentChat, loadTogglesFromChat, normalizeChat, newChatModelDefaults } from "./storage/database.svelte";
 import { ensureChatHydrated } from "./storage/chatStorage";
 import { alertAddCharacter, alertConfirm, alertError, alertSelect, alertStore, alertWait, notifySuccess, notifyInfo } from "./alert";
@@ -189,6 +190,10 @@ export async function exportChat(page:number){
                 v = await translateHTML(v, false, '', -1)
             }
 
+            v = DOMPurify.sanitize(v, {
+                FORBID_TAGS: ['style', 'script', 'iframe', 'object', 'embed']
+            })
+
             if(anonymous){
                 //case insensitive match, replace all
                 const excapedName = char.name.replace(/[-\/\\^$*+\?\.()|[\]{}]/g, '\\$&')
@@ -378,9 +383,11 @@ export async function importChat(){
 
             let isFirst = true
             for(const line of lines){
-                
+                if(!line.trim()){
+                    continue
+                }
                 const presedLine = JSON.parse(line)
-                if(presedLine.name && presedLine.is_user, presedLine.mes){
+                if(presedLine.name && typeof presedLine.is_user === 'boolean' && presedLine.mes){
                     if(!isFirst){
                         newChat.message.push({
                             role: presedLine.is_user ? "user" : 'char',
@@ -397,7 +404,7 @@ export async function importChat(){
                 return
             }
 
-            if(db.characters[selectedID].chatFolders
+            if((db.characters[selectedID].chatFolders ?? [])
                 .filter(folder => folder.id === newChat.folderId).length === 0) {
                 newChat.folderId = null
             }

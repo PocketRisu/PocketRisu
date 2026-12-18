@@ -20,6 +20,7 @@
     let copiedLanUrl = $state<string | null>(null);
     let platform = $state<string | null>(null);
     let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let active = false;
 
     async function authHeaders() {
         const auth = await forageStorage.createAuth();
@@ -28,9 +29,13 @@
 
     async function fetchStatus() {
         try {
-            const res = await fetch('/api/tunnel/status', { headers: await authHeaders() });
+            const headers = await authHeaders();
+            if (!active) return;
+            const res = await fetch('/api/tunnel/status', { headers });
+            if (!active) return;
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const data = await res.json();
+            if (!active) return;
 
             platform = data.platform ?? null;
             lanUrls = Array.isArray(data.lanUrls)
@@ -44,7 +49,9 @@
                 tunnelError = data.error;
 
                 if (data.status === 'running' && data.url) {
-                    qrDataUrl = await QRCode.toDataURL(data.url, { width: 200, margin: 2 });
+                    const nextQr = await QRCode.toDataURL(data.url, { width: 200, margin: 2 });
+                    if (!active) return;
+                    qrDataUrl = nextQr;
                 }
 
                 if ((data.status === 'starting' || data.status === 'downloading') && !pollTimer) {
@@ -55,6 +62,7 @@
                 }
             }
         } catch {
+            if (!active) return;
             if (status === 'loading') status = 'error';
             tunnelError = 'Failed to connect to server';
             if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
@@ -65,19 +73,24 @@
         status = 'starting';
         tunnelError = null;
         try {
+            const headers = await authHeaders();
+            if (!active) return;
             const res = await fetch('/api/tunnel/start', {
                 method: 'POST',
-                headers: await authHeaders(),
+                headers,
             });
+            if (!active) return;
             if (!res.ok) {
                 const data = await res.json().catch(() => ({ error: 'Unknown error' }));
                 throw new Error(data.error);
             }
             const data = await res.json();
+            if (!active) return;
             if (data.status === 'downloading') status = 'downloading';
             if (pollTimer) clearInterval(pollTimer);
             pollTimer = setInterval(fetchStatus, 2000);
         } catch (e: any) {
+            if (!active) return;
             status = 'error';
             tunnelError = e.message;
         }
@@ -85,12 +98,16 @@
 
     async function stopTunnel() {
         if (!await alertConfirm(language.remoteAccessCloseConfirm)) return;
+        if (!active) return;
         try {
+            const headers = await authHeaders();
+            if (!active) return;
             await fetch('/api/tunnel/stop', {
                 method: 'POST',
-                headers: await authHeaders(),
+                headers,
             });
         } catch {}
+        if (!active) return;
         status = 'off';
         tunnelUrl = null;
         qrDataUrl = null;
@@ -118,8 +135,10 @@
     }
 
     $effect(() => {
+        active = true;
         fetchStatus();
         return () => {
+            active = false;
             if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
         };
     });

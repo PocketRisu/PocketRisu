@@ -26,6 +26,7 @@
     const close = (() => {
         setTimeout(() => {
             popupStore.children = null;
+            popupStore.openId = 0;
         }, 10);
     });
 

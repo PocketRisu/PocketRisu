@@ -91,6 +91,7 @@ export class MCPClient{
         stream:ReadableStream,
         abortController?:AbortController
     }[] = []
+    private activeSseCleanups: Set<(reason?: Error) => void> = new Set()
     customTransport?: {
         send: (message:JsonRPC) => void|Promise<void>,
         addListener: (callback:(message:JsonRPC) => void|Promise<void>) => void,
@@ -139,90 +140,142 @@ export class MCPClient{
         }
     }
 
+    private waitForSseEvent(
+        matchId: string | number,
+        timeoutMs = 30000
+    ): { promise: Promise<JsonRPC>; cancel: (reason?: Error) => void } {
+        let settled = false
+        let cleanupFn: (reason?: Error) => void = () => {}
+        const promise = new Promise<JsonRPC>((resolve, reject) => {
+            const sseListener = (event: Event) => {
+                const customEvent = event as CustomEvent<SseEventDetail>
+                if (customEvent.detail?.mcpClientObjectId !== this.mcpClientObjectId) return
+                const data = customEvent.detail.data
+                if (data?.id === matchId) {
+                    cleanup()
+                    resolve(data)
+                }
+            }
+            const timer = timeoutMs > 0 ? setTimeout(() => {
+                cleanup(new Error(`MCP SSE timeout waiting for '${String(matchId)}'`))
+            }, timeoutMs) : null
+            const cleanup = (reason?: Error) => {
+                if (settled) return
+                settled = true
+                if (timer !== null) clearTimeout(timer)
+                document.removeEventListener("mcp-sse", sseListener)
+                this.activeSseCleanups.delete(cleanupFn)
+                if (reason) reject(reason)
+            }
+            cleanupFn = cleanup
+            this.activeSseCleanups.add(cleanupFn)
+            document.addEventListener("mcp-sse", sseListener)
+        })
+        promise.catch(() => {})
+        return { promise, cancel: cleanupFn }
+    }
+
     async connectSSE(stream:ReadableStream, abortController?:AbortController){
         const reader = stream.getReader()
         const decoder = new TextDecoder("utf-8")
         let buffer = ""
+        let done = false
         this.sses.push({
             stream: stream,
             abortController: abortController
         })
 
-        while(true){
-            const {done, value} = await reader.read()
-            if(done) break
+        try {
+            while(true){
+                const readResult = await reader.read()
+                done = readResult.done
+                if(done) break
+                const value = readResult.value
 
-            buffer += decoder.decode(value, {stream: true})
+                buffer += decoder.decode(value, {stream: true})
 
-            let parts = buffer.split("\n\n")
-            buffer = parts.pop() || ""
+                let parts = buffer.split("\n\n")
+                buffer = parts.pop() || ""
 
-            for(const part of parts){
-                let lines = part.split("\n")
-                let data = ""
-                let eventName = ""
-                for(const line of lines){
-                    if(line.startsWith("data: ")){
-                        data += line.slice(6) + "\n"
-                    }
-                    else if(line.startsWith("event: ")){
-                        eventName = line.slice(7).trim()
-                    }
-                }
-
-                data = data.trim()
-                if(data){
-                    console.log("MCP SSE Data", {
-                        eventName: eventName,
-                        data: data
-                    })
-
-                    if(eventName === 'endpoint'){
-                        const sseEventDetail:SseEventDetail = {
-                            mcpClientObjectId: this.mcpClientObjectId,
-                            data: {
-                                jsonrpc: "2.0",
-                                id: 'connected',
-                                result: {
-                                    endpoint: data
-                                }
-                            }
+                for(const part of parts){
+                    let lines = part.split("\n")
+                    let data = ""
+                    let eventName = ""
+                    for(const line of lines){
+                        if(line.startsWith("data: ")){
+                            data += line.slice(6) + "\n"
                         }
-                        document.dispatchEvent(new CustomEvent("mcp-sse", {
-                            detail: sseEventDetail
-                        }))
+                        else if(line.startsWith("event: ")){
+                            eventName = line.slice(7).trim()
+                        }
                     }
-                    else{
-                        try {
-                            const jsonData = JSON.parse(data) as JsonRPC|JsonPing
-                            if(this.sseIdDone.has(jsonData.id)){
-                                continue
-                            }
 
-                            //@ts-expect-error JsonRPC type doesn't have method property, but JsonPing does
-                            if(jsonData.method === 'ping'){
-                                await this.request('response', {}, {
-                                    notifications: true,
-                                    initMethod: 'none',
-                                    id: jsonData.id
-                                })
-                                this.sseIdDone.add(jsonData.id)
-                                continue
-                            }
+                    data = data.trim()
+                    if(data){
+                        console.log("MCP SSE Data", {
+                            eventName: eventName,
+                            data: data
+                        })
 
+                        if(eventName === 'endpoint'){
                             const sseEventDetail:SseEventDetail = {
                                 mcpClientObjectId: this.mcpClientObjectId,
-                                data: jsonData,
+                                data: {
+                                    jsonrpc: "2.0",
+                                    id: 'connected',
+                                    result: {
+                                        endpoint: data
+                                    }
+                                }
                             }
                             document.dispatchEvent(new CustomEvent("mcp-sse", {
                                 detail: sseEventDetail
                             }))
-                            this.sseIdDone.add(jsonData.id)
-                        } catch (error) {}
+                        }
+                        else{
+                            try {
+                                const jsonData = JSON.parse(data) as JsonRPC|JsonPing
+                                if(this.sseIdDone.has(jsonData.id)){
+                                    continue
+                                }
+
+                                //@ts-expect-error JsonRPC type doesn't have method property, but JsonPing does
+                                if(jsonData.method === 'ping'){
+                                    await this.request('response', {}, {
+                                        notifications: true,
+                                        initMethod: 'none',
+                                        id: jsonData.id
+                                    })
+                                    this.sseIdDone.add(jsonData.id)
+                                    continue
+                                }
+
+                                const sseEventDetail:SseEventDetail = {
+                                    mcpClientObjectId: this.mcpClientObjectId,
+                                    data: jsonData,
+                                }
+                                document.dispatchEvent(new CustomEvent("mcp-sse", {
+                                    detail: sseEventDetail
+                                }))
+                                this.sseIdDone.add(jsonData.id)
+                            } catch (error) {}
+                        }
                     }
                 }
             }
-        }        
+        } catch (error: any) {
+            if(error?.name === 'AbortError' || abortController?.signal?.aborted){
+                return
+            }
+            throw error
+        } finally {
+            if(!done){
+                await reader.cancel().catch(() => {})
+            }
+            try {
+                reader.releaseLock()
+            } catch {}
+        }
     }
 
     async request(method:string, params?:any, options:{
@@ -279,6 +332,7 @@ export class MCPClient{
             })
         }
 
+        let pendingSse: { promise: Promise<JsonRPC>; cancel: (reason?: Error) => void } | null = null
         try {
 
             const headers:Record<string, string> = !this.sseEndpoint ? {
@@ -316,23 +370,15 @@ export class MCPClient{
 
             let responsePromise:Promise<RPCRequestResult> | null = null
             if(this.sseEndpoint && !options.notifications){
-                responsePromise = new Promise<RPCRequestResult>((resolve) => {
-                    const sseListener = (event:CustomEvent<SseEventDetail>) => {
-                        if(event.detail.mcpClientObjectId !== this.mcpClientObjectId) return
-                        const data = event.detail.data
-                        if(data.id === body.id){
-                            document.removeEventListener("mcp-sse", sseListener)
-                            resolve({
-                                rpc: data,
-                                http: {
-                                    status: 200,
-                                    headers: {}
-                                }
-                            })
-                        }
+                pendingSse = this.waitForSseEvent(body.id)
+                responsePromise = pendingSse.promise.then((data) => ({
+                    rpc: data,
+                    http: {
+                        status: 200,
+                        headers: {}
                     }
-                    document.addEventListener("mcp-sse", sseListener)
-                })
+                }))
+                responsePromise.catch(() => {})
             }
 
             const response = await fetchNative(url, requestParams)
@@ -376,7 +422,7 @@ export class MCPClient{
 
 
             if(responsePromise){
-                return responsePromise
+                return await responsePromise
             }
             
             if(
@@ -391,28 +437,21 @@ export class MCPClient{
         
 
             if(contentType.includes('text/event-stream')){
+                const sseWait = this.waitForSseEvent(body.id)
+                pendingSse = sseWait
+                this.connectSSE(response.body!, abortController).then(
+                    () => sseWait.cancel(new Error('MCP SSE stream closed before response')),
+                    (err) => sseWait.cancel(err instanceof Error ? err : new Error(String(err)))
+                )
 
-                this.connectSSE(response.body, abortController)
-
-
-                const v = new Promise<RPCRequestResult>((resolve) => {
-                    const sseListener = (event:CustomEvent<SseEventDetail>) => {
-                        if(event.detail.mcpClientObjectId !== this.mcpClientObjectId) return
-                        const data = event.detail.data
-                        if(data.id === body.id){
-                            document.removeEventListener("mcp-sse", sseListener)
-                            resolve({
-                                rpc: data,
-                                http: {
-                                    status: response.status,
-                                    headers: Object.fromEntries(response.headers.entries())
-                                }
-                            })
-                        }
+                const data = await sseWait.promise
+                return {
+                    rpc: data,
+                    http: {
+                        status: response.status,
+                        headers: Object.fromEntries(response.headers.entries())
                     }
-                    document.addEventListener("mcp-sse", sseListener)
-                })
-                return v
+                }
             }
 
             if(!contentType.includes('application/json')){
@@ -446,6 +485,7 @@ export class MCPClient{
                 }
             }
         } catch (error) {
+            pendingSse?.cancel(error instanceof Error ? error : new Error(String(error)))
             return {
                 rpc: {
                     jsonrpc: "2.0",
@@ -488,7 +528,7 @@ export class MCPClient{
         }
     }
     
-    async handshake(){
+    async handshake(retryCount = 0){
 
         console.log("MCP Handshake", this.url, this.mcpClientObjectId)
         this.protocolVersion = '2025-03-26' //default to latest version
@@ -519,45 +559,42 @@ export class MCPClient{
                 headers['Authorization'] = `Bearer ${this.accessToken}`
             }
 
+            const sseAbortController = new AbortController()
             const connection = await fetchNative(this.url, {
                 method: "GET",
-                headers: headers
+                headers: headers,
+                signal: sseAbortController.signal,
             })
 
             if(connection.status !== 200){
+                await connection.body?.cancel().catch(() => {})
                 throw new Error(`Failed to connect to MCP server: ${connection.status} ${connection.statusText}`)
             }
 
-            this.connectSSE(connection.body)
+            const sseWait = this.waitForSseEvent('connected')
+            this.connectSSE(connection.body!, sseAbortController).then(
+                () => sseWait.cancel(new Error('MCP SSE stream closed before endpoint')),
+                (err) => sseWait.cancel(err instanceof Error ? err : new Error(String(err)))
+            )
 
-            const connectionResult = await (new Promise<RPCRequestResult>((resolve) => {
-                const sseListener = (event:CustomEvent<SseEventDetail>) => {
-                    if(event.detail.mcpClientObjectId !== this.mcpClientObjectId) return
-                    const data = event.detail.data
-                    if(data.id === 'connected'){
-                        document.removeEventListener("mcp-sse", sseListener)
-                        resolve({
-                            rpc: data,
-                            http: {
-                                status: connection.status,
-                                headers: Object.fromEntries(connection.headers.entries())
-                            }
-                        })
-                    }
-                }
-                document.addEventListener("mcp-sse", sseListener)
-            }))
+            let connectedData: JsonRPC
+            try {
+                connectedData = await sseWait.promise
+            } finally {
+                sseWait.cancel()
+            }
 
-            const endpoint = connectionResult.rpc.result.endpoint
+            const endpoint = connectedData.result?.endpoint
 
             if(!endpoint){
                 throw new Error("Failed to get endpoint from MCP server")
             }
 
-            const baseUrl = (new URL(this.url)).origin
-            
-
-            this.sseEndpoint = `${baseUrl}${endpoint}`
+            const resolvedEndpoint = new URL(endpoint, this.url)
+            if(resolvedEndpoint.protocol !== 'http:' && resolvedEndpoint.protocol !== 'https:'){
+                throw new Error("Invalid endpoint protocol from MCP server")
+            }
+            this.sseEndpoint = resolvedEndpoint.toString()
 
             let r = await this.request('initialize', {
                 "protocolVersion": this.protocolVersion,
@@ -575,8 +612,11 @@ export class MCPClient{
         }
 
         if(http.status === 401){
+            if(retryCount >= 1){
+                throw new Error("MCP authentication failed (401)")
+            }
             await this.oauthLogin()
-            return this.handshake()
+            return this.handshake(retryCount + 1)
         }
 
         if(d?.result?.serverInfo){
@@ -622,11 +662,15 @@ export class MCPClient{
                         client_secret: refreshTokenData.clientSecret
                     })).toString()
                 })
-                if(tokenResponse.status !== 200){
+                if(tokenResponse.status === 200){
                     const tokenData = await tokenResponse.json()
+                    if(!tokenData?.access_token){
+                        throw new Error("Failed to refresh OAuth access token: missing access_token")
+                    }
                     this.accessToken = tokenData.access_token
                     return
                 }
+                throw new Error(`Failed to refresh OAuth access token: ${tokenResponse.status}`)
             }
         }
 
@@ -852,6 +896,10 @@ export class MCPClient{
         this.accessToken = null
         this.sseEndpoint = null
         this.sseResponses = {}
+        for(const cleanup of Array.from(this.activeSseCleanups)){
+            cleanup(new Error('MCPClient destroyed'))
+        }
+        this.activeSseCleanups.clear()
         for(const sse of this.sses){
             sse.abortController?.abort()
         }
