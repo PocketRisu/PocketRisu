@@ -20,8 +20,8 @@ futures-util = "0.3"
 bytes = "1"
 http-body-util = "0.1"
 rusqlite = { version = "0.32", features = ["bundled"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order", "raw_value"] }
 indexmap = "2"
 sha2 = "0.10"
 hmac = "0.12"
