@@ -246,6 +246,9 @@ pub struct AppState {
     pub save_dir: PathBuf,
     pub dist_dir: Option<PathBuf>,
     pub backups_dir: PathBuf,
+    pub default_inlay_dir: PathBuf,
+    pub inlay_dir_config: std::sync::RwLock<PathBuf>,
+    pub inlay_path_change_in_progress: AtomicBool,
     pub client_password: Mutex<Option<String>>,
     pub jwt_secret: Mutex<String>,
     pub instance_id: Mutex<String>,
@@ -330,6 +333,29 @@ impl AppState {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| save_dir.clone()).join("backups"));
+        let cwd = std::env::current_dir().unwrap_or_else(|_| save_dir.clone());
+        let default_inlay_dir = save_dir.join(crate::inlay::INLAY_DIR_NAME);
+        let mut inlay_dir = db
+            .kv_get("config/inlay-dir-path")
+            .map(|v| String::from_utf8_lossy(&v).trim().to_string())
+            .filter(|v| !v.is_empty() && !v.chars().any(|c| c.is_control()) && !v.split(['/', '\\']).any(|seg| seg == ".."))
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .filter(|p| {
+                crate::path_guard::paths_equal(p, &default_inlay_dir)
+                    || (!crate::path_guard::is_restricted_system_dir(p)
+                        && !crate::path_guard::is_managed_backup_path(p, &cwd, Some(&save_dir)))
+            })
+            .unwrap_or_else(|| default_inlay_dir.clone());
+        if std::fs::create_dir_all(&inlay_dir).is_err() {
+            inlay_dir = default_inlay_dir.clone();
+            let _ = std::fs::create_dir_all(&inlay_dir);
+        }
+        if crate::path_guard::paths_equal(&inlay_dir, &default_inlay_dir) {
+            let _ = std::fs::remove_file(save_dir.join("__inlay_path"));
+        } else {
+            let _ = std::fs::write(save_dir.join("__inlay_path"), inlay_dir.to_string_lossy().as_ref());
+        }
         let logs_dir = save_dir.join("logs");
         let _ = std::fs::create_dir_all(&backups_dir);
         let _ = std::fs::create_dir_all(&logs_dir);
@@ -340,6 +366,9 @@ impl AppState {
             save_dir: save_dir.clone(),
             dist_dir,
             backups_dir: backups_dir.clone(),
+            default_inlay_dir,
+            inlay_dir_config: std::sync::RwLock::new(inlay_dir),
+            inlay_path_change_in_progress: AtomicBool::new(false),
             client_password: Mutex::new(
                 db.kv_get("clientPassword")
                     .and_then(|v| String::from_utf8(v).ok())
@@ -437,6 +466,13 @@ impl AppState {
         crate::model_jobs::init(&state);
         state.account_import.set_state(state.clone());
         state
+    }
+
+    pub fn inlay_dir(&self) -> PathBuf {
+        self.inlay_dir_config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn next_etag(&self) -> String {
