@@ -1982,7 +1982,16 @@ interface RisuaiPluginAPI {
      * Sensitive fields like API keys are excluded from the body passed to the callback.
      * Requires 'replacer' permission.
      *
-     * @param callback - Function that receives the request body and request type, and returns the modified body
+    /**
+     * Registers a body interceptor to modify LLM request bodies before sending.
+     *
+     * JSON request bodies are passed as a parsed JavaScript object across all
+     * transport paths (`globalFetch`, `fetchNative`, and model-preset requests).
+     * Model-preset requests use `preset_<adapterKind>` tags such as
+     * `preset_openai-compatible`, `preset_anthropic-messages`, and
+     * `preset_google-gemini`.
+     *
+     * @param callback - Function that receives the parsed request body object and request type, and returns the modified body
      * @returns Object with an `id` for later unregistration, or null if permission was denied
      *
      * @example

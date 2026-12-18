@@ -62,6 +62,11 @@ export interface JobFetchOptions {
     outputTokens?: number
     maxContext?: number
     streaming: boolean
+    /** Whether the preset drains streaming into a single text result (so recovery
+     *  runs the same post-processing as the live non-streaming path). */
+    decoupledStreaming?: boolean
+    /** Whether character escapeOutput was active on this request. */
+    escapeOutput?: boolean
     /** 'main' = chat generation (recoverable at boot, per-chat guard).
      *  'aux' = pipeline side request (translate / memory / …) riding the job
      *  transport only for its reconnectable stream — relay-only server-side. */
@@ -126,6 +131,8 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                     maxContext: opts.maxContext,
                     kind: opts.jobKind ?? 'main',
                     streaming: opts.streaming,
+                    decoupledStreaming: opts.decoupledStreaming === true,
+                    escapeOutput: opts.escapeOutput === true,
                     timeoutMs: opts.timeoutMs,
                 }),
                 signal,

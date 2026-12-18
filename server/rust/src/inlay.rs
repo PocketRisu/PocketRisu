@@ -7,17 +7,17 @@ use base64::Engine;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-// server.cjs: `const inlayDir = path.join(savePath, 'inlays')`.
+// server.cjs: default `const DEFAULT_INLAY_DIR = path.join(savePath, 'inlays')`.
 pub const INLAY_DIR_NAME: &str = "inlays";
 pub const INLAY_MIGRATION_MARKER: &str = ".migrated_to_fs";
 pub const THUMB_DIR_NAME: &str = ".thumbs";
 
-pub fn inlay_dir(save_dir: &Path) -> PathBuf {
+pub fn default_inlay_dir(save_dir: &Path) -> PathBuf {
     save_dir.join(INLAY_DIR_NAME)
 }
 
-pub fn thumb_dir(save_dir: &Path) -> PathBuf {
-    inlay_dir(save_dir).join(THUMB_DIR_NAME)
+pub fn thumb_dir(dir: &Path) -> PathBuf {
+    dir.join(THUMB_DIR_NAME)
 }
 
 pub fn is_safe_inlay_id(id: &str) -> bool {
@@ -45,37 +45,37 @@ pub fn normalize_inlay_ext(ext: &str) -> String {
     }
 }
 
-pub fn inlay_file_path(save_dir: &Path, id: &str, ext: &str) -> Option<PathBuf> {
+pub fn inlay_file_path(dir: &Path, id: &str, ext: &str) -> Option<PathBuf> {
     if !is_safe_inlay_id(id) {
         return None;
     }
     let name = format!("{}.{}", id, normalize_inlay_ext(ext));
-    let path = inlay_dir(save_dir).join(name);
-    if path.starts_with(inlay_dir(save_dir)) {
+    let path = dir.join(name);
+    if path.starts_with(dir) {
         Some(path)
     } else {
         None
     }
 }
 
-pub fn inlay_sidecar_path(save_dir: &Path, id: &str) -> Option<PathBuf> {
+pub fn inlay_sidecar_path(dir: &Path, id: &str) -> Option<PathBuf> {
     if !is_safe_inlay_id(id) {
         return None;
     }
-    Some(inlay_dir(save_dir).join(format!("{id}.meta.json")))
+    Some(dir.join(format!("{id}.meta.json")))
 }
 
 pub fn inlay_source_version(mtime_ms: u64, size: u64) -> String {
     format!("{mtime_ms}-{size}")
 }
 
-pub fn inlay_thumb_path(save_dir: &Path, id: &str, version: &str) -> Option<PathBuf> {
+pub fn inlay_thumb_path(dir: &Path, id: &str, version: &str) -> Option<PathBuf> {
     if !is_safe_inlay_id(id) {
         return None;
     }
     let safe_version: String = version.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '.').collect();
-    let path = thumb_dir(save_dir).join(format!("{id}.{safe_version}.webp"));
-    if path.starts_with(inlay_dir(save_dir)) {
+    let path = thumb_dir(dir).join(format!("{id}.{safe_version}.webp"));
+    if path.starts_with(dir) {
         Some(path)
     } else {
         None
@@ -176,17 +176,17 @@ pub struct InlayFile {
     pub mime: &'static str,
 }
 
-pub fn resolve_inlay_file_path(save_dir: &Path, id: &str) -> Option<PathBuf> {
+pub fn resolve_inlay_file_path(dir: &Path, id: &str) -> Option<PathBuf> {
     if !is_safe_inlay_id(id) {
         return None;
     }
-    if let Some(sidecar) = read_inlay_sidecar(save_dir, id) {
-        let candidate = inlay_file_path(save_dir, id, &sidecar.ext)?;
+    if let Some(sidecar) = read_inlay_sidecar(dir, id) {
+        let candidate = inlay_file_path(dir, id, &sidecar.ext)?;
         if candidate.exists() {
             return Some(candidate);
         }
     }
-    let entries = std::fs::read_dir(inlay_dir(save_dir)).ok()?;
+    let entries = std::fs::read_dir(dir).ok()?;
     let prefix = format!("{id}.");
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -235,13 +235,12 @@ pub fn write_inlay_sidecar(save_dir: &Path, id: &str, info: &Value) -> std::io::
     std::fs::write(inlay_sidecar_path(save_dir, id).unwrap(), sidecar.to_string())
 }
 
-pub fn write_inlay_file(save_dir: &Path, id: &str, ext: &str, buffer: &[u8], info: Option<&Value>) -> std::io::Result<()> {
-    let dir = inlay_dir(save_dir);
-    std::fs::create_dir_all(&dir)?;
+pub fn write_inlay_file(dir: &Path, id: &str, ext: &str, buffer: &[u8], info: Option<&Value>) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
     let normalized_ext = normalize_inlay_ext(ext);
-    let target_path = inlay_file_path(save_dir, id, &normalized_ext).unwrap();
+    let target_path = inlay_file_path(dir, id, &normalized_ext).unwrap();
     let tmp_path = dir.join(format!(".tmp-{id}-{}-{:x}", now_ms(), rand::random::<u32>()));
-    let previous_path = resolve_inlay_file_path(save_dir, id);
+    let previous_path = resolve_inlay_file_path(dir, id);
     let prev_stat = previous_path.as_ref().and_then(|p| std::fs::metadata(p).ok());
     std::fs::write(&tmp_path, buffer)?;
     if let Err(err) = std::fs::rename(&tmp_path, &target_path) {
@@ -249,13 +248,13 @@ pub fn write_inlay_file(save_dir: &Path, id: &str, ext: &str, buffer: &[u8], inf
         return Err(err);
     }
     let info = info.cloned().unwrap_or_else(|| serde_json::json!({}));
-    write_inlay_sidecar(save_dir, id, &info)?;
+    write_inlay_sidecar(dir, id, &info)?;
     let new_stat = std::fs::metadata(&target_path).ok();
     if let (Some(prev), Some(new)) = (prev_stat.as_ref(), new_stat.as_ref()) {
         let prev_version = inlay_source_version(prev.modified().ok().map(|t| t.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64).unwrap_or(0), prev.len());
         let new_version = inlay_source_version(new.modified().ok().map(|t| t.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64).unwrap_or(0), new.len());
         if prev_version != new_version {
-            if let Some(thumb) = inlay_thumb_path(save_dir, id, &prev_version) {
+            if let Some(thumb) = inlay_thumb_path(dir, id, &prev_version) {
                 let _ = std::fs::remove_file(thumb);
             }
         }
@@ -295,11 +294,10 @@ pub struct InlayListEntry {
     pub file_path: PathBuf,
 }
 
-pub fn list_inlay_files(save_dir: &Path) -> Vec<InlayListEntry> {
-    let dir = inlay_dir(save_dir);
-    let _ = std::fs::create_dir_all(&dir);
+pub fn list_inlay_files(dir: &Path) -> Vec<InlayListEntry> {
+    let _ = std::fs::create_dir_all(dir);
     let mut entries = Vec::new();
-    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name == INLAY_MIGRATION_MARKER || name.ends_with(".meta.json") {
             continue;
@@ -367,10 +365,9 @@ pub fn read_inlay_asset_payload(db: &crate::db::Db, save_dir: &Path, id: &str) -
     .ok()
 }
 
-/// migrateInlaysToFilesystem: kv `inlay/*` rows move into save/inlay files.
-pub fn migrate_inlays_to_filesystem(db: &crate::db::Db, save_dir: &Path) {
-    let dir = inlay_dir(save_dir);
-    let _ = std::fs::create_dir_all(&dir);
+/// migrateInlaysToFilesystem: kv `inlay/*` rows move into inlay directory files.
+pub fn migrate_inlays_to_filesystem(db: &crate::db::Db, dir: &Path) {
+    let _ = std::fs::create_dir_all(dir);
     let marker = dir.join(INLAY_MIGRATION_MARKER);
     if marker.exists() {
         return;
@@ -381,7 +378,7 @@ pub fn migrate_inlays_to_filesystem(db: &crate::db::Db, save_dir: &Path) {
         if !is_safe_inlay_id(&id) {
             continue;
         }
-        if read_inlay_file(save_dir, &id).is_some() {
+        if read_inlay_file(dir, &id).is_some() {
             let _ = db.kv_del(&key);
             let _ = db.kv_del(&format!("inlay_thumb/{id}"));
             let _ = db.kv_del(&format!("inlay_info/{id}"));
@@ -407,12 +404,67 @@ pub fn migrate_inlays_to_filesystem(db: &crate::db::Db, save_dir: &Path) {
             width: parsed.get("width").and_then(|v| v.as_f64()),
         });
         let info_json = serde_json::to_value(&info).unwrap();
-        let _ = write_inlay_file(save_dir, &id, &ext, &buffer, Some(&info_json));
+        let _ = write_inlay_file(dir, &id, &ext, &buffer, Some(&info_json));
         let _ = db.kv_del(&key);
         let _ = db.kv_del(&format!("inlay_thumb/{id}"));
         let _ = db.kv_del(&format!("inlay_info/{id}"));
     }
     let _ = std::fs::write(marker, chrono::Local::now().to_rfc3339());
+}
+
+/// Cross-drive safe migration of inlay assets and `.meta.json` sidecars from
+/// `from_dir` to `to_dir`. Returns `(migrated_count, skipped_count, source_files)`
+/// so callers only delete source files after the config switch is persisted.
+pub fn copy_inlay_directory(from_dir: &Path, to_dir: &Path) -> std::io::Result<(usize, usize, Vec<PathBuf>)> {
+    std::fs::create_dir_all(to_dir)?;
+    if !from_dir.exists() {
+        return Ok((0, 0, Vec::new()));
+    }
+    let mut files_to_move: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
+    for entry in std::fs::read_dir(from_dir)? {
+        let entry = entry?;
+        let meta = entry.metadata()?;
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = to_dir.join(&name);
+        let skip = dst_path
+            .metadata()
+            .map(|m| m.is_file() && m.len() == meta.len())
+            .unwrap_or(false);
+        files_to_move.push((src_path, dst_path, skip));
+    }
+
+    let mut migrated = 0usize;
+    let mut skipped = 0usize;
+    let mut sources = Vec::with_capacity(files_to_move.len());
+    for (src_path, dst_path, skip) in files_to_move {
+        if skip {
+            skipped += 1;
+            sources.push(src_path);
+            continue;
+        }
+        let tmp_dst = to_dir.join(format!(".tmp-migrate-{}-{:x}", now_ms(), rand::random::<u32>()));
+        if let Err(err) = std::fs::copy(&src_path, &tmp_dst).and_then(|_| std::fs::rename(&tmp_dst, &dst_path)) {
+            let _ = std::fs::remove_file(&tmp_dst);
+            return Err(err);
+        }
+        migrated += 1;
+        sources.push(src_path);
+    }
+    Ok((migrated, skipped, sources))
+}
+
+pub fn cleanup_migrated_inlay_source(from_dir: &Path, sources: &[PathBuf]) {
+    for src in sources {
+        let _ = std::fs::remove_file(src);
+    }
+    let _ = std::fs::remove_dir_all(thumb_dir(from_dir));
 }
 
 /// Lazy webp thumbnail, cached by source version (inlay/.thumbs).
@@ -477,8 +529,9 @@ mod tests {
     }
 
     #[test]
-    fn write_read_delete() {
+    fn write_read_delete_and_migrate_directory() {
         let dir = std::env::temp_dir().join(format!("prust-inlay-{}", uuid::Uuid::new_v4()));
+        let dst = std::env::temp_dir().join(format!("prust-inlay-dst-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         write_inlay_file(&dir, "pic", "png", b"bytes", None).unwrap();
         let file = read_inlay_file(&dir, "pic").unwrap();
@@ -486,7 +539,17 @@ mod tests {
         assert_eq!(file.ext, "png");
         assert_eq!(file.mime, "image/png");
         assert_eq!(read_inlay_sidecar(&dir, "pic").unwrap().name, "pic");
-        delete_inlay_file(&dir, "pic");
+
+        let (migrated, skipped, sources) = copy_inlay_directory(&dir, &dst).unwrap();
+        assert_eq!(migrated, 2); // pic.png + pic.meta.json
+        assert_eq!(skipped, 0);
+        cleanup_migrated_inlay_source(&dir, &sources);
         assert!(read_inlay_file(&dir, "pic").is_none());
+        assert_eq!(read_inlay_file(&dst, "pic").unwrap().buffer, b"bytes");
+
+        delete_inlay_file(&dst, "pic");
+        assert!(read_inlay_file(&dst, "pic").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dst);
     }
 }

@@ -2687,6 +2687,18 @@ export const languageKorean = {
   backupServerPathInputLabel: "절대 경로",
   backupServerPathSuccess: "보관 위치가 변경되었습니다.",
   backupServerPathFailed: "보관 위치 변경 실패",
+  inlayPathLabel: "인레이 에셋 저장 위치",
+  inlayPathDefault: "기본 위치",
+  inlayPathChange: "변경",
+  inlayPathReset: "기본 위치로 복원",
+  inlayPathDialog: "인레이 에셋 저장 위치 변경",
+  inlayPathDialogDesc: "삽화 등 인레이 이미지와 미디어를 저장할 폴더의 절대 경로를 지정합니다. 다른 드라이브로 옮기면 포켓리스가 설치된 드라이브의 공간을 절약할 수 있습니다.",
+  inlayPathInputLabel: "절대 경로",
+  inlayPathMigrateToggle: "기존 인레이 파일을 새 폴더로 이동",
+  inlayPathMigrateToggleDesc: "기존 인레이 에셋을 새 폴더로 복사·검증한 뒤 이전 폴더에서 정리합니다.",
+  inlayPathSuccess: "인레이 저장 위치가 변경되었습니다.",
+  inlayPathSuccessMigrated: (count: number) => `인레이 저장 위치가 변경되었습니다 (${count}개 파일 이동).`,
+  inlayPathFailed: "인레이 저장 위치 변경 실패",
 
   backupLocal: "로컬 백업",
   backupLocalDesc:

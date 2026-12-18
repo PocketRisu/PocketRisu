@@ -3,12 +3,15 @@
     import ShBadge from 'src/lib/UI/GUI/ShBadge.svelte'
     import ShAlert from 'src/lib/UI/GUI/ShAlert.svelte'
     import ShAccordion from 'src/lib/UI/GUI/ShAccordion.svelte'
+    import ShDialog from 'src/lib/UI/GUI/ShDialog.svelte'
+    import ShInput from 'src/lib/UI/GUI/ShInput.svelte'
     import ShLoadingDialog from 'src/lib/UI/GUI/ShLoadingDialog.svelte'
     import ShSwitch from 'src/lib/UI/GUI/ShSwitch.svelte'
     import { Tooltip } from 'bits-ui'
     import {
         RefreshCwIcon,
         HardDriveIcon,
+        FolderIcon,
         UsersIcon,
         SparklesIcon,
         TriangleAlertIcon,
@@ -38,6 +41,7 @@
         files: { db: number; wal: number; shm: number }
         disk: { free: number | null; total: number | null }
         backupDisk?: { free: number | null; total: number | null; path?: string; sameAsSaveDir?: boolean }
+        inlayDisk?: { free: number | null; total: number | null; path?: string; sameAsSaveDir?: boolean }
         sqlite: {
             pageSize: number; pageCount: number; freelistCount: number;
             reclaimable: number; journalMode: string; autoVacuum: number | string;
@@ -97,6 +101,15 @@
 
     let walCleanupOpen = $state(false)
 
+    // Inlay directory configuration (Issue #126)
+    interface InlayPathInfo { path: string; default: string; isDefault: boolean }
+    let inlayPathInfo = $state<InlayPathInfo | null>(null)
+    let inlayPathDialogOpen = $state(false)
+    let inlayPathDraft = $state('')
+    let inlayPathMigrate = $state(true)
+    let inlayPathBusy = $state(false)
+    let inlayPathError = $state<string | null>(null)
+
     // Default off = show only RisuAI internal breakdown (smaller scope, more
     // useful at-a-glance). Toggle on to expand the bar to disk-total scale
     // including "Other (system & apps)" and "Free space".
@@ -154,6 +167,56 @@
     function fmtDateShort(ms: number | null | undefined): string {
         if (!ms) return '—'
         return new Date(ms).toLocaleDateString(getCurrentLocale())
+    }
+
+    async function loadInlayPath() {
+        try {
+            const auth = await forageStorage.createAuth()
+            const res = await fetch('/api/inlays/path', { headers: { 'risu-auth': auth } })
+            if (!res.ok) return
+            inlayPathInfo = await res.json()
+        } catch { /* non-fatal */ }
+    }
+
+    function openInlayPathDialog() {
+        inlayPathDraft = inlayPathInfo?.path ?? ''
+        inlayPathMigrate = true
+        inlayPathError = null
+        inlayPathDialogOpen = true
+    }
+
+    async function submitInlayPathChange(reset = false) {
+        const trimmed = inlayPathDraft.trim()
+        if (!reset && !trimmed) {
+            inlayPathError = language.inlayPathInputLabel
+            return
+        }
+        inlayPathBusy = true
+        inlayPathError = null
+        try {
+            const auth = await forageStorage.createAuth()
+            const res = await fetch('/api/inlays/path', {
+                method: 'PUT',
+                headers: { 'risu-auth': auth, 'content-type': 'application/json' },
+                body: JSON.stringify(reset
+                    ? { reset: true, migrate: inlayPathMigrate }
+                    : { path: trimmed, migrate: inlayPathMigrate }),
+            })
+            const json = await res.json().catch(() => ({}))
+            if (!res.ok) {
+                inlayPathError = json?.error || `HTTP ${res.status}`
+                return
+            }
+            inlayPathInfo = json
+            inlayPathDialogOpen = false
+            const moved = typeof json?.migratedCount === 'number' ? json.migratedCount : 0
+            notifySuccess(moved > 0 ? language.inlayPathSuccessMigrated(moved) : language.inlayPathSuccess)
+            await loadStats()
+        } catch (err) {
+            inlayPathError = err instanceof Error ? err.message : String(err)
+        } finally {
+            inlayPathBusy = false
+        }
     }
 
     // ── Fetch ────────────────────────────────────────────────────────────────
@@ -400,14 +463,14 @@
         return rows.filter(r => r.size > 0)
     })
 
-    // Footprint relative to save/ disk — file backups counted only when they
-    // live on the same filesystem as save/ (otherwise they're elsewhere and
-    // don't consume save/ space).
+    // Footprint relative to save/ disk — file backups and filesystem inlays are
+    // counted only when they live on the same filesystem as save/ (otherwise
+    // they live on another mount and don't consume save/ space).
     const risuFootprint = $derived(
         stats
             ? stats.files.db + stats.files.wal + stats.files.shm
               + (stats.backupDisk?.sameAsSaveDir !== false ? stats.backups.file.totalSize : 0)
-              + (stats.inlayFsBytes ?? 0)
+              + (stats.inlayDisk?.sameAsSaveDir !== false ? (stats.inlayFsBytes ?? 0) : 0)
             : 0
     )
 
@@ -474,7 +537,7 @@
         alertMd(`### ${label}\n\n${fmtBytes(size)}\n\n${desc}`)
     }
 
-    $effect(() => { loadStats() })
+    $effect(() => { loadStats(); loadInlayPath() })
 </script>
 
 <p class="text-textcolor2 text-sm mb-4">{language.storageDashboardDesc}</p>
@@ -669,6 +732,27 @@
             </label>
             <span class="text-textcolor2 text-xs hidden sm:inline">{language.storageInternalOnlyHint}</span>
         </div>
+
+        <!-- Inlay storage path control (Issue #126) -->
+        {#if inlayPathInfo}
+            <div class="flex items-center gap-2 mt-3 p-2 border border-darkborderc/50 rounded-md bg-bgcolor/50 flex-wrap">
+                <FolderIcon size={14} class="text-textcolor2 shrink-0" />
+                <span class="text-textcolor2 text-xs shrink-0">{language.inlayPathLabel}:</span>
+                <span class="text-textcolor text-xs font-mono truncate flex-1 min-w-0">
+                    {inlayPathInfo.path}
+                </span>
+                {#if inlayPathInfo.isDefault}
+                    <span class="text-textcolor2 text-xs shrink-0 opacity-60">({language.inlayPathDefault})</span>
+                {:else if stats?.inlayDisk && stats.inlayDisk.sameAsSaveDir === false && stats.inlayDisk.free != null}
+                    <span class="text-textcolor2 text-xs shrink-0 tabular-nums opacity-80">
+                        ({fmtBytes(stats.inlayDisk.free)} / {fmtBytes(stats.inlayDisk.total)})
+                    </span>
+                {/if}
+                <ShButton variant="outline" size="xs" onclick={openInlayPathDialog}>
+                    {language.inlayPathChange}
+                </ShButton>
+            </div>
+        {/if}
     </div>
 
     <!-- Save performance (this tab) ─────────────────────────────────────── -->
@@ -1054,3 +1138,45 @@
 
 <ShLoadingDialog open={optimizeOpen} message={optimizeMessage} tier="top" />
 <ShLoadingDialog open={walCleanupOpen} message={language.storageWalCleanuping} tier="top" />
+
+<!-- Inlay path-change dialog (Issue #126) ────────────────────────────────── -->
+<ShDialog bind:open={inlayPathDialogOpen} size="lg">
+    {#snippet title()}{language.inlayPathDialog}{/snippet}
+    <p class="text-textcolor2 text-sm leading-relaxed mb-3">{language.inlayPathDialogDesc}</p>
+    <label class="flex flex-col gap-1 mb-3">
+        <span class="text-textcolor2 text-sm">{language.inlayPathInputLabel}</span>
+        <ShInput bind:value={inlayPathDraft} placeholder="/absolute/path/to/inlays" disabled={inlayPathBusy} />
+    </label>
+    <div class="flex items-center justify-between gap-3 p-2.5 border border-darkborderc/50 rounded-md bg-bgcolor/50">
+        <div class="min-w-0">
+            <div class="text-textcolor text-sm">{language.inlayPathMigrateToggle}</div>
+            <div class="text-textcolor2 text-xs leading-relaxed">{language.inlayPathMigrateToggleDesc}</div>
+        </div>
+        <ShSwitch bind:checked={inlayPathMigrate} disabled={inlayPathBusy} />
+    </div>
+    {#if inlayPathError}
+        <ShAlert variant="destructive" className="mt-3">
+            {#snippet icon()}<TriangleAlertIcon />{/snippet}
+            {inlayPathError}
+        </ShAlert>
+    {/if}
+    {#snippet footer()}
+        <div class="flex items-center justify-between gap-2 w-full">
+            {#if inlayPathInfo && !inlayPathInfo.isDefault}
+                <ShButton variant="outline" onclick={() => submitInlayPathChange(true)} disabled={inlayPathBusy}>
+                    {language.inlayPathReset}
+                </ShButton>
+            {:else}
+                <span></span>
+            {/if}
+            <div class="flex justify-end gap-2">
+                <ShButton variant="outline" onclick={() => (inlayPathDialogOpen = false)} disabled={inlayPathBusy}>
+                    {language.cancel}
+                </ShButton>
+                <ShButton variant="primary" onclick={() => submitInlayPathChange(false)} disabled={inlayPathBusy}>
+                    {language.confirm}
+                </ShButton>
+            </div>
+        </div>
+    {/snippet}
+</ShDialog>

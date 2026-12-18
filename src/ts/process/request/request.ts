@@ -37,6 +37,7 @@ import { TOOL_CAPABLE_ADAPTER_KINDS, type AdapterKind, type ModelPreset } from "
 import { resolveWireModelId } from "src/ts/preset/adapter/wireInvariants";
 import { pumpPresetStream } from "./presetStreamPump";
 import { makeJobFetch, ModelJobBusyError, ModelJobConnectionLostError } from "./jobFetch";
+import { wrapPresetBodyInterceptor } from "./bodyInterceptor";
 import { toLogSource, toRequestKind } from "./logSource";
 import { resolveChatModelBinding, classicModelIdFor, buildModelPresetCredential, applyPromptPresetParams, presetSupportsVision } from "./modelPresetBinding";
 import { expandAdapterMessages, toAdapterMessage, toolResponseText } from "./modelPresetMessages";
@@ -162,7 +163,6 @@ export async function requestChatData(arg:requestDataArgument, model:ModelModeEx
 
     for(let fallbackIndex=0;fallbackIndex<fallBackModels.length;fallbackIndex++){
         let trys = 0
-        arg.formated = safeStructuredClone(originalFormated)
 
         if(fallbackIndex !== 0 && !fallBackModels[fallbackIndex]){
             continue
@@ -177,6 +177,9 @@ export async function requestChatData(arg:requestDataArgument, model:ModelModeEx
                 }
             }
     
+            // Replacers and triggers can mutate even nested message fields.
+            // Every retry and fallback must start from the unmodified prompt.
+            arg.formated = safeStructuredClone(originalFormated)
             if(pluginV2.replacerbeforeRequest.size > 0){
                 for(const replacer of pluginV2.replacerbeforeRequest){
                     arg.formated = await replacer(arg.formated, model)
@@ -786,6 +789,8 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
             maxContext: arg.generationInfo?.maxContext,
             jobKind: arg.realChatId ? 'main' : 'aux',
             streaming: resolvePresetStreaming(preset, arg),
+            decoupledStreaming: preset.decoupledStreaming === true,
+            escapeOutput: arg.escape === true,
             timeoutMs: (getDatabase().localNetworkTimeoutSec ?? 600) * 1000,
             fallbackFetch: proxiedFetch,
         })
@@ -799,8 +804,11 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
     // genInfo.generationId). Cache housekeeping deliberately stays outside the
     // scope: it rides proxiedFetch directly, and admitting it would let a
     // cachedContents call land where the chat request's usage belongs.
+    // Body interceptors wrap the outside so they run ONCE per outbound provider
+    // request — before logging and before server job creation (and without
+    // re-running if makeJobFetch falls back to proxiedFetch).
     if (useServerJob) logScope.setRoute('job')
-    const fetchImpl = logScope.wrap(transportFetch)
+    const fetchImpl = wrapPresetBodyInterceptor(logScope.wrap(transportFetch), kind)
 
     // Vision gate: send attached images when the adapter implements image wire AND
     // either the profile declares the 'vision' capability OR the user opted in via
@@ -873,11 +881,7 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
     else if (preset.keepFirstSystemPrompt) presetFlags.push(LLMFlags.hasFirstSystemPrompt)
     if (preset.alternateRole) presetFlags.push(LLMFlags.requiresAlternateRole)
     if (preset.startWithUserInput) presetFlags.push(LLMFlags.mustStartWithUserInput)
-    // reformater mutates its input in place (requiresAlternateRole appends merged
-    // content onto the first message of a run). The preset path returns before the
-    // classic clone at ~405, and the retry loop (while(true)) only re-clones per
-    // fallback model, so mutating arg.formated directly would re-merge on every retry
-    // (A,B → A\nB → A\nB\nB). Clone first, matching the classic path's safeStructuredClone.
+    // Keep the preset formatter isolated from caller-owned messages, as on the classic path.
     // Also guarded: reformater runs outside the request try below, so a throw returns
     // a graceful fail instead of propagating (mirrors the previewBody/request catches).
     try {
@@ -906,7 +910,7 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
             // Mirror the real request's options so the preview shows the body that
             // would actually be sent (cache breakpoints included).
             const prepared = await previewModelPreset(kind, preset, {
-                messages, tools, fetchImpl,
+                messages, tools, fetchImpl: proxiedFetch,
                 anthropicCache1h: getDatabase().claude1HourCaching === true,
             }, credential)
             return {

@@ -593,11 +593,12 @@ pub fn collect_export_entries(
     }
     let skip_inlay = settings_only || target_upstream;
     if !skip_inlay {
-        for entry in inlay::list_inlay_files(&state.save_dir) {
+        let inlay_dir = state.inlay_dir();
+        for entry in inlay::list_inlay_files(&inlay_dir) {
             let size = std::fs::metadata(&entry.file_path).map(|m| m.len() as usize).unwrap_or(0);
             let backup_name = format!("inlay/{}.{}", entry.id, entry.ext);
             entries.push(ExportEntry { kind: EntryKind::File(entry.file_path), backup_name: backup_name.clone(), sort_key: format!("inlay/{}", entry.id), size });
-            if let Some(sidecar) = inlay::inlay_sidecar_path(&state.save_dir, &entry.id) {
+            if let Some(sidecar) = inlay::inlay_sidecar_path(&inlay_dir, &entry.id) {
                 if let Ok(stat) = std::fs::metadata(&sidecar) {
                     entries.push(ExportEntry { kind: EntryKind::File(sidecar), backup_name: format!("inlay_sidecar/{}", entry.id), sort_key: format!("inlay_sidecar/{}", entry.id), size: stat.len() as usize });
                 }
@@ -784,9 +785,9 @@ pub async fn import_backup_from_source(
     // forces another snapshot, and a small limit could trim this one away.
     let pre_import_snapshot = state.db.create_backup_and_rotate(true).ok().flatten();
     state.db.set_pre_import_snapshot(pre_import_snapshot.clone());
-    let inlay_dir = inlay::inlay_dir(&state.save_dir);
+    let inlay_dir = state.inlay_dir();
     let _ = std::fs::create_dir_all(&inlay_dir);
-    let old_inlay_ids: Vec<String> = inlay::list_inlay_files(&state.save_dir).into_iter().map(|f| f.id).collect();
+    let old_inlay_ids: Vec<String> = inlay::list_inlay_files(&inlay_dir).into_iter().map(|f| f.id).collect();
 
     let whole = read_upload(body, max_bytes).await?;
     let bytes_received = whole.len() as u64;
@@ -819,7 +820,7 @@ pub async fn import_backup_from_source(
             imported_inlay_ids.insert(parsed.0.clone());
             let id = parsed.0;
             let write = |ext: &str, buffer: &[u8], info: Value| {
-                let _ = inlay::write_inlay_file(&state.save_dir, &id, ext, buffer, Some(&info));
+                let _ = inlay::write_inlay_file(&inlay_dir, &id, ext, buffer, Some(&info));
             };
             if let Some(ext) = parsed.1 {
                 let info = legacy_inlay_info.get(&id).cloned().unwrap_or_else(|| json!({ "ext": ext, "name": id, "type": "image" }));
@@ -843,10 +844,10 @@ pub async fn import_backup_from_source(
                 write("bin", data, info);
             }
             if let Some(sidecar) = explicit_sidecars.get(&id) {
-                let _ = inlay::write_inlay_sidecar(&state.save_dir, &id, sidecar);
+                let _ = inlay::write_inlay_sidecar(&inlay_dir, &id, sidecar);
             } else if !imported_sidecar_ids.contains(&id) {
                 if let Some(info) = legacy_inlay_info.get(&id) {
-                    let _ = inlay::write_inlay_sidecar(&state.save_dir, &id, info);
+                    let _ = inlay::write_inlay_sidecar(&inlay_dir, &id, info);
                 }
             }
             assets_restored += 1;
@@ -855,7 +856,7 @@ pub async fn import_backup_from_source(
         if let Some(id) = parse_inlay_sidecar_backup_name(&name) {
             let parsed: Value = serde_json::from_slice(data).unwrap_or(json!({}));
             explicit_sidecars.insert(id.clone(), parsed.clone());
-            let _ = inlay::write_inlay_sidecar(&state.save_dir, &id, &parsed);
+            let _ = inlay::write_inlay_sidecar(&inlay_dir, &id, &parsed);
             imported_sidecar_ids.insert(id);
             return Ok(());
         }
@@ -866,7 +867,7 @@ pub async fn import_backup_from_source(
             let parsed: Value = serde_json::from_slice(data).unwrap_or(json!({}));
             legacy_inlay_info.insert(id.to_string(), parsed.clone());
             if imported_inlay_ids.contains(id) && !imported_sidecar_ids.contains(id) {
-                let _ = inlay::write_inlay_sidecar(&state.save_dir, id, &parsed);
+                let _ = inlay::write_inlay_sidecar(&inlay_dir, id, &parsed);
             }
             return Ok(());
         }
@@ -931,7 +932,7 @@ pub async fn import_backup_from_source(
         // Drop inlay files the backup did not bring.
         for id in &old_inlay_ids {
             if !imported_inlay_ids.contains(id) {
-                inlay::delete_inlay_file(&state.save_dir, id);
+                inlay::delete_inlay_file(&inlay_dir, id);
             }
         }
         // fail-import-swap-preload.cjs: the swap after the commit can fail.
