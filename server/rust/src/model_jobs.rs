@@ -36,6 +36,37 @@ pub const MODEL_JOB_MAX_RETAINED_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const PENDING_SEND_MAX_AGE_MS: u64 = 48 * 60 * 60 * 1000;
 const PENDING_SEND_LIMIT: u32 = 30;
 const PENDING_SEND_WINDOW_MS: u64 = 30_000;
+pub const MODEL_JOB_RATE_LIMIT: u32 = 600;
+pub const MODEL_JOB_RATE_WINDOW_MS: u64 = 60_000;
+
+pub fn is_valid_job_id(job_id: &str) -> bool {
+    crate::path_guard::is_safe_identifier(job_id, 128)
+}
+
+pub fn check_model_job_limit(state: &AppState, peer: Option<std::net::SocketAddr>) -> Option<Response> {
+    let ip = peer.map(|a| a.ip().to_string()).unwrap_or_else(|| "local".to_string());
+    let key = format!("model-jobs:{ip}");
+    let (allowed, _) = state
+        .rate_limiters
+        .hit(&key, MODEL_JOB_RATE_LIMIT, MODEL_JOB_RATE_WINDOW_MS);
+    if !allowed {
+        let mut res = (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "Too many requests. Please try again later." })),
+        )
+            .into_response();
+        res.headers_mut()
+            .insert("ratelimit-limit", HeaderValue::from_static("600"));
+        return Some(res);
+    }
+    None
+}
+
+fn with_model_job_limit_header(mut res: Response) -> Response {
+    res.headers_mut()
+        .insert("ratelimit-limit", HeaderValue::from_static("600"));
+    res
+}
 
 pub fn normalize_timeout_ms(timeout_ms: Option<f64>) -> u64 {
     match timeout_ms {
@@ -76,8 +107,19 @@ pub fn open_schema(db: &crate::db::Db) {
     );
 }
 
-pub fn journal_path(state: &AppState, job_id: &str) -> PathBuf {
-    state.model_jobs.journal_dir.join(format!("{job_id}.journal"))
+pub fn journal_path(state: &AppState, job_id: &str) -> Result<PathBuf, &'static str> {
+    if !is_valid_job_id(job_id) {
+        return Err("Invalid model job id");
+    }
+    let resolved = crate::path_guard::resolve_path_inside_dir(
+        &state.model_jobs.journal_dir,
+        &format!("{job_id}.journal"),
+    )
+    .map_err(|_| "Model job journal path escapes journal directory")?;
+    if std::fs::symlink_metadata(&resolved).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err("Model job journal path cannot be a symlink");
+    }
+    Ok(resolved)
 }
 
 fn row_to_json(row: &rusqlite::Row, active: Option<&ModelJobHandle>) -> Value {
@@ -124,6 +166,9 @@ fn row_to_json(row: &rusqlite::Row, active: Option<&ModelJobHandle>) -> Value {
 }
 
 pub fn get_job(state: &AppState, job_id: &str) -> Option<Value> {
+    if !is_valid_job_id(job_id) {
+        return None;
+    }
     let conn = state.db.conn();
     let handles = state.model_jobs.map.lock().unwrap_or_else(|e| e.into_inner());
     let row = conn
@@ -176,7 +221,9 @@ pub fn cleanup_terminal_jobs(state: &AppState) {
     let ids: std::collections::HashSet<String> = expired.into_iter().chain(overflow).collect();
     for id in ids {
         let _ = conn.execute("DELETE FROM model_jobs WHERE id = ?1", params![id]);
-        let _ = std::fs::remove_file(journal_path(state, &id));
+        if let Ok(path) = journal_path(state, &id) {
+            let _ = std::fs::remove_file(path);
+        }
     }
     let _ = conn.execute("DELETE FROM pending_sends WHERE created_at < ?1", params![now_ms() as i64 - PENDING_SEND_MAX_AGE_MS as i64]);
 }
@@ -294,7 +341,9 @@ pub fn create_job(state: &AppState, args: &CreateJobArgs) -> CreateJobResult {
     );
     drop(conn);
     // Touch the journal synchronously so readers never race the async open.
-    let _ = std::fs::write(journal_path(state, &job_id), []);
+    if let Ok(path) = journal_path(state, &job_id) {
+        let _ = std::fs::write(path, []);
+    }
     let handle = Arc::new(ModelJobHandle {
         status: std::sync::atomic::AtomicU8::new(0),
         size: std::sync::atomic::AtomicU64::new(0),
@@ -357,7 +406,10 @@ async fn run_job(
     exclude_port: u16,
     abort: tokio_util::sync::CancellationToken,
 ) {
-    let path = journal_path(state, job_id);
+    let Ok(path) = journal_path(state, job_id) else {
+        finalize(state, job_id, "failed", Some("Invalid model job id".into()), handle);
+        return;
+    };
     let parsed_method = Method::from_bytes(method.as_bytes()).unwrap_or(Method::POST);
     let resp = send_safe_upstream_request(
         state,
@@ -458,6 +510,9 @@ fn finalize(state: &AppState, job_id: &str, status: &str, error: Option<String>,
 }
 
 pub fn claim_job(state: &AppState, job_id: &str) -> (StatusCode, Value) {
+    if !is_valid_job_id(job_id) {
+        return (StatusCode::BAD_REQUEST, json!({ "error": "Invalid job id" }));
+    }
     let conn = state.db.conn();
     let row: Option<String> = conn.query_row("SELECT status FROM model_jobs WHERE id = ?1", params![job_id], |r| r.get(0)).ok();
     let Some(status) = row else {
@@ -471,12 +526,17 @@ pub fn claim_job(state: &AppState, job_id: &str) -> (StatusCode, Value) {
 }
 
 pub fn delete_job(state: &AppState, job_id: &str) -> (StatusCode, Value) {
+    if !is_valid_job_id(job_id) {
+        return (StatusCode::BAD_REQUEST, json!({ "error": "Invalid job id" }));
+    }
     let conn = state.db.conn();
-    let running: Option<String> = conn.query_row("SELECT status FROM model_jobs WHERE id = ?1", params![job_id], |r| r.get(0)).ok();
-    let Some(status) = running else {
+    let running: Option<(String, String)> = conn
+        .query_row("SELECT id, status FROM model_jobs WHERE id = ?1", params![job_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .ok();
+    let Some((row_id, status)) = running else {
         return (StatusCode::NOT_FOUND, json!({ "error": "Job not found" }));
     };
-    let handle = state.model_jobs.map.lock().unwrap_or_else(|e| e.into_inner()).get(job_id).cloned();
+    let handle = state.model_jobs.map.lock().unwrap_or_else(|e| e.into_inner()).get(&row_id).cloned();
     let active = handle;
     if let Some(handle) = active {
         if let Some(abort) = handle.abort.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -485,8 +545,10 @@ pub fn delete_job(state: &AppState, job_id: &str) -> (StatusCode, Value) {
         handle.notify.notify_waiters();
         return (StatusCode::OK, json!({ "success": true, "aborted": status == "running" }));
     }
-    let _ = conn.execute("DELETE FROM model_jobs WHERE id = ?1", params![job_id]);
-    let _ = std::fs::remove_file(journal_path(state, job_id));
+    let _ = conn.execute("DELETE FROM model_jobs WHERE id = ?1", params![row_id]);
+    if let Ok(path) = journal_path(state, &row_id) {
+        let _ = std::fs::remove_file(path);
+    }
     (StatusCode::OK, json!({ "success": true, "deleted": true }))
 }
 
@@ -519,6 +581,9 @@ fn job_headers(_state: &AppState, job: &Value, extra_status: Option<i64>) -> Hea
 
 /// streamJob: journal replay + live tail as one streaming response.
 pub async fn stream_job(state: Arc<AppState>, job_id: String) -> Response {
+    if !is_valid_job_id(&job_id) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid job id" }))).into_response();
+    }
     let Some(job) = get_job(&state, &job_id) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "Job not found" }))).into_response();
     };
@@ -532,8 +597,12 @@ pub async fn stream_job(state: Arc<AppState>, job_id: String) -> Response {
             None => return (StatusCode::NOT_FOUND, Json(json!({ "error": "Job not found" }))).into_response(),
         }
     }
+    let row_id = job.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if journal_path(&state, &row_id).is_err() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid job id" }))).into_response();
+    }
     let headers = job_headers(&state, &job, None);
-    let body = Body::from_stream(journal_stream(state.clone(), job_id.clone()).map(Ok::<_, std::io::Error>));
+    let body = Body::from_stream(journal_stream(state.clone(), row_id).map(Ok::<_, std::io::Error>));
     let mut out = Response::new(body);
     *out.status_mut() = StatusCode::OK;
     *out.headers_mut() = headers;
@@ -543,7 +612,9 @@ pub async fn stream_job(state: Arc<AppState>, job_id: String) -> Response {
 fn journal_stream(state: Arc<AppState>, job_id: String) -> impl futures_util::Stream<Item = bytes::Bytes> {
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        let path = journal_path(&state, &job_id);
+        let Ok(path) = journal_path(&state, &job_id) else {
+            return;
+        };
         let mut offset = 0u64;
         let mut saw_terminal = false;
         loop {
@@ -587,9 +658,17 @@ fn journal_stream(state: Arc<AppState>, job_id: String) -> impl futures_util::St
 
 // ── Routes ───────────────────────────────────────────────────────────────────
 
-pub async fn create_model_job_route(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Json<Value>) -> Response {
+pub async fn create_model_job_route(
+    State(state): State<Arc<AppState>>,
+    crate::routes::OptionalPeerAddr(peer): crate::routes::OptionalPeerAddr,
+    headers: HeaderMap,
+    body: Json<Value>,
+) -> Response {
+    if let Some(resp) = check_model_job_limit(&state, peer) {
+        return resp;
+    }
     if let Err(fail) = crate::auth::check_auth(&state, &headers, false) {
-        return (fail.status, Json(fail.body)).into_response();
+        return with_model_job_limit_header((fail.status, Json(fail.body)).into_response());
     }
     let body = body.0;
     let args = CreateJobArgs {
@@ -611,10 +690,10 @@ pub async fn create_model_job_route(State(state): State<Arc<AppState>>, headers:
         timeout_ms: body.get("timeoutMs").and_then(|v| v.as_f64()),
     };
     if args.chat_id.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "chatId is required" }))).into_response();
+        return with_model_job_limit_header((StatusCode::BAD_REQUEST, Json(json!({ "error": "chatId is required" }))).into_response());
     }
     if args.method.to_uppercase() != "POST" {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid method" }))).into_response();
+        return with_model_job_limit_header((StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid method" }))).into_response());
     }
     let allow_private = get_trusted_local_network_origins(&state);
     let exclude_port = state.port.load(Ordering::Relaxed);
@@ -628,7 +707,7 @@ pub async fn create_model_job_route(State(state): State<Arc<AppState>>, headers:
     .await
     {
         Ok(v) => v,
-        Err(err) => return (err.status, Json(json!({ "error": err.message }))).into_response(),
+        Err(err) => return with_model_job_limit_header((err.status, Json(json!({ "error": err.message }))).into_response()),
     };
     let result = create_job(&state, &args);
     if let Some(job_id) = result.job_id.clone() {
@@ -647,34 +726,63 @@ pub async fn create_model_job_route(State(state): State<Arc<AppState>>, headers:
             );
         }
     }
-    (result.status, Json(result.body)).into_response()
+    with_model_job_limit_header((result.status, Json(result.body)).into_response())
 }
 
-pub async fn list_model_jobs_route(State(state): State<Arc<AppState>>, headers: HeaderMap, query: axum::extract::RawQuery) -> Response {
+pub async fn list_model_jobs_route(
+    State(state): State<Arc<AppState>>,
+    crate::routes::OptionalPeerAddr(peer): crate::routes::OptionalPeerAddr,
+    headers: HeaderMap,
+    query: axum::extract::RawQuery,
+) -> Response {
+    if let Some(resp) = check_model_job_limit(&state, peer) {
+        return resp;
+    }
     if let Err(fail) = crate::auth::check_auth(&state, &headers, false) {
-        return (fail.status, Json(fail.body)).into_response();
+        return with_model_job_limit_header((fail.status, Json(fail.body)).into_response());
     }
     let q = crate::httpx::query_json(&query);
     let filter = if q.get("active").is_some() { "active" } else if q.get("unclaimed").is_some() { "unclaimed" } else { "" };
-    match list_jobs(&state, filter) {
+    let res = match list_jobs(&state, filter) {
         Some(jobs) => Json(json!({ "jobs": jobs })).into_response(),
         None => (StatusCode::BAD_REQUEST, Json(json!({ "error": "active=1 or unclaimed=1 filter is required" }))).into_response(),
-    }
+    };
+    with_model_job_limit_header(res)
 }
 
-pub async fn get_model_job_route(State(state): State<Arc<AppState>>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>) -> Response {
-    if let Err(fail) = crate::auth::check_auth(&state, &headers, false) {
-        return (fail.status, Json(fail.body)).into_response();
+pub async fn get_model_job_route(
+    State(state): State<Arc<AppState>>,
+    crate::routes::OptionalPeerAddr(peer): crate::routes::OptionalPeerAddr,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    if let Some(resp) = check_model_job_limit(&state, peer) {
+        return resp;
     }
-    match get_job(&state, &id) {
+    if let Err(fail) = crate::auth::check_auth(&state, &headers, false) {
+        return with_model_job_limit_header((fail.status, Json(fail.body)).into_response());
+    }
+    if !is_valid_job_id(&id) {
+        return with_model_job_limit_header((StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid job id" }))).into_response());
+    }
+    let res = match get_job(&state, &id) {
         Some(job) => Json(job).into_response(),
         None => (StatusCode::NOT_FOUND, Json(json!({ "error": "Job not found" }))).into_response(),
-    }
+    };
+    with_model_job_limit_header(res)
 }
 
-pub async fn claim_model_job_route(State(state): State<Arc<AppState>>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>) -> Response {
+pub async fn claim_model_job_route(
+    State(state): State<Arc<AppState>>,
+    crate::routes::OptionalPeerAddr(peer): crate::routes::OptionalPeerAddr,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    if let Some(resp) = check_model_job_limit(&state, peer) {
+        return resp;
+    }
     if let Err(fail) = crate::auth::check_auth(&state, &headers, false) {
-        return (fail.status, Json(fail.body)).into_response();
+        return with_model_job_limit_header((fail.status, Json(fail.body)).into_response());
     }
     let opts = crate::auth::CheckActiveSessionOpts {
         allow_expired: false,
@@ -684,30 +792,65 @@ pub async fn claim_model_job_route(State(state): State<Arc<AppState>>, headers: 
         replaces_data: false,
     };
     if let Err(fail) = crate::auth::check_active_session(&state, &headers, opts) {
-        return (fail.status, Json(fail.body)).into_response();
+        return with_model_job_limit_header((fail.status, Json(fail.body)).into_response());
+    }
+    if !is_valid_job_id(&id) {
+        return with_model_job_limit_header((StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid job id" }))).into_response());
     }
     let (status, body) = claim_job(&state, &id);
-    (status, Json(body)).into_response()
+    with_model_job_limit_header((status, Json(body)).into_response())
 }
 
-pub async fn delete_model_job_route(State(state): State<Arc<AppState>>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>) -> Response {
+pub async fn delete_model_job_route(
+    State(state): State<Arc<AppState>>,
+    crate::routes::OptionalPeerAddr(peer): crate::routes::OptionalPeerAddr,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    if let Some(resp) = check_model_job_limit(&state, peer) {
+        return resp;
+    }
     if let Err(fail) = crate::auth::check_auth(&state, &headers, false) {
-        return (fail.status, Json(fail.body)).into_response();
+        return with_model_job_limit_header((fail.status, Json(fail.body)).into_response());
+    }
+    if !is_valid_job_id(&id) {
+        return with_model_job_limit_header((StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid job id" }))).into_response());
     }
     let (status, body) = delete_job(&state, &id);
-    (status, Json(body)).into_response()
+    with_model_job_limit_header((status, Json(body)).into_response())
 }
 
-pub async fn model_job_stream_route(State(state): State<Arc<AppState>>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>) -> Response {
-    if let Err(fail) = crate::auth::check_auth(&state, &headers, false) {
-        return (fail.status, Json(fail.body)).into_response();
+pub async fn model_job_stream_route(
+    State(state): State<Arc<AppState>>,
+    crate::routes::OptionalPeerAddr(peer): crate::routes::OptionalPeerAddr,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    if let Some(resp) = check_model_job_limit(&state, peer) {
+        return resp;
     }
-    stream_job(state.clone(), id).await
+    if let Err(fail) = crate::auth::check_auth(&state, &headers, false) {
+        return with_model_job_limit_header((fail.status, Json(fail.body)).into_response());
+    }
+    if !is_valid_job_id(&id) {
+        return with_model_job_limit_header((StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid job id" }))).into_response());
+    }
+    with_model_job_limit_header(stream_job(state.clone(), id).await)
 }
 
-pub async fn model_job_ws_route(State(state): State<Arc<AppState>>, ws: WebSocketUpgrade, headers: HeaderMap, query: axum::extract::RawQuery, axum::extract::Path(id): axum::extract::Path<String>) -> Response {
+pub async fn model_job_ws_route(
+    State(state): State<Arc<AppState>>,
+    crate::routes::OptionalPeerAddr(peer): crate::routes::OptionalPeerAddr,
+    ws: WebSocketUpgrade,
+    headers: HeaderMap,
+    query: axum::extract::RawQuery,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    if let Some(resp) = check_model_job_limit(&state, peer) {
+        return resp;
+    }
     if !crate::proxy_stream::is_same_host_ws_request(&headers) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Forbidden origin" }))).into_response();
+        return with_model_job_limit_header((StatusCode::FORBIDDEN, Json(json!({ "error": "Forbidden origin" }))).into_response());
     }
     let auth = crate::httpx::query_param_of(&query, "risu-auth").unwrap_or_default();
     let mut auth_headers = headers.clone();
@@ -717,11 +860,14 @@ pub async fn model_job_ws_route(State(state): State<Arc<AppState>>, ws: WebSocke
         }
     }
     if let Err(fail) = crate::auth::check_auth(&state, &auth_headers, false) {
-        return (fail.status, Json(fail.body)).into_response();
+        return with_model_job_limit_header((fail.status, Json(fail.body)).into_response());
+    }
+    if !is_valid_job_id(&id) {
+        return with_model_job_limit_header((StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid job id" }))).into_response());
     }
     let offset = crate::httpx::query_param_of(&query, "offset").and_then(|v| v.parse::<f64>().ok()).filter(|v| *v > 0.0).map(|v| v.floor() as u64).unwrap_or(0);
     if get_job(&state, &id).is_none() {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "Job not found" }))).into_response();
+        return with_model_job_limit_header((StatusCode::NOT_FOUND, Json(json!({ "error": "Job not found" }))).into_response());
     }
     let state2 = state.clone();
     let job_id = id.clone();
@@ -767,7 +913,16 @@ async fn stream_job_ws(state: Arc<AppState>, job_id: String, start_offset: u64, 
             .into(),
         ))
         .await;
-    let path = journal_path(&state, &job_id);
+    let Ok(path) = journal_path(&state, &job_id) else {
+        let _ = sink
+            .send(axum::extract::ws::Message::Text(
+                serde_json::to_string(&json!({ "type": "end", "status": "failed", "error": "Invalid job id" }))
+                    .unwrap()
+                    .into(),
+            ))
+            .await;
+        return;
+    };
     let mut offset = start_offset;
     let mut saw_terminal = false;
     loop {
@@ -1023,6 +1178,43 @@ mod tests {
         assert_eq!(claim_pending_send(&state, "chat-x", Some(None)), json!({ "claimed": false }));
         assert_eq!(claim_pending_send(&state, "chat-x", Some(Some("gen-1"))), json!({ "claimed": true }));
         assert_eq!(claim_pending_send(&state, "chat-x", Some(Some("gen-1"))), json!({ "claimed": false }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn journal_path_rejects_traversal_and_symlinks_and_caps_rate_limit() {
+        let dir = std::env::temp_dir().join(format!("prust-mj-sec-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(crate::db::open_db(&dir).unwrap());
+        let state = AppState::new(db, dir.clone(), None);
+
+        let valid_id = uuid::Uuid::new_v4().to_string();
+        let ok_path = journal_path(&state, &valid_id).unwrap();
+        assert!(ok_path.ends_with(format!("{valid_id}.journal")));
+
+        for bad in ["../escape", "a/b", "a\\b", "bad.id", "a\0b", "", &"a".repeat(129)] {
+            assert!(journal_path(&state, bad).is_err(), "expected error for job id {bad:?}");
+        }
+
+        #[cfg(unix)]
+        {
+            let outside = std::env::temp_dir().join(format!("prust-mj-out-{}", uuid::Uuid::new_v4()));
+            std::fs::write(&outside, b"secret").unwrap();
+            let sym_id = "sym_job_1";
+            let sym_path = state.model_jobs.journal_dir.join(format!("{sym_id}.journal"));
+            std::os::unix::fs::symlink(&outside, &sym_path).unwrap();
+            assert!(journal_path(&state, sym_id).is_err());
+            let _ = std::fs::remove_file(&outside);
+        }
+
+        let peer: std::net::SocketAddr = "127.0.0.1:42424".parse().unwrap();
+        for _ in 0..MODEL_JOB_RATE_LIMIT {
+            assert!(check_model_job_limit(&state, Some(peer)).is_none());
+        }
+        let blocked = check_model_job_limit(&state, Some(peer)).unwrap();
+        assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(blocked.headers().get("ratelimit-limit").unwrap(), "600");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

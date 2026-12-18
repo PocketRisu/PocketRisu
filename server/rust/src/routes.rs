@@ -407,8 +407,74 @@ fn send_chat_content(headers: &HeaderMap, chat: Value) -> Response {
     res
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct OptionalPeerAddr(pub Option<std::net::SocketAddr>);
+
+impl<S> axum::extract::FromRequestParts<S> for OptionalPeerAddr
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
+        let addr = parts
+            .extensions
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|ci| ci.0);
+        std::future::ready(Ok(OptionalPeerAddr(addr)))
+    }
+}
+
+fn is_strict_loopback_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+fn server_root_dir() -> PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn default_backups_dir(state: &AppState) -> PathBuf {
+    std::env::current_dir()
+        .map(|cwd| cwd.join("backups"))
+        .unwrap_or_else(|_| state.backups_dir.clone())
+}
+
 async fn backups_dir(state: &AppState) -> PathBuf {
-    state.backups_dir_config.lock().await.clone().map(PathBuf::from).unwrap_or_else(|| state.backups_dir.clone())
+    let root = server_root_dir();
+    let extra_roots = std::env::var("POCKETRISU_ALLOWED_BACKUP_ROOTS").ok();
+    let default_dir = default_backups_dir(state);
+    let configured = {
+        let guard = state.backups_dir_config.lock().await.clone();
+        guard.or_else(|| {
+            state
+                .db
+                .kv_get(BACKUP_PATH_CONFIG_KEY)
+                .map(|v| String::from_utf8_lossy(&v).trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+    };
+    if let Some(raw) = configured {
+        if let Ok((validated, _)) = crate::path_guard::validate_backup_dir_path(
+            &raw,
+            &root,
+            extra_roots.as_deref(),
+            Some(&state.save_dir),
+        ) {
+            return validated;
+        }
+    }
+    if !default_dir.exists() {
+        let _ = std::fs::create_dir_all(&default_dir);
+    }
+    default_dir
 }
 
 fn is_snapshot_key(key: &str) -> bool {
@@ -663,23 +729,98 @@ async fn static_handler(State(state): State<Arc<AppState>>, req: axum::extract::
 
 // ── Auth / session routes ────────────────────────────────────────────────────
 
-async fn termux_notify(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Json<Value>) -> Response {
-    if let Err(fail) = auth::check_auth(&state, &headers, false) {
-        return auth_resp(fail);
+const TERMUX_NOTIFY_LIMIT: u32 = 30;
+const TERMUX_NOTIFY_WINDOW_MS: u64 = 30_000;
+const GLOBAL_RATE_LIMIT: u32 = 6000;
+const GLOBAL_RATE_WINDOW_MS: u64 = 60_000;
+
+async fn global_rate_limit_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = req.uri().path();
+    let is_rate_limited_route = path.starts_with("/api/")
+        || path == "/proxy"
+        || path == "/proxy2"
+        || path.starts_with("/hub-proxy/")
+        || path.starts_with("/proxy-stream-jobs");
+    if !is_rate_limited_route {
+        return next.run(req).await;
     }
-    let addr = httpx::header_remote_addr(&headers);
-    let loopback = addr.is_empty() || addr.starts_with("127.") || addr == "::1" || addr == "localhost";
-    if !loopback {
-        return err_json(StatusCode::FORBIDDEN, "localhost only");
+    let peer_ip = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip().to_string())
+        .unwrap_or_else(|| "local".to_string());
+    let key = format!("global:{peer_ip}");
+    let (allowed, _) = state
+        .rate_limiters
+        .hit(&key, GLOBAL_RATE_LIMIT, GLOBAL_RATE_WINDOW_MS);
+    if !allowed {
+        let mut res = err_json(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many requests. Please wait and try again later.",
+        );
+        res.headers_mut()
+            .insert("ratelimit-limit", HeaderValue::from_static("6000"));
+        return res;
+    }
+    let mut res = next.run(req).await;
+    if !res.headers().contains_key("ratelimit-limit") {
+        res.headers_mut()
+            .insert("ratelimit-limit", HeaderValue::from_static("6000"));
+    }
+    res
+}
+
+async fn termux_notify(
+    State(state): State<Arc<AppState>>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let with_limit = |mut res: Response| {
+        res.headers_mut()
+            .insert("ratelimit-limit", HeaderValue::from_static("30"));
+        res
+    };
+    let peer_ip = peer
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_else(|| "local".to_string());
+    let (allowed, _) = state.rate_limiters.hit(
+        &format!("termux-notify:{peer_ip}"),
+        TERMUX_NOTIFY_LIMIT,
+        TERMUX_NOTIFY_WINDOW_MS,
+    );
+    if !allowed {
+        return with_limit(err_json(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many notification requests. Please wait and try again later.",
+        ));
+    }
+    if let Err(fail) = auth::check_auth(&state, &headers, false) {
+        return with_limit(auth_resp(fail));
+    }
+    let has_forwarded_header = |name: &str| {
+        headers
+            .get_all(name)
+            .iter()
+            .any(|v| v.to_str().map(|s| !s.trim().is_empty()).unwrap_or(true))
+    };
+    let peer_loopback = peer.is_some_and(|addr| is_strict_loopback_ip(addr.ip()));
+    if !peer_loopback || has_forwarded_header("x-forwarded-for") || has_forwarded_header("x-real-ip") {
+        return with_limit(err_json(StatusCode::FORBIDDEN, "localhost only"));
     }
     let prefix = std::env::var("PREFIX").unwrap_or_default();
     if prefix.is_empty() {
-        return err_json(StatusCode::SERVICE_UNAVAILABLE, "Termux environment not available");
+        return with_limit(err_json(StatusCode::SERVICE_UNAVAILABLE, "Termux environment not available"));
     }
     let bin = format!("{prefix}/bin/termux-notification");
     if !std::path::Path::new(&bin).exists() {
-        return err_json(StatusCode::SERVICE_UNAVAILABLE, "termux-notification not installed");
+        return with_limit(err_json(StatusCode::SERVICE_UNAVAILABLE, "termux-notification not installed"));
     }
+    let body = lenient_json(body).await;
     let elapsed_text = body
         .get("elapsedMs")
         .and_then(|v| v.as_f64())
@@ -693,8 +834,8 @@ async fn termux_notify(State(state): State<Arc<AppState>>, headers: HeaderMap, b
         .status()
         .await;
     match output {
-        Ok(status) if status.success() => Json(json!({ "ok": true })).into_response(),
-        _ => err_json(StatusCode::INTERNAL_SERVER_ERROR, "notification failed"),
+        Ok(status) if status.success() => with_limit(Json(json!({ "ok": true })).into_response()),
+        _ => with_limit(err_json(StatusCode::INTERNAL_SERVER_ERROR, "notification failed")),
     }
 }
 
@@ -2205,8 +2346,10 @@ async fn db_stats_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if !is_backup_filename(&name) { continue; }
-            let path = entry.path();
-            let st = match std::fs::metadata(&path) { Ok(m) => m, Err(_) => continue };
+            let Ok(Some((canon_path, st))) = crate::path_guard::resolve_existing_regular_file_in_dir(&bdir, &name) else {
+                continue;
+            };
+            let _ = &canon_path;
             count += 1;
             size += st.len() as i64;
             let ts = st.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as f64);
@@ -2708,7 +2851,13 @@ async fn backup_server_path_get_route(State(state): State<Arc<AppState>>, header
         return auth_resp(fail);
     }
     let dir = backups_dir(&state).await;
-    Json(json!({ "path": dir.to_string_lossy(), "default": state.backups_dir.to_string_lossy(), "isDefault": dir == state.backups_dir })).into_response()
+    let default_dir = default_backups_dir(&state);
+    Json(json!({
+        "path": dir.to_string_lossy(),
+        "default": default_dir.to_string_lossy(),
+        "isDefault": crate::path_guard::paths_equal(&dir, &default_dir),
+    }))
+    .into_response()
 }
 
 async fn backup_server_path_put_route(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Json<Value>) -> Response {
@@ -2720,38 +2869,47 @@ async fn backup_server_path_put_route(State(state): State<Arc<AppState>>, header
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
-    let next = body.get("path").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
-    if next.is_empty() {
+    let Some(raw) = body.get("path").and_then(|v| v.as_str()) else {
         return err_json(StatusCode::BAD_REQUEST, "Path required");
-    }
-    let resolved = std::path::Path::new(next).to_path_buf();
-    if !resolved.is_absolute() {
-        return err_json(StatusCode::BAD_REQUEST, "Path must be absolute");
-    }
-    // server.cjs isManagedBackupPath: first relative segment under cwd in MANAGED_BACKUP_PATH_ROOTS.
-    let managed = || {
-        let cwd = std::env::current_dir().unwrap_or_default();
-        let rel = resolved.strip_prefix(&cwd);
-        match rel {
-            Ok(rel) => {
-                let first = rel.components().next().map(|c| c.as_os_str().to_string_lossy().into_owned());
-                first.map(|f| matches!(f.as_str(), "server" | "dist" | "scripts" | "bin" | "node_modules" | ".update-tmp" | "save")).unwrap_or(true)
-            }
-            // Outside cwd entirely (rel starts with ..): not managed.
-            Err(_) => false,
-        }
     };
-    if managed() {
-        return err_json(StatusCode::BAD_REQUEST, "Backup path cannot be inside PocketRisu app files. Choose a separate folder such as data/backups.");
+    let root = server_root_dir();
+    let extra_roots = std::env::var("POCKETRISU_ALLOWED_BACKUP_ROOTS").ok();
+    let (resolved, allowed_root) = match crate::path_guard::validate_backup_dir_path(
+        raw,
+        &root,
+        extra_roots.as_deref(),
+        Some(&state.save_dir),
+    ) {
+        Ok(pair) => pair,
+        Err(msg) => return err_json(StatusCode::BAD_REQUEST, &msg),
+    };
+    let allow_equal = !crate::path_guard::paths_equal(&allowed_root, &root);
+    if !crate::path_guard::has_path_boundary(&allowed_root, &resolved, allow_equal) {
+        return err_json(StatusCode::BAD_REQUEST, "Invalid backup path");
     }
-    if resolved.exists() {
-        if !resolved.is_dir() {
-            return err_json(StatusCode::BAD_REQUEST, "Path is not a directory");
+    match std::fs::symlink_metadata(&resolved) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return err_json(StatusCode::BAD_REQUEST, "Path is not a directory");
+            }
         }
-    } else if std::fs::create_dir_all(&resolved).is_err() {
-        return err_json(StatusCode::BAD_REQUEST, "Path is not writable");
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::create_dir_all(&resolved).is_err() {
+                return err_json(StatusCode::BAD_REQUEST, "Path is not writable");
+            }
+        }
+        Err(_) => return err_json(StatusCode::BAD_REQUEST, "Path is not writable"),
     }
-    let probe = resolved.join(format!(".risu-write-probe-{}", now_ms()));
+    if !crate::path_guard::is_path_inside_dir(&allowed_root, &resolved, allow_equal, true) {
+        return err_json(StatusCode::BAD_REQUEST, "Invalid backup path");
+    }
+    let probe_name = format!(".risu-write-probe-{}", now_ms());
+    let Ok(probe) = crate::path_guard::resolve_path_inside_dir(&resolved, &probe_name) else {
+        return err_json(StatusCode::BAD_REQUEST, "Invalid backup path");
+    };
+    if !crate::path_guard::is_path_inside_dir(&allowed_root, &probe, false, true) {
+        return err_json(StatusCode::BAD_REQUEST, "Invalid backup path");
+    }
     if std::fs::write(&probe, "").and_then(|_| std::fs::remove_file(&probe)).is_err() {
         return err_json(StatusCode::BAD_REQUEST, "Path is not writable");
     }
@@ -2760,8 +2918,15 @@ async fn backup_server_path_put_route(State(state): State<Arc<AppState>>, header
     let _ = state.db.kv_set(BACKUP_PATH_CONFIG_KEY, resolved.to_string_lossy().as_bytes());
     // server.cjs writeBackupPathMarker: plaintext marker the updater reads.
     let _ = std::fs::write(state.save_dir.join("__backup_path"), resolved.to_string_lossy().as_ref());
+    let default_dir = default_backups_dir(&state);
     let dir = backups_dir(&state).await;
-    Json(json!({ "path": dir.to_string_lossy(), "previous": previous.to_string_lossy(), "default": state.backups_dir.to_string_lossy(), "isDefault": dir == state.backups_dir })).into_response()
+    Json(json!({
+        "path": dir.to_string_lossy(),
+        "previous": previous.to_string_lossy(),
+        "default": default_dir.to_string_lossy(),
+        "isDefault": crate::path_guard::paths_equal(&dir, &default_dir),
+    }))
+    .into_response()
 }
 
 async fn boot_reminder_get_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -2800,13 +2965,15 @@ async fn backup_server_list_route(State(state): State<Arc<AppState>>, headers: H
         if !is_backup_filename(&name) {
             continue;
         }
-        let Ok(stat) = std::fs::metadata(entry.path()) else { continue };
+        let Ok(Some((canon_path, stat))) = crate::path_guard::resolve_existing_regular_file_in_dir(&dir, &name) else {
+            continue;
+        };
         let created = name
             .strip_prefix("risu-backup-")
             .and_then(|s| s.strip_suffix(".bin"))
             .and_then(|s| s.parse::<i64>().ok())
             .map(|v| v as f64)
-            .or_else(|| stat_mtime_ms(&entry.path()));
+            .or_else(|| stat_mtime_ms(&canon_path));
         backups.push(json!({ "filename": name, "size": stat.len(), "createdAt": created }));
     }
     backups.sort_by(|a, b| (b["createdAt"].as_f64().unwrap_or(0.0)).total_cmp(&a["createdAt"].as_f64().unwrap_or(0.0)));
@@ -2821,11 +2988,13 @@ async fn backup_server_download_route(State(state): State<Arc<AppState>>, header
     if !is_backup_filename(&filename) {
         return err_json(StatusCode::BAD_REQUEST, "Invalid backup filename");
     }
-    let path = backups_dir(&state).await.join(&filename);
-    let Ok(stat) = std::fs::metadata(&path) else {
-        return err_json(StatusCode::NOT_FOUND, "Backup file not found");
+    let dir = backups_dir(&state).await;
+    let (canon_path, stat) = match crate::path_guard::resolve_existing_regular_file_in_dir(&dir, &filename) {
+        Ok(Some(found)) => found,
+        Ok(None) => return err_json(StatusCode::NOT_FOUND, "Backup file not found"),
+        Err(_) => return err_json(StatusCode::BAD_REQUEST, "Invalid backup filename"),
     };
-    let Ok(bytes) = std::fs::read(&path) else {
+    let Ok(bytes) = std::fs::read(&canon_path) else {
         return err_json(StatusCode::NOT_FOUND, "Backup file not found");
     };
     let mut res = Response::new(Body::from(bytes));
@@ -2849,7 +3018,13 @@ async fn backup_server_delete_route(State(state): State<Arc<AppState>>, headers:
     if !is_backup_filename(&filename) {
         return err_json(StatusCode::BAD_REQUEST, "Invalid backup filename");
     }
-    match std::fs::remove_file(backups_dir(&state).await.join(&filename)) {
+    let dir = backups_dir(&state).await;
+    let (canon_path, _) = match crate::path_guard::resolve_existing_regular_file_in_dir(&dir, &filename) {
+        Ok(Some(found)) => found,
+        Ok(None) => return err_json(StatusCode::NOT_FOUND, "Backup file not found"),
+        Err(_) => return err_json(StatusCode::BAD_REQUEST, "Invalid backup filename"),
+    };
+    match std::fs::remove_file(&canon_path) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => err_json(StatusCode::NOT_FOUND, "Backup file not found"),
         Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Delete failed"),
@@ -2880,8 +3055,14 @@ async fn backup_server_save_route(State(state): State<Arc<AppState>>, headers: H
     let filename2 = filename.clone();
     tokio::spawn(async move {
         let inlay_files = inlay::list_inlay_files(&state2.save_dir);
-        let tmp = dir2.join(format!("{filename2}.tmp"));
-        let final_path = dir2.join(&filename2);
+        let Ok(tmp) = crate::path_guard::resolve_path_inside_dir(&dir2, &format!("{filename2}.tmp")) else {
+            let _ = tx.send(format!("{}\n", serde_json::to_string(&json!({ "type": "error", "message": "Invalid backup path" })).unwrap())).await;
+            return;
+        };
+        let Ok(final_path) = crate::path_guard::resolve_path_inside_dir(&dir2, &filename2) else {
+            let _ = tx.send(format!("{}\n", serde_json::to_string(&json!({ "type": "error", "message": "Invalid backup path" })).unwrap())).await;
+            return;
+        };
         let mut written: u64 = 0;
         let mut ok = true;
         if let Ok(file) = std::fs::File::create(&tmp) {
@@ -2951,13 +3132,17 @@ async fn backup_server_restore_route(State(state): State<Arc<AppState>>, headers
     if let Some(resp) = import_gate(&state) {
         return resp;
     }
-    let filename = body.get("filename").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(filename) = body.get("filename").and_then(|v| v.as_str()) else {
+        return err_json(StatusCode::BAD_REQUEST, "Invalid backup filename");
+    };
     if !is_backup_filename(filename) {
         return err_json(StatusCode::BAD_REQUEST, "Invalid backup filename");
     }
-    let path = backups_dir(&state).await.join(filename);
-    let Ok(stat) = std::fs::metadata(&path) else {
-        return err_json(StatusCode::NOT_FOUND, "Backup file not found");
+    let dir = backups_dir(&state).await;
+    let (path, stat) = match crate::path_guard::resolve_existing_regular_file_in_dir(&dir, filename) {
+        Ok(Some(found)) => found,
+        Ok(None) => return err_json(StatusCode::NOT_FOUND, "Backup file not found"),
+        Err(_) => return err_json(StatusCode::BAD_REQUEST, "Invalid backup filename"),
     };
     let required = stat.len() * 2;
     let (ok, free) = check_disk_space(&state.save_dir, required);
@@ -3124,18 +3309,24 @@ async fn chat_content_post_route(
 // ── Save-folder migration ────────────────────────────────────────────────────
 
 fn scan_hex_files_in_dir(dir: &std::path::Path) -> (usize, i64, bool) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return (0, 0, false) };
+    let Ok(canon_dir) = std::fs::canonicalize(dir).map(crate::path_guard::strip_windows_verbatim) else {
+        return (0, 0, false);
+    };
+    let Ok(entries) = std::fs::read_dir(&canon_dir) else { return (0, 0, false) };
     let re = hex_re();
     let mut count = 0;
     let mut total = 0i64;
     let mut has_database = false;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !entry.path().is_file() || !re.is_match(&name) {
+        if !re.is_match(&name) {
             continue;
         }
+        let Ok(Some((_, stat))) = crate::path_guard::resolve_existing_regular_file_in_dir(&canon_dir, &name) else {
+            continue;
+        };
         count += 1;
-        total += entry.metadata().map(|m| m.len() as i64).unwrap_or(0);
+        total += stat.len() as i64;
         if let Some(key) = httpx::hex_to_string(&name) {
             if key == DB_BLOB_KEY {
                 has_database = true;
@@ -3180,8 +3371,14 @@ async fn migrate_scan_route(State(state): State<Arc<AppState>>, headers: HeaderM
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
-    let folder = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let resolved = if folder.is_empty() { state.save_dir.clone() } else { PathBuf::from(folder) };
+    let resolved = match crate::path_guard::resolve_allowed_migration_dir(
+        body.get("path"),
+        &server_root_dir(),
+        &state.save_dir,
+    ) {
+        Ok(p) => p,
+        Err(msg) => return err_json(StatusCode::BAD_REQUEST, msg),
+    };
     let Ok(stat) = std::fs::metadata(&resolved) else {
         return err_json(StatusCode::BAD_REQUEST, "Cannot access directory");
     };
@@ -3204,8 +3401,14 @@ async fn migrate_execute_route(State(state): State<Arc<AppState>>, headers: Head
     if let Some(resp) = import_gate(&state) {
         return resp;
     }
-    let folder = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let resolved = if folder.is_empty() { state.save_dir.clone() } else { PathBuf::from(folder) };
+    let resolved = match crate::path_guard::resolve_allowed_migration_dir(
+        body.get("path"),
+        &server_root_dir(),
+        &state.save_dir,
+    ) {
+        Ok(p) => p,
+        Err(msg) => return err_json(StatusCode::BAD_REQUEST, msg),
+    };
     let Ok(stat) = std::fs::metadata(&resolved) else {
         return err_json(StatusCode::BAD_REQUEST, "Cannot access directory");
     };
@@ -3216,10 +3419,13 @@ async fn migrate_execute_route(State(state): State<Arc<AppState>>, headers: Head
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     for entry in std::fs::read_dir(&resolved).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !entry.path().is_file() || !re.is_match(&name) {
+        if !re.is_match(&name) {
             continue;
         }
-        let Ok(value) = std::fs::read(entry.path()) else { continue };
+        let Ok(Some((canon_path, _))) = crate::path_guard::resolve_existing_regular_file_in_dir(&resolved, &name) else {
+            continue;
+        };
+        let Ok(value) = std::fs::read(&canon_path) else { continue };
         if let Some(key) = httpx::hex_to_string(&name) {
             entries.push((key, value));
         }
@@ -3322,8 +3528,10 @@ async fn migrate_cleanup_scan_route(State(state): State<Arc<AppState>>, headers:
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
-    let marker = state.save_dir.join(".migrated_to_sqlite");
-    if !marker.exists() {
+    if !matches!(
+        crate::path_guard::resolve_existing_regular_file_in_dir(&state.save_dir, ".migrated_to_sqlite"),
+        Ok(Some(_))
+    ) {
         return err_json(StatusCode::BAD_REQUEST, "Migration has not been completed yet");
     }
     let (count, total_size, _) = scan_hex_files_in_dir(&state.save_dir);
@@ -3339,8 +3547,10 @@ async fn migrate_cleanup_execute_route(State(state): State<Arc<AppState>>, heade
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
-    let marker = state.save_dir.join(".migrated_to_sqlite");
-    if !marker.exists() {
+    if !matches!(
+        crate::path_guard::resolve_existing_regular_file_in_dir(&state.save_dir, ".migrated_to_sqlite"),
+        Ok(Some(_))
+    ) {
         return err_json(StatusCode::BAD_REQUEST, "Migration has not been completed yet");
     }
     let re = hex_re();
@@ -3348,14 +3558,15 @@ async fn migrate_cleanup_execute_route(State(state): State<Arc<AppState>>, heade
     let mut freed = 0i64;
     for entry in std::fs::read_dir(&state.save_dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !entry.path().is_file() || !re.is_match(&name) {
+        if !re.is_match(&name) {
             continue;
         }
-        if let Ok(stat) = std::fs::metadata(entry.path()) {
-            if std::fs::remove_file(entry.path()).is_ok() {
-                removed += 1;
-                freed += stat.len() as i64;
-            }
+        let Ok(Some((canon_path, stat))) = crate::path_guard::resolve_existing_regular_file_in_dir(&state.save_dir, &name) else {
+            continue;
+        };
+        if std::fs::remove_file(&canon_path).is_ok() {
+            removed += 1;
+            freed += stat.len() as i64;
         }
     }
     Json(json!({ "ok": true, "removed": removed, "freedBytes": freed })).into_response()
@@ -4280,12 +4491,14 @@ pub fn build_app(state: Arc<AppState>) -> Router {
     let uncompressed = Router::new()
         .route("/proxy", routing::any(proxy))
         .route("/proxy2", routing::any(proxy))
-        .route("/hub-proxy/{rest}", routing::any(hub))
+        .route("/hub-proxy/{*rest}", routing::any(hub))
+        .route("/hub-proxy/", routing::any(hub))
         .route("/api/backup/export", routing::get(export_backup_route))
         .route("/api/backup/server/download/{filename}", routing::get(backup_server_download_route));
     uncompressed
         .merge(compressed)
         .layer(axum::middleware::from_fn(body_limit_middleware))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), global_rate_limit_middleware))
         .layer(axum::extract::DefaultBodyLimit::disable())
         .with_state(state)
 }

@@ -58,7 +58,11 @@ async fn start_test_server(label: &str) -> TestServer {
     let addr = listener.local_addr().unwrap();
     state.port.store(addr.port(), Ordering::Relaxed);
     let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
     });
 
     let secret = state.jwt_secret.lock().unwrap().clone();
@@ -156,7 +160,11 @@ async fn start_secret_server() -> MockUpstream {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
     });
     MockUpstream {
         base_url: format!("http://127.0.0.1:{}", addr.port()),
@@ -223,7 +231,11 @@ async fn start_echo_server(secret_base: String, peer_base: Option<String>) -> Mo
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
     });
     MockUpstream {
         base_url: format!("http://127.0.0.1:{}", addr.port()),
@@ -825,4 +837,955 @@ async fn pinned_client_cache_preserves_dns_pinning_and_ssrf_redirect_blocking() 
         assert!(matches!(err, SafeUpstreamError::Ssrf(_)), "expected Ssrf error for {redirect_path}");
     }
     assert_eq!(secret.hits.load(Ordering::SeqCst), 0);
+}
+
+fn create_dir_link(target: &std::path::Path, link: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+            return true;
+        }
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+}
+
+fn create_file_link(target: &std::path::Path, link: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(target, link).is_ok()
+    }
+}
+
+struct SpawnedBinServer {
+    _tmp: TempDir,
+    child: std::process::Child,
+    base_url: String,
+    jwt: String,
+    session_cookie: String,
+    _stdout_thread: std::thread::JoinHandle<()>,
+    _stderr_thread: std::thread::JoinHandle<()>,
+}
+
+impl Drop for SpawnedBinServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl SpawnedBinServer {
+    async fn spawn(label: &str, extra_env: &[(&str, &str)]) -> Self {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let tmp = TempDir::new(label);
+        let save_dir = tmp.0.join("save");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        std::fs::write(save_dir.join("__password"), "test-secret-pw").unwrap();
+
+        let bin = env!("CARGO_BIN_EXE_pocketrisu-server");
+        let mut cmd = Command::new(bin);
+        cmd.current_dir(&tmp.0)
+            .args(["--port", "0", "--save", save_dir.to_str().unwrap()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+
+        let mut child = cmd.spawn().expect("spawn pocketrisu-server");
+        let stdout = child.stdout.take().expect("stdout");
+        let stderr = child.stderr.take().expect("stderr");
+
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+        let stderr_c = Arc::clone(&stderr_buf);
+        let stderr_thread = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut line = String::new();
+            while let Ok(n) = reader.read_line(&mut line) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut g) = stderr_c.lock() {
+                    g.push_str(&line);
+                }
+                line.clear();
+            }
+        });
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stdout_thread = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut first_line = String::new();
+            let res = reader.read_line(&mut first_line).map(|n| (n, first_line));
+            let _ = tx.send(res);
+            let mut sink = String::new();
+            while let Ok(n) = reader.read_line(&mut sink) {
+                if n == 0 {
+                    break;
+                }
+                sink.clear();
+            }
+        });
+
+        let (n, line) = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap_or_else(|e| {
+                let err_out = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("server boot timed out ({e}): {err_out:?}")
+            })
+            .expect("read startup line");
+        assert!(n > 0, "server exited early before startup line");
+        let addr_str = line
+            .trim()
+            .strip_prefix("listening on http://")
+            .unwrap_or_else(|| panic!("unexpected startup line: {line:?}"));
+        let addr: SocketAddr = addr_str.parse().expect("parse socket addr");
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let login_res = client
+            .post(format!("{base_url}/api/login"))
+            .json(&json!({ "password": "test-secret-pw" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login_res.status(), StatusCode::OK);
+        let login_body: Value = login_res.json().await.unwrap();
+        let jwt = login_body["token"].as_str().unwrap().to_string();
+
+        let sess_res = client
+            .post(format!("{base_url}/api/session"))
+            .header("risu-auth", &jwt)
+            .header("x-session-id", "primary-session")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sess_res.status(), StatusCode::OK);
+        let set_cookie = sess_res
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let session_cookie = set_cookie.split(';').next().unwrap_or("").to_string();
+        assert!(session_cookie.starts_with("risu-session="));
+
+        Self {
+            _tmp: tmp,
+            child,
+            base_url,
+            jwt,
+            session_cookie,
+            _stdout_thread: stdout_thread,
+            _stderr_thread: stderr_thread,
+        }
+    }
+
+    fn root(&self) -> &std::path::Path {
+        &self._tmp.0
+    }
+}
+
+async fn raw_http_status(addr: SocketAddr, method: &str, path: &str, extra_headers: &str) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{extra_headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let resp = String::from_utf8_lossy(&buf);
+    let status_line = resp.lines().next().unwrap_or("");
+    status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or_else(|| panic!("unexpected HTTP response: {resp}"))
+}
+
+#[tokio::test]
+async fn hub_proxy_rejects_malformed_paths_enforces_ssrf_dns_pinning_and_bounds_redirects() {
+    use pocketrisu_server::proxy_stream::hub_proxy_with;
+    use std::collections::HashSet;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let srv = start_test_server("hub-proxy").await;
+    for bad_path in [
+        "/hub-proxy//evil.example/secret",
+        "/hub-proxy/a//b",
+        "/hub-proxy/%5cevil.example/secret",
+        "/hub-proxy/foo%0d%0aBar:baz",
+        "/hub-proxy/foo%00bar",
+    ] {
+        let status = raw_http_status(srv.addr, "GET", bad_path, "").await;
+        assert_eq!(status, 400, "expected 400 for {bad_path}");
+    }
+
+    let secret = start_secret_server().await;
+    let upstream = start_echo_server(secret.base_url.clone(), None).await;
+    let hub_port = url::Url::parse(&upstream.base_url).unwrap().port().unwrap();
+    let hub_origin = format!("http://hub-test.invalid:{hub_port}");
+
+    let empty_local = || HashSet::new();
+
+    // Blocked private/metadata DNS targets when allow_private_origins is None.
+    for blocked_ip in ["127.0.0.1", "169.254.169.254"] {
+        let ip: IpAddr = blocked_ip.parse().unwrap();
+        let resp = hub_proxy_with(
+            srv.state.clone(),
+            &hub_origin,
+            axum::http::Method::GET,
+            HeaderMap::new(),
+            "/hub-proxy/echo".parse().unwrap(),
+            axum::body::Body::empty(),
+            None,
+            move |_, _| async move { Ok(vec![ip]) },
+            empty_local,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "expected 400 for DNS -> {blocked_ip}");
+    }
+    assert_eq!(secret.hits.load(Ordering::SeqCst), 0);
+
+    // Allow synthetic hub origin via DNS-pinned client (PinnedClientCache).
+    let mut allowed = HashSet::new();
+    allowed.insert(hub_origin.clone());
+
+    let mut req_headers = HeaderMap::new();
+    req_headers.insert("cookie", axum::http::HeaderValue::from_static("risu-session=leak-me"));
+    req_headers.insert("risu-auth", axum::http::HeaderValue::from_static("local-jwt"));
+    req_headers.insert("x-risu-node-path", axum::http::HeaderValue::from_static("http://127.0.0.1/secret"));
+    req_headers.insert("x-session-id", axum::http::HeaderValue::from_static("sess-1"));
+    req_headers.insert("x-user-active", axum::http::HeaderValue::from_static("1"));
+    req_headers.insert("referer", axum::http::HeaderValue::from_static("http://localhost:16177/"));
+    req_headers.insert("x-risuai-info", axum::http::HeaderValue::from_static("kept"));
+
+    let echo_resp = hub_proxy_with(
+        srv.state.clone(),
+        &hub_origin,
+        axum::http::Method::GET,
+        req_headers,
+        "/hub-proxy/echo".parse().unwrap(),
+        axum::body::Body::empty(),
+        Some(&allowed),
+        |_, _| async { Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]) },
+        empty_local,
+    )
+    .await;
+    assert_eq!(echo_resp.status(), StatusCode::OK);
+    assert_eq!(
+        echo_resp.headers().get("content-security-policy").and_then(|v| v.to_str().ok()),
+        Some("default-src 'none'; sandbox")
+    );
+    assert_eq!(
+        echo_resp.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    let body_bytes = axum::body::to_bytes(echo_resp.into_body(), 1024 * 1024).await.unwrap();
+    let body_json: Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(body_json["ok"], true);
+    let upstream_hdrs = upstream.last_headers.lock().unwrap().clone();
+    for stripped in ["cookie", "risu-auth", "x-risu-node-path", "x-session-id", "x-user-active", "referer"] {
+        assert!(
+            !upstream_hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case(stripped)),
+            "header {stripped} must be stripped"
+        );
+    }
+    assert!(upstream_hdrs.iter().any(|(k, v)| k.eq_ignore_ascii_case("x-risuai-info") && v == "kept"));
+    assert!(upstream_hdrs.iter().any(|(k, v)| k.eq_ignore_ascii_case("origin") && v == &hub_origin));
+
+    // Same-origin redirect succeeds.
+    let ok_redir = hub_proxy_with(
+        srv.state.clone(),
+        &hub_origin,
+        axum::http::Method::GET,
+        HeaderMap::new(),
+        "/hub-proxy/redirect-ok".parse().unwrap(),
+        axum::body::Body::empty(),
+        Some(&allowed),
+        |_, _| async { Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]) },
+        empty_local,
+    )
+    .await;
+    assert_eq!(ok_redir.status(), StatusCode::OK);
+
+    // Cross-origin redirect refused with 502 and no Location leak.
+    let cross_redir = hub_proxy_with(
+        srv.state.clone(),
+        &hub_origin,
+        axum::http::Method::GET,
+        HeaderMap::new(),
+        "/hub-proxy/redirect-secret".parse().unwrap(),
+        axum::body::Body::empty(),
+        Some(&allowed),
+        |_, _| async { Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]) },
+        empty_local,
+    )
+    .await;
+    assert_eq!(cross_redir.status(), StatusCode::BAD_GATEWAY);
+    assert!(cross_redir.headers().get("location").is_none());
+    assert_eq!(secret.hits.load(Ordering::SeqCst), 0);
+
+    // Redirect loop bounded by HUB_PROXY_MAX_REDIRECTS.
+    let loop_redir = hub_proxy_with(
+        srv.state.clone(),
+        &hub_origin,
+        axum::http::Method::GET,
+        HeaderMap::new(),
+        "/hub-proxy/redirect-loop".parse().unwrap(),
+        axum::body::Body::empty(),
+        Some(&allowed),
+        |_, _| async { Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]) },
+        empty_local,
+    )
+    .await;
+    assert_eq!(loop_redir.status(), StatusCode::BAD_GATEWAY);
+
+    // DNS rebinding on same-origin redirect hop -> 502.
+    let lookup_calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&lookup_calls);
+    let rebind_redir = hub_proxy_with(
+        srv.state.clone(),
+        &hub_origin,
+        axum::http::Method::GET,
+        HeaderMap::new(),
+        "/hub-proxy/redirect-ok".parse().unwrap(),
+        axum::body::Body::empty(),
+        Some(&allowed),
+        move |_, _| {
+            let n = calls_ref.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+                } else {
+                    Ok(vec!["169.254.169.254".parse::<IpAddr>().unwrap()])
+                }
+            }
+        },
+        empty_local,
+    )
+    .await;
+    assert_eq!(rebind_redir.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(lookup_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn backup_path_confinement_allowed_roots_and_symlink_guards() {
+    let srv = SpawnedBinServer::spawn("backup-conf", &[]).await;
+    let outside = TempDir::new("backup-outside");
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    let system_dir = if cfg!(windows) {
+        std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string())
+    } else {
+        "/etc".to_string()
+    };
+
+    let mut bad_paths = vec![
+        "relative/backups".to_string(),
+        srv.root().join("..").join("escaped-backups").to_string_lossy().into_owned(),
+        format!("{}/bad\0dir", srv.root().display()),
+        srv.root().join("server").join("backups").to_string_lossy().into_owned(),
+        srv.root().join("dist").join("backups").to_string_lossy().into_owned(),
+        srv.root().join("scripts").join("backups").to_string_lossy().into_owned(),
+        srv.root().join("bin").join("backups").to_string_lossy().into_owned(),
+        srv.root().join("node_modules").join("backups").to_string_lossy().into_owned(),
+        srv.root().join(".update-tmp").join("backups").to_string_lossy().into_owned(),
+        srv.root().join("save").join("backups").to_string_lossy().into_owned(),
+        system_dir,
+        outside.0.join("arbitrary-dir").to_string_lossy().into_owned(),
+    ];
+
+    let dir_escape_link = srv.root().join("escape-dir-link");
+    if create_dir_link(&outside.0, &dir_escape_link) {
+        bad_paths.push(dir_escape_link.join("backups").to_string_lossy().into_owned());
+    } else {
+        #[cfg(unix)]
+        panic!("POSIX directory symlink failed");
+    }
+
+    for bad in &bad_paths {
+        let res = client
+            .put(format!("{}/api/backup/server/path", srv.base_url))
+            .header("risu-auth", &srv.jwt)
+            .header("cookie", &srv.session_cookie)
+            .header("x-session-id", "primary-session")
+            .json(&json!({ "path": bad }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad}");
+    }
+
+    // Type-confused JSON array rejected with 400.
+    let array_res = client
+        .put(format!("{}/api/backup/server/path", srv.base_url))
+        .header("risu-auth", &srv.jwt)
+        .header("cookie", &srv.session_cookie)
+        .header("x-session-id", "primary-session")
+        .json(&json!({ "path": [srv.root().join("data").join("backups").to_string_lossy()] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(array_res.status(), StatusCode::BAD_REQUEST);
+
+    // Valid in-tree directory succeeds and emits ratelimit-limit header.
+    let valid_dir = srv.root().join("data").join("backups");
+    let ok_res = client
+        .put(format!("{}/api/backup/server/path", srv.base_url))
+        .header("risu-auth", &srv.jwt)
+        .header("cookie", &srv.session_cookie)
+        .header("x-session-id", "primary-session")
+        .json(&json!({ "path": valid_dir.to_string_lossy() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_res.status(), StatusCode::OK);
+    assert!(ok_res.headers().get("ratelimit-limit").is_some());
+
+    // Backup file traversal & filename validation.
+    for bad_name in ["..%2Frisu-backup-1.bin", "..%5Crisu-backup-1.bin", "not-a-backup.bin"] {
+        let dl = client
+            .get(format!("{}/api/backup/server/download/{bad_name}", srv.base_url))
+            .header("risu-auth", &srv.jwt)
+            .header("cookie", &srv.session_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dl.status(), StatusCode::BAD_REQUEST, "download {bad_name}");
+
+        let del = client
+            .delete(format!("{}/api/backup/server/{bad_name}", srv.base_url))
+            .header("risu-auth", &srv.jwt)
+            .header("cookie", &srv.session_cookie)
+            .header("x-session-id", "primary-session")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del.status(), StatusCode::BAD_REQUEST, "delete {bad_name}");
+    }
+
+    let restore_array = client
+        .post(format!("{}/api/backup/server/restore", srv.base_url))
+        .header("risu-auth", &srv.jwt)
+        .header("cookie", &srv.session_cookie)
+        .header("x-session-id", "primary-session")
+        .json(&json!({ "filename": ["risu-backup-1.bin"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restore_array.status(), StatusCode::BAD_REQUEST);
+
+    // Missing valid backup filename -> 404.
+    assert_eq!(
+        client
+            .get(format!("{}/api/backup/server/download/risu-backup-999999.bin", srv.base_url))
+            .header("risu-auth", &srv.jwt)
+            .header("cookie", &srv.session_cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        client
+            .delete(format!("{}/api/backup/server/risu-backup-999999.bin", srv.base_url))
+            .header("risu-auth", &srv.jwt)
+            .header("cookie", &srv.session_cookie)
+            .header("x-session-id", "primary-session")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        client
+            .post(format!("{}/api/backup/server/restore", srv.base_url))
+            .header("risu-auth", &srv.jwt)
+            .header("cookie", &srv.session_cookie)
+            .header("x-session-id", "primary-session")
+            .json(&json!({ "filename": "risu-backup-999999.bin" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // Valid regular backup file is listed, downloaded, and deleted.
+    let regular_file = valid_dir.join("risu-backup-1000.bin");
+    std::fs::write(&regular_file, b"regular-backup-payload").unwrap();
+
+    // Symlink inside backups dir pointing to outside file must be excluded & rejected.
+    let outside_secret = outside.0.join("secret.bin");
+    std::fs::write(&outside_secret, b"secret-do-not-leak").unwrap();
+    let symlink_backup = valid_dir.join("risu-backup-2000.bin");
+    let has_file_symlink = create_file_link(&outside_secret, &symlink_backup);
+    #[cfg(unix)]
+    assert!(has_file_symlink, "POSIX file symlink creation failed");
+
+    let list_res = client
+        .get(format!("{}/api/backup/server/list", srv.base_url))
+        .header("risu-auth", &srv.jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(list_res.status(), StatusCode::OK);
+    let list_json: Value = list_res.json().await.unwrap();
+    let names: Vec<&str> = list_json["backups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["filename"].as_str())
+        .collect();
+    assert!(names.contains(&"risu-backup-1000.bin"));
+    if has_file_symlink {
+        assert!(!names.contains(&"risu-backup-2000.bin"));
+    }
+
+    let dl_ok = client
+        .get(format!("{}/api/backup/server/download/risu-backup-1000.bin", srv.base_url))
+        .header("risu-auth", &srv.jwt)
+        .header("cookie", &srv.session_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl_ok.status(), StatusCode::OK);
+    assert_eq!(dl_ok.bytes().await.unwrap().as_ref(), b"regular-backup-payload");
+
+    let del_ok = client
+        .delete(format!("{}/api/backup/server/risu-backup-1000.bin", srv.base_url))
+        .header("risu-auth", &srv.jwt)
+        .header("cookie", &srv.session_cookie)
+        .header("x-session-id", "primary-session")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_ok.status(), StatusCode::OK);
+
+    if has_file_symlink {
+        assert_eq!(
+            client
+                .get(format!("{}/api/backup/server/download/risu-backup-2000.bin", srv.base_url))
+                .header("risu-auth", &srv.jwt)
+                .header("cookie", &srv.session_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            client
+                .delete(format!("{}/api/backup/server/risu-backup-2000.bin", srv.base_url))
+                .header("risu-auth", &srv.jwt)
+                .header("cookie", &srv.session_cookie)
+                .header("x-session-id", "primary-session")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            client
+                .post(format!("{}/api/backup/server/restore", srv.base_url))
+                .header("risu-auth", &srv.jwt)
+                .header("cookie", &srv.session_cookie)
+                .header("x-session-id", "primary-session")
+                .json(&json!({ "filename": "risu-backup-2000.bin" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(std::fs::read(&outside_secret).unwrap(), b"secret-do-not-leak");
+    }
+
+    // Separate server with POCKETRISU_ALLOWED_BACKUP_ROOTS permits configured extra root only.
+    let allowed_root = TempDir::new("allowed-backup-root");
+    let srv2 = SpawnedBinServer::spawn(
+        "backup-allowed-root",
+        &[(
+            "POCKETRISU_ALLOWED_BACKUP_ROOTS",
+            allowed_root.0.to_str().unwrap(),
+        )],
+    )
+    .await;
+
+    let ok_extra = client
+        .put(format!("{}/api/backup/server/path", srv2.base_url))
+        .header("risu-auth", &srv2.jwt)
+        .header("cookie", &srv2.session_cookie)
+        .header("x-session-id", "primary-session")
+        .json(&json!({ "path": allowed_root.0.join("custom").to_string_lossy() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_extra.status(), StatusCode::OK);
+
+    let denied_other = client
+        .put(format!("{}/api/backup/server/path", srv2.base_url))
+        .header("risu-auth", &srv2.jwt)
+        .header("cookie", &srv2.session_cookie)
+        .header("x-session-id", "primary-session")
+        .json(&json!({ "path": outside.0.join("nope").to_string_lossy() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_other.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn save_folder_migration_confines_paths_and_skips_symlinks() {
+    let srv = SpawnedBinServer::spawn("mig-conf", &[]).await;
+    let outside = TempDir::new("mig-outside");
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    let valid_dir = srv.root().join("legacy-save");
+    std::fs::create_dir_all(&valid_dir).unwrap();
+    std::fs::write(valid_dir.join(hex_encode("assets/ok.txt")), b"hello-ok").unwrap();
+
+    let outside_secret = outside.0.join("outside.bin");
+    std::fs::write(&outside_secret, b"leaked-secret").unwrap();
+    let sym_hex = valid_dir.join(hex_encode("assets/leaked.txt"));
+    let has_file_symlink = create_file_link(&outside_secret, &sym_hex);
+    #[cfg(unix)]
+    assert!(has_file_symlink, "POSIX file symlink failed");
+
+    let ok_scan = client
+        .post(format!("{}/api/migrate/save-folder/scan", srv.base_url))
+        .header("risu-auth", &srv.jwt)
+        .header("cookie", &srv.session_cookie)
+        .header("x-session-id", "primary-session")
+        .json(&json!({ "path": valid_dir.to_string_lossy() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_scan.status(), StatusCode::OK);
+    let scan_body: Value = ok_scan.json().await.unwrap();
+    assert_eq!(scan_body["count"], 1);
+
+    let mut bad_dirs = vec![
+        json!(outside.0.to_string_lossy()),
+        json!(srv.root().join("..").join("outside").to_string_lossy()),
+        json!([valid_dir.to_string_lossy()]),
+    ];
+    let dir_link = srv.root().join("escape-mig");
+    if create_dir_link(&outside.0, &dir_link) {
+        bad_dirs.push(json!(dir_link.to_string_lossy()));
+    } else {
+        #[cfg(unix)]
+        panic!("POSIX directory symlink failed");
+    }
+
+    for bad in bad_dirs {
+        let scan_res = client
+            .post(format!("{}/api/migrate/save-folder/scan", srv.base_url))
+            .header("risu-auth", &srv.jwt)
+            .header("cookie", &srv.session_cookie)
+            .header("x-session-id", "primary-session")
+            .json(&json!({ "path": bad }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(scan_res.status(), StatusCode::BAD_REQUEST, "scan {bad}");
+
+        let exec_res = client
+            .post(format!("{}/api/migrate/save-folder/execute", srv.base_url))
+            .header("risu-auth", &srv.jwt)
+            .header("cookie", &srv.session_cookie)
+            .header("x-session-id", "primary-session")
+            .json(&json!({ "path": bad }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(exec_res.status(), StatusCode::BAD_REQUEST, "execute {bad}");
+    }
+
+    // Execute on valid_dir imports only regular hex file and skips symlinked outside file.
+    let exec_ok = client
+        .post(format!("{}/api/migrate/save-folder/execute", srv.base_url))
+        .header("risu-auth", &srv.jwt)
+        .header("cookie", &srv.session_cookie)
+        .header("x-session-id", "primary-session")
+        .json(&json!({ "path": valid_dir.to_string_lossy() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exec_ok.status(), StatusCode::OK);
+    let exec_json: Value = exec_ok.json().await.unwrap();
+    assert_eq!(exec_json["imported"], 1);
+
+    let read_ok = client
+        .get(format!("{}/api/read", srv.base_url))
+        .header("risu-auth", &srv.jwt)
+        .header("file-path", hex_encode("assets/ok.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read_ok.bytes().await.unwrap().as_ref(), b"hello-ok");
+
+    if has_file_symlink {
+        let read_leaked = client
+            .get(format!("{}/api/read", srv.base_url))
+            .header("risu-auth", &srv.jwt)
+            .header("file-path", hex_encode("assets/leaked.txt"))
+            .send()
+            .await
+            .unwrap();
+        assert!(read_leaked.bytes().await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn model_jobs_rejects_traversal_ids_and_enforces_rate_limits() {
+    let srv = start_test_server("mj-sec").await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    let long_id = "a".repeat(129);
+    for bad_id in ["..%2Fescape", "bad.id", long_id.as_str()] {
+        assert_eq!(
+            client
+                .get(format!("{}/api/model-jobs/{bad_id}", srv.base_url))
+                .header("risu-auth", &srv.jwt)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST,
+            "GET {bad_id}"
+        );
+        assert_eq!(
+            client
+                .get(format!("{}/api/model-jobs/{bad_id}/stream", srv.base_url))
+                .header("risu-auth", &srv.jwt)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST,
+            "stream {bad_id}"
+        );
+        assert_eq!(
+            client
+                .post(format!("{}/api/model-jobs/{bad_id}/claim", srv.base_url))
+                .header("risu-auth", &srv.jwt)
+                .header("x-session-id", "primary-session")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST,
+            "claim {bad_id}"
+        );
+        assert_eq!(
+            client
+                .delete(format!("{}/api/model-jobs/{bad_id}", srv.base_url))
+                .header("risu-auth", &srv.jwt)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST,
+            "delete {bad_id}"
+        );
+        let ws_headers = format!(
+            "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nrisu-auth: {}\r\n",
+            srv.jwt
+        );
+        assert_eq!(
+            raw_http_status(
+                srv.addr,
+                "GET",
+                &format!("/api/model-jobs/{bad_id}/ws"),
+                &ws_headers
+            )
+            .await,
+            400,
+            "ws {bad_id}"
+        );
+    }
+
+    // Separate server to verify 600 req/min rate limit without colliding with other requests.
+    let rl_srv = start_test_server("mj-rl").await;
+    for i in 0..600 {
+        let res = client
+            .get(format!("{}/api/model-jobs?active=1", rl_srv.base_url))
+            .header("risu-auth", &rl_srv.jwt)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "request {i}");
+        assert_eq!(
+            res.headers().get("ratelimit-limit").and_then(|v| v.to_str().ok()),
+            Some("600")
+        );
+    }
+    let over = client
+        .get(format!("{}/api/model-jobs?active=1", rl_srv.base_url))
+        .header("risu-auth", &rl_srv.jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(over.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        over.headers().get("ratelimit-limit").and_then(|v| v.to_str().ok()),
+        Some("600")
+    );
+}
+
+#[tokio::test]
+async fn termux_notify_enforces_peer_loopback_rejects_forwarded_and_rate_limits() {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // 1. Served WITHOUT ConnectInfo -> must fail closed with 403 even without forwarding headers.
+    {
+        let tmp = TempDir::new("termux-no-ci");
+        let save_dir = tmp.0.join("save");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let db_handle = Arc::new(db::open_db(&save_dir).unwrap());
+        let state = AppState::new(db_handle, save_dir, None);
+        let jwt = auth::create_server_jwt(&state.jwt_secret.lock().unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = routes::build_app(state);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let res = client
+            .post(format!("http://127.0.0.1:{}/api/termux-notify", addr.port()))
+            .header("risu-auth", &jwt)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        handle.abort();
+    }
+
+    // 2. Non-loopback peer ConnectInfo without forwarding headers -> must fail with 403.
+    {
+        let tmp = TempDir::new("termux-remote-ci");
+        let save_dir = tmp.0.join("save");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let db_handle = Arc::new(db::open_db(&save_dir).unwrap());
+        let state = AppState::new(db_handle, save_dir, None);
+        let jwt = auth::create_server_jwt(&state.jwt_secret.lock().unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = routes::build_app(state).layer(axum::middleware::from_fn(
+            |mut req: axum::extract::Request, next: axum::middleware::Next| async move {
+                req.extensions_mut().insert(axum::extract::ConnectInfo(
+                    SocketAddr::from(([203, 0, 113, 5], 54321)),
+                ));
+                next.run(req).await
+            },
+        ));
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let res = client
+            .post(format!("http://127.0.0.1:{}/api/termux-notify", addr.port()))
+            .header("risu-auth", &jwt)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        handle.abort();
+    }
+
+    // 3. Real loopback ConnectInfo: rejects forwarded headers and caps at 30 req / 30s.
+    let srv = start_test_server("termux-loop").await;
+    for (hdr, val) in [
+        ("x-forwarded-for", "203.0.113.5"),
+        ("x-forwarded-for", "127.0.0.1, 203.0.113.5"),
+        ("x-real-ip", "203.0.113.5"),
+    ] {
+        let res = client
+            .post(format!("{}/api/termux-notify", srv.base_url))
+            .header("risu-auth", &srv.jwt)
+            .header(hdr, val)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "expected 403 for {hdr}: {val}");
+        assert_eq!(
+            res.headers().get("ratelimit-limit").and_then(|v| v.to_str().ok()),
+            Some("30")
+        );
+    }
+
+    // Clean direct loopback request (4th..=30th) passes loopback check and gets ratelimit-limit: 30.
+    for i in 4..=30 {
+        let res = client
+            .post(format!("{}/api/termux-notify", srv.base_url))
+            .header("risu-auth", &srv.jwt)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(res.status(), StatusCode::FORBIDDEN, "req {i} should pass loopback");
+        assert_ne!(res.status(), StatusCode::TOO_MANY_REQUESTS, "req {i} within limit");
+        if std::env::var("PREFIX").unwrap_or_default().is_empty() {
+            assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        assert_eq!(
+            res.headers().get("ratelimit-limit").and_then(|v| v.to_str().ok()),
+            Some("30")
+        );
+    }
+
+    // 31st request exceeds 30 / 30s limit.
+    let blocked = client
+        .post(format!("{}/api/termux-notify", srv.base_url))
+        .header("risu-auth", &srv.jwt)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        blocked.headers().get("ratelimit-limit").and_then(|v| v.to_str().ok()),
+        Some("30")
+    );
 }
