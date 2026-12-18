@@ -142,18 +142,41 @@ async fn async_main(config: pocketrisu_server::routes::Config) {
         handle.abort();
     }
     pocketrisu_server::routes::stop_tunnel_pub(&state).await;
-    let _patch_guard = state.patch_lock.lock().await;
+    // server.cjs: give an in-flight backup import up to 10s to land before
+    // flushing, and never flush over a half-applied import.
+    let import_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while state.import_in_progress.load(std::sync::atomic::Ordering::Acquire) && std::time::Instant::now() < import_deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let import_still_running = state.import_in_progress.load(std::sync::atomic::Ordering::Acquire);
+    if import_still_running {
+        eprintln!("[Shutdown] backup import still running; skipping pending-db flush");
+    }
+    // Stop running model jobs before truncating their WAL.
+    for handle in state.model_jobs.map.lock().unwrap_or_else(|e| e.into_inner()).values() {
+        handle.abort.cancel();
+    }
+    let patch_guard = if import_still_running {
+        None
+    } else {
+        tokio::time::timeout(std::time::Duration::from_secs(10), state.patch_lock.lock()).await.ok()
+    };
+    let flush = patch_guard.is_some();
     let state_flush = state.clone();
     let _ = tokio::task::spawn_blocking(move || {
-        let _ = pocketrisu_server::routes::flush_pending_db_unlocked_pub(&state_flush);
+        if flush {
+            let _ = pocketrisu_server::routes::flush_pending_db_unlocked_pub(&state_flush);
+        }
         let _ = state_flush.db.checkpoint_wal();
         let _ = state_flush.log_store.checkpoint_wal();
         let _ = state_flush.request_log_store.checkpoint_wal();
         if let Ok(conn) = state_flush.model_jobs.db.lock() {
             let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |_| Ok(()));
         }
+        pocketrisu_server::db::ensure_private_sqlite_files(&state_flush.save_dir.join("model-jobs.db"));
     })
     .await;
+    drop(patch_guard);
     state.sessions.persist();
     for (ms, level, message) in state.logs.lines.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
         println!("[{ms} {}] {message}", level);

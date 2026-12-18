@@ -893,3 +893,24 @@ fn node_parity_reserved_keys_hex_inlay_chat_and_logs_hardening() {
         }
     }
 }
+
+/// Wave 2: strict `/api/backup/import/prepare` size validation and
+/// single-segment `inlay_thumb/` names in backup imports.
+#[test]
+fn backup_prepare_rejects_invalid_sizes_and_storage_key_segments() {
+    let server = Server::start("prepare-size", Some("parity-pass"));
+    let tok = login(&server, "parity-pass", "10.61.0.1").json()["token"].as_str().expect("token").to_string();
+    let sess = server.request("POST", "/api/session", &[("risu-auth", tok.as_str()), ("x-session-id", "prep-sess")], None);
+    assert_eq!(sess.status, 200);
+    let headers = [("risu-auth", tok.as_str()), ("x-session-id", "prep-sess"), ("content-type", "application/json")];
+    for bad in [r#"{"size":-1}"#, r#"{"size":true}"#, r#"{"size":"abc"}"#, r#"{"size":{}}"#] {
+        let r = server.request("POST", "/api/backup/import/prepare", &headers, Some(bad.as_bytes()));
+        assert_eq!(r.status, 400, "{bad}: {}", String::from_utf8_lossy(&r.body));
+    }
+    let ok = server.request("POST", "/api/backup/import/prepare", &headers, Some(br#"{"size":1024}"#));
+    assert_eq!(ok.status, 200, "{}", String::from_utf8_lossy(&ok.body));
+
+    assert!(pocketrisu_server::backups::resolve_backup_storage_key("inlay_thumb/.").is_err());
+    assert!(pocketrisu_server::backups::resolve_backup_storage_key("inlay_meta/..").is_err());
+    assert!(pocketrisu_server::backups::resolve_backup_storage_key("inlay_thumb/abc").is_ok());
+}

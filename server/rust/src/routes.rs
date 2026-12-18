@@ -310,8 +310,8 @@ impl Drop for RouteImportFlag {
 }
 
 fn try_acquire_import_flag(state: &Arc<AppState>) -> Result<RouteImportFlag, Response> {
-    if state.inlay_compress.load(Ordering::Acquire) {
-        return Err(err_json(StatusCode::CONFLICT, "Inlay compression or import is already in progress"));
+    if state.inlay_compress.load(Ordering::Acquire) || state.server_backup_in_progress.load(Ordering::Acquire) {
+        return Err(err_json(StatusCode::CONFLICT, "Another import or backup operation is already in progress"));
     }
     if state
         .import_in_progress
@@ -320,9 +320,9 @@ fn try_acquire_import_flag(state: &Arc<AppState>) -> Result<RouteImportFlag, Res
     {
         return Err(err_json(StatusCode::CONFLICT, "Another import is already in progress"));
     }
-    if state.inlay_compress.load(Ordering::Acquire) {
+    if state.inlay_compress.load(Ordering::Acquire) || state.server_backup_in_progress.load(Ordering::Acquire) {
         state.import_in_progress.store(false, Ordering::Release);
-        return Err(err_json(StatusCode::CONFLICT, "Inlay compression or import is already in progress"));
+        return Err(err_json(StatusCode::CONFLICT, "Another import or backup operation is already in progress"));
     }
     Ok(RouteImportFlag(state.clone()))
 }
@@ -335,8 +335,8 @@ impl Drop for InlayCompressGuard {
 }
 
 fn try_acquire_inlay_compress(state: &Arc<AppState>) -> Result<InlayCompressGuard, Response> {
-    if state.import_in_progress.load(Ordering::Acquire) {
-        return Err(err_json(StatusCode::CONFLICT, "Inlay compression or import is already in progress"));
+    if state.import_in_progress.load(Ordering::Acquire) || state.server_backup_in_progress.load(Ordering::Acquire) {
+        return Err(err_json(StatusCode::CONFLICT, "Inlay compression, backup, or import is already in progress"));
     }
     if state
         .inlay_compress
@@ -345,9 +345,9 @@ fn try_acquire_inlay_compress(state: &Arc<AppState>) -> Result<InlayCompressGuar
     {
         return Err(err_json(StatusCode::CONFLICT, "Inlay compression or import is already in progress"));
     }
-    if state.import_in_progress.load(Ordering::Acquire) {
+    if state.import_in_progress.load(Ordering::Acquire) || state.server_backup_in_progress.load(Ordering::Acquire) {
         state.inlay_compress.store(false, Ordering::Release);
-        return Err(err_json(StatusCode::CONFLICT, "Inlay compression or import is already in progress"));
+        return Err(err_json(StatusCode::CONFLICT, "Inlay compression, backup, or import is already in progress"));
     }
     Ok(InlayCompressGuard(state.clone()))
 }
@@ -4303,6 +4303,11 @@ async fn backup_server_download_route(State(state): State<Arc<AppState>>, header
         return err_json(StatusCode::BAD_REQUEST, "Invalid backup filename");
     }
     let path = backups_dir(&state).await.join(&filename);
+    // server.cjs lstat: a symlink planted inside backups/ is not a backup.
+    match tokio::fs::symlink_metadata(&path).await {
+        Ok(meta) if meta.file_type().is_file() => {}
+        _ => return err_json(StatusCode::NOT_FOUND, "Backup file not found"),
+    }
     let Ok(file) = tokio::fs::File::open(&path).await else {
         return err_json(StatusCode::NOT_FOUND, "Backup file not found");
     };
@@ -4365,6 +4370,11 @@ async fn backup_server_save_route(State(state): State<Arc<AppState>>, headers: H
     if let Some(resp) = import_gate(&state) {
         return resp;
     }
+    // server.cjs: a server backup must not snapshot a library that an inlay
+    // compression pass is rewriting.
+    if state.inlay_compress.load(Ordering::Acquire) {
+        return err_json(StatusCode::CONFLICT, "Another import or backup operation is already in progress");
+    }
     if state
         .server_backup_in_progress
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -4373,6 +4383,9 @@ async fn backup_server_save_route(State(state): State<Arc<AppState>>, headers: H
         return err_json(StatusCode::CONFLICT, "Another server backup save is already in progress");
     }
     let server_backup_flag = ServerBackupFlag(state.clone());
+    if state.import_in_progress.load(Ordering::Acquire) || state.inlay_compress.load(Ordering::Acquire) {
+        return err_json(StatusCode::CONFLICT, "Another import or backup operation is already in progress");
+    }
     let dir = backups_dir(&state).await;
     let state_preflight = state.clone();
     let dir_preflight = dir.clone();
@@ -4430,9 +4443,15 @@ async fn backup_server_save_route(State(state): State<Arc<AppState>>, headers: H
                 let total_entries = entries.len() + usize::from(db_value.is_some());
                 let total_bytes: u64 = entries.iter().map(|entry| entry.size).sum::<u64>()
                     + db_value.as_ref().map(|value| value.len() as u64).unwrap_or(0);
-                let file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
+                let mut open_opts = std::fs::OpenOptions::new();
+                open_opts.write(true).create_new(true);
+                // server.cjs: backups carry the whole library (API keys included).
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    open_opts.mode(0o600);
+                }
+                let file = open_opts
                     .open(&tmp)
                     .map_err(|err| format!("Backup write failed: {err}"))?;
                 let mut out = std::io::BufWriter::new(file);
@@ -4519,9 +4538,12 @@ async fn backup_server_restore_route(State(state): State<Arc<AppState>>, headers
     let path_check = path.clone();
     let save_dir = state.save_dir.clone();
     let space = tokio::task::spawn_blocking(move || {
-        let Ok(stat) = std::fs::metadata(&path_check) else {
+        let Ok(stat) = std::fs::symlink_metadata(&path_check) else {
             return Err(err_json(StatusCode::NOT_FOUND, "Backup file not found"));
         };
+        if !stat.file_type().is_file() {
+            return Err(err_json(StatusCode::NOT_FOUND, "Backup file not found"));
+        }
         let total_bytes = stat.len();
         let required = total_bytes.saturating_mul(2);
         let (ok, free) = check_disk_space(&save_dir, required);

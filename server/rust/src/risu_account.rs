@@ -402,7 +402,20 @@ fn cold_dir(staging: &Path) -> PathBuf {
 
 fn write_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-    if let Err(err) = std::fs::write(&temp, data).and_then(|()| std::fs::rename(&temp, path)) {
+    // risu-account-import.cjs: staged files hold account data (0600).
+    let write = || -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&temp)?;
+        std::io::Write::write_all(&mut f, data)?;
+        std::fs::rename(&temp, path)
+    };
+    if let Err(err) = write() {
         let _ = std::fs::remove_file(&temp);
         return Err(err);
     }
@@ -456,7 +469,10 @@ impl RisuAccountImport {
                 files: meta.as_ref().and_then(|m| m.get("files")).and_then(|v| v.as_u64()),
             }
         });
-        if started.is_none() && meta.is_some() {
+        // risu-account-import.cjs: with no started import, any staging left
+        // behind (including one whose meta.json is missing or corrupt) is an
+        // orphan and is dropped.
+        if started.is_none() && staging.exists() {
             let _ = std::fs::remove_dir_all(&staging);
         }
         let last_error = started.as_ref().map(|_| ErrInfo {
@@ -956,6 +972,9 @@ impl RisuAccountImport {
         }
         let _ = std::fs::create_dir_all(&assets_dir);
         let _ = std::fs::create_dir_all(&cold_dir);
+        for dir in [&self.staging, &assets_dir, &cold_dir] {
+            crate::db::ensure_private_dir(dir);
+        }
         if started.is_none() {
             // encodeRisuSaveLegacy(db, 'compression'): the staged database is
             // stored compressed, the same bytes the account itself holds.
@@ -1938,12 +1957,14 @@ mod tests {
         let dir = temp_dir("stream-apply");
         let save_dir = dir.join("save");
         let staging_dir = save_dir.join("account_import_staging");
-        std::fs::create_dir_all(staging_dir.join("assets")).unwrap();
-        std::fs::create_dir_all(staging_dir.join("cold")).unwrap();
         let db = Arc::new(crate::db::open_db(&save_dir).unwrap());
         let app_state = crate::state::AppState::new(db, save_dir.clone(), None);
         let import = RisuAccountImport::new(&save_dir);
         import.set_state(app_state.clone());
+        // Seed staging only after construction: a staging dir with no started
+        // import is an orphan and is (correctly) removed at startup.
+        std::fs::create_dir_all(staging_dir.join("assets")).unwrap();
+        std::fs::create_dir_all(staging_dir.join("cold")).unwrap();
 
         let db_val = json!({
             "characters": [],

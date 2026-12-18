@@ -116,7 +116,7 @@ pub fn resolve_backup_storage_key(name: &str) -> Result<String, String> {
         return Ok("database/database.bin".into());
     }
     if let Some(rest) = name.strip_prefix("inlay_thumb/").or_else(|| name.strip_prefix("inlay_meta/")) {
-        if rest.is_empty() || rest.contains('/') || is_invalid_backup_path_segment(name) {
+        if rest.is_empty() || rest.contains('/') || is_invalid_backup_path_segment(rest) {
             return Err(format!("Invalid backup entry name: {name}"));
         }
         return Ok(name.to_string());
@@ -839,6 +839,7 @@ impl From<ImportError> for Response {
 const BACKUP_ENCRYPTED_MESSAGE: &str = "This backup was exported from the RisuAI web version (risuai.xyz), so its database is encrypted and can only be opened on risuai.xyz. Turn on \"Save Data in Account\" in RisuAI, then use \"Import from RisuAI account\" in Data Migration. Your existing database was not replaced.";
 
 const REPLACED_PREFIXES: &[&str] = &["assets/", "inlay/", "inlay_thumb/", "inlay_meta/", "inlay_info/", "coldstorage/", "drafts/", "remotes/"];
+const BACKUP_MAX_ENTRIES: usize = 1_000_000;
 
 pub(crate) fn assert_backup_database_decodable(raw: &[u8]) -> Result<(), ImportError> {
     let bad = |message: String| ImportError { status: StatusCode::BAD_REQUEST, message, code: "BACKUP_DATABASE_UNREADABLE".into() };
@@ -985,6 +986,15 @@ pub async fn import_backup_from_source_with_options(
             }
             if !seen_names.insert(name.clone()) {
                 return Err(fail(StatusCode::BAD_REQUEST, format!("Duplicate backup entry: {name}"), "BACKUP_DUPLICATE"));
+            }
+            // server.cjs: bound the number of entries (each one is a kv write
+            // and a tracked name) so a crafted backup cannot exhaust memory.
+            if seen_names.len() > BACKUP_MAX_ENTRIES {
+                return Err(fail(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!("Backup has too many entries (max {BACKUP_MAX_ENTRIES})"),
+                    "BACKUP_TOO_MANY_ENTRIES",
+                ));
             }
             if let Some(parsed) = parse_inlay_backup_name(&name) {
                 if !inlay::is_safe_inlay_id(&parsed.0) {
@@ -1317,7 +1327,37 @@ pub async fn prepare_import_route(State(state): State<Arc<AppState>>, headers: H
     if let Err(fail) = crate::auth::check_auth(&state, &headers, false) {
         return fail.into_response();
     }
-    let size = body.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+    let busy = || {
+        state.import_in_progress.load(std::sync::atomic::Ordering::Acquire)
+            || state.inlay_compress.load(std::sync::atomic::Ordering::Acquire)
+            || state.server_backup_in_progress.load(std::sync::atomic::Ordering::Acquire)
+    };
+    if busy() {
+        return (StatusCode::CONFLICT, Json(json!({ "error": "Another import or backup operation is already in progress" }))).into_response();
+    }
+    if let Err(fail) = crate::auth::check_active_session(&state, &headers, crate::auth::CheckActiveSessionOpts {
+        allow_expired: false,
+        max_expired_age_ms: None,
+        changes_data: false,
+        allow_during_import: false,
+        replaces_data: false,
+    }) {
+        return fail.into_response();
+    }
+    // server.cjs: `size` must be a finite, non-negative number (booleans and
+    // junk are 400, not silently 0).
+    let size = match body.get("size") {
+        None | Some(Value::Null) => 0u64,
+        Some(Value::Number(n)) => match n.as_f64() {
+            Some(f) if f.is_finite() && f >= 0.0 => f.ceil() as u64,
+            _ => return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid backup size" }))).into_response(),
+        },
+        Some(Value::String(s)) => match s.trim().parse::<f64>() {
+            Ok(f) if f.is_finite() && f >= 0.0 => f.ceil() as u64,
+            _ => return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid backup size" }))).into_response(),
+        },
+        Some(_) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid backup size" }))).into_response(),
+    };
     let max_bytes = backup_import_max_bytes();
     if max_bytes > 0 && size > max_bytes {
         return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": format!("Backup exceeds max allowed size ({max_bytes} bytes)") }))).into_response();
@@ -1365,8 +1405,10 @@ pub async fn import_route(State(state): State<Arc<AppState>>, headers: HeaderMap
         Ok(auth) => auth,
         Err(fail) => return fail.into_response(),
     };
-    if state.inlay_compress.load(std::sync::atomic::Ordering::Acquire) {
-        return (StatusCode::CONFLICT, Json(json!({ "error": "Inlay compression or import is already in progress" }))).into_response();
+    if state.inlay_compress.load(std::sync::atomic::Ordering::Acquire)
+        || state.server_backup_in_progress.load(std::sync::atomic::Ordering::Acquire)
+    {
+        return (StatusCode::CONFLICT, Json(json!({ "error": "Another import or backup operation is already in progress" }))).into_response();
     }
     if state
         .import_in_progress
@@ -1376,8 +1418,10 @@ pub async fn import_route(State(state): State<Arc<AppState>>, headers: HeaderMap
         return (StatusCode::CONFLICT, Json(json!({ "error": "Another import is already in progress" }))).into_response();
     }
     let import_flag = ImportFlag(state.clone());
-    if state.inlay_compress.load(std::sync::atomic::Ordering::Acquire) {
-        return (StatusCode::CONFLICT, Json(json!({ "error": "Inlay compression or import is already in progress" }))).into_response();
+    if state.inlay_compress.load(std::sync::atomic::Ordering::Acquire)
+        || state.server_backup_in_progress.load(std::sync::atomic::Ordering::Acquire)
+    {
+        return (StatusCode::CONFLICT, Json(json!({ "error": "Another import or backup operation is already in progress" }))).into_response();
     }
     let content_type = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     if !content_type.is_empty() && !content_type.contains("application/x-risu-backup") && !content_type.contains("application/octet-stream") {
