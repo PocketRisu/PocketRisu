@@ -1974,7 +1974,6 @@ async fn rejects_http_and_ws_subpath_escape_requests_before_contacting_backend()
         );
         let mut sock = TcpStream::connect(bridge.addr).await.unwrap();
         sock.write_all(raw_ws.as_bytes()).await.unwrap();
-        sock.shutdown().await.unwrap();
         let mut buf = Vec::new();
         sock.read_to_end(&mut buf).await.unwrap();
         let resp = String::from_utf8_lossy(&buf);
@@ -1985,4 +1984,152 @@ async fn rejects_http_and_ws_subpath_escape_requests_before_contacting_backend()
     }
 
     assert_eq!(outside_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn rejects_cross_origin_websocket_upgrades() {
+    let backend_addr = spawn_mock_server(build_mock_pocketrisu_backend("sess-ws-origin")).await;
+    let config_dir = tempfile::tempdir().unwrap();
+    let dist_dir = create_temp_dist();
+
+    let bridge = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: Some(format!("http://{backend_addr}")),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.18.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::new();
+    for bad_origin in ["https://evil.example", "http://127.0.0.1:9999"] {
+        let resp = client
+            .get(format!("{}/api/model-jobs/job-1/ws", bridge.base_url))
+            .header(header::ORIGIN, bad_origin)
+            .header(header::UPGRADE, "websocket")
+            .header(header::CONNECTION, "Upgrade")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("sec-websocket-version", "13")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 for WS origin {bad_origin}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bounds_staged_download_filename_length() {
+    let backend_addr = spawn_mock_server(build_mock_pocketrisu_backend("sess-dl-len")).await;
+    let config_dir = tempfile::tempdir().unwrap();
+    let dist_dir = create_temp_dist();
+
+    let bridge = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: Some(format!("http://{backend_addr}")),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.18.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::new();
+    let long_name = format!("{}.risubackup", "x".repeat(320));
+    let stage_resp = client
+        .post(format!("{}/__client/download", bridge.base_url))
+        .header(header::ORIGIN, &bridge.base_url)
+        .header("sec-fetch-site", "same-origin")
+        .header("x-download-filename", long_name)
+        .body(vec![1u8, 2, 3])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stage_resp.status(), StatusCode::OK);
+    let staged: Value = stage_resp.json().await.unwrap();
+    let filename = staged["filename"].as_str().unwrap();
+    assert!(filename.ends_with(".risubackup"));
+    assert!(filename.len() <= 180);
+}
+
+#[tokio::test]
+async fn desktop_probe_rejects_oversized_and_redirecting_backends() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let config_dir = tempfile::tempdir().unwrap();
+    let dist_dir = create_temp_dist();
+    let bridge = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: Some("http://127.0.0.1:16199".to_string()),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.18.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    let huge_body = format!("{{\"status\":\"success\",\"pad\":\"{}\"}}", "a".repeat(80 * 1024));
+    let oversized_addr = spawn_mock_server(Router::new().route(
+        "/api/test_auth",
+        get(move || {
+            let body = huge_body.clone();
+            async move {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap()
+            }
+        }),
+    ))
+    .await;
+
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let target_hits_clone = Arc::clone(&target_hits);
+    let target_addr = spawn_mock_server(Router::new().route(
+        "/api/test_auth",
+        get(move || {
+            let hits = Arc::clone(&target_hits_clone);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                Json(json!({ "status": "success" }))
+            }
+        }),
+    ))
+    .await;
+
+    let redirect_addr = spawn_mock_server(Router::new().route(
+        "/api/test_auth",
+        get(move || async move {
+            Response::builder()
+                .status(StatusCode::FOUND)
+                .header(header::LOCATION, format!("http://{target_addr}/api/test_auth"))
+                .body(Body::empty())
+                .unwrap()
+        }),
+    ))
+    .await;
+
+    let client = reqwest::Client::new();
+    for probe_url in [format!("http://{oversized_addr}"), format!("http://{redirect_addr}")] {
+        let resp = client
+            .post(format!("{}/__desktop/api/probe", bridge.control_base_url))
+            .header(DESKTOP_TOKEN_HEADER, &bridge.desktop_token)
+            .header(header::ORIGIN, &bridge.control_base_url)
+            .json(&json!({ "backendUrl": probe_url }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["probe"]["kind"], "incompatible");
+    }
+    assert_eq!(target_hits.load(Ordering::SeqCst), 0);
 }

@@ -116,20 +116,108 @@ fn navigate_main_window(app: &tauri::AppHandle, target_url: String) {
     }
 }
 
+const MAX_EXTERNAL_URL_LEN: usize = 4096;
+const MAX_DOWNLOAD_FILENAME_BYTES: usize = 180;
+const MAX_PRESERVED_EXT_BYTES: usize = 32;
+
+fn allowed_bridge_port(origin_str: &str) -> Option<u16> {
+    let parsed = url::Url::parse(origin_str).ok()?;
+    if parsed.scheme() != "http" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    match parsed.host_str() {
+        Some(h) if h.eq_ignore_ascii_case("127.0.0.1") || h.eq_ignore_ascii_case("localhost") => {
+            parsed.port_or_known_default()
+        }
+        _ => None,
+    }
+}
+
+fn is_loopback_bridge_url(parsed: &url::Url, allowed_ports: &[u16]) -> bool {
+    if parsed.scheme() != "http" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let host_ok = parsed
+        .host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case("127.0.0.1") || h.eq_ignore_ascii_case("localhost"));
+    if !host_ok {
+        return false;
+    }
+    parsed
+        .port_or_known_default()
+        .is_some_and(|port| allowed_ports.contains(&port))
+}
+
+pub fn is_allowed_webview_navigation(
+    url: &url::Url,
+    control_origin: &str,
+    active_origin: &str,
+) -> bool {
+    if url.scheme() == "about" {
+        return matches!(url.path(), "blank" | "srcdoc") && url.query().is_none();
+    }
+    let mut allowed_ports = Vec::with_capacity(2);
+    if let Some(p) = allowed_bridge_port(control_origin) {
+        allowed_ports.push(p);
+    }
+    if let Some(p) = allowed_bridge_port(active_origin) {
+        if !allowed_ports.contains(&p) {
+            allowed_ports.push(p);
+        }
+    }
+    if allowed_ports.is_empty() {
+        return false;
+    }
+    if url.scheme() == "blob" {
+        return url::Url::parse(url.path())
+            .ok()
+            .is_some_and(|inner| is_loopback_bridge_url(&inner, &allowed_ports));
+    }
+    is_loopback_bridge_url(url, &allowed_ports)
+}
+
 pub fn is_allowed_external_url(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > MAX_EXTERNAL_URL_LEN {
+        return false;
+    }
     if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    if raw
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '\\' | '"' | '\'' | '`'))
+    {
         return false;
     }
     let Ok(parsed) = url::Url::parse(raw) else {
         return false;
     };
-    matches!(parsed.scheme(), "http" | "https" | "mailto")
+    if parsed.as_str().len() > MAX_EXTERNAL_URL_LEN {
+        return false;
+    }
+    match parsed.scheme() {
+        "http" | "https" => {
+            parsed.host_str().is_some_and(|h| !h.is_empty())
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+                && parsed.port() != Some(0)
+        }
+        "mailto" => {
+            let has_double_slash = raw.len() >= 9 && raw[..9].eq_ignore_ascii_case("mailto://");
+            let path = parsed.path().trim();
+            !has_double_slash && !path.is_empty() && path.contains('@')
+        }
+        _ => false,
+    }
 }
 
 #[cfg(all(feature = "desktop-shell", desktop))]
 fn open_external_url(url: &Url) {
     let raw = url.as_str();
     if !is_allowed_external_url(raw) {
+        return;
+    }
+    if !(raw.starts_with("http://") || raw.starts_with("https://") || raw.starts_with("mailto:")) {
         return;
     }
     #[cfg(target_os = "macos")]
@@ -156,6 +244,43 @@ fn is_windows_reserved_stem(stem: &str) -> bool {
             && matches!(upper.as_bytes()[3], b'1'..=b'9'))
 }
 
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn bound_download_filename(name: &str, max_bytes: usize) -> String {
+    if name.len() <= max_bytes {
+        return name.to_string();
+    }
+    if let Some(dot_idx) = name.rfind('.') {
+        if dot_idx > 0 {
+            let stem = &name[..dot_idx];
+            let ext = &name[dot_idx..];
+            if ext.len() <= MAX_PRESERVED_EXT_BYTES && ext.len() < max_bytes {
+                let mut truncated_stem =
+                    truncate_utf8_bytes(stem, max_bytes - ext.len()).trim_end_matches(['.', ' ']);
+                if truncated_stem.is_empty() || truncated_stem == "." || truncated_stem == ".." {
+                    truncated_stem = "download";
+                }
+                return format!("{truncated_stem}{ext}");
+            }
+        }
+    }
+    let truncated = truncate_utf8_bytes(name, max_bytes).trim_end_matches(['.', ' ']);
+    if truncated.is_empty() || truncated == "." || truncated == ".." {
+        "download.bin".to_string()
+    } else {
+        truncated.to_string()
+    }
+}
+
 pub(crate) fn sanitize_download_filename(desired_name: &str) -> String {
     let leaf = desired_name
         .rsplit(['/', '\\'])
@@ -178,14 +303,21 @@ pub(crate) fn sanitize_download_filename(desired_name: &str) -> String {
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         return "download.bin".to_string();
     }
-    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    let bounded = bound_download_filename(trimmed, MAX_DOWNLOAD_FILENAME_BYTES);
+    let stem = bounded.split('.').next().unwrap_or(&bounded);
     if is_windows_reserved_stem(stem) {
-        return format!("_{trimmed}");
+        let reserved_bounded =
+            bound_download_filename(&bounded, MAX_DOWNLOAD_FILENAME_BYTES.saturating_sub(1));
+        return format!("_{reserved_bounded}");
     }
-    trimmed.to_string()
+    bounded
 }
 
-pub fn unique_download_path(dir: &Path, desired_name: &str) -> PathBuf {
+fn unique_download_path_with_limit(
+    dir: &Path,
+    desired_name: &str,
+    max_numbered_suffixes: usize,
+) -> PathBuf {
     let raw_name = sanitize_download_filename(desired_name);
     let initial = dir.join(&raw_name);
     if !initial.exists() {
@@ -200,7 +332,7 @@ pub fn unique_download_path(dir: &Path, desired_name: &str) -> PathBuf {
         .extension()
         .and_then(|e| e.to_str())
         .filter(|e| !e.is_empty());
-    for idx in 1..10_000 {
+    for idx in 1..max_numbered_suffixes {
         let candidate_name = match ext {
             Some(ext) => format!("{stem} ({idx}).{ext}"),
             None => format!("{stem} ({idx})"),
@@ -210,7 +342,16 @@ pub fn unique_download_path(dir: &Path, desired_name: &str) -> PathBuf {
             return candidate;
         }
     }
-    initial
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let fallback_name = match ext {
+        Some(ext) => format!("{stem}-{suffix}.{ext}"),
+        None => format!("{stem}-{suffix}"),
+    };
+    dir.join(fallback_name)
+}
+
+pub fn unique_download_path(dir: &Path, desired_name: &str) -> PathBuf {
+    unique_download_path_with_limit(dir, desired_name, 10_000)
 }
 
 #[cfg(feature = "desktop-shell")]
@@ -247,7 +388,9 @@ pub fn run() {
         .map_err(std::io::Error::other)?;
 
         let base_url = bridge_handle.active_base_url();
-        let control_origin_json = serde_json::to_string(&bridge_handle.control_base_url())?;
+        let initial_control_origin = bridge_handle.control_base_url();
+        let initial_active_origin = base_url.clone();
+        let control_origin_json = serde_json::to_string(&initial_control_origin)?;
         let desktop_token_json = serde_json::to_string(&bridge_handle.desktop_token)?;
         let setup_bootstrap = format!(
             "if (window.top === window && location.origin === {control_origin_json} && location.pathname === '/__desktop/setup') {{ Object.defineProperty(globalThis, '__POCKETRISU_SETUP_TOKEN__', {{ value: {desktop_token_json}, writable: false, configurable: false }}); }}"
@@ -265,10 +408,29 @@ pub fn run() {
             app.set_menu(menu)?;
         }
 
+        let nav_app_handle = app.handle().clone();
         #[allow(unused_mut)]
         let mut window_builder =
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(initial_url))
-                .initialization_script(&setup_bootstrap);
+                .initialization_script(&setup_bootstrap)
+                .on_navigation(move |url| {
+                    let (control_origin, active_origin) = nav_app_handle
+                        .try_state::<DesktopBridgeState>()
+                        .and_then(|state| {
+                            state
+                                .handle
+                                .lock()
+                                .ok()
+                                .map(|guard| (guard.control_base_url(), guard.active_base_url()))
+                        })
+                        .unwrap_or_else(|| {
+                            (
+                                initial_control_origin.clone(),
+                                initial_active_origin.clone(),
+                            )
+                        });
+                    is_allowed_webview_navigation(url, &control_origin, &active_origin)
+                });
 
         #[cfg(desktop)]
         {
@@ -418,6 +580,32 @@ mod tests {
             second.file_name().unwrap().to_str().unwrap(),
             "backup (1).bin"
         );
+
+        let long_ascii = format!("{}.risubackup", "a".repeat(250));
+        let bounded_ascii = sanitize_download_filename(&long_ascii);
+        assert!(bounded_ascii.ends_with(".risubackup"));
+        assert!(bounded_ascii.len() <= MAX_DOWNLOAD_FILENAME_BYTES);
+
+        let long_korean = format!("{}.charx", "가".repeat(90));
+        let bounded_korean = sanitize_download_filename(&long_korean);
+        assert!(bounded_korean.ends_with(".charx"));
+        assert!(bounded_korean.len() <= MAX_DOWNLOAD_FILENAME_BYTES);
+
+        let long_reserved = format!("CON.{}.txt", "a".repeat(200));
+        let bounded_reserved = sanitize_download_filename(&long_reserved);
+        assert!(bounded_reserved.starts_with("_CON."));
+        assert!(bounded_reserved.ends_with(".txt"));
+        assert!(bounded_reserved.len() <= MAX_DOWNLOAD_FILENAME_BYTES);
+
+        let limit_dir = tempfile::tempdir().unwrap();
+        std::fs::write(limit_dir.path().join("backup.bin"), b"0").unwrap();
+        std::fs::write(limit_dir.path().join("backup (1).bin"), b"1").unwrap();
+        std::fs::write(limit_dir.path().join("backup (2).bin"), b"2").unwrap();
+        let fallback = unique_download_path_with_limit(limit_dir.path(), "backup.bin", 3);
+        let fallback_name = fallback.file_name().unwrap().to_str().unwrap();
+        assert!(fallback_name.starts_with("backup-"));
+        assert!(fallback_name.ends_with(".bin"));
+        assert!(!fallback.exists());
     }
 
     #[test]
@@ -426,9 +614,70 @@ mod tests {
         assert!(is_allowed_external_url("http://127.0.0.1:6001/setup"));
         assert!(is_allowed_external_url("mailto:support@example.com"));
 
+        assert!(!is_allowed_external_url(""));
         assert!(!is_allowed_external_url("javascript:alert(1)"));
         assert!(!is_allowed_external_url("file:///etc/passwd"));
         assert!(!is_allowed_external_url("custom://open"));
         assert!(!is_allowed_external_url("https://example.com/\r\nbad"));
+        assert!(!is_allowed_external_url("https://user:pass@example.com/"));
+        assert!(!is_allowed_external_url("https://example.com/a b"));
+        assert!(!is_allowed_external_url("https://example.com/a\\b"));
+        assert!(!is_allowed_external_url("https://example.com/\"q\""));
+        assert!(!is_allowed_external_url("https://example.com:0/"));
+        assert!(!is_allowed_external_url("mailto:"));
+        assert!(!is_allowed_external_url("mailto://evil.example"));
+        let too_long = format!("https://example.com/{}", "a".repeat(MAX_EXTERNAL_URL_LEN));
+        assert!(!is_allowed_external_url(&too_long));
+    }
+
+    #[test]
+    fn validates_webview_navigation_policy() {
+        let ctrl = "http://127.0.0.1:41000";
+        let active = "http://127.0.0.1:31001";
+        let switched = "http://127.0.0.1:31002";
+
+        for allowed in [
+            "http://127.0.0.1:41000/__desktop/setup",
+            "http://localhost:41000/__desktop/setup",
+            "http://127.0.0.1:31001/?force_app=1",
+            "http://localhost:31001/chat/123",
+            "about:blank",
+            "about:srcdoc",
+            "blob:http://127.0.0.1:31001/550e8400-e29b-41d4-a716-446655440000",
+        ] {
+            let parsed = url::Url::parse(allowed).unwrap();
+            assert!(
+                is_allowed_webview_navigation(&parsed, ctrl, active),
+                "expected navigation to be allowed: {allowed}"
+            );
+        }
+
+        for denied in [
+            "https://example.com/",
+            "http://192.168.1.25:6001/",
+            "http://127.0.0.1:31002/",
+            "http://127.0.0.1:6001/",
+            "https://127.0.0.1:31001/",
+            "http://user:pass@127.0.0.1:31001/",
+            "blob:https://evil.example/550e8400-e29b-41d4-a716-446655440000",
+            "blob:http://127.0.0.1:31002/550e8400-e29b-41d4-a716-446655440000",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "mailto:support@example.com",
+            "about:blank?bad=1",
+            "about:config",
+        ] {
+            let parsed = url::Url::parse(denied).unwrap();
+            assert!(
+                !is_allowed_webview_navigation(&parsed, ctrl, active),
+                "expected navigation to be denied: {denied}"
+            );
+        }
+
+        let switched_url = url::Url::parse("http://127.0.0.1:31002/").unwrap();
+        assert!(is_allowed_webview_navigation(&switched_url, ctrl, switched));
+        let old_url = url::Url::parse("http://127.0.0.1:31001/").unwrap();
+        assert!(!is_allowed_webview_navigation(&old_url, ctrl, switched));
     }
 }
