@@ -54,7 +54,7 @@ export function createAssetNameResolver(resolve: ResolveFn) {
     ): Promise<Record<string, AssetNameHit>> {
         const uniqueNames = [...new Set(names.map((name) => name.toLocaleLowerCase()))].filter((name) => name.length > 0)
         const manifests = [characterManifest, ...moduleManifests].filter((manifest): manifest is AssetManifestDescriptor => !!manifest?.id)
-        const out: Record<string, AssetNameHit> = {}
+        const out: Record<string, AssetNameHit> = Object.create(null)
         if (manifests.length === 0 || uniqueNames.length === 0) return out
 
         // The fuzzy distance is part of the key: a changed setting must not

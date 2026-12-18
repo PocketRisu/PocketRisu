@@ -68,11 +68,13 @@ fn fallback_owner_id(prefix: &str, name: Option<&str>, index: usize) -> String {
     format!("{prefix}-{}", &hash[..24])
 }
 
+fn non_empty_str(value: Option<&Value>) -> Option<&str> {
+    value.and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+}
+
 pub fn module_owner_id(module: &Value, index: usize) -> String {
-    let id = module
-        .get("id")
-        .or_else(|| module.get("namespace"))
-        .and_then(|v| v.as_str())
+    let id = non_empty_str(module.get("id"))
+        .or_else(|| non_empty_str(module.get("namespace")))
         .map(|s| s.to_string());
     match id {
         Some(id) => id,
@@ -81,18 +83,14 @@ pub fn module_owner_id(module: &Value, index: usize) -> String {
 }
 
 pub fn character_owner_id(character: &Value, index: usize) -> String {
-    character
-        .get("chaId")
-        .and_then(|v| v.as_str())
+    non_empty_str(character.get("chaId"))
         .map(|s| s.to_string())
         .unwrap_or_else(|| fallback_owner_id("character", character.get("name").and_then(|v| v.as_str()), index))
 }
 
 pub fn persona_owner_id(persona: &Value, index: usize) -> String {
-    persona
-        .get("id")
-        .or_else(|| persona.get("personaId"))
-        .and_then(|v| v.as_str())
+    non_empty_str(persona.get("id"))
+        .or_else(|| non_empty_str(persona.get("personaId")))
         .map(|s| s.to_string())
         .unwrap_or_else(|| fallback_owner_id("persona", persona.get("name").and_then(|v| v.as_str()), index))
 }
@@ -312,7 +310,9 @@ impl ManifestStore {
         let (items, decoded_bytes) = decode_and_validate_row(&mid, version, &kind, &owner, &hash, raw_bytes, count, &payload).ok()?;
         let mut cache = lock(&self.cache);
         if cache.max_bytes > 0 && decoded_bytes <= cache.max_bytes {
-            cache.entries.shift_remove(manifest_id);
+            if let Some(prev) = cache.entries.shift_remove(manifest_id) {
+                cache.bytes = cache.bytes.saturating_sub(prev.raw_bytes);
+            }
             cache.bytes += decoded_bytes;
             cache.entries.insert(manifest_id.to_string(), CachedItems { items: items.clone(), raw_bytes: decoded_bytes });
             while cache.bytes > cache.max_bytes && !cache.entries.is_empty() {
@@ -393,8 +393,8 @@ impl ManifestStore {
             })?;
             Ok(found)
         })?;
-        let (_, _, s_kind, s_owner, s_hash, raw_bytes, count, payload) = stored;
-        decode_and_validate_row(&manifest_id, MANIFEST_FORMAT_VERSION, &s_kind, &s_owner, &s_hash, raw_bytes, count, &payload)?;
+        let (_, s_version, s_kind, s_owner, s_hash, raw_bytes, count, payload) = stored;
+        decode_and_validate_row(&manifest_id, s_version, &s_kind, &s_owner, &s_hash, raw_bytes, count, &payload)?;
         if s_kind != kind || s_owner != owner_id || s_hash != hash {
             return Err(format!("Asset manifest owner mismatch: {manifest_id}").into());
         }
@@ -454,8 +454,13 @@ impl ManifestStore {
                 let rows = stmt.query_map(params![kind, owner_id, manifest_id], |r| r.get(0))?;
                 rows.filter_map(|r| r.ok()).collect()
             };
-            for id in &stale {
-                lock(&self.cache).entries.shift_remove(id);
+            {
+                let mut cache = lock(&self.cache);
+                for id in &stale {
+                    if let Some(prev) = cache.entries.shift_remove(id) {
+                        cache.bytes = cache.bytes.saturating_sub(prev.raw_bytes);
+                    }
+                }
             }
             c.execute(
                 "DELETE FROM asset_manifests
@@ -1101,5 +1106,32 @@ mod tests {
         assert_eq!(migrated.len(), 1);
         let hydrated = hydrate_asset_manifests(&store, &stripped).unwrap();
         assert_eq!(hydrated["modules"][0]["assets"], serde_json::json!([["a", "b"]]));
+        drop(hydrated);
+        drop(store);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_bytes_decrements_on_activate_and_owner_id_fallbacks() {
+        let dir = std::env::temp_dir().join(format!("prust-manifests-cache-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(crate::db::open_db(&dir).unwrap());
+        let store = ManifestStore::new(db.clone());
+        let items1 = serde_json::json!([["a.png", "assets/a.png"]]);
+        let d1 = store.put_manifest("module", "mod1", &items1, Activate::Yes).unwrap();
+        assert!(store.load_items(&d1.id).is_some());
+        assert!(lock(&store.cache).bytes > 0);
+        let items2 = serde_json::json!([["b.png", "assets/b.png"]]);
+        let _d2 = store.put_manifest("module", "mod1", &items2, Activate::Yes).unwrap();
+        assert_eq!(lock(&store.cache).bytes, 0);
+
+        assert_eq!(module_owner_id(&serde_json::json!({"id": null, "namespace": "ns1"}), 0), "ns1");
+        assert!(module_owner_id(&serde_json::json!({"id": "", "namespace": ""}), 0).starts_with("module-"));
+        assert!(character_owner_id(&serde_json::json!({"chaId": ""}), 0).starts_with("character-"));
+        assert_eq!(persona_owner_id(&serde_json::json!({"id": "", "personaId": "p1"}), 0), "p1");
+        drop(store);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

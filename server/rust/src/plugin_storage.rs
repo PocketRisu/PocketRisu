@@ -142,45 +142,70 @@ impl PluginStorage {
     }
 
     pub fn restore_from(db: &Db, snapshot_id: &str) -> rusqlite::Result<()> {
-        let map = db
-            .kv_get(&snapshot_map_key_for(snapshot_id))
-            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
-        db.clear_entities(&[PREFIX])?;
-        let Some(map) = map else {
-            // Legacy layout: copied rows under the snapshot prefix.
-            let from = snapshot_prefix_for(snapshot_id);
-            db.with(|c| {
-                let escaped = from.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
-                c.execute(
-                    "INSERT OR REPLACE INTO kv(key, value, updated_at)
-                     SELECT ?1 || substr(key, ?2), value, updated_at FROM kv WHERE key LIKE ?3 ESCAPE '\\'",
-                    rusqlite::params![PREFIX, from.len() as i64 + 1, format!("{escaped}%")],
-                )?;
-                Ok(())
-            })?;
-            return Ok(());
+        let map_raw = db.kv_get(&snapshot_map_key_for(snapshot_id));
+        let map = match map_raw {
+            Some(raw) => {
+                let parsed: Value = serde_json::from_slice(&raw)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+                let entries = parsed.get("entries").and_then(|e| e.as_array()).ok_or_else(|| {
+                    rusqlite::Error::ToSqlConversionFailure(
+                        format!("plugin-storage snapshot map {snapshot_id} is malformed").into(),
+                    )
+                })?;
+                for entry in entries {
+                    if entry.get(0).and_then(|v| v.as_str()).is_none()
+                        || entry.get(1).and_then(|v| v.as_str()).is_none()
+                    {
+                        return Err(rusqlite::Error::ToSqlConversionFailure(
+                            format!("plugin-storage snapshot map {snapshot_id} has invalid entry").into(),
+                        ));
+                    }
+                }
+                Some(parsed)
+            }
+            None => None,
         };
         let now = crate::state::now_ms() as i64;
-        let entries = map.get("entries").and_then(|e| e.as_array()).cloned().unwrap_or_default();
-        for entry in &entries {
-            let enc = entry[0].as_str().unwrap_or("");
-            let sha = entry[1].as_str().unwrap_or("");
-            let copied = db.with(|c| {
-                c.execute(
-                    "INSERT OR REPLACE INTO kv(key, value, updated_at) SELECT ?1, value, ?2 FROM kv WHERE key = ?3",
-                    rusqlite::params![format!("{PREFIX}{enc}"), now, blob_key_for(sha)],
-                )
-            })?;
-            if copied != 1 {
-                return Err(rusqlite::Error::ToSqlConversionFailure(
-                    format!("plugin-storage snapshot {snapshot_id}: blob {sha} missing for key {enc}").into(),
-                ));
+        db.with(|c| {
+            let sp = c.savepoint()?;
+            let (lo, hi) = crate::db::prefix_range(PREFIX);
+            sp.execute("DELETE FROM kv WHERE key >= ?1 AND key < ?2", rusqlite::params![lo, hi])?;
+            match &map {
+                None => {
+                    // Legacy layout: copied rows under the snapshot prefix.
+                    let from = snapshot_prefix_for(snapshot_id);
+                    let escaped = from.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+                    sp.execute(
+                        "INSERT OR REPLACE INTO kv(key, value, updated_at)
+                         SELECT ?1 || substr(key, ?2), value, updated_at FROM kv WHERE key LIKE ?3 ESCAPE '\\'",
+                        rusqlite::params![PREFIX, from.len() as i64 + 1, format!("{escaped}%")],
+                    )?;
+                }
+                Some(parsed) => {
+                    let entries = parsed.get("entries").and_then(|e| e.as_array()).unwrap();
+                    for entry in entries {
+                        let enc = entry[0].as_str().unwrap();
+                        let sha = entry[1].as_str().unwrap();
+                        let copied = sp.execute(
+                            "INSERT OR REPLACE INTO kv(key, value, updated_at) SELECT ?1, value, ?2 FROM kv WHERE key = ?3",
+                            rusqlite::params![format!("{PREFIX}{enc}"), now, blob_key_for(sha)],
+                        )?;
+                        if copied != 1 {
+                            return Err(rusqlite::Error::ToSqlConversionFailure(
+                                format!("plugin-storage snapshot {snapshot_id}: blob {sha} missing for key {enc}").into(),
+                            ));
+                        }
+                    }
+                    if let Some(marker) = parsed.get("marker").and_then(|m| m.as_str()) {
+                        sp.execute(
+                            "INSERT OR REPLACE INTO kv(key, value, updated_at) VALUES(?1, ?2, ?3)",
+                            rusqlite::params![MIGRATED_MARKER_KEY, marker.as_bytes(), now],
+                        )?;
+                    }
+                }
             }
-        }
-        if let Some(marker) = map.get("marker").and_then(|m| m.as_str()) {
-            db.kv_set(MIGRATED_MARKER_KEY, marker.as_bytes())?;
-        }
-        Ok(())
+            sp.commit()
+        })
     }
 
     fn list_snapshot_maps(db: &Db) -> Vec<(String, usize, Value)> {
@@ -402,5 +427,32 @@ mod tests {
         let dropped1 = PluginStorage::drop_snapshot(&db, "123").unwrap();
         let dropped2 = PluginStorage::drop_snapshot(&db, "123").unwrap();
         assert!(dropped1 >= dropped2);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_from_preserves_live_data_on_missing_blob_or_corrupt_map() {
+        let dir = std::env::temp_dir().join(format!("prust-plugin-tx-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::open_db(&dir).unwrap();
+        PluginStorage::set(&db, "k1", &serde_json::json!("initial")).unwrap();
+        PluginStorage::snapshot_to(&db, "s1").unwrap();
+        PluginStorage::set(&db, "k1", &serde_json::json!("live")).unwrap();
+
+        // Corrupt snapshot map must fail without wiping live data.
+        db.kv_set(&snapshot_map_key_for("bad"), b"{not-json").unwrap();
+        assert!(PluginStorage::restore_from(&db, "bad").is_err());
+        assert_eq!(PluginStorage::get(&db, "k1"), Some(serde_json::json!("live")));
+
+        // Missing blob must roll back and preserve live data.
+        let blobs = db.kv_list(BLOB_PREFIX).unwrap();
+        assert!(!blobs.is_empty());
+        db.kv_del(&blobs[0]).unwrap();
+        assert!(PluginStorage::restore_from(&db, "s1").is_err());
+        assert_eq!(PluginStorage::get(&db, "k1"), Some(serde_json::json!("live")));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

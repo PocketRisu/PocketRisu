@@ -165,7 +165,7 @@ pub struct ArchivedStub {
 }
 
 fn archived_stubs_of(db: &Value) -> Vec<ArchivedStub> {
-    let Some(entries) = db.get("archive").and_then(|a| a.as_array()) else { return Vec::new() };
+    let Some(entries) = db.get("nodeOnlyArchivedCharacters").and_then(|a| a.as_array()) else { return Vec::new() };
     entries
         .iter()
         .filter_map(|s| {
@@ -329,7 +329,7 @@ impl ChatStore {
         if let Some(chars) = &mut inner.chars {
             chars.shift_remove(cha_id);
         }
-        inner.unlisted.retain(|key, _| key != cha_id);
+        inner.unlisted.retain(|_, post| post.cha_id != cha_id);
     }
 
     pub fn store_chat(&self, cha_id: &str, chat_id: &str, chat: Value) {
@@ -453,5 +453,23 @@ mod tests {
         assert_eq!(merged["folderId"], Value::Null);
         assert_eq!(merged["modules"], Value::Array(vec![Value::Number(1.into())]));
         assert!(merged.get("_stub").is_none());
+    }
+
+    #[test]
+    fn init_from_disk_tracks_node_only_archived_and_forget_character_clears_unlisted() {
+        let store = ChatStore::new();
+        store.remember_activation("c1", serde_json::json!(123));
+        let mut db = serde_json::json!({
+            "characters": [],
+            "nodeOnlyArchivedCharacters": [{ "chaId": "c1", "archivedAt": 123 }]
+        });
+        store.init_from_disk(&mut db);
+        assert_eq!(store.pending_snapshot().get("c1"), Some(&serde_json::json!(123)));
+
+        let store2 = ChatStore::new();
+        store2.record_chat_post(None, "c2", "chat-1");
+        store2.store_chat("c2", "chat-1", serde_json::json!({ "id": "chat-1", "message": [] }));
+        store2.forget_character("c2");
+        assert!(lock(&store2.inner).unlisted.is_empty());
     }
 }

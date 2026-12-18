@@ -5,17 +5,19 @@ import { pathToFileURL } from "node:url";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { LLMTokenizer } from "./model/types";
 
-const { database, modelTokenizers, providerOptions, persisted } = vi.hoisted(() => ({
+const { database, modelTokenizers, providerOptions, persisted, supportsInlay } = vi.hoisted(() => ({
     database: {
         aiModel: "",
         customTokenizer: "",
         currentPluginProvider: "",
         googleClaudeTokenizing: false,
         useTokenizerCaching: false,
+        gptVisionQuality: "high",
     },
     modelTokenizers: new Map<string, number>(),
     providerOptions: new Map<string, { tokenizer: string }>(),
     persisted: new Map<string, unknown>(),
+    supportsInlay: { value: false },
 }));
 
 vi.mock("./storage/database.svelte", () => ({
@@ -29,7 +31,7 @@ vi.mock("./model/modellist", () => ({
 vi.mock("./plugins/plugins.svelte", () => ({
     pluginV2: { providerOptions },
 }));
-vi.mock("./process/files/inlays", () => ({ supportsInlayImage: () => false }));
+vi.mock("./process/files/inlays", () => ({ supportsInlayImage: () => supportsInlay.value }));
 vi.mock("./parser/parser.svelte", () => ({ risuChatParser: (data: string) => data }));
 vi.mock("./globalApi.svelte", () => ({ globalFetch: async () => ({ ok: false }) }));
 vi.mock("./storage/persistentKv", () => ({
@@ -55,7 +57,7 @@ vi.stubGlobal("fetch", async (url: string) => {
     };
 });
 
-import { encode, encodeWithTokenizer, strongBan } from "./tokenizer";
+import { ChatTokenizer, encode, encodeWithTokenizer, strongBan } from "./tokenizer";
 
 const sample = "안녕하세요, 오늘은 날씨가 정말 좋네요. 你好，世界。こんにちは。Hello, world!";
 const ids = async (tokens: Promise<ArrayLike<number>>) => Array.from(await tokens);
@@ -68,6 +70,7 @@ beforeEach(() => {
     modelTokenizers.clear();
     providerOptions.clear();
     persisted.clear();
+    supportsInlay.value = false;
 });
 
 describe("encode tokenizer selection", () => {
@@ -153,5 +156,31 @@ describe("gemma tokenizer", () => {
     it("uses the Gemma 3 vocab", async () => {
         // 9259 "Hello", 1902 "▁world" in the 262k Gemma 3 vocab
         expect(await ids(encodeWithTokenizer("Hello world", "gemma"))).toEqual([9259, 1902]);
+    });
+});
+
+describe("ChatTokenizer.tokenizeMultiModal and strongBan fixes", () => {
+    it("computes aspect ratio scale factor before clamping width or height to 768", () => {
+        supportsInlay.value = true;
+        database.gptVisionQuality = "high";
+        const tok = new ChatTokenizer(0, "noName");
+        // 1024x2048 portrait -> 768x1536 -> ceil(768/512)*ceil(1536/512) = 2*3 = 6 -> 6*2 + 85 = 97
+        expect(tok.tokenizeMultiModal({ type: "image", base64: "", width: 1024, height: 2048 })).toBe(97);
+        // 2048x1024 landscape -> 1536x768 -> 3*2 = 6 -> 6*2 + 85 = 97
+        expect(tok.tokenizeMultiModal({ type: "image", base64: "", width: 2048, height: 1024 })).toBe(97);
+    });
+
+    it("handles empty string in strongBan and isolates caller bias across cache hits", async () => {
+        database.aiModel = "openrouter";
+        database.customTokenizer = "llama3";
+
+        expect(await strongBan("", { 42: -50 })).toEqual({ 42: -50 });
+
+        await strongBan("Alpha", { 111: -50 });
+        const second = await strongBan("Alpha", { 222: -75 });
+        const [alphaId] = await ids(encodeWithTokenizer(" Alpha", "llama3"));
+        expect(second[222]).toBe(-75);
+        expect(second[111]).toBeUndefined();
+        expect(second[alphaId]).toBe(-100);
     });
 });

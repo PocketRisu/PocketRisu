@@ -238,7 +238,7 @@ pub fn query_param(req: &Request, name: &str) -> Option<String> {
     let uri = req.uri();
     let query = uri.query()?;
     for pair in query.split('&') {
-        let (k, v) = pair.split_once('=')?;
+        let Some((k, v)) = pair.split_once('=') else { continue; };
         if k == name {
             return Some(percent_decode(v));
         }
@@ -290,5 +290,15 @@ mod tests {
         assert!(wants_raw("/api/write"));
         assert!(wants_raw("/api/chat-content/a/b"));
         assert!(!wants_raw("/api/read"));
+    }
+
+    #[test]
+    fn query_param_skips_valueless_flags() {
+        let req = Request::builder()
+            .uri("/api/test?flag&limit=10&name=a%20b")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(query_param(&req, "limit").as_deref(), Some("10"));
+        assert_eq!(query_param(&req, "name").as_deref(), Some("a b"));
     }
 }

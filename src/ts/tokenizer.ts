@@ -421,14 +421,14 @@ export class ChatTokenizer {
         }
         else if(height > width){
             if(width > 768){
-                width = 768
                 height = height * (768 / width)
+                width = 768
             }
         }
         else{
             if(height > 768){
-                height = 768
                 width = width * (768 / height)
+                height = 768
             }
         }
 
@@ -463,6 +463,9 @@ async function getPersistedStrongBan(cacheKey: string) {
 }
 
 export async function strongBan(data:string, bias:{[key:number]:number}) {
+    if(!data){
+        return bias
+    }
 
     // Token ids only mean something in one vocab, so key the persisted ids by
     // the same tokenizer inputs encode() picks a vocab from. The old key was
@@ -480,10 +483,9 @@ export async function strongBan(data:string, bias:{[key:number]:number}) {
     )
     const cached = await getPersistedStrongBan(cacheKey)
     if(cached){
-        return cached
+        return Object.assign(bias, cached)
     }
-    const performace = performance.now()
-    const length = Object.keys(bias).length
+    const wordBias:{[key:number]:number} = {}
     let charAlt = [
         data,
         data.trim(),
@@ -506,7 +508,7 @@ export async function strongBan(data:string, bias:{[key:number]:number}) {
         const encoded = await tokenizeNum(char)
         if(encoded.length > 0){
             if(!unbanChars.includes(encoded[0])){
-                bias[encoded[0]] = -100
+                wordBias[encoded[0]] = -100
             }
         }
         for(const alt of charAlt){
@@ -515,24 +517,24 @@ export async function strongBan(data:string, bias:{[key:number]:number}) {
             const encoded = await tokenizeNum(alt + fchar)
             if(encoded.length > 0){
                 if(!unbanChars.includes(encoded[0])){
-                    bias[encoded[0]] = -100
+                    wordBias[encoded[0]] = -100
                 }
             }
             const encoded2 = await tokenizeNum(fchar + alt)
             if(encoded2.length > 0){
                 if(!unbanChars.includes(encoded2[0])){
-                    bias[encoded2[0]] = -100
+                    wordBias[encoded2[0]] = -100
                 }
             }
         }
     }
-    strongBanCache.set(cacheKey, bias)
+    strongBanCache.set(cacheKey, wordBias)
     const storageKey = await makeHashedStorageKey(strongBanCachePrefix, cacheKey)
     await writePersistentJson(storageKey, {
         key: cacheKey,
-        value: bias
+        value: wordBias
     })
-    return bias
+    return Object.assign(bias, wordBias)
 }
 
 export async function getCharToken(char?:character|null){

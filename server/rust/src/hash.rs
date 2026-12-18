@@ -25,6 +25,10 @@ pub fn calculate_hash(node: &Value) -> u32 {
                 if u <= 2_147_483_647 {
                     return SEED_NUMBER.wrapping_mul(PRIME_MULTIPLIER).wrapping_add(u as u32);
                 }
+            } else if let Some(f) = n.as_f64() {
+                if f.is_finite() && f.fract() == 0.0 && (-2_147_483_648.0..=2_147_483_647.0).contains(&f) {
+                    return SEED_NUMBER.wrapping_mul(PRIME_MULTIPLIER).wrapping_add((f as i32) as u32);
+                }
             }
             let s = js_number_to_string(n.as_f64().unwrap());
             let num_hash = fnv1a_u16(&s);
@@ -118,13 +122,15 @@ pub fn js_number_to_string(n: f64) -> String {
             format!("{sign}{}.{}", &digits[..int_len], &digits[int_len..])
         }
     } else {
-        format!(
-            "{sign}{d0}{rest}e{esign}{abs_exp}",
-            d0 = &digits[..1],
-            rest = &digits[1..],
-            esign = if exp < 0 { '-' } else { '+' },
-            abs_exp = exp.abs()
-        )
+        let d0 = &digits[..1];
+        let rest = &digits[1..];
+        let esign = if exp < 0 { '-' } else { '+' };
+        let abs_exp = exp.abs();
+        if rest.is_empty() {
+            format!("{sign}{d0}e{esign}{abs_exp}")
+        } else {
+            format!("{sign}{d0}.{rest}e{esign}{abs_exp}")
+        }
     }
 }
 
@@ -306,29 +312,29 @@ pub fn database_hash_diagnostics(database: &Value) -> (serde_json::Map<String, V
 
 /// decodePointerSegment: ~1 → /, ~0 → ~ (left-to-right, single pass).
 pub fn decode_pointer_segment(segment: &str) -> String {
-    let mut out = String::with_capacity(segment.len());
+    let mut out = Vec::with_capacity(segment.len());
     let bytes = segment.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'~' && i + 1 < bytes.len() {
             match bytes[i + 1] {
                 b'1' => {
-                    out.push('/');
+                    out.push(b'/');
                     i += 2;
                     continue;
                 }
                 b'0' => {
-                    out.push('~');
+                    out.push(b'~');
                     i += 2;
                     continue;
                 }
                 _ => {}
             }
         }
-        out.push(bytes[i] as char);
+        out.push(bytes[i]);
         i += 1;
     }
-    out
+    String::from_utf8(out).expect("valid utf8")
 }
 
 /// collectTouchedTopLevelKeys of a patch array (path/from pointers).
@@ -393,5 +399,15 @@ mod tests {
         assert_eq!(js_number_to_string(1e-7), "1e-7");
         assert_eq!(js_number_to_string(1234.5), "1234.5");
         assert_eq!(js_number_to_string(-3.0), "-3");
+    }
+
+    #[test]
+    fn js_numbers_exponential_decimal_and_int_float_and_utf8_pointer() {
+        assert_eq!(js_number_to_string(1.5e21), "1.5e+21");
+        assert_eq!(js_number_to_string(1.23e-7), "1.23e-7");
+        assert_eq!(js_number_to_string(-2.5e21), "-2.5e+21");
+        assert_eq!(calculate_hash(&serde_json::json!(5.0)), calculate_hash(&serde_json::json!(5)));
+        assert_eq!(calculate_hash(&serde_json::json!(-42.0)), calculate_hash(&serde_json::json!(-42)));
+        assert_eq!(decode_pointer_segment("café~1한글~0x"), "café/한글~x");
     }
 }

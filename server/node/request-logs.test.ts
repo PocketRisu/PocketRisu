@@ -169,6 +169,12 @@ describe('filters', () => {
         expect(second).toHaveLength(1)
         expect(second[0].id).toBeLessThan(first[1].id)
     })
+
+    it('ignores non-finite numeric filters instead of returning 0 rows', () => {
+        expect(logs.queryRequestLogs({ since: Number.NaN, until: Number.POSITIVE_INFINITY, beforeId: Number.NaN })).toHaveLength(3)
+        expect(logs.countRequestLogs({ since: Number.NaN })).toBe(3)
+        expect(logs.queryUsage({ since: Number.NaN }).total.requests).toBe(2)
+    })
 })
 
 describe('rotation by byte budget', () => {
@@ -521,6 +527,13 @@ describe('routes', () => {
 
         const tts = await (await get('/api/request-logs?sources=tts')).json()
         expect(tts.total).toBe(1)
+
+        const badSince = await (await get('/api/request-logs?since=abc&until=xyz&beforeId=bad')).json()
+        expect(badSince.total).toBe(2)
+        expect(badSince.content).toHaveLength(2)
+
+        const badUsageSince = await (await get('/api/request-logs/usage?since=abc')).json()
+        expect(badUsageSince.total.requests).toBe(1)
     })
 
     it('looks a single message up by chat id', async () => {

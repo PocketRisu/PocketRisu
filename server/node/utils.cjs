@@ -424,7 +424,7 @@ class RisuSaveDecoder {
         }
         // Fix botpreset bugs
         if (!Array.isArray(db.botPresets) || db.botPresets.length === 0) {
-            db.botPresets = [{ ...presetTemplate, id: randomUUID() }];
+            db.botPresets = [{ ...structuredClone(presetTemplate), id: randomUUID() }];
             db.botPresetsId = 0;
         }
         // Outer decodeRisuSave also normalizes ids across every decode path

@@ -137,7 +137,12 @@ pub fn read_cold_storage_json_entry(
 }
 
 pub fn list_cold_storage_backup_entries(db: &Db) -> Result<Vec<Value>, String> {
-    let mut canonical: Vec<String> = db.kv_list("coldstorage/").unwrap_or_default();
+    let mut canonical: Vec<String> = db
+        .kv_list("coldstorage/")
+        .unwrap_or_default()
+        .into_iter()
+        .map(|key| normalize_cold_storage_storage_key(&key))
+        .collect::<Result<Vec<_>, _>>()?;
     canonical.sort();
     canonical.dedup();
     let mut out = Vec::new();
@@ -330,5 +335,21 @@ mod tests {
         let entry = read_cold_storage_json_entry(&db, "k2", true, true).unwrap().unwrap();
         assert_eq!(entry.format, "plain-json");
         assert_eq!(db.kv_get("coldstorage/k2").unwrap(), encode_cold_storage_canonical_buffer(&json!({"a": 1})));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_backup_entries_dedups_normalized_keys() {
+        let dir = std::env::temp_dir().join(format!("prust-cold-dedup-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::open_db(&dir).unwrap();
+        let data = json!({ "character": { "chaId": "c1", "chats": [] } });
+        db.kv_set("coldstorage/abc", &encode_cold_storage_canonical_buffer(&data)).unwrap();
+        db.kv_set("coldstorage/abc.json", br#"{"character":{"chaId":"c1","chats":[]}}"#).unwrap();
+        let entries = list_cold_storage_backup_entries(&db).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["backupName"], "coldstorage/abc.json");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

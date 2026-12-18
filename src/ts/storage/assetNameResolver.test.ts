@@ -53,6 +53,18 @@ describe('createAssetNameResolver', () => {
         expect(await resolveNames(char, [], [], true, 4)).toEqual({})
         expect(resolve).not.toHaveBeenCalled()
     })
+
+    test('uses null-prototype output so __proto__ resolves safely', async () => {
+        const resolve = vi.fn(async (): Promise<Res> => ({
+            resolved: JSON.parse('{"__proto__":"assets/__proto__"}'),
+            fuzzy: [],
+        }))
+        const resolveNames = createAssetNameResolver(resolve)
+        const result = await resolveNames(char, [], ['__proto__'], false, 0)
+        expect(Object.getPrototypeOf(result)).toBeNull()
+        expect(Object.hasOwn(result, '__proto__')).toBe(true)
+        expect(result['__proto__']).toEqual({ path: 'assets/__proto__', fuzzy: false })
+    })
 })
 
 describe('in-flight sharing and batching', () => {

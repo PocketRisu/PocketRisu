@@ -209,6 +209,9 @@ fn snapshot_cost(conn: &Connection, key: &str, base_key: &str) -> rusqlite::Resu
 /// snapshotValue: copy src to dst. A chunked src copies only its manifest, so
 /// chunks stay shared and the snapshot costs ~nothing.
 fn snapshot_value(conn: &mut Connection, src_key: &str, dst_key: &str, now_ms: u64) -> rusqlite::Result<()> {
+    if src_key == dst_key {
+        return Ok(());
+    }
     let Some(value) = kv_get_raw(conn, src_key)? else { return Ok(()) };
     let tx = conn.transaction()?;
     tx.execute("DELETE FROM manifest_chunks WHERE manifest_key=?1", params![dst_key])?;
@@ -741,5 +744,20 @@ mod tests {
         assert_eq!(db.kv_get("abc123").unwrap(), br#"{"x":1}"#);
         assert_eq!(db.kv_get("remotes/aabb").unwrap(), b"remote-bytes");
         assert!(dir.join(MIGRATE_MARKER).exists());
+    }
+
+    #[test]
+    fn kv_copy_value_self_preserves_chunked_value() {
+        let dir = std::env::temp_dir().join(format!("prust-db-self-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("POCKETRISU_CHUNK_THRESHOLD", "65536");
+        let db = open_db(&dir).unwrap();
+        let big: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
+        db.kv_set("selfchunk", &big).unwrap();
+        assert!(db.is_chunked_key("selfchunk").unwrap());
+        db.kv_copy_value("selfchunk", "selfchunk").unwrap();
+        assert_eq!(db.kv_get("selfchunk").unwrap(), big);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

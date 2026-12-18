@@ -138,12 +138,16 @@ fn add_in_parent(doc: &mut Value, tokens: &[String], value: Value) -> Result<(),
                 // add on a missing intermediate member: fast-json-patch errors
                 // unless the next token is "-" or an index.
                 None => {
+                    if rest.len() != 1 {
+                        return Err(format!("object member does not exist: {token}/{}", rest[0]));
+                    }
                     let created = if rest[0] == "-" {
                         Value::Array(vec![value])
                     } else if let Ok(idx) = rest[0].parse::<usize>() {
-                        let mut arr = vec![Value::Null; idx];
-                        arr.push(value);
-                        Value::Array(arr)
+                        if idx > 0 {
+                            return Err(format!("array index out of range: {idx}"));
+                        }
+                        Value::Array(vec![value])
                     } else {
                         return Err(format!("object member does not exist: {token}/{}", rest[0]));
                     };
@@ -155,10 +159,10 @@ fn add_in_parent(doc: &mut Value, tokens: &[String], value: Value) -> Result<(),
         }
         Value::Array(items) => {
             let idx: usize = token.parse().map_err(|_| format!("invalid array index: {token}"))?;
-            if idx >= items.len() {
-                items.push(Value::Null);
-            }
-            add_in_parent(&mut items[idx], rest, value)
+            let item = items
+                .get_mut(idx)
+                .ok_or_else(|| format!("array index out of range: {idx}"))?;
+            add_in_parent(item, rest, value)
         }
         _ => Err(format!("cannot descend into {token}")),
     }
@@ -294,5 +298,18 @@ mod tests {
         let doc = serde_json::json!({ "a": 1 });
         let patch = serde_json::json!([{ "op": "replace", "path": "/zz", "value": 2 }]);
         assert!(apply_patch(doc, &patch).is_err());
+    }
+
+    #[test]
+    fn add_out_of_range_array_descend_and_deep_missing_error() {
+        let doc = serde_json::json!({ "arr": [{ "a": 1 }] });
+        let oob = serde_json::json!([{ "op": "add", "path": "/arr/5/b", "value": 2 }]);
+        assert!(apply_patch(doc.clone(), &oob).is_err());
+
+        let one_past = serde_json::json!([{ "op": "add", "path": "/arr/1/b", "value": 2 }]);
+        assert!(apply_patch(doc, &one_past).is_err());
+
+        let deep_missing = serde_json::json!([{ "op": "add", "path": "/missing/0/sub", "value": 1 }]);
+        assert!(apply_patch(serde_json::json!({}), &deep_missing).is_err());
     }
 }

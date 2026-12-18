@@ -202,84 +202,86 @@ fn apply_blocks(
     let mut i = 0;
     while i < blocks.len() {
         let block = blocks[i].clone();
-        let result: Result<(), String> = match block.block_type {
-            RISU_SAVE_TYPE_ROOT => {
-                let root: Value = serde_json::from_str(&block.content).map_err(|e| e.to_string())?;
-                if let Some(root_map) = root.as_object() {
-                    for (k, v) in root_map {
-                        if !db.contains_key(k) && !k.starts_with("__") {
-                            db.insert(k.clone(), v.clone());
+        let result: Result<(), String> = (|| -> Result<(), String> {
+            match block.block_type {
+                RISU_SAVE_TYPE_ROOT => {
+                    let root: Value = serde_json::from_str(&block.content).map_err(|e| e.to_string())?;
+                    if let Some(root_map) = root.as_object() {
+                        for (k, v) in root_map {
+                            if !db.contains_key(k) && !k.starts_with("__") {
+                                db.insert(k.clone(), v.clone());
+                            }
                         }
                     }
+                    Ok(())
                 }
-                Ok(())
-            }
-            RISU_SAVE_TYPE_CHARACTER_WITH_CHAT | RISU_SAVE_TYPE_CHARACTER_WITHOUT_CHAT => {
-                let character: Value = serde_json::from_str(&block.content).map_err(|e| e.to_string())?;
-                db.entry("characters".to_string()).or_insert_with(|| Value::Array(Vec::new()));
-                if let Some(chars) = db.get_mut("characters").and_then(|c| c.as_array_mut()) {
-                    chars.push(character);
+                RISU_SAVE_TYPE_CHARACTER_WITH_CHAT | RISU_SAVE_TYPE_CHARACTER_WITHOUT_CHAT => {
+                    let character: Value = serde_json::from_str(&block.content).map_err(|e| e.to_string())?;
+                    db.entry("characters".to_string()).or_insert_with(|| Value::Array(Vec::new()));
+                    if let Some(chars) = db.get_mut("characters").and_then(|c| c.as_array_mut()) {
+                        chars.push(character);
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-            RISU_SAVE_TYPE_BOTPRESET => {
-                db.insert("botPresets".into(), serde_json::from_str(&block.content).map_err(|e| e.to_string())?);
-                Ok(())
-            }
-            RISU_SAVE_TYPE_MODULES => {
-                db.insert("modules".into(), serde_json::from_str(&block.content).map_err(|e| e.to_string())?);
-                Ok(())
-            }
-            RISU_SAVE_TYPE_PLUGINS => {
-                db.insert("plugins".into(), serde_json::from_str(&block.content).map_err(|e| e.to_string())?);
-                Ok(())
-            }
-            RISU_SAVE_TYPE_LOADOUTS => {
-                db.insert("loadouts".into(), serde_json::from_str(&block.content).map_err(|e| e.to_string())?);
-                Ok(())
-            }
-            RISU_SAVE_TYPE_PLUGIN_STORAGE => {
-                if !block.content.is_empty() {
-                    db.insert("pluginCustomStorage".into(), serde_json::from_str(&block.content).map_err(|e| e.to_string())?);
+                RISU_SAVE_TYPE_BOTPRESET => {
+                    db.insert("botPresets".into(), serde_json::from_str(&block.content).map_err(|e| e.to_string())?);
+                    Ok(())
                 }
-                Ok(())
-            }
-            RISU_SAVE_TYPE_ROOT_COMPONENT => {
-                let component: Value = serde_json::from_str(&block.content).map_err(|e| e.to_string())?;
-                let key_ok = component.get("key").and_then(|k| k.as_str()).map(|k| {
-                    k != "__proto__" && k != "constructor" && k != "prototype"
-                });
-                if key_ok == Some(true) {
-                    let key = component["key"].as_str().unwrap().to_string();
-                    db.insert(key, component.get("data").cloned().unwrap_or(Value::Null));
+                RISU_SAVE_TYPE_MODULES => {
+                    db.insert("modules".into(), serde_json::from_str(&block.content).map_err(|e| e.to_string())?);
+                    Ok(())
                 }
-                Ok(())
-            }
-            RISU_SAVE_TYPE_REMOTE => {
-                if resolve_remote.is_some() {
-                    let info: Value = serde_json::from_str(&block.content).map_err(|e| e.to_string())?;
-                    let name = info.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
-                    let remote_type = info.get("type").and_then(|t| t.as_u64()).unwrap_or(0) as u8;
-                    if !name.is_empty()
-                        && !resolved_remotes.contains(&name)
-                        && resolved_remotes.len() < MAX_RESOLVED_REMOTES
-                    {
-                        resolved_remotes.push(name.clone());
-                        let f = resolve_remote.as_mut().unwrap();
-                        if let Some(resolved) = f(name.clone(), remote_type) {
-                            blocks.push(Block {
-                                name,
-                                block_type: remote_type,
-                                content: String::from_utf8_lossy(&resolved).into_owned(),
-                            });
+                RISU_SAVE_TYPE_PLUGINS => {
+                    db.insert("plugins".into(), serde_json::from_str(&block.content).map_err(|e| e.to_string())?);
+                    Ok(())
+                }
+                RISU_SAVE_TYPE_LOADOUTS => {
+                    db.insert("loadouts".into(), serde_json::from_str(&block.content).map_err(|e| e.to_string())?);
+                    Ok(())
+                }
+                RISU_SAVE_TYPE_PLUGIN_STORAGE => {
+                    if !block.content.is_empty() {
+                        db.insert("pluginCustomStorage".into(), serde_json::from_str(&block.content).map_err(|e| e.to_string())?);
+                    }
+                    Ok(())
+                }
+                RISU_SAVE_TYPE_ROOT_COMPONENT => {
+                    let component: Value = serde_json::from_str(&block.content).map_err(|e| e.to_string())?;
+                    let key_ok = component.get("key").and_then(|k| k.as_str()).map(|k| {
+                        k != "__proto__" && k != "constructor" && k != "prototype"
+                    });
+                    if key_ok == Some(true) {
+                        let key = component["key"].as_str().unwrap().to_string();
+                        db.insert(key, component.get("data").cloned().unwrap_or(Value::Null));
+                    }
+                    Ok(())
+                }
+                RISU_SAVE_TYPE_REMOTE => {
+                    if resolve_remote.is_some() {
+                        let info: Value = serde_json::from_str(&block.content).map_err(|e| e.to_string())?;
+                        let name = info.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+                        let remote_type = info.get("type").and_then(|t| t.as_u64()).unwrap_or(0) as u8;
+                        if !name.is_empty()
+                            && !resolved_remotes.contains(&name)
+                            && resolved_remotes.len() < MAX_RESOLVED_REMOTES
+                        {
+                            resolved_remotes.push(name.clone());
+                            let f = resolve_remote.as_mut().unwrap();
+                            if let Some(resolved) = f(name.clone(), remote_type) {
+                                blocks.push(Block {
+                                    name,
+                                    block_type: remote_type,
+                                    content: String::from_utf8_lossy(&resolved).into_owned(),
+                                });
+                            }
                         }
                     }
+                    Ok(())
                 }
-                Ok(())
+                // KV (12) and CONFIG (0): reported / skipped.
+                _ => Ok(()),
             }
-            // KV (12) and CONFIG (0): reported / skipped.
-            _ => Ok(()),
-        };
+        })();
         if let Err(message) = result {
             on_block_error(block.name.clone(), block.block_type, message.clone());
             if block.block_type == RISU_SAVE_TYPE_ROOT {
@@ -362,8 +364,9 @@ pub fn decode_risu_save_with(
             // Lenient fallbacks (utils.cjs): "\0\0RISU" prefix, raw inflate,
             // msgpack or JSON of the buffer.
             let prefix = [0u8, 0, 82, 73, 83, 85];
-            if data.len() >= prefix.len() && data[..5] == prefix {
-                if let Some(v) = msgpack::decode(&data[5..]) {
+            if data.len() >= prefix.len() && data[..prefix.len()] == prefix {
+                if let Some(mut v) = msgpack::decode(&data[prefix.len()..]) {
+                    ensure_bot_preset_ids(&mut v);
                     return Ok(v);
                 }
             }
@@ -380,11 +383,13 @@ pub fn decode_risu_save_with(
                     continue;
                 }
                 if let Ok(text) = String::from_utf8(buf.clone()) {
-                    if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                    if let Ok(mut v) = serde_json::from_str::<Value>(&text) {
+                        ensure_bot_preset_ids(&mut v);
                         return Ok(v);
                     }
                 }
-                if let Some(v) = msgpack::decode(&buf) {
+                if let Some(mut v) = msgpack::decode(&buf) {
+                    ensure_bot_preset_ids(&mut v);
                     return Ok(v);
                 }
             }
@@ -541,5 +546,21 @@ mod tests {
         // RisuSaveDecoder.decode), the legacy paths do not.
         let plain = decode_risu_save(&encode_risu_save_legacy(&serde_json::json!({ "characters": [] }))).unwrap();
         assert!(plain.get("botPresets").is_none());
+    }
+
+    #[test]
+    fn decode_risu_prefix_and_fallback_preset_ids() {
+        let doc = serde_json::json!({ "characters": [], "botPresets": [{ "name": "p1" }] });
+        let mut with_prefix = vec![0u8, 0, b'R', b'I', b'S', b'U'];
+        with_prefix.extend_from_slice(&msgpack::encode(&doc));
+        let dec = decode_risu_save(&with_prefix).unwrap();
+        let presets = dec["botPresets"].as_array().unwrap();
+        assert_eq!(presets.len(), 1);
+        assert!(presets[0]["id"].as_str().map(|s| !s.is_empty()).unwrap_or(false));
+
+        let compressed_json = compress_zlib(br#"{"characters":[],"botPresets":[{"name":"p2"}]}"#);
+        let dec2 = decode_risu_save(&compressed_json).unwrap();
+        let presets2 = dec2["botPresets"].as_array().unwrap();
+        assert!(presets2[0]["id"].as_str().map(|s| !s.is_empty()).unwrap_or(false));
     }
 }

@@ -15,7 +15,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 const DEFAULT_ACCOUNT_URL: &str = "https://sv.risuai.xyz";
 const COLD_STORAGE_HEADER: &str = "\u{ef01}COLDSTORAGE\u{ef01}";
@@ -43,7 +43,7 @@ impl AccountError {
 }
 
 fn now_ms() -> u128 {
-    UNIX_EPOCH.elapsed().map(|d| d.as_millis()).unwrap_or(0) + crate::state::now_ms() as u128
+    crate::state::now_ms() as u128
 }
 
 fn safe_name(value: &str) -> bool {
@@ -460,7 +460,8 @@ impl RisuAccountImport {
         let steps = job.and_then(|j| j.steps.as_ref());
         let remaining = if inner.state == "downloading" {
             steps.map(|s| estimate_seconds(
-                s.cold.total.unwrap_or(0) - s.cold.done + s.assets.total.unwrap_or(0) - s.assets.done,
+                s.cold.total.unwrap_or(0).saturating_sub(s.cold.done)
+                    + s.assets.total.unwrap_or(0).saturating_sub(s.assets.done),
                 self.gap_ms,
             ))
         } else {
@@ -529,23 +530,32 @@ fn parse_retry_after(value: Option<&str>) -> Option<u128> {
     }
     // An HTTP date: only the second-resolution forms matter here.
     let at = http_date_ms(value)?;
-    Some(at.max(now_ms()) - at.min(now_ms()))
+    Some(at.saturating_sub(now_ms()))
 }
 
 fn http_date_ms(value: &str) -> Option<u128> {
     // "Wed, 21 Oct 2015 07:28:00 GMT"
-    let mut parts = value.split([' ', ',']);
+    let mut parts = value.split([' ', ',']).filter(|p| !p.is_empty());
     let _: &str = parts.next()?;
     let day: u32 = parts.next()?.parse().ok()?;
+    if !(1..=31).contains(&day) {
+        return None;
+    }
     let month_name = parts.next()?;
     let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
         .iter()
         .position(|m| *m == month_name)? as u32;
     let year: u32 = parts.next()?.parse().ok()?;
+    if year < 1970 {
+        return None;
+    }
     let mut time = parts.next()?.split(':');
     let hour: u32 = time.next()?.parse().ok()?;
     let minute: u32 = time.next()?.parse().ok()?;
     let second: u32 = time.next()?.parse().ok()?;
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
     let (y, m, d) = days_from_civil(year, month + 1, day);
     Some(civil_to_epoch_ms(y, m, d, hour, minute, second))
 }
@@ -562,6 +572,9 @@ fn civil_to_epoch_ms(y: u32, m: u32, d: u32, hh: u32, mm: u32, ss: u32) -> u128 
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe as i64 - 719_468;
+    if days < 0 {
+        return 0;
+    }
     ((days as u128) * 86_400_000) + (hh as u128) * 3_600_000 + (mm as u128) * 60_000 + (ss as u128) * 1000
 }
 
@@ -877,7 +890,7 @@ impl RisuAccountImport {
         let mut unresolved = 0u64;
         let mut remote_failure: Option<AccountError> = None;
         let mut resolved: HashSet<String> = HashSet::new();
-        let damaged: Vec<String> = Vec::new();
+        let mut damaged: Vec<String> = Vec::new();
         let base = self
             .inner
             .blocking_lock()
@@ -921,20 +934,16 @@ impl RisuAccountImport {
                     }
                 }
             };
-            match decode_risu_save_with(body, Some(&mut resolve), &mut errors) {
+            let decoded = match decode_risu_save_with(body, Some(&mut resolve), &mut errors) {
                 Ok(db) => db,
                 Err(err) => return Err(AccountError::new(&err, "ACCOUNT_DB_UNREADABLE", 422)),
-            }
-        };
-        let db = {
-            let mut db = db;
-            if let Some(map) = db.as_object_mut() {
-                for name in &damaged {
-                    let _ = name;
+            };
+            for (name, _, _) in errors {
+                if !name.is_empty() && !damaged.contains(&name) {
+                    damaged.push(name);
                 }
-                map.remove("account");
             }
-            db
+            decoded
         };
         if let Some(failure) = remote_failure {
             return Err(failure);
@@ -949,10 +958,18 @@ impl RisuAccountImport {
         let account_id = id.filter(|s| !s.is_empty()).map(str::to_string).or_else(|| {
             db.get("account").and_then(|a| a.get("id")).and_then(|v| v.as_str()).map(str::to_string)
         });
+        let db = {
+            let mut db = db;
+            if let Some(map) = db.as_object_mut() {
+                map.remove("account");
+            }
+            db
+        };
         // onBlockError: a block the decoder cannot read is listed, not imported.
         let account_id = account_id.unwrap_or_default().chars().take(100).collect();
-        let _ = &damaged;
-        Ok(Plan { db, account_id, unresolved_remotes: unresolved, damaged_count: damaged.len() as u64, damaged_names: damaged })
+        let damaged_count = damaged.len() as u64;
+        let damaged_names: Vec<String> = damaged.into_iter().take(20).collect();
+        Ok(Plan { db, account_id, unresolved_remotes: unresolved, damaged_count, damaged_names })
     }
 
     fn read_approved_database(&self, id: Option<&str>, body: &[u8], abort: &AtomicBool) -> Result<Plan, AccountError> {
@@ -1190,10 +1207,15 @@ impl RisuAccountImport {
                         }
                     }
                 }
+            }
+            {
+                let mut inner = self.inner.blocking_lock();
+                let job = inner.job.as_mut().unwrap();
+                let assets_total = job.assets.len() as u64;
                 if let Some(steps) = job.steps.as_mut() {
                     steps.cold.done += 1;
                     steps.cold.total = Some(steps.cold.done + queue.len() as u64);
-                    steps.assets.total = Some(job.assets.len() as u64);
+                    steps.assets.total = Some(assets_total);
                 }
             }
         }
@@ -1385,11 +1407,11 @@ impl RisuAccountImport {
                 inner.token = None;
                 inner.job = None;
                 inner.started = None;
-                inner.state = "idle".to_string();
             }
             Err(error) => {
                 inner.last_error = Some(ErrInfo { message: error.message, code: Some(error.code) });
                 inner.state = "downloaded".to_string();
+                return;
             }
         }
         drop(inner);
@@ -1438,5 +1460,87 @@ impl RisuAccountImport {
         let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(staging)).await;
         self.inner.lock().await.cancelling = false;
         Ok(json!({ "ok": true }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn risu_block(ty: u8, name: &str, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push(ty);
+        out.push(0);
+        out.push(name.len() as u8);
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn now_ms_and_retry_after_and_read_account_database() {
+        let diff = now_ms().abs_diff(crate::state::now_ms() as u128);
+        assert!(diff < 2000, "now_ms() drifted from epoch: diff={diff}");
+
+        assert_eq!(http_date_ms("Wed, 21 Oct 2015 07:28:00 GMT"), Some(1_445_412_480_000));
+        assert_eq!(parse_retry_after(Some("Wed, 21 Oct 2015 07:28:00 GMT")), Some(0));
+
+        let dir = std::env::temp_dir().join(format!("prust-acct-sync-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let imp = RisuAccountImport::new(&dir);
+        let mut raw = b"RISUSAVE\0".to_vec();
+        raw.extend_from_slice(&risu_block(1, "root", br#"{"account":{"id":"acct-42"},"characters":[]}"#));
+        raw.extend_from_slice(&risu_block(2, "broken_char", b"{invalid-json"));
+        let abort = AtomicBool::new(false);
+        let plan = imp.read_account_database(None, &raw, &abort).unwrap();
+        assert_eq!(plan.account_id, "acct-42");
+        assert!(plan.db.get("account").is_none());
+        assert_eq!(plan.damaged_count, 1);
+        assert_eq!(plan.damaged_names, vec!["broken_char".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn finish_apply_err_keeps_staging_and_status_saturates() {
+        let dir = std::env::temp_dir().join(format!("prust-acct-async-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let imp = RisuAccountImport::new(&dir);
+        std::fs::create_dir_all(&imp.staging).unwrap();
+        std::fs::write(imp.staging.join("meta.json"), br#"{"accountId":"acct-1"}"#).unwrap();
+        {
+            let mut inner = imp.inner.lock().await;
+            inner.state = "applying".to_string();
+            inner.started = Some(Started { account_id: "acct-1".into(), started_at: 1, summary: None, files: None });
+        }
+        imp.finish_apply(Err(AccountError::new("apply failed", "TEST_FAIL", 500))).await;
+        let st = imp.status().await;
+        assert_eq!(st["state"], "downloaded");
+        assert!(imp.staging.join("meta.json").exists());
+
+        {
+            let mut inner = imp.inner.lock().await;
+            inner.state = "downloading".to_string();
+            inner.job = Some(Job {
+                account_id: "acct-1".into(),
+                assets: vec![],
+                asset_set: HashSet::new(),
+                cold: vec![],
+                plugin_cold: HashSet::new(),
+                summary: Value::Null,
+                phase: Some("cold".into()),
+                steps: Some(Steps {
+                    cold: Progress { done: 3, total: Some(1), bytes: 0, phase: None },
+                    assets: Progress { done: 0, total: Some(0), bytes: 0, phase: None },
+                    apply: None,
+                }),
+                missing: vec![],
+                abort: Arc::new(AtomicBool::new(false)),
+                handle: None,
+            });
+        }
+        let st2 = imp.status().await;
+        assert_eq!(st2["remainingSeconds"], 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

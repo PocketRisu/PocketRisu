@@ -157,7 +157,7 @@ pub fn check_auth(state: &AppState, headers: &HeaderMap, allow_expired: bool) ->
     }
     let (payload, _signature) = jwt_verify(&header, &secret)
         .ok_or_else(|| fail(StatusCode::BAD_REQUEST, serde_json::json!({ "error": "Invalid Authorization Signature" })))?;
-    let expires_at = payload.get("exp").and_then(|e| e.as_u64()).unwrap_or(0) * 1000;
+    let expires_at = payload.get("exp").and_then(|e| e.as_u64()).unwrap_or(0).saturating_mul(1000);
     let now = now_ms();
     if expires_at < now && !allow_expired {
         return Err(fail(StatusCode::UNAUTHORIZED, serde_json::json!({ "error": "Authorization Header Expired" })));
@@ -184,6 +184,22 @@ pub fn check_active_session(
         return Err(fail(StatusCode::LOCKED, json!({ "error": "A RisuAI account import is in progress", "code": "ACCOUNT_IMPORT_ACTIVE" })));
     }
     let mut auth = check_auth(state, headers, opts.allow_expired)?;
+    if opts.allow_expired {
+        if let Some(max_age) = opts.max_expired_age_ms {
+            let expires_at = auth
+                .payload
+                .get("exp")
+                .and_then(|e| e.as_u64())
+                .unwrap_or(0)
+                .saturating_mul(1000);
+            if now_ms().saturating_sub(expires_at) > max_age {
+                return Err(fail(
+                    StatusCode::UNAUTHORIZED,
+                    serde_json::json!({ "error": "Authorization Header Expired" }),
+                ));
+            }
+        }
+    }
     let sid = headers.get("x-session-id").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let user_active = headers.get("x-user-active").and_then(|v| v.to_str().ok()) == Some("1");
     let check = state.session_lock.check_write(&sid, user_active);
@@ -455,5 +471,49 @@ mod tests {
         let mut dup_host = make("https://example.com", "example.com");
         dup_host.append("host", HeaderValue::from_static("example.com"));
         assert!(!is_same_host_browser_request(&dup_host, None));
+    }
+
+    #[test]
+    fn check_active_session_enforces_max_expired_age() {
+        let dir = std::env::temp_dir().join(format!("prust-auth-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = std::sync::Arc::new(crate::db::open_db(&dir).unwrap());
+        db.kv_set("config/server-backup-path", dir.join("backups").to_string_lossy().as_bytes()).unwrap();
+        let state = AppState::new(db, dir.clone(), None);
+        let secret = state.jwt_secret.lock().unwrap().clone();
+
+        let sign_with_exp = |exp_sec: u64| -> String {
+            let header = b64url(serde_json::json!({ "typ": "JWT", "alg": "HS256" }).to_string().as_bytes());
+            let payload = b64url(serde_json::json!({ "exp": exp_sec, "token": "t1" }).to_string().as_bytes());
+            let input = format!("{header}.{payload}");
+            let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
+            mac.update(input.as_bytes());
+            format!("{input}.{}", b64url(&mac.finalize().into_bytes()))
+        };
+
+        let now_sec = now_ms() / 1000;
+        let too_old = sign_with_exp(now_sec.saturating_sub(3600));
+        let mut h_old = HeaderMap::new();
+        h_old.insert("risu-auth", HeaderValue::from_str(&too_old).unwrap());
+        h_old.insert("x-session-id", HeaderValue::from_static("sess-1"));
+        h_old.insert("x-user-active", HeaderValue::from_static("1"));
+        let opts = CheckActiveSessionOpts {
+            allow_expired: true,
+            max_expired_age_ms: Some(15 * 60 * 1000),
+            changes_data: false,
+            allow_during_import: true,
+            replaces_data: false,
+        };
+        let err = check_active_session(&state, &h_old, opts.clone()).unwrap_err();
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+
+        let recent = sign_with_exp(now_sec.saturating_sub(60));
+        let mut h_recent = HeaderMap::new();
+        h_recent.insert("risu-auth", HeaderValue::from_str(&recent).unwrap());
+        h_recent.insert("x-session-id", HeaderValue::from_static("sess-1"));
+        assert!(check_active_session(&state, &h_recent, opts).is_ok());
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

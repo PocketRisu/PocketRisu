@@ -92,7 +92,7 @@ fn day_key(timestamp: u64) -> String {
 
 pub struct NormalizedEntry {
     pub row: Vec<rusqlite::types::Value>,
-    pub usage: Vec<rusqlite::types::Value>,
+    pub usage: Option<Vec<rusqlite::types::Value>>,
 }
 
 fn normalize_entry(entry: &Value) -> NormalizedEntry {
@@ -162,21 +162,25 @@ fn normalize_entry(entry: &Value) -> NormalizedEntry {
         size_bytes.into(),
         str_value(entry.get("clientId"), Some(64)).map(Into::into).unwrap_or(rusqlite::types::Value::Null),
     ];
-    let usage = vec![
-        (timestamp).into(),
-        day_key(timestamp as u64).into(),
-        category.to_string().into(),
-        source.to_string().into(),
-        str_value(entry.get("model"), Some(128)).map(Into::into).unwrap_or(rusqlite::types::Value::Null),
-        str_value(entry.get("provider"), Some(64)).map(Into::into).unwrap_or(rusqlite::types::Value::Null),
-        (entry.get("success").and_then(|v| v.as_bool()).unwrap_or(false) as i64).into(),
-        (entry.get("streaming").and_then(|v| v.as_bool()).unwrap_or(false) as i64).into(),
-        to_int(entry.get("durationMs")).map(Into::into).unwrap_or(rusqlite::types::Value::Null),
-        to_int(entry.get("inputTokens")).unwrap_or(0).into(),
-        to_int(entry.get("outputTokens")).unwrap_or(0).into(),
-        to_int(entry.get("cachedTokens")).unwrap_or(0).into(),
-        to_int(entry.get("reasoningTokens")).unwrap_or(0).into(),
-    ];
+    let usage = if category == "llm" {
+        Some(vec![
+            (timestamp).into(),
+            day_key(timestamp as u64).into(),
+            category.to_string().into(),
+            source.to_string().into(),
+            str_value(entry.get("model"), Some(128)).map(Into::into).unwrap_or(rusqlite::types::Value::Null),
+            str_value(entry.get("provider"), Some(64)).map(Into::into).unwrap_or(rusqlite::types::Value::Null),
+            (entry.get("success").and_then(|v| v.as_bool()).unwrap_or(false) as i64).into(),
+            (entry.get("streaming").and_then(|v| v.as_bool()).unwrap_or(false) as i64).into(),
+            to_int(entry.get("durationMs")).map(Into::into).unwrap_or(rusqlite::types::Value::Null),
+            to_int(entry.get("inputTokens")).unwrap_or(0).max(0).into(),
+            to_int(entry.get("outputTokens")).unwrap_or(0).max(0).into(),
+            to_int(entry.get("cachedTokens")).unwrap_or(0).max(0).into(),
+            to_int(entry.get("reasoningTokens")).unwrap_or(0).max(0).into(),
+        ])
+    } else {
+        None
+    };
     NormalizedEntry { row, usage }
 }
 
@@ -272,13 +276,15 @@ impl RequestLogs {
                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)",
             )?
             .execute(rusqlite::params_from_iter(entry.row.iter().cloned()))?;
-            tx.prepare(
-                "INSERT INTO usage (
-                    timestamp, day, category, source, model, provider, success, streaming, duration_ms,
-                    input_tokens, output_tokens, cached_tokens, reasoning_tokens
-                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-            )?
-            .execute(rusqlite::params_from_iter(entry.usage.iter().cloned()))?;
+            if let Some(usage) = &entry.usage {
+                tx.prepare(
+                    "INSERT INTO usage (
+                        timestamp, day, category, source, model, provider, success, streaming, duration_ms,
+                        input_tokens, output_tokens, cached_tokens, reasoning_tokens
+                    ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                )?
+                .execute(rusqlite::params_from_iter(usage.iter().cloned()))?;
+            }
         }
         tx.commit()?;
         let n = prepared.len();
@@ -323,7 +329,10 @@ impl RequestLogs {
         let mut conditions = Vec::new();
         let mut params: Vec<rusqlite::types::Value> = Vec::new();
         let csv = |field: &str| -> Option<Vec<String>> {
-            query.get(field)?.as_str().map(|s| s.split(',').filter(|p| !p.is_empty()).map(str::to_string).collect())
+            query.get(field)?.as_str().and_then(|s| {
+                let v: Vec<String> = s.split(',').filter(|p| !p.is_empty()).map(str::to_string).collect();
+                if v.is_empty() { None } else { Some(v) }
+            })
         };
         if let Some(categories) = csv("categories") {
             let placeholders = vec!["?"; categories.len()].join(",");
@@ -429,7 +438,10 @@ impl RequestLogs {
         let mut conditions = Vec::new();
         let mut params: Vec<rusqlite::types::Value> = Vec::new();
         let csv = |field: &str| -> Option<Vec<String>> {
-            query.get(field)?.as_str().map(|s| s.split(',').filter(|p| !p.is_empty()).map(str::to_string).collect())
+            query.get(field)?.as_str().and_then(|s| {
+                let v: Vec<String> = s.split(',').filter(|p| !p.is_empty()).map(str::to_string).collect();
+                if v.is_empty() { None } else { Some(v) }
+            })
         };
         if let Some(categories) = csv("categories") {
             let placeholders = vec!["?"; categories.len()].join(",");
@@ -468,11 +480,11 @@ impl RequestLogs {
             conn.prepare(sql)
                 .and_then(|mut stmt| {
                     let row = stmt.query_row(rusqlite::params_from_iter(params), |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, Option<i64>>(3)?, r.get::<_, Option<i64>>(4)?, r.get::<_, Option<i64>>(5)?, r.get::<_, Option<f64>>(6)?))
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, Option<i64>>(3)?, r.get::<_, Option<i64>>(4)?, r.get::<_, Option<i64>>(5)?, r.get::<_, Option<f64>>(6)?))
                     })?;
                     Ok(json!({
                         "requests": row.0,
-                        "failed": row.1,
+                        "failed": row.1.unwrap_or(0),
                         "inputTokens": row.2.unwrap_or(0),
                         "outputTokens": row.3.unwrap_or(0),
                         "cachedTokens": row.4.unwrap_or(0),
@@ -495,7 +507,7 @@ impl RequestLogs {
                     Ok(json!({
                         "day": r.get::<_, String>(0)?,
                         "requests": r.get::<_, i64>(1)?,
-                        "failed": r.get::<_, i64>(2)?,
+                        "failed": r.get::<_, Option<i64>>(2)?.unwrap_or(0),
                         "inputTokens": r.get::<_, Option<i64>>(3)?.unwrap_or(0),
                         "outputTokens": r.get::<_, Option<i64>>(4)?.unwrap_or(0),
                         "cachedTokens": r.get::<_, Option<i64>>(5)?.unwrap_or(0),
@@ -515,7 +527,7 @@ impl RequestLogs {
                     Ok(json!({
                         "model": r.get::<_, Option<String>>(0)?,
                         "requests": r.get::<_, i64>(1)?,
-                        "failed": r.get::<_, i64>(2)?,
+                        "failed": r.get::<_, Option<i64>>(2)?.unwrap_or(0),
                         "inputTokens": r.get::<_, Option<i64>>(3)?.unwrap_or(0),
                         "outputTokens": r.get::<_, Option<i64>>(4)?.unwrap_or(0),
                         "cachedTokens": r.get::<_, Option<i64>>(5)?.unwrap_or(0),
@@ -535,7 +547,7 @@ impl RequestLogs {
                     Ok(json!({
                         "source": r.get::<_, String>(0)?,
                         "requests": r.get::<_, i64>(1)?,
-                        "failed": r.get::<_, i64>(2)?,
+                        "failed": r.get::<_, Option<i64>>(2)?.unwrap_or(0),
                         "inputTokens": r.get::<_, Option<i64>>(3)?.unwrap_or(0),
                         "outputTokens": r.get::<_, Option<i64>>(4)?.unwrap_or(0),
                         "cachedTokens": r.get::<_, Option<i64>>(5)?.unwrap_or(0),
@@ -687,5 +699,36 @@ mod tests {
         assert!(truncated);
         assert!(text.len() < MAX_BODY_BYTES + 100);
         assert!(text.contains("omitted"));
+    }
+
+    #[test]
+    fn empty_csv_non_llm_usage_and_empty_stats() {
+        let dir = std::env::temp_dir().join(format!("prust-reqlogs-bugs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let logs = RequestLogs::open(&dir).unwrap();
+
+        let empty_usage = logs.usage(&json!({}));
+        assert_eq!(empty_usage["total"]["requests"], 0);
+        assert_eq!(empty_usage["total"]["failed"], 0);
+        assert_eq!(empty_usage["total"]["inputTokens"], 0);
+        assert_eq!(empty_usage["total"]["outputTokens"], 0);
+        assert_eq!(empty_usage["total"]["cachedTokens"], 0);
+        assert_eq!(empty_usage["total"]["reasoningTokens"], 0);
+
+        let entries = vec![
+            json!({ "timestamp": 1000, "category": "tts", "source": "tts", "url": "https://x/tts", "success": true }),
+            json!({ "timestamp": 1001, "category": "llm", "source": "main", "url": "https://x/llm", "success": true, "inputTokens": -5, "outputTokens": 7 }),
+        ];
+        assert_eq!(logs.add_batch(&entries).unwrap(), 2);
+
+        assert_eq!(logs.count(&json!({ "categories": "", "sources": "," })), 2);
+
+        let usage = logs.usage(&json!({ "categories": "" }));
+        assert_eq!(usage["total"]["requests"], 1);
+        assert_eq!(usage["total"]["inputTokens"], 0);
+        assert_eq!(usage["total"]["outputTokens"], 7);
+
+        drop(logs);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
