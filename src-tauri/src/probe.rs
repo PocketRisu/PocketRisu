@@ -144,6 +144,28 @@ pub fn build_probe_client(timeout: Duration) -> Result<reqwest::Client, String> 
     build_probe_client_with_ca_list(timeout, &certs)
 }
 
+const MAX_PROBE_RESPONSE_BYTES: usize = 64 * 1024;
+
+async fn read_bounded_json<T: serde::de::DeserializeOwned>(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<T, ()> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(());
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).map_err(|_| ())
+}
+
 pub async fn probe_backend(client: &reqwest::Client, base_url: &str) -> ProbeOutcome {
     let base = base_url.trim_end_matches('/');
     let auth_url = format!("{base}/api/test_auth");
@@ -167,7 +189,7 @@ pub async fn probe_backend(client: &reqwest::Client, base_url: &str) -> ProbeOut
     let latency_ms = started.elapsed().as_millis() as u64;
 
     if status.is_success() {
-        match response.json::<TestAuthPayload>().await {
+        match read_bounded_json::<TestAuthPayload>(response, MAX_PROBE_RESPONSE_BYTES).await {
             Ok(payload) => {
                 if let Some(auth_status) = payload.status {
                     if matches!(auth_status.as_str(), "unset" | "incorrect" | "success") {
@@ -209,7 +231,9 @@ pub async fn probe_backend(client: &reqwest::Client, base_url: &str) -> ProbeOut
         let healthz_url = format!("{base}/healthz");
         if let Ok(health_resp) = client.get(&healthz_url).send().await {
             if health_resp.status().is_success() {
-                if let Ok(health) = health_resp.json::<HealthzPayload>().await {
+                if let Ok(health) =
+                    read_bounded_json::<HealthzPayload>(health_resp, MAX_PROBE_RESPONSE_BYTES).await
+                {
                     if health.status.as_deref() == Some("ok") {
                         return ProbeOutcome::LimitedRustBackend {
                             status_code,
@@ -314,5 +338,128 @@ FKVtv8xGNsAAHjsw7luGngVPrawuX8GZ55m/GTRoCgTFVCN2rjNqHbWfODdTY0su
             let err = load_custom_ca_bundle(&invalid_path).unwrap_err();
             assert!(err.contains("Failed to parse PEM CA certificate"));
         }
+    }
+
+    async fn spawn_probe_test_server(router: axum::Router) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn bounds_probe_responses_and_rejects_redirects() {
+        use axum::body::Body;
+        use axum::http::{header, StatusCode};
+        use axum::response::Response;
+        use axum::routing::get;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_clone = Arc::clone(&target_hits);
+        let target_router = axum::Router::new().route(
+            "/api/test_auth",
+            get(move || {
+                let hits = Arc::clone(&target_hits_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    r#"{"status":"success"}"#
+                }
+            }),
+        );
+        let target_addr = spawn_probe_test_server(target_router).await;
+
+        let huge_body = format!(
+            "{{\"status\":\"success\",\"pad\":\"{}\"}}",
+            "a".repeat(MAX_PROBE_RESPONSE_BYTES + 1024)
+        );
+        let huge_fixed = huge_body.clone();
+        let huge_chunked = huge_body.clone();
+        let huge_healthz = huge_body;
+
+        let fixed_addr = spawn_probe_test_server(axum::Router::new().route(
+            "/api/test_auth",
+            get(move || {
+                let body = huge_fixed.clone();
+                async move {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap()
+                }
+            }),
+        ))
+        .await;
+
+        let chunked_addr = spawn_probe_test_server(axum::Router::new().route(
+            "/api/test_auth",
+            get(move || {
+                let body = huge_chunked.clone();
+                async move {
+                    let mid = body.len() / 2;
+                    let chunks = vec![
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from(body[..mid].to_string())),
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from(body[mid..].to_string())),
+                    ];
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from_stream(futures_util::stream::iter(chunks)))
+                        .unwrap()
+                }
+            }),
+        ))
+        .await;
+
+        let healthz_addr = spawn_probe_test_server(axum::Router::new().route(
+            "/healthz",
+            get(move || {
+                let body = huge_healthz.clone();
+                async move {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap()
+                }
+            }),
+        ))
+        .await;
+
+        let redirect_addr = spawn_probe_test_server(axum::Router::new().route(
+            "/api/test_auth",
+            get(move || async move {
+                Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(header::LOCATION, format!("http://{target_addr}/api/test_auth"))
+                    .body(Body::empty())
+                    .unwrap()
+            }),
+        ))
+        .await;
+
+        let client = build_probe_client_with_ca_list(Duration::from_secs(4), &[]).unwrap();
+
+        match probe_backend(&client, &format!("http://{fixed_addr}")).await {
+            ProbeOutcome::Incompatible { status_code, .. } => assert_eq!(status_code, 200),
+            other => panic!("expected Incompatible for oversized fixed probe, got {other:?}"),
+        }
+        match probe_backend(&client, &format!("http://{chunked_addr}")).await {
+            ProbeOutcome::Incompatible { status_code, .. } => assert_eq!(status_code, 200),
+            other => panic!("expected Incompatible for oversized chunked probe, got {other:?}"),
+        }
+        match probe_backend(&client, &format!("http://{healthz_addr}")).await {
+            ProbeOutcome::Incompatible { status_code, .. } => assert_eq!(status_code, 404),
+            other => panic!("expected Incompatible for oversized healthz, got {other:?}"),
+        }
+        match probe_backend(&client, &format!("http://{redirect_addr}")).await {
+            ProbeOutcome::Incompatible { status_code, .. } => assert_eq!(status_code, 302),
+            other => panic!("expected Incompatible for 302 redirect, got {other:?}"),
+        }
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
     }
 }
