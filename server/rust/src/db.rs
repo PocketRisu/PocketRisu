@@ -320,8 +320,58 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// db.cjs / logs.cjs: the save directory and every SQLite file (plus its
+/// `-wal`/`-shm` sidecars) hold API keys, chats and auth state, so they are
+/// owner-only (0700 / 0600). No-ops off Unix.
+pub fn ensure_private_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+pub fn ensure_private_file(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if path.exists() {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+pub fn ensure_private_sqlite_files(db_path: &Path) {
+    ensure_private_file(db_path);
+    let base = db_path.as_os_str().to_owned();
+    for suffix in ["-wal", "-shm"] {
+        let mut p = base.clone();
+        p.push(suffix);
+        ensure_private_file(Path::new(&p));
+    }
+}
+
+/// Create (or truncate) an owner-only empty file.
+pub fn create_private_file(path: &Path) -> std::io::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)?;
+    ensure_private_file(path);
+    Ok(())
+}
+
 pub fn open_db(save_dir: &Path) -> rusqlite::Result<Db> {
     let _ = std::fs::create_dir_all(save_dir);
+    ensure_private_dir(save_dir);
     // server/node/db.cjs: `const dbPath = path.join(saveDir, 'risuai.db')` —
     // the tests open it directly with better-sqlite3.
     let path = save_dir.join("risuai.db");
@@ -348,6 +398,7 @@ pub fn open_db(save_dir: &Path) -> rusqlite::Result<Db> {
         [],
     )?;
     conn.execute("CREATE INDEX IF NOT EXISTS idx_manifest_hash ON manifest_chunks(hash)", [])?;
+    ensure_private_sqlite_files(&path);
     // Legacy save/ directory migration.
     let marker = save_dir.join(MIGRATE_MARKER);
     if !marker.exists() {
@@ -415,7 +466,11 @@ fn migrate_from_save_dir(save_dir: &Path, conn: &mut Connection) -> rusqlite::Re
         } else {
             String::new()
         };
-        if key.is_empty() || key.starts_with('.') {
+        if key.is_empty()
+            || key.starts_with('.')
+            || key == "__sionyw_client_data"
+            || ["config/", "plugin-storage-snapshot/", "plugin-storage-blob/", "__import_stage/"].iter().any(|p| key.starts_with(p))
+        {
             continue;
         }
         entries.push((key, path));
@@ -538,6 +593,10 @@ impl Db {
     }
 
     pub fn kv_del_prefix(&self, prefix: &str) -> rusqlite::Result<usize> {
+        // db.cjs: an empty prefix would wipe every key — never allowed.
+        if prefix.is_empty() {
+            return Ok(0);
+        }
         self.with(|c| {
             let (lo, hi) = prefix_range(prefix);
             let tx = c.transaction()?;
@@ -732,7 +791,9 @@ impl Db {
     }
 
     pub fn checkpoint_wal(&self) -> rusqlite::Result<()> {
-        self.with(|c| c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())))
+        let out = self.with(|c| c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())));
+        ensure_private_sqlite_files(&self.save_dir.join("risuai.db"));
+        out
     }
 
     pub fn clear_entities(&self, prefixes: &[&str]) -> rusqlite::Result<()> {
@@ -790,7 +851,7 @@ impl Db {
         let interval = backup_interval_ms();
         {
             let last = lock(&self.last_backup_ms).unwrap_or(0);
-            if !force && last != 0 && last + interval > now {
+            if !force && last != 0 && last.saturating_add(interval) > now {
                 return Ok(None);
             }
         }

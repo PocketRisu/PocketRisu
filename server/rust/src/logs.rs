@@ -128,6 +128,7 @@ impl LogStore {
         )?;
         conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON logs(timestamp DESC)", [])?;
         conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level)", [])?;
+        crate::db::ensure_private_sqlite_files(&save_dir.join("logs.db"));
         Ok(Self {
             inner: Mutex::new(LogStoreInner {
                 conn,
@@ -138,7 +139,11 @@ impl LogStore {
 
     pub fn checkpoint_wal(&self) -> rusqlite::Result<()> {
         let guard = lock_inner(&self.inner);
-        guard.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        let out = guard.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        if let Some(path) = guard.conn.path() {
+            crate::db::ensure_private_sqlite_files(std::path::Path::new(path));
+        }
+        out
     }
 
     fn maybe_rotate_locked(inner: &mut LogStoreInner) -> rusqlite::Result<()> {
@@ -244,7 +249,7 @@ fn prepare_entry(entry: &Value) -> LogEntry {
     let timestamp = entry
         .get("timestamp")
         .and_then(|v| v.as_f64())
-        .filter(|f| f.is_finite())
+        .filter(|f| f.is_finite() && (0.0..=8.64e15).contains(f))
         .map(|f| f as u64)
         .unwrap_or_else(crate::state::now_ms);
     let level_raw = entry.get("level").and_then(|v| v.as_str()).unwrap_or("info");

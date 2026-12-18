@@ -87,7 +87,12 @@ async fn async_main(config: pocketrisu_server::routes::Config) {
     *state.bound_host.lock().unwrap_or_else(|e| e.into_inner()) =
         local_addr.map(|a| a.ip()).or(host);
     let scheme = if acceptor.is_some() { "https" } else { "http" };
-    let host_str = host.map(|h| h.to_string()).unwrap_or_else(|| "127.0.0.1".into());
+    // IPv6 literals must be bracketed to form a valid URL (`http://[::1]:p`).
+    let host_str = match host {
+        Some(std::net::IpAddr::V6(v6)) => format!("[{v6}]"),
+        Some(h) => h.to_string(),
+        None => "127.0.0.1".into(),
+    };
     println!("listening on {scheme}://{host_str}:{bound_port}");
     println!(
         "PocketRisu server listening on {scheme}://{host_str}:{bound_port} (save dir: {})",

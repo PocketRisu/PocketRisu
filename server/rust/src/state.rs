@@ -154,10 +154,14 @@ impl SessionStore {
             )
             .unwrap_or_else(|_| "[]".into())
         };
-        Self::write_sessions_atomic(&self.path, payload.as_bytes());
+        // A transient I/O error must leave `dirty` set so the next persist
+        // retries (clearing before the write keeps concurrent upserts safe).
+        if !Self::write_sessions_atomic(&self.path, payload.as_bytes()) {
+            self.inner.lock().unwrap_or_else(|e| e.into_inner()).dirty = true;
+        }
     }
 
-    fn write_sessions_atomic(path: &std::path::Path, bytes: &[u8]) {
+    fn write_sessions_atomic(path: &std::path::Path, bytes: &[u8]) -> bool {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -183,7 +187,9 @@ impl SessionStore {
         })();
         if write_ok.is_err() {
             let _ = std::fs::remove_file(&tmp);
+            return false;
         }
+        true
     }
 
     pub fn path(&self) -> &PathBuf {
@@ -448,13 +454,23 @@ pub struct ProxyJob {
 
 fn open_model_jobs_conn(save_dir: &std::path::Path) -> Mutex<rusqlite::Connection> {
     let _ = std::fs::create_dir_all(save_dir);
-    let conn = rusqlite::Connection::open(save_dir.join("model-jobs.db"))
-        .unwrap_or_else(|_| rusqlite::Connection::open_in_memory().expect("in-memory sqlite"));
+    let path = save_dir.join("model-jobs.db");
+    let conn = match rusqlite::Connection::open(&path) {
+        Ok(conn) => conn,
+        Err(err) => {
+            // Jobs would silently vanish on restart; say so loudly.
+            eprintln!("[model-jobs] failed to open {}: {err}; falling back to an in-memory database", path.display());
+            rusqlite::Connection::open_in_memory().expect("in-memory sqlite")
+        }
+    };
     let _ = conn.execute_batch(
-        "PRAGMA journal_mode = WAL; \
+        "PRAGMA auto_vacuum = INCREMENTAL; \
+         PRAGMA journal_mode = WAL; \
          PRAGMA synchronous = NORMAL; \
-         PRAGMA busy_timeout = 5000;",
+         PRAGMA busy_timeout = 5000; \
+         PRAGMA journal_size_limit = 67108864;",
     );
+    crate::db::ensure_private_sqlite_files(&path);
     Mutex::new(conn)
 }
 
@@ -466,7 +482,14 @@ impl AppState {
         let configured_backup_path = db
             .kv_get("config/server-backup-path")
             .map(|v| String::from_utf8_lossy(&v).trim().to_string())
-            .filter(|v| !v.is_empty());
+            .filter(|v| !v.is_empty())
+            // server.cjs readBackupsDirConfig: a tampered or stale value must
+            // not redirect backups into app-managed or relative directories.
+            .filter(|v| {
+                let p = std::path::Path::new(v);
+                let cwd = std::env::current_dir().unwrap_or_else(|_| save_dir.clone());
+                p.is_absolute() && !crate::routes::is_managed_backup_path(&cwd, p)
+            });
         let active_backups_dir = configured_backup_path
             .as_deref()
             .map(PathBuf::from)
@@ -474,8 +497,10 @@ impl AppState {
         let logs_dir = save_dir.join("logs");
         let _ = std::fs::create_dir_all(&active_backups_dir);
         let _ = std::fs::create_dir_all(&logs_dir);
+        crate::db::ensure_private_dir(&logs_dir);
         let model_dir = save_dir.join("model-jobs");
         let _ = std::fs::create_dir_all(&model_dir);
+        crate::db::ensure_private_dir(&model_dir);
         // server.cjs 1706-1708: with no client password, mint a one-time setup
         // code (32 random bytes hex) valid for 15 minutes and announce it.
         let client_password = db

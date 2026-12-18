@@ -196,8 +196,13 @@ pub fn build_reverse_proxy_headers(
 const MAX_PROXY_REQUEST_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
 
 pub fn get_request_timeout_ms(timeout_header: Option<&str>) -> Option<u64> {
-    let parsed: i64 = timeout_header?.trim().parse().ok()?;
-    if parsed > 0 { Some((parsed as u64).min(MAX_PROXY_REQUEST_TIMEOUT_MS)) } else { None }
+    // server.cjs Number(): accept finite decimals, clamp huge values.
+    let parsed: f64 = timeout_header?.trim().parse().ok()?;
+    if parsed.is_finite() && parsed >= 1.0 {
+        Some((parsed.floor().min(MAX_PROXY_REQUEST_TIMEOUT_MS as f64)) as u64)
+    } else {
+        None
+    }
 }
 
 // ── Target URL rules ─────────────────────────────────────────────────────────
@@ -966,6 +971,27 @@ pub async fn reverse_proxy(
         Ok(header) => header,
         Err(resp) => return resp,
     };
+    // server.cjs: `Authorization: X-SERVER-REGISTER*` is a client request for
+    // the server's own auth code. It is never forwarded verbatim; only an HTTPS
+    // risuai.xyz / sionyw.com target receives `Bearer <authcode>`.
+    let mut forward_headers = forward_headers;
+    let wants_server_register = method != Method::GET
+        && method != Method::HEAD
+        && headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("X-SERVER-REGISTER"));
+    if wants_server_register {
+        forward_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+        if parsed.scheme() == "https" && is_allowed_server_register_host(parsed.host_str().unwrap_or("")) {
+            if let Ok(code) = tokio::fs::read_to_string(state.save_dir.join("__authcode")).await {
+                let code = code.trim();
+                if !code.is_empty() {
+                    forward_headers.push(("authorization".into(), format!("Bearer {code}")));
+                }
+            }
+        }
+    }
     let body_bytes = if method == Method::GET || method == Method::HEAD {
         None
     } else {
@@ -1091,7 +1117,13 @@ pub async fn hub_proxy(State(state): State<Arc<AppState>>, method: Method, heade
         Ok(hub) => hub,
         Err(_) => return bad_request("Invalid hub URL"),
     };
-    let path = uri.path().strip_prefix("/hub-proxy").unwrap_or(uri.path()).to_string();
+    // server.cjs: /^\/hub-proxy/i
+    let raw_path = uri.path();
+    let path = if raw_path.len() >= 10 && raw_path[..10].eq_ignore_ascii_case("/hub-proxy") {
+        raw_path[10..].to_string()
+    } else {
+        raw_path.to_string()
+    };
     let path_and_query = match uri.query() {
         Some(q) => format!("{path}?{q}"),
         None => path,
@@ -1137,12 +1169,41 @@ pub async fn hub_proxy(State(state): State<Arc<AppState>>, method: Method, heade
             .proxy_http
             .request(current_method.clone(), current.as_str())
             .timeout(std::time::Duration::from_secs(60));
+        // server.cjs hubProxyFunc: drop RFC 9110 hop-by-hop headers (including
+        // the ones the client lists in `Connection`) and our own session /
+        // referrer headers, which must never reach the external hub.
+        let connection_tokens: Vec<String> = headers
+            .get_all("connection")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
         for (k, v) in headers.iter() {
             let lower = k.as_str().to_lowercase();
             if matches!(
                 lower.as_str(),
-                "host" | "connection" | "content-length" | "x-risu-node-path" | "risu-auth" | "cookie" | "origin" | "content-encoding" | "transfer-encoding"
-            ) || (needs_password && lower == "authorization")
+                "host"
+                    | "connection"
+                    | "keep-alive"
+                    | "proxy-authenticate"
+                    | "proxy-authorization"
+                    | "te"
+                    | "trailer"
+                    | "upgrade"
+                    | "content-length"
+                    | "x-risu-node-path"
+                    | "risu-auth"
+                    | "cookie"
+                    | "origin"
+                    | "referer"
+                    | "x-session-id"
+                    | "x-user-active"
+                    | "content-encoding"
+                    | "transfer-encoding"
+            ) || connection_tokens.contains(&lower)
+                || (needs_password && lower == "authorization")
                 || (strip_body_headers && BODY_RELATED_HEADERS.contains(&lower.as_str()))
             {
                 continue;
@@ -1160,7 +1221,10 @@ pub async fn hub_proxy(State(state): State<Arc<AppState>>, method: Method, heade
         }
         let resp = match req.send().await {
             Ok(resp) => resp,
-            Err(err) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": format!("Proxy request failed: {}", err.without_url()) }))).into_response(),
+            Err(err) => {
+                eprintln!("[HubProxy] request failed: {}", err.without_url());
+                return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "Hub proxy request failed" }))).into_response();
+            }
         };
         let status = resp.status().as_u16();
         let location = resp
@@ -1174,15 +1238,17 @@ pub async fn hub_proxy(State(state): State<Arc<AppState>>, method: Method, heade
             return relay_response(
                 resp,
                 &[
-                    "set-cookie", "content-security-policy", "content-security-policy-report-only",
+                    "set-cookie", "content-security-policy", "content-security-policy-report-only", "clear-site-data",
                 ],
                 &[("x-content-type-options", "nosniff"), ("content-security-policy", "default-src 'none'; sandbox")],
             );
         };
-        if hop == PROXY_MAX_REDIRECTS {
+        // server.cjs MAX_HUB_REDIRECTS = 3.
+        const MAX_HUB_REDIRECTS: usize = 3;
+        if hop == MAX_HUB_REDIRECTS {
             return (
                 StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": format!("Too many redirects (limit: {PROXY_MAX_REDIRECTS})") })),
+                Json(json!({ "error": format!("Too many redirects (limit: {MAX_HUB_REDIRECTS})") })),
             )
                 .into_response();
         }
@@ -1542,7 +1608,7 @@ pub async fn proxy_stream_ws(State(state): State<Arc<AppState>>, ws: WebSocketUp
     let Some(job) = job else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "Job not found" }))).into_response();
     };
-    ws.on_upgrade(move |socket| async move {
+    ws.max_message_size(64 * 1024).on_upgrade(move |socket| async move {
         let (mut sink, mut stream) = socket.split();
         let (tx, mut rx) = mpsc::channel::<String>(1024);
         let pending = {

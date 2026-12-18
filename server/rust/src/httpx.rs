@@ -91,9 +91,11 @@ pub fn normalize_file_path_header(value: Option<&str>) -> Option<String> {
     value.map(|v| v.trim().to_lowercase())
 }
 
+/// server.cjs isHex: non-empty, even length, hex digits only (odd lengths
+/// cannot be a byte string and used to be silently left-padded).
 pub fn is_hex(value: &str) -> bool {
-    let upper = value.trim().to_uppercase();
-    !upper.is_empty() && upper.chars().all(|c| c.is_ascii_hexdigit())
+    let trimmed = value.trim();
+    !trimmed.is_empty() && trimmed.len().is_multiple_of(2) && trimmed.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 pub fn hex_to_string(hex: &str) -> Option<String> {
@@ -101,9 +103,8 @@ pub fn hex_to_string(hex: &str) -> Option<String> {
     if !is_hex(hex) {
         return None;
     }
-    let padded = if hex.len() % 2 == 1 { format!("0{hex}") } else { hex.to_string() };
-    let bytes: Vec<u8> = (0..padded.len() / 2)
-        .map(|i| u8::from_str_radix(&padded[i * 2..i * 2 + 2], 16).ok())
+    let bytes: Vec<u8> = (0..hex.len() / 2)
+        .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok())
         .collect::<Option<Vec<u8>>>()?;
     String::from_utf8(bytes).ok()
 }
@@ -232,7 +233,7 @@ pub fn query_param(req: &Request, name: &str) -> Option<String> {
     let uri = req.uri();
     let query = uri.query()?;
     for pair in query.split('&') {
-        let (k, v) = pair.split_once('=')?;
+        let Some((k, v)) = pair.split_once('=') else { continue };
         if k == name {
             return Some(percent_decode(v));
         }
@@ -290,6 +291,8 @@ mod tests {
         assert_eq!(hex_to_string(DB_HEX_KEY).unwrap(), "database/database.bin");
         assert!(is_hex("abcDEF01"));
         assert!(!is_hex("abcz"));
+        assert!(!is_hex("abc"));
+        assert!(hex_to_string("abc").is_none());
         assert_eq!(normalize_file_path_header(Some(" AbC ")).unwrap(), "abc");
     }
 

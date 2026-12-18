@@ -1272,7 +1272,7 @@ mod tests {
         assert!(find_asset_manifest_loss_owners(&db_nulls, &serde_json::json!({})).is_empty());
 
         // Corrupt/unreadable manifest payload fails closed in apply_operations rather than resetting to empty.
-        store.cache_evict(&[live.id.clone()]);
+        store.cache_evict(std::slice::from_ref(&live.id));
         store.db.with(|c| {
             c.execute("UPDATE asset_manifests SET payload = X'deadbeef' WHERE manifest_id = ?1", params![live.id])?;
             Ok(())

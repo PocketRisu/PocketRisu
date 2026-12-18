@@ -278,7 +278,11 @@ fn apply_blocks(
             }
             RISU_SAVE_TYPE_CHARACTER_WITH_CHAT | RISU_SAVE_TYPE_CHARACTER_WITHOUT_CHAT => {
                 let character: Value = serde_json::from_str(&block.content).map_err(|e| e.to_string())?;
-                db.entry("characters".to_string()).or_insert_with(|| Value::Array(Vec::new()));
+                // utils.cjs: `if (!Array.isArray(db.characters)) db.characters = []`
+                // \u2014 a ROOT carrying `characters: null` must not swallow every block.
+                if !db.get("characters").is_some_and(Value::is_array) {
+                    db.insert("characters".to_string(), Value::Array(Vec::new()));
+                }
                 if let Some(chars) = db.get_mut("characters").and_then(|c| c.as_array_mut()) {
                     chars.push(character);
                 }

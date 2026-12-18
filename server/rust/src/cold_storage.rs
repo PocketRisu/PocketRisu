@@ -204,7 +204,7 @@ pub fn restore_cold_storage_chat(db: &Db, chat: &mut Value) -> bool {
     };
     if let Some(cold_data) = entry.cold_data.as_array() {
         chat.as_object_mut().unwrap().insert("message".into(), Value::Array(cold_data.clone()));
-    } else if let Some(map) = entry.cold_data.as_object() {
+    } else if let Some(map) = entry.cold_data.as_object().filter(|m| m.get("message").is_some_and(Value::is_array)) {
         if let Some(message) = map.get("message") {
             chat.as_object_mut().unwrap().insert("message".into(), message.clone());
         }
@@ -213,6 +213,10 @@ pub fn restore_cold_storage_chat(db: &Db, chat: &mut Value) -> bool {
                 chat.as_object_mut().unwrap().insert(field.into(), value.clone());
             }
         }
+    } else {
+        // server.cjs: an unrecognized cold payload must not replace the
+        // chat (or keep the sentinel) and report success.
+        return false;
     }
     chat.as_object_mut().unwrap().insert("lastDate".into(), json!(crate::state::now_ms() as i64));
     true

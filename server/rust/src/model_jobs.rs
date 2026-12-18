@@ -31,6 +31,8 @@ fn mj_conn(state: &AppState) -> std::sync::MutexGuard<'_, rusqlite::Connection> 
 pub const MODEL_JOB_DEFAULT_TIMEOUT_MS: u64 = 600_000;
 pub const MODEL_JOB_MAX_TIMEOUT_MS: u64 = 3_600_000;
 pub const MODEL_JOB_MAX_JOURNAL_BYTES: u64 = 256 * 1024 * 1024;
+/// model-jobs.cjs MODEL_JOB_MAX_ACTIVE_JOBS.
+pub const MODEL_JOB_MAX_ACTIVE_JOBS: usize = 64;
 pub const MODEL_JOB_TAIL_FALLBACK_MS: u64 = 1000;
 pub const MODEL_JOB_CLEANUP_INTERVAL_MS: u64 = 10 * 60 * 1000;
 pub const MODEL_JOB_MAX_RETAINED_TERMINAL: i64 = 50;
@@ -249,6 +251,19 @@ pub async fn create_job(state: &Arc<AppState>, args: &CreateJobArgs<'_>) -> Crea
         return fail(StatusCode::BAD_REQUEST, json!({ "error": "Invalid method" }));
     }
     let kind = if args.kind == "aux" { "aux" } else { "main" };
+    {
+        let active = state
+            .model_jobs
+            .map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|h| h.status.load(Ordering::Relaxed) == 0)
+            .count();
+        if active >= MODEL_JOB_MAX_ACTIVE_JOBS {
+            return fail(StatusCode::TOO_MANY_REQUESTS, json!({ "error": "Too many active model jobs" }));
+        }
+    }
     let character_id = args.character_id.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.chars().take(128).collect::<String>());
     let conn = mj_conn(state);
     if kind == "main" {
@@ -258,7 +273,7 @@ pub async fn create_job(state: &Arc<AppState>, args: &CreateJobArgs<'_>) -> Crea
         if let Some((job_id, generation_id)) = running {
             return fail(
                 StatusCode::CONFLICT,
-                json!({ "error": "A job is already running for this chat", "reason": "chat", "jobId": job_id, "chatId": args.chat_id, "generationId": generation_id }),
+                json!({ "error": "A job is already running for this chat", "reason": "chat", "jobId": job_id, "chatId": args.chat_id, "generationId": generation_id, "wsStream": true }),
             );
         }
         if let Some(character_id) = &character_id {
@@ -268,7 +283,7 @@ pub async fn create_job(state: &Arc<AppState>, args: &CreateJobArgs<'_>) -> Crea
             if let Some((job_id, chat_id, generation_id)) = running {
                 return fail(
                     StatusCode::CONFLICT,
-                    json!({ "error": "A job is already running for this character", "reason": "character", "jobId": job_id, "chatId": chat_id, "generationId": generation_id }),
+                    json!({ "error": "A job is already running for this character", "reason": "character", "jobId": job_id, "chatId": chat_id, "generationId": generation_id, "wsStream": true }),
                 );
             }
         }
@@ -277,15 +292,21 @@ pub async fn create_job(state: &Arc<AppState>, args: &CreateJobArgs<'_>) -> Crea
     let trunc = |v: Option<&str>| v.map(|v| v.chars().take(128).collect::<String>());
     let round = |v: Option<f64>| v.map(|v| (v.max(0.0)).round() as i64);
     let target_origin = format!("{}{}", validated.url.origin().ascii_serialization(), validated.url.path());
+    // model-jobs.cjs: touch the journal (0600) BEFORE the 'running' row, so an
+    // open failure cannot strand a zombie job without a journal.
+    let journal = journal_path(state, &job_id);
+    if let Err(err) = crate::db::create_private_file(&journal) {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": format!("Failed to create model job journal: {err}") }));
+    }
     if let Err(err) = conn.execute(
         "INSERT INTO model_jobs (id, chat_id, character_id, generation_id, adapter_kind, model, model_label, target_origin, kind, streaming, input_tokens, output_tokens, max_context, status, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'running', ?14)",
         params![
             job_id,
-            args.chat_id,
+            args.chat_id.chars().take(128).collect::<String>(),
             character_id,
-            args.generation_id,
-            args.adapter_kind,
+            trunc(args.generation_id),
+            trunc(args.adapter_kind),
             trunc(args.model),
             trunc(args.model_label),
             target_origin,
@@ -297,11 +318,11 @@ pub async fn create_job(state: &Arc<AppState>, args: &CreateJobArgs<'_>) -> Crea
             now_ms() as i64,
         ],
     ) {
+        let _ = std::fs::remove_file(&journal);
         return fail(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": format!("Failed to persist model job: {err}") }));
     }
-    // Touch the journal and register the in-memory handle BEFORE releasing the DB lock
+    // Register the in-memory handle BEFORE releasing the DB lock
     // so DELETE /api/model-jobs/:id and readers never race handle registration.
-    let _ = std::fs::write(journal_path(state, &job_id), []);
     let handle = Arc::new(ModelJobHandle {
         status: std::sync::atomic::AtomicU8::new(0),
         size: std::sync::atomic::AtomicU64::new(0),
@@ -710,7 +731,8 @@ pub async fn list_model_jobs_route(State(state): State<Arc<AppState>>, headers: 
         return (fail.status, Json(fail.body)).into_response();
     }
     let q = crate::httpx::query_json(&query);
-    let filter = if q.get("active").is_some() { "active" } else if q.get("unclaimed").is_some() { "unclaimed" } else { "" };
+    let flag = |name: &str| matches!(q.get(name).and_then(|v| v.as_str()), Some("1" | "true"));
+    let filter = if flag("active") { "active" } else if flag("unclaimed") { "unclaimed" } else { "" };
     match list_jobs(&state, filter) {
         Some(jobs) => Json(json!({ "jobs": jobs })).into_response(),
         None => (StatusCode::BAD_REQUEST, Json(json!({ "error": "active=1 or unclaimed=1 filter is required" }))).into_response(),
@@ -774,19 +796,34 @@ pub async fn model_job_ws_route(State(state): State<Arc<AppState>>, ws: WebSocke
     if let Err(fail) = crate::auth::check_auth(&state, &auth_headers, false) {
         return (fail.status, Json(fail.body)).into_response();
     }
-    let offset = crate::httpx::query_param_of(&query, "offset").and_then(|v| v.parse::<f64>().ok()).filter(|v| *v > 0.0).map(|v| v.floor() as u64).unwrap_or(0);
+    let offset = crate::httpx::query_param_of(&query, "offset")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| (v.floor() as u64).min(MODEL_JOB_MAX_JOURNAL_BYTES))
+        .unwrap_or(0);
     if get_job(&state, &id).is_none() {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "Job not found" }))).into_response();
     }
     let state2 = state.clone();
     let job_id = id.clone();
-    ws.on_upgrade(move |socket| async move {
+    ws.max_message_size(64 * 1024).on_upgrade(move |socket| async move {
         stream_job_ws(state2, job_id, offset, socket).await
     })
 }
 
 fn auth_header_value(headers: &HeaderMap) -> Option<String> {
     headers.get("risu-auth").and_then(|v| v.to_str().ok()).map(str::to_string)
+}
+
+/// model-jobs.cjs heartbeat: a JSON `{"type":"ping"}` frame plus a control
+/// Ping. Browsers swallow control frames without firing `onmessage`, so the
+/// client's idle timer only resets on the text frame; without it a slow
+/// first token killed healthy streams every 45s.
+async fn send_keepalive(
+    sink: &mut futures_util::stream::SplitSink<axum::extract::ws::WebSocket, axum::extract::ws::Message>,
+) -> Result<(), axum::Error> {
+    sink.send(axum::extract::ws::Message::Text(r#"{"type":"ping"}"#.into())).await?;
+    sink.send(axum::extract::ws::Message::Ping(bytes::Bytes::new())).await
 }
 
 async fn close_ws_cleanly(
@@ -850,7 +887,7 @@ async fn stream_job_ws(state: Arc<AppState>, job_id: String, start_offset: u64, 
                 }
             } => {}
             _ = ping_tick.tick() => {
-                if awaiting_pong || sink.send(axum::extract::ws::Message::Ping(bytes::Bytes::new())).await.is_err() {
+                if awaiting_pong || send_keepalive(&mut sink).await.is_err() {
                     return;
                 }
                 awaiting_pong = true;
@@ -944,7 +981,7 @@ async fn stream_job_ws(state: Arc<AppState>, job_id: String, start_offset: u64, 
                 tokio::select! {
                     _ = tokio::time::timeout(std::time::Duration::from_millis(MODEL_JOB_TAIL_FALLBACK_MS), n) => {}
                     _ = ping_tick.tick() => {
-                        if awaiting_pong || sink.send(axum::extract::ws::Message::Ping(bytes::Bytes::new())).await.is_err() {
+                        if awaiting_pong || send_keepalive(&mut sink).await.is_err() {
                             return;
                         }
                         awaiting_pong = true;

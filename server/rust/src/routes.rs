@@ -176,10 +176,31 @@ const ALLOWED_CHAT_OP_TYPES: &[&str] = &["add", "replace", "remove"];
 const BULK_READ_MAX_KEYS: usize = 2000;
 const BULK_BATCH: usize = 50;
 const BULK_READ_MAX_BYTES: usize = 256 * 1024 * 1024;
+// server.cjs BULK_WRITE_RESERVED_PREFIXES (also enforced on non-DB /api/patch).
 const BULK_WRITE_RESERVED_PREFIXES: &[&str] = &[
-    "inlay/", "inlay_info/", "inlay_thumb/", "config/", "plugin-storage-snapshot/", "plugin-storage-blob/",
+    "inlay/",
+    "inlay_info/",
+    "inlay_thumb/",
+    "inlay_meta/",
+    "config/",
+    "__import_stage/",
+    "plugin-storage-snapshot/",
+    "plugin-storage-blob/",
+    "plugin-storage/",
+    "database/",
+    "archive/",
+    "archive-meta/",
+    "migration/",
+    "migration-backup/",
 ];
-const MIGRATE_RESERVED_PREFIXES: &[&str] = &["config/", "plugin-storage-snapshot/", "plugin-storage-blob/"];
+const MIGRATE_RESERVED_PREFIXES: &[&str] = &["config/", "plugin-storage-snapshot/", "plugin-storage-blob/", "__import_stage/"];
+/// Keys no generic /api/write or /api/remove may touch (server.cjs 400s).
+fn is_internal_reserved_key(key: &str) -> bool {
+    key.starts_with("config/") || key.starts_with("__import_stage/")
+}
+fn is_bulk_reserved_key(key: &str) -> bool {
+    BULK_WRITE_RESERVED_PREFIXES.iter().any(|p| key.starts_with(p))
+}
 const AUTO_SWEEP_GRACE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const ARCHIVE_BATCH_MAX: usize = 100;
 const BACKUP_FILENAME_RE: &str = "^risu-backup-\\d+\\.bin$";
@@ -187,7 +208,7 @@ const COMPRESS_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "bmp"];
 
 fn hex_re() -> &'static regex::Regex {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| regex::Regex::new("^[0-9a-fA-F]+$").unwrap())
+    RE.get_or_init(|| regex::Regex::new("^(?:[0-9a-fA-F]{2})+$").unwrap())
 }
 
 fn backup_filename_re() -> &'static regex::Regex {
@@ -1261,7 +1282,12 @@ async fn termux_notify(
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    if !auth::is_loopback_remote(remote.0) || headers.contains_key("x-forwarded-for") {
+    // server.cjs termux-notify: any proxy-forwarding header means the request
+    // did not originate on this device.
+    let forwarded = ["x-forwarded-for", "forwarded", "x-real-ip", "cf-connecting-ip"]
+        .iter()
+        .any(|h| headers.contains_key(*h));
+    if !auth::is_loopback_remote(remote.0) || forwarded {
         return err_json(StatusCode::FORBIDDEN, "localhost only");
     }
     let prefix = std::env::var("PREFIX").unwrap_or_default();
@@ -1282,8 +1308,13 @@ async fn termux_notify(
     let content = format!("Response complete · {elapsed_text}");
     let output = tokio::process::Command::new(&bin)
         .args(["--id", "8472", "--title", &title, "--content", &content, "--priority", "high", "--sound"])
-        .status()
-        .await;
+        .kill_on_drop(true)
+        .status();
+    // server.cjs: 10s budget, then the child is killed and the client gets 504.
+    let output = match tokio::time::timeout(std::time::Duration::from_secs(10), output).await {
+        Ok(result) => result,
+        Err(_) => return err_json(StatusCode::GATEWAY_TIMEOUT, "notification timed out"),
+    };
     match output {
         Ok(status) if status.success() => Json(json!({ "ok": true })).into_response(),
         _ => err_json(StatusCode::INTERNAL_SERVER_ERROR, "notification failed"),
@@ -1596,6 +1627,8 @@ async fn google_token_route(State(state): State<Arc<AppState>>, headers: HeaderM
     if !content_type.is_empty() {
         out.headers_mut().insert("content-type", content_type);
     }
+    // server.cjs: an access token must never be cached by the browser/proxies.
+    out.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
     out
 }
 
@@ -1854,7 +1887,13 @@ async fn write_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
     let Some(key) = httpx::hex_to_string(&file_path) else {
         return err_json(StatusCode::BAD_REQUEST, "Invaild Path");
     };
-    let content = match read_body_limited(&headers, body, httpx::JSON_LIMIT).await {
+    if is_internal_reserved_key(&key) {
+        return err_json(StatusCode::BAD_REQUEST, "Invalid key prefix");
+    }
+    // database.bin is a raw binary save (server.cjs express.raw 2gb); every
+    // other key stays on the JSON cap.
+    let write_limit = if key == DB_BLOB_KEY { httpx::RAW_LIMIT } else { httpx::JSON_LIMIT };
+    let content = match read_body_limited(&headers, body, write_limit).await {
         Ok(bytes) => bytes,
         Err(resp) => return resp,
     };
@@ -1901,7 +1940,9 @@ async fn write_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
         }
         let state2 = state.clone();
         return tokio::task::spawn_blocking(move || {
-            let parsed: Value = serde_json::from_slice(&content).unwrap_or(json!({}));
+            let Ok(parsed) = serde_json::from_slice::<Value>(&content) else {
+                return err_json(StatusCode::BAD_REQUEST, "Invalid inlay info payload");
+            };
             if inlay::write_inlay_sidecar(&state2.save_dir, &id, &parsed).is_err() {
                 return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Failed to write inlay metadata");
             }
@@ -1937,6 +1978,9 @@ async fn write_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
                 return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Database merge failed" }))).into_response();
             };
             let incoming = normalize_json(&incoming);
+            if !incoming.is_object() {
+                return err_json(StatusCode::BAD_REQUEST, "Invalid database payload");
+            }
             if !load_db_cache_if_missing(&state2).unwrap_or(false) {
                 // server.cjs: cold cache with no blob starts from an empty db.
                 let mut cache = state2.db_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1965,11 +2009,13 @@ async fn write_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
                 }
             }
             let merged = encode_risu_save_legacy(&full_db);
-            let mut mutable = full_db.clone();
-            state2.chat_store.init_from_disk(&mut mutable);
             if state2.db.kv_set(DB_BLOB_KEY, &merged).is_err() {
                 return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Database merge failed" }))).into_response();
             }
+            // Re-init the chat store only once the blob is on disk, so a
+            // failed write cannot leave memory ahead of disk.
+            let mut mutable = full_db.clone();
+            state2.chat_store.init_from_disk(&mut mutable);
             let persisted_view = normalize_json(&strip_for_client(&state2, &full_db, true));
             let persisted_etag = compute_db_etag(&state2, &persisted_view);
             let persisted_hash = calculate_hash(&persisted_view);
@@ -1988,7 +2034,12 @@ async fn write_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
                 cache.write_seq = cache.write_seq.wrapping_add(1);
                 cache.persisted_seq = cache.write_seq;
             }
-            let _ = state2.db.create_backup_and_rotate(false);
+            // server.cjs (f7bad32ab): a failed snapshot surfaces as 500 so the
+            // cooldown is not advanced and the next write retries it.
+            if let Err(err) = state2.db.create_backup_and_rotate(false) {
+                eprintln!("[Write] Backup rotation failed after DB save: {err}");
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Backup snapshot failed");
+            }
             Json(json!({
                 "success": true,
                 "etag": persisted_etag,
@@ -2122,6 +2173,9 @@ async fn patch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
     let Some(decoded_key) = httpx::hex_to_string(&file_path) else {
         return err_json(StatusCode::BAD_REQUEST, "Invaild Path");
     };
+    if decoded_key != DB_BLOB_KEY && is_bulk_reserved_key(&decoded_key) {
+        return err_json(StatusCode::BAD_REQUEST, "Invalid key prefix");
+    }
     let content = match read_body_limited(&headers, body, httpx::JSON_LIMIT).await {
         Ok(bytes) => bytes,
         Err(resp) => return resp,
@@ -2388,6 +2442,9 @@ async fn remove_route(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
     let Some(key) = httpx::hex_to_string(&file_path) else {
         return err_json(StatusCode::BAD_REQUEST, "Invaild Path");
     };
+    if is_internal_reserved_key(&key) {
+        return err_json(StatusCode::BAD_REQUEST, "Invalid key prefix");
+    }
     if key.starts_with("assets/") || key.starts_with("remotes/") {
         return err_json(StatusCode::CONFLICT, "asset removal must go through server-side cleanup");
     }
@@ -2650,6 +2707,9 @@ async fn request_logs_get_one_route(State(state): State<Arc<AppState>>, headers:
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
+    if id <= 0 {
+        return err_json(StatusCode::BAD_REQUEST, "invalid id");
+    }
     let state2 = state.clone();
     match tokio::task::spawn_blocking(move || state2.request_log_store.get(id)).await {
         Ok(Some(entry)) => Json(json!({ "success": true, "content": entry })).into_response(),
@@ -2853,10 +2913,21 @@ async fn manifests_resolve_route(State(state): State<Arc<AppState>>, headers: He
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|v| v.as_str()).map(str::to_string).collect())
         .unwrap_or_default();
-    if owners.len() > 200 || names.len() > 1000 || names.iter().any(|n| n.len() > 512) {
-        return err_json(StatusCode::PAYLOAD_TOO_LARGE, "Too many or oversized asset manifest owners or names");
+    if owners.len() > 200 || names.len() > 1000 {
+        return err_json(StatusCode::PAYLOAD_TOO_LARGE, "Too many asset manifest owners or names");
     }
-    let max_distance = body.get("maxDistance").and_then(|v| v.as_u64()).unwrap_or(4).min(64) as u32;
+    // server.cjs: length in UTF-16 units (JS `.length`), rejected as 400.
+    if names.iter().any(|n| n.encode_utf16().count() > 512) {
+        return err_json(StatusCode::BAD_REQUEST, "Asset name exceeds maximum length");
+    }
+    // server.cjs: finite numbers are truncated and clamped to [0, 64];
+    // anything else keeps the store default.
+    let max_distance = body
+        .get("maxDistance")
+        .and_then(|v| v.as_f64())
+        .filter(|f| f.is_finite())
+        .map(|f| f.trunc().clamp(0.0, 64.0) as u32)
+        .unwrap_or(4);
     let state2 = state.clone();
     match tokio::task::spawn_blocking(move || state2.manifests.resolve_names(&owners, &names, max_distance)).await {
         Ok((resolved, fuzzy)) => Json(json!({ "resolved": resolved, "fuzzy": fuzzy })).into_response(),
@@ -4094,7 +4165,7 @@ fn resolve_real_ancestor_path(path: &std::path::Path) -> PathBuf {
     resolved
 }
 
-fn is_managed_backup_path(cwd: &std::path::Path, target: &std::path::Path) -> bool {
+pub(crate) fn is_managed_backup_path(cwd: &std::path::Path, target: &std::path::Path) -> bool {
     let cwd_real = resolve_real_ancestor_path(cwd);
     let target_real = resolve_real_ancestor_path(target);
     match target_real.strip_prefix(&cwd_real) {
@@ -4612,6 +4683,12 @@ async fn chat_content_post_route(
     let expected_chat_id = headers.get("x-chat-id").and_then(|v| v.to_str().ok()).map(str::to_string);
     let is_gzip = headers.get("content-encoding").and_then(|v| v.to_str().ok()) == Some("gzip");
     let delta_base = read_chat_delta_base(&headers);
+    // server.cjs: a delta header that is present but malformed must not fall
+    // through to a full overwrite with only the delta tail.
+    let delta_headers_present = headers.contains_key("x-chat-base-count") || headers.contains_key("x-chat-base-fp");
+    if delta_headers_present && delta_base.is_none() {
+        return err_json_with(StatusCode::CONFLICT, "Chat delta base does not match", json!({ "code": "CHAT_DELTA_BASE_MISMATCH" }));
+    }
     let bytes = match read_body_limited(&headers, body, httpx::JSON_LIMIT).await {
         Ok(b) => b,
         Err(resp) => return resp,
@@ -4652,7 +4729,10 @@ async fn chat_content_post_route(
             let Some(expected) = expected_chat_id else {
                 return err_json(StatusCode::BAD_REQUEST, "Chat data and x-chat-id required");
             };
-            if chat_data.get("message").and_then(|m| m.as_array()).is_none() && chat_data.get("name").is_none() {
+            if !chat_data.is_object()
+                || chat_data.get("message").and_then(|m| m.as_array()).is_none()
+                || chat_data.get("_stub") == Some(&Value::Bool(true))
+            {
                 return err_json(StatusCode::BAD_REQUEST, "Chat data and x-chat-id required");
             }
             if delta_base.is_some() && chat_data.get("message").and_then(|m| m.as_array()).is_none() {
@@ -4758,6 +4838,15 @@ fn import_hex_entries(state: &AppState, entries: &[(String, Vec<u8>)]) -> Result
     if !entries.iter().any(|(k, _)| k == DB_BLOB_KEY) {
         return Err("Data does not contain database/database.bin".to_string());
     }
+    // server.cjs: never wipe the live library for a database that cannot be read.
+    if let Some((_, db_bytes)) = entries.iter().find(|(k, _)| k == DB_BLOB_KEY) {
+        crate::backups::assert_backup_database_decodable(db_bytes).map_err(|err| err.message)?;
+    }
+    let entries: Vec<(String, Vec<u8>)> = entries
+        .iter()
+        .filter(|(k, _)| !MIGRATE_RESERVED_PREFIXES.iter().any(|prefix| k.starts_with(prefix)))
+        .cloned()
+        .collect();
     let _patch_guard = state.patch_lock.blocking_lock();
     let _ = flush_pending_db_unlocked(state);
     // server.cjs importHexEntries snapshots the PRE-import database first.
@@ -4775,6 +4864,7 @@ fn import_hex_entries(state: &AppState, entries: &[(String, Vec<u8>)]) -> Result
 }
 
 fn import_hex_dir(state: &AppState, dir: &std::path::Path) -> Result<Value, String> {
+    const SAVE_FOLDER_MAX_ENTRIES: usize = 100_000;
     let re = hex_re();
     let mut keys_and_paths: Vec<(String, PathBuf)> = Vec::new();
     let mut has_database = false;
@@ -4795,12 +4885,19 @@ fn import_hex_dir(state: &AppState, dir: &std::path::Path) -> Result<Value, Stri
             has_database = true;
         }
         keys_and_paths.push((key, entry.path()));
+        if keys_and_paths.len() > SAVE_FOLDER_MAX_ENTRIES {
+            return Err(format!("Save folder has too many entries (max {SAVE_FOLDER_MAX_ENTRIES})"));
+        }
     }
     if keys_and_paths.is_empty() {
         return Ok(json!({ "ok": true, "imported": 0 }));
     }
     if !has_database {
         return Err("Data does not contain database/database.bin".to_string());
+    }
+    if let Some((_, db_path)) = keys_and_paths.iter().find(|(k, _)| k == DB_BLOB_KEY) {
+        let raw = std::fs::read(db_path).map_err(|err| format!("Failed to read database: {err}"))?;
+        crate::backups::assert_backup_database_decodable(&raw).map_err(|err| err.message)?;
     }
     let _patch_guard = state.patch_lock.blocking_lock();
     let _ = flush_pending_db_unlocked(state);

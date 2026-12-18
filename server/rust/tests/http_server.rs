@@ -2627,7 +2627,9 @@ fn wave1_hardening_logs_backup_path_zip_bomb_and_chat_delta() {
         ],
         br#"{"name":"renamed-only"}"#,
     );
-    assert_eq!(delta_bad.status, 409, "{}", String::from_utf8_lossy(&delta_bad.body));
+    // server.cjs: a body without a `message` array is rejected (400) before
+    // any delta handling, and the stored chat is left untouched.
+    assert_eq!(delta_bad.status, 400, "{}", String::from_utf8_lossy(&delta_bad.body));
     let chat_after = http_exchange(
         &server.addr,
         "GET",
@@ -2749,7 +2751,7 @@ fn wave2_model_job_long_stream_and_route_hardening() {
     let bad_json: serde_json::Value = serde_json::from_slice(&bad_batch.body).unwrap();
     assert_eq!(bad_json["code"], "ARCHIVE_BAD_BATCH");
 
-    // 3. Asset manifest resolve rejects oversized names (>512 bytes) with 413 and accepts high maxDistance safely.
+    // 3. Asset manifest resolve rejects oversized names (>512 UTF-16 units) with 400 (server.cjs) and accepts high maxDistance safely.
     let big_name = "a".repeat(600);
     let big_res = http_exchange(
         &server.addr,
@@ -2758,7 +2760,7 @@ fn wave2_model_job_long_stream_and_route_hardening() {
         &auth_sess,
         serde_json::json!({ "owners": [], "names": [big_name] }).to_string().as_bytes(),
     );
-    assert_eq!(big_res.status, 413);
+    assert_eq!(big_res.status, 400);
     let clamped_res = http_exchange(
         &server.addr,
         "POST",

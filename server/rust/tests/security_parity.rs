@@ -800,3 +800,96 @@ fn termux_notify_rejects_loopback_peer_when_xff_present() {
     assert_eq!(status, 403, "body: {body}");
     assert!(body.contains("localhost only"), "body: {body}");
 }
+
+/// Node-parity regressions (hvboq/node-hardening): reserved keys, odd hex,
+/// Windows reserved inlay ids, chat-content validation, request-log id and
+/// stat clamping, manifest resolve limits, duplicate session claims, and
+/// owner-only SQLite permissions.
+#[test]
+fn node_parity_reserved_keys_hex_inlay_chat_and_logs_hardening() {
+    let server = Server::start("node-parity", Some("parity-pass"));
+    let tok = login(&server, "parity-pass", "10.60.0.1").json()["token"].as_str().expect("token").to_string();
+    let sess = server.request("POST", "/api/session", &[("risu-auth", tok.as_str()), ("x-session-id", "np-sess")], None);
+    assert_eq!(sess.status, 200);
+    let auth: [(&str, &str); 2] = [("risu-auth", tok.as_str()), ("x-session-id", "np-sess")];
+    let with = |extra: &[(&'static str, String)]| -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = auth.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        v.extend(extra.iter().map(|(k, v)| (k.to_string(), v.clone())));
+        v
+    };
+    let req = |method: &str, path: &str, headers: &[(String, String)], body: Option<&[u8]>| {
+        let refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        server.request(method, path, &refs, body)
+    };
+
+    // Reserved prefixes are 400 on /api/write and /api/remove.
+    for key in ["config/server-backup-path", "__import_stage/x"] {
+        let h = with(&[("file-path", hex(key)), ("content-type", "application/octet-stream".into())]);
+        assert_eq!(req("POST", "/api/write", &h, Some(b"/tmp/evil")).status, 400, "write {key}");
+        let h = with(&[("file-path", hex(key))]);
+        assert_eq!(req("GET", "/api/remove", &h, None).status, 400, "remove {key}");
+    }
+    // Non-DB /api/patch on a bulk-reserved prefix is 400.
+    let h = with(&[("file-path", hex("database/dbbackup-1.bin")), ("content-type", "application/json".into())]);
+    let patch_body = json_body(&serde_json::json!({ "patch": [], "expectedHash": "x" }));
+    assert_eq!(req("POST", "/api/patch", &h, Some(&patch_body)).status, 400);
+
+    // Odd-length hex keys are rejected instead of left-padded.
+    let h = with(&[("file-path", "abc".into()), ("content-type", "application/octet-stream".into())]);
+    assert_eq!(req("POST", "/api/write", &h, Some(b"x")).status, 400);
+    assert_eq!(server.request("GET", "/api/read", &[("risu-auth", tok.as_str()), ("file-path", "abc")], None).status, 400);
+
+    // "CON " (trailing space) is still the Windows CON device.
+    for id in ["CON ", "CON .png", "a\u{7f}b"] {
+        let h = with(&[("file-path", hex(&format!("inlay/{id}"))), ("content-type", "application/octet-stream".into())]);
+        assert_eq!(req("POST", "/api/write", &h, Some(br#"{"data":"data:image/png;base64,AA=="}"#)).status, 400, "inlay id {id:?}");
+    }
+    // Invalid inlay_info JSON is 400, not a silent `{}` overwrite.
+    let h = with(&[("file-path", hex("inlay_info/abc")), ("content-type", "application/octet-stream".into())]);
+    assert_eq!(req("POST", "/api/write", &h, Some(b"{not json")).status, 400);
+
+    // chat-content: a partial delta header is 409; a stub body is 400.
+    let h = with(&[("x-chat-id", "chat-1".into()), ("x-chat-base-count", "2".into()), ("content-type", "application/json".into())]);
+    let r = req("POST", "/api/chat-content/c1/0", &h, Some(br#"{"message":[]}"#));
+    assert_eq!(r.status, 409, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["code"], "CHAT_DELTA_BASE_MISMATCH");
+    let h = with(&[("x-chat-id", "chat-1".into()), ("content-type", "application/json".into())]);
+    assert_eq!(req("POST", "/api/chat-content/c1/0", &h, Some(br#"{"message":[],"_stub":true}"#)).status, 400);
+    assert_eq!(req("POST", "/api/chat-content/c1/0", &h, Some(br#"{"name":"only"}"#)).status, 400);
+
+    // request-logs: :id <= 0 is 400; huge token counts are clamped (no SUM overflow).
+    assert_eq!(server.request("GET", "/api/request-logs/0", &[("risu-auth", tok.as_str())], None).status, 400);
+    let entry = serde_json::json!({ "category": "llm", "source": "main", "url": "https://example.com/v1", "success": true, "inputTokens": 1e20 });
+    for _ in 0..2 {
+        let r = server.request("POST", "/api/request-logs", &[("risu-auth", tok.as_str()), ("content-type", "application/json")], Some(&json_body(&entry)));
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    }
+    let usage = server.request("GET", "/api/request-logs/usage", &[("risu-auth", tok.as_str())], None);
+    assert_eq!(usage.status, 200, "{}", String::from_utf8_lossy(&usage.body));
+
+    // asset-manifests/resolve: negative maxDistance clamps instead of failing.
+    let r = server.request(
+        "POST",
+        "/api/asset-manifests/resolve",
+        &[("risu-auth", tok.as_str()), ("content-type", "application/json")],
+        Some(br#"{"owners":[],"names":["hero.png"],"maxDistance":-5}"#),
+    );
+    assert_eq!(r.status, 200);
+
+    // A session id may only be claimed once.
+    let claim = |id: &str| server.request("POST", "/api/session/claim", &[("risu-auth", tok.as_str()), ("x-session-id", id)], None).status;
+    assert_eq!(claim("np-claim"), 200);
+    assert_eq!(claim("np-claim"), 409);
+
+    // Owner-only SQLite files.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for name in ["risuai.db", "logs.db", "request-logs.db", "model-jobs.db"] {
+            let path = server.save.path().join(name);
+            if let Ok(meta) = fs::metadata(&path) {
+                assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{name}");
+            }
+        }
+    }
+}

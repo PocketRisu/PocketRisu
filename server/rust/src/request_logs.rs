@@ -92,8 +92,17 @@ fn to_non_neg_int(value: Option<&Value>) -> i64 {
     to_int(value).filter(|n| *n >= 0).unwrap_or(0)
 }
 
+/// request-logs.cjs MAX_STAT_INT: a client-sent 1e20 must not overflow the
+/// SQLite `SUM()` the usage dashboard runs.
+const MAX_STAT_INT: f64 = 1_000_000_000_000.0;
+/// ECMAScript max Date (`8.64e15` ms).
+const MAX_DATE_MS: f64 = 8.64e15;
+
 fn to_int(value: Option<&Value>) -> Option<i64> {
-    value.and_then(|v| v.as_f64()).map(|f| f.round() as i64)
+    value
+        .and_then(|v| v.as_f64())
+        .filter(|f| f.is_finite())
+        .map(|f| f.round().clamp(-MAX_STAT_INT, MAX_STAT_INT) as i64)
 }
 
 fn day_key(timestamp: i64) -> String {
@@ -131,7 +140,7 @@ fn normalize_entry(entry: &Value) -> NormalizedEntry {
     let timestamp = entry
         .get("timestamp")
         .and_then(|v| v.as_f64())
-        .filter(|t| t.is_finite())
+        .filter(|t| t.is_finite() && t.abs() <= MAX_DATE_MS)
         .map(|t| t as i64)
         .unwrap_or_else(|| crate::state::now_ms() as i64);
     let category = entry
@@ -150,8 +159,9 @@ fn normalize_entry(entry: &Value) -> NormalizedEntry {
         truncate_tail(&h, MAX_HEADER_BYTES)
     });
     let body = entry.get("requestBody").and_then(|v| v.as_str()).map(|b| {
-        let b = js_slice(b, MAX_BODY_BYTES * 2);
-        let (text, truncated) = truncate_body(&b, MAX_BODY_BYTES);
+        // request-logs.cjs keeps head + omitted marker + tail of the RAW body;
+        // pre-slicing dropped the tail (the newest messages).
+        let (text, truncated) = truncate_body(b, MAX_BODY_BYTES);
         let (masked, truncated2) = truncate_body(&mask_sensitive(&text), MAX_BODY_BYTES);
         (masked, truncated || truncated2)
     });
@@ -260,6 +270,7 @@ impl RequestLogs {
         conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_timestamp ON requests(timestamp DESC)", [])?;
         conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_chat ON requests(chat_id)", [])?;
         conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_category ON requests(category)", [])?;
+        crate::db::ensure_private_sqlite_files(&save_dir.join("request-logs.db"));
         conn.execute(
             "CREATE TABLE IF NOT EXISTS usage (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,

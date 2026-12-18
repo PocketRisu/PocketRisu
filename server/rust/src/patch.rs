@@ -80,7 +80,8 @@ impl PatchCache {
         }
         let (keys, touches_root) = collect_touched_top_level_keys(patch);
         let previous_is_object = previous.as_object().is_some();
-        if touches_root || !previous_is_object {
+        // patch-hash-cache.cjs: a non-array patch cannot be attributed to keys.
+        if touches_root || !previous_is_object || !patch.is_array() {
             self.hashes.clear();
             for (k, v) in next_map {
                 self.hashes.insert(k.clone(), calculate_hash(v));
@@ -148,7 +149,7 @@ mod tests {
         let updated = cache.update(&prev, &next, &patch, 7);
         assert_eq!(updated, calculate_hash(&next));
         assert_eq!(updated, cache.hash(&next, 7));
-        assert!(cache.hashes.get("a").is_none());
+        assert!(!cache.hashes.contains_key("a"));
         assert_eq!(cache.hashes.get("b").copied(), Some(calculate_hash(&next["b"])));
     }
 }

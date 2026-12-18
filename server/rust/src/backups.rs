@@ -840,7 +840,7 @@ const BACKUP_ENCRYPTED_MESSAGE: &str = "This backup was exported from the RisuAI
 
 const REPLACED_PREFIXES: &[&str] = &["assets/", "inlay/", "inlay_thumb/", "inlay_meta/", "inlay_info/", "coldstorage/", "drafts/", "remotes/"];
 
-fn assert_backup_database_decodable(raw: &[u8]) -> Result<(), ImportError> {
+pub(crate) fn assert_backup_database_decodable(raw: &[u8]) -> Result<(), ImportError> {
     let bad = |message: String| ImportError { status: StatusCode::BAD_REQUEST, message, code: "BACKUP_DATABASE_UNREADABLE".into() };
     match decode_risu_save(raw) {
         Ok(decoded) if decoded.is_object() => Ok(()),

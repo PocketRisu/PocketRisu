@@ -23,11 +23,14 @@ pub fn thumb_dir(save_dir: &Path) -> PathBuf {
 
 pub fn is_safe_inlay_id(id: &str) -> bool {
     if id.is_empty()
+        || id.len() > 200
         || id.starts_with('.')
         || id.ends_with('.')
+        || id.ends_with(' ')
         || id.contains("..")
         || id.chars().any(|c| {
             c < ' '
+                || c == '\x7f'
                 || matches!(
                     c,
                     '/' | '\\' | ':' | '\0' | '<' | '>' | '"' | '|' | '?' | '*'
@@ -36,7 +39,9 @@ pub fn is_safe_inlay_id(id: &str) -> bool {
     {
         return false;
     }
-    let stem = id.split('.').next().unwrap_or(id);
+    // Win32 strips trailing spaces from each name segment, so "CON .png"
+    // still opens the CON device.
+    let stem = id.split('.').next().unwrap_or(id).trim_end_matches(' ');
     !matches!(
         stem.to_ascii_uppercase().as_str(),
         "CON"

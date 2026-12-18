@@ -262,7 +262,12 @@ impl SessionLock {
         }
         {
             let mut inner = lock(&self.inner);
-            if inner.boots.contains_key(id) {
+            if inner.boots.contains_key(id)
+                || inner.claimed_from.contains_key(id)
+                || inner.active.as_ref().and_then(|a| a.id.as_deref()) == Some(id)
+            {
+                // session-lock.cjs: a repeated claim would record the claimer as
+                // its own predecessor and unclaim could never hand the lock back.
                 return false;
             }
             let replaced = inner.active.clone();
