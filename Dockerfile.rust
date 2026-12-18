@@ -52,9 +52,11 @@ COPY package.json .
 COPY --from=frontend /app/dist ./dist
 COPY --from=rust-builder /out/pocketrisu-server /app/pocketrisu-server
 COPY --from=rust-builder /out/pocketrisu-backup /app/pocketrisu-backup
+COPY scripts/docker/rust-entrypoint.sh /app/docker-entrypoint.sh
 
 RUN mkdir -p /app/save /app/backups \
-    && chown -R pocketrisu:pocketrisu /app/save /app/backups
+    && chown -R pocketrisu:pocketrisu /app/save /app/backups \
+    && chmod +x /app/docker-entrypoint.sh
 
 ENV HOST=0.0.0.0
 ENV PORT=6001
@@ -64,8 +66,8 @@ ENV POCKETRISU_DEPLOYMENT_TYPE=docker
 ENV SQLITE_TMPDIR=/app/save
 
 EXPOSE 6001
-USER pocketrisu
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 CMD ["sh", "-c", "curl -fsS http://127.0.0.1:${PORT:-6001}/healthz"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 CMD ["sh", "-c", "curl -fsS \"http://127.0.0.1:${PORT:-6001}/healthz\" || curl -fsSk \"https://127.0.0.1:${PORT:-6001}/healthz\""]
 
+ENTRYPOINT ["/app/docker-entrypoint.sh"]
 CMD ["/app/pocketrisu-server", "--dist", "/app/dist", "--save", "/app/save"]

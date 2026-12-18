@@ -8,6 +8,10 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: docker-build
+  cancel-in-progress: false
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
@@ -416,8 +420,17 @@ jobs:
             }
 
             // 5. Delete untagged versions NOT referenced by any manifest list
-            const orphaned = untagged.filter(v => !referencedDigests.has(v.name));
-            core.info(`Orphaned: ${orphaned.length}, Referenced: ${untagged.length - orphaned.length}`);
+            // Skip recently created versions (< 2h) so concurrent builds are never touched.
+            const twoHoursMs = 2 * 3600_000;
+            const orphaned = untagged.filter(v => {
+              if (referencedDigests.has(v.name)) return false;
+              const ageMs = Date.now() - Date.parse(v.created_at);
+              if (!Number.isFinite(ageMs) || ageMs < twoHoursMs) return false;
+              return true;
+            });
+            const referencedCount = untagged.filter(v => referencedDigests.has(v.name)).length;
+            const recentCount = untagged.length - referencedCount - orphaned.length;
+            core.info(`Orphaned (>2h): ${orphaned.length}, Referenced: ${referencedCount}, Skipped (<2h): ${recentCount}`);
 
             let deleted = 0;
             for (const v of orphaned) {

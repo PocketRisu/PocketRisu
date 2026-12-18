@@ -54,6 +54,7 @@ dist.zip
 /scripts/*
 !/scripts/updater.cjs
 !/scripts/portable/
+!/scripts/docker/
 !/scripts/termux/
 !/scripts/check-help-keys.mjs
 .env

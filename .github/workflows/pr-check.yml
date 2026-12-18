@@ -63,15 +63,34 @@ jobs:
         run: |
           node scripts/portable/gen-server-deps.cjs . /tmp/server-deps-check
           diff -u --strip-trailing-cr /tmp/server-deps-check/package.json scripts/portable/server-deps/package.json
+          LOCK_CHECK_DIR="${RUNNER_TEMP:-/tmp}/server-deps-lock-check"
+          rm -rf "$LOCK_CHECK_DIR"
+          mkdir -p "$LOCK_CHECK_DIR"
+          cp scripts/portable/server-deps/package.json scripts/portable/server-deps/pnpm-lock.yaml "$LOCK_CHECK_DIR/"
+          pnpm --dir "$LOCK_CHECK_DIR" install --prod --frozen-lockfile --lockfile-only
+          rm -rf "$LOCK_CHECK_DIR"
 
       - name: Run help-key audit
         run: pnpm check:help
 
       - name: Validate CI workflows, Docker ignore, and scripts
         run: |
-          bash -n scripts/termux/build-rust.sh
-          bash -n scripts/termux/build.sh
-          node --check scripts/updater.cjs
+          for f in \
+            scripts/termux/build-rust.sh \
+            scripts/termux/build.sh \
+            update.sh \
+            install.sh \
+            scripts/docker/rust-entrypoint.sh; do
+            bash -n "$f"
+          done
+          for f in \
+            scripts/updater.cjs \
+            scripts/portable/gen-server-deps.cjs \
+            scripts/portable/png2ico.cjs \
+            scripts/check-help-keys.mjs \
+            scripts/verify-asset-manifest-migration.cjs; do
+            node --check "$f"
+          done
           ruby -ryaml -e 'Dir[".github/workflows/*.yml"].sort.each { |f| YAML.safe_load(File.read(f), aliases: true) }'
           test -f Dockerfile.rust.dockerignore
           if grep -Eq '^[[:space:]]*server/rust/?[[:space:]]*$' Dockerfile.rust.dockerignore; then
@@ -198,7 +217,8 @@ jobs:
       - name: Clippy Rust server workspace
         run: cargo clippy --locked --manifest-path server/rust/Cargo.toml --workspace --all-targets -- -D warnings
 
-      - name: Test and Clippy Tauri crate (Windows headless)
-        run: |
-          cargo test --locked --no-default-features --manifest-path src-tauri/Cargo.toml
-          cargo clippy --locked --no-default-features --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - name: Test Tauri crate (Windows headless)
+        run: cargo test --locked --no-default-features --manifest-path src-tauri/Cargo.toml
+
+      - name: Clippy Tauri crate (Windows headless)
+        run: cargo clippy --locked --no-default-features --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings

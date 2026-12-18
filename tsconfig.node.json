@@ -1,8 +1,9 @@
 {
   "compilerOptions": {
     "composite": true,
+    "skipLibCheck": true,
     "module": "ESNext",
-    "moduleResolution": "nodenext"
+    "moduleResolution": "bundler"
   },
   "include": ["vite.config.ts"]
 }

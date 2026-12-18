@@ -311,7 +311,7 @@ async function main() {
     const suffix = getPlatformSuffix();
     const assets = release.assets || [];
     const asset = assets.find(a => typeof a.name === 'string' && a.name.startsWith('PocketRisu-v') && a.name.includes(suffix))
-        || assets.find(a => typeof a.name === 'string' && a.name.includes(suffix));
+        || assets.find(a => typeof a.name === 'string' && a.name.startsWith('RisuAI-NodeOnly-') && a.name.includes(suffix));
     if (!asset) {
         error(`No portable package found for ${suffix}. Download manually from:\n  ${release.html_url}`);
     }
