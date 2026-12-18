@@ -6,11 +6,18 @@ export async function* parseSseStream(
     const reader = input.getReader()
     const decoder = new TextDecoder('utf-8')
     let buffer = ''
+    // Set once the stream reached EOF. A consumer that stops early (break /
+    // throw / abort) leaves it false, and the finally block then cancels the
+    // body so the underlying connection or job WebSocket is released at once.
+    let completed = false
 
     try {
         while (true) {
             const { value, done } = await reader.read()
-            if (done) break
+            if (done) {
+                completed = true
+                break
+            }
             buffer += decoder.decode(value, { stream: true })
             for (const ev of drainEvents(buffer, false)) yield ev
             buffer = remainderAfterDrain(buffer)
@@ -18,6 +25,7 @@ export async function* parseSseStream(
         buffer += decoder.decode()
         for (const ev of drainEvents(buffer, true)) yield ev
     } finally {
+        if (!completed) await reader.cancel().catch(() => {})
         reader.releaseLock()
     }
 }
