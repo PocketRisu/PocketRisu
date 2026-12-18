@@ -879,3 +879,94 @@ fn proxy2_303_preserves_head_and_204_strips_content_encoding() {
     stop.store(true, Ordering::SeqCst);
     let _ = worker.join();
 }
+
+#[test]
+fn proxy2_mid_stream_timeout_honors_short_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mid-stream mock");
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let t_stop = Arc::clone(&stop);
+    let worker = thread::spawn(move || {
+        while !t_stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    if read_request(&mut s).is_none() {
+                        continue;
+                    }
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n";
+                    let _ = s.write_all(head.as_bytes());
+                    let _ = s.flush();
+                    for _ in 0..80 {
+                        if t_stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    let _ = s.write_all(b"4\r\ntail\r\n0\r\n\r\n");
+                    let _ = s.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+    });
+
+    let server = PocketRisu::start("proxy2-midstream-timeout", None, Some(addr.port()));
+    let encoded_url = pct_encode(&format!("http://{addr}/stream"));
+
+    let mut client = TcpStream::connect_timeout(&server.addr, Duration::from_secs(5)).expect("connect");
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let req = format!(
+        "GET /proxy2 HTTP/1.1\r\nHost: {}\r\nrisu-auth: {}\r\nrisu-url: {}\r\nrisu-timeout-ms: 250\r\nConnection: close\r\n\r\n",
+        server.addr, server.token, encoded_url
+    );
+    let started = std::time::Instant::now();
+    client.write_all(req.as_bytes()).unwrap();
+    client.flush().unwrap();
+
+    let mut raw = Vec::new();
+    let _ = client.read_to_end(&mut raw);
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "mid-stream deadline should fire promptly near 250ms, took {elapsed:?}"
+    );
+    let dump = String::from_utf8_lossy(&raw);
+    assert!(dump.starts_with("HTTP/1.1 200"), "expected 200 head before mid-stream abort: {dump:?}");
+    assert!(dump.contains("hello"), "expected initial chunk before timeout: {dump:?}");
+    assert!(!dump.contains("tail"), "trailing chunk after deadline must not arrive: {dump:?}");
+    assert!(!dump.ends_with("0\r\n\r\n"), "timed-out chunked stream must abort rather than send clean terminator: {dump:?}");
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = worker.join();
+}
+
+#[test]
+fn proxy_stream_jobs_reject_url_credentials_and_invalid_base64() {
+    let provider = MockServer::start(Mock::Echo);
+    let server = PocketRisu::start("jobs-creds-b64", None, Some(provider.port()));
+
+    for bad_url in [
+        format!("http://user:pass@127.0.0.1:{}/echo", provider.port()),
+        format!("http://user@127.0.0.1:{}/echo", provider.port()),
+    ] {
+        let reply = server.post_json(
+            "/proxy-stream-jobs",
+            &format!(r#"{{"url":"{bad_url}","method":"GET"}}"#),
+        );
+        assert_eq!(reply.status, 400, "embedded credentials must return 400 for {bad_url}: {:?}", text(&reply));
+    }
+
+    for bad_body in [
+        format!(r#"{{"url":"{}","method":"POST","bodyBase64":"not-valid-base64!!!"}}"#, provider.url("/echo")),
+        format!(r#"{{"url":"{}","method":"POST","bodyBase64":123}}"#, provider.url("/echo")),
+    ] {
+        let reply = server.post_json("/proxy-stream-jobs", &bad_body);
+        assert_eq!(reply.status, 400, "invalid bodyBase64 must return 400 for {bad_body}: {:?}", text(&reply));
+    }
+
+    assert_eq!(provider.hits(), 0, "invalid proxy-stream-job inputs must not hit upstream");
+}

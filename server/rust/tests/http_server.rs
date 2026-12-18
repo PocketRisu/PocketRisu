@@ -2702,7 +2702,7 @@ fn wave2_model_job_long_stream_and_route_hardening() {
     assert_eq!(sess["ok"], true);
     let auth_sess = [("risu-auth", jwt.as_str()), ("x-session-id", "w2-sess"), ("content-type", "application/json")];
 
-    // 1. Active stream lasting ~480ms > timeoutMs(250) finishes cleanly because inactivity gap is ~120ms.
+    // 1a. Active ~480ms stream within wall-clock timeoutMs(2000) finishes cleanly.
     let job = http_json(
         &server.addr,
         "POST",
@@ -2713,7 +2713,7 @@ fn wave2_model_job_long_stream_and_route_hardening() {
             "chatId": "long-stream-chat",
             "characterId": "long-stream-char",
             "kind": "main",
-            "timeoutMs": 250,
+            "timeoutMs": 2000,
             "body": "stream"
         })
         .to_string()
@@ -2738,6 +2738,40 @@ fn wave2_model_job_long_stream_and_route_hardening() {
     }
     let st = http_json(&server.addr, "GET", &format!("/api/model-jobs/{job_id}"), &[("risu-auth", jwt.as_str())], b"");
     assert_eq!(st["status"], "done", "{st}");
+
+    // 1b. Trickle stream exceeding wall-clock timeoutMs(250) fails with a timeout error.
+    let trickle_job = http_json(
+        &server.addr,
+        "POST",
+        "/api/model-jobs",
+        &auth_sess,
+        serde_json::json!({
+            "targetUrl": format!("http://{mock_addr}/v1"),
+            "chatId": "trickle-stream-chat",
+            "characterId": "trickle-stream-char",
+            "kind": "main",
+            "timeoutMs": 250,
+            "body": "stream"
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let trickle_id = trickle_job["jobId"].as_str().unwrap();
+    let mut trickle_status = serde_json::Value::Null;
+    for _ in 0..50 {
+        let st = http_json(&server.addr, "GET", &format!("/api/model-jobs/{trickle_id}"), &[("risu-auth", jwt.as_str())], b"");
+        if st.get("status").and_then(|v| v.as_str()) != Some("running") {
+            trickle_status = st;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(trickle_status["status"], "failed", "{trickle_status}");
+    let err_msg = trickle_status["error"].as_str().unwrap_or("");
+    assert!(
+        err_msg.to_ascii_lowercase().contains("timed out"),
+        "expected timeout error message on wall-clock expiration, got: {trickle_status}"
+    );
 
     // 2. Archive batch rejects non-string entries in chaIds with 400 ARCHIVE_BAD_BATCH.
     let bad_batch = http_exchange(
@@ -2772,4 +2806,497 @@ fn wave2_model_job_long_stream_and_route_hardening() {
 
     stop.store(true, Ordering::SeqCst);
     let _ = worker.join();
+}
+
+#[test]
+fn proxy_stream_ws_completed_job_drains_and_closes_cleanly() {
+    use base64::Engine as _;
+
+    let mock = TcpListener::bind("127.0.0.1:0").expect("bind mock target");
+    let mock_addr = mock.local_addr().unwrap();
+    mock.set_nonblocking(true).unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let served = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t_stop = Arc::clone(&stop);
+    let t_served = Arc::clone(&served);
+    let worker = thread::spawn(move || {
+        while !t_stop.load(Ordering::SeqCst) {
+            match mock.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf);
+                    let body = b"completed-ws-body";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.write_all(body);
+                    let _ = s.flush();
+                    drop(s);
+                    t_served.store(true, Ordering::Release);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+    });
+
+    let temp = TempDir::new("proxy-ws-done");
+    let save = temp.path().join("save");
+    fs::create_dir_all(&save).unwrap();
+    {
+        let db = pocketrisu_server::db::open_db(&save).unwrap();
+        let doc = serde_json::json!({
+            "localNetworkMode": true,
+            "forceReplaceUrl": format!("http://{mock_addr}/chat"),
+            "characters": []
+        });
+        db.kv_set("database/database.bin", &pocketrisu_server::risu_save::encode_risu_save_legacy(&doc)).unwrap();
+    }
+    let jwt = jwt_for(&save);
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+    let auth = [("risu-auth", jwt.as_str()), ("content-type", "application/json")];
+
+    let pj = http_json(
+        &server.addr,
+        "POST",
+        "/proxy-stream-jobs",
+        &auth,
+        serde_json::json!({
+            "url": format!("http://{mock_addr}/chat"),
+            "method": "POST",
+            "bodyBase64": ""
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let p_id = pj["jobId"].as_str().expect("proxy jobId").to_string();
+
+    // Wait until upstream served & closed the connection and finish_job completed
+    // WITHOUT connecting an earlier WS (since WS disconnect deletes finished jobs).
+    for _ in 0..100 {
+        if served.load(Ordering::Acquire) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(served.load(Ordering::Acquire), "mock upstream did not serve job");
+    thread::sleep(Duration::from_millis(150));
+
+    // Connecting WS after completion must replay buffered events and exit cleanly without hanging.
+    let (mut second_ws, mut second_buf) = connect_ws(server.addr, &format!("/proxy-stream-jobs/{p_id}/ws?risu-auth={jwt}"));
+    second_ws.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut saw_headers = false;
+    let mut received_body = Vec::new();
+    let mut saw_done = false;
+    let mut saw_close = false;
+    for _ in 0..16 {
+        let (op, payload) = next_ws_frame(&mut second_ws, &mut second_buf);
+        match op {
+            1 => {
+                let v: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                match v["type"].as_str() {
+                    Some("upstream_headers") => saw_headers = true,
+                    Some("chunk") => {
+                        let chunk_b64 = v["dataBase64"].as_str().expect("chunk dataBase64");
+                        received_body.extend_from_slice(&base64::engine::general_purpose::STANDARD.decode(chunk_b64).unwrap());
+                    }
+                    Some("done") => saw_done = true,
+                    _ => {}
+                }
+            }
+            8 => {
+                saw_close = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_headers, "completed-job WS must replay upstream_headers");
+    assert_eq!(received_body, b"completed-ws-body", "completed-job WS must replay chunk dataBase64");
+    assert!(saw_done, "completed-job WS must replay done frame");
+    assert!(saw_close, "completed-job WS must close cleanly without hanging");
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = worker.join();
+}
+
+#[test]
+fn pending_sends_caps_at_1000_and_truncates_long_ids() {
+    use pocketrisu_server::model_jobs::{list_pending_sends, register_pending_send};
+    use pocketrisu_server::state::AppState;
+
+    // 1. Direct AppState check for the 1000-entry cap (avoids the 30/30s HTTP rate-limit).
+    let temp = TempDir::new("pending-cap");
+    let save = temp.path().join("save");
+    fs::create_dir_all(&save).unwrap();
+    let db = Arc::new(pocketrisu_server::db::open_db(&save).unwrap());
+    let state = AppState::new(db, save.clone(), None);
+    for i in 0..1005 {
+        let chat_id = format!("chat-{i:04}");
+        let (status, _) = register_pending_send(&state, &chat_id, Some(&format!("gen-{i:04}")));
+        assert_eq!(status.as_u16(), 200);
+    }
+    let rows = list_pending_sends(&state);
+    assert_eq!(rows.len(), 1000, "pending_sends must evict oldest entries past 1000");
+    assert!(
+        !rows.iter().any(|r| r["chatId"] == "chat-0000" || r["chatId"] == "chat-0004"),
+        "oldest 5 entries should have been evicted"
+    );
+    assert!(rows.iter().any(|r| r["chatId"] == "chat-1004"));
+
+    // 2. HTTP route check for 128-char truncation on chatId and generationId.
+    let http_temp = TempDir::new("pending-trunc");
+    let http_save = http_temp.path().join("save");
+    fs::create_dir_all(&http_save).unwrap();
+    let jwt = jwt_for(&http_save);
+    let server = RunningServer::spawn(&["--port", "0", "--save", http_save.to_str().unwrap()], None);
+    let long_chat = "c".repeat(200);
+    let long_gen = "g".repeat(200);
+    let created = http_json(
+        &server.addr,
+        "POST",
+        "/api/pending-sends",
+        &[("risu-auth", jwt.as_str()), ("content-type", "application/json")],
+        serde_json::json!({ "chatId": long_chat, "generationId": long_gen })
+            .to_string()
+            .as_bytes(),
+    );
+    assert_eq!(created["success"], true);
+    let listed = http_json(&server.addr, "GET", "/api/pending-sends", &[("risu-auth", jwt.as_str())], b"");
+    let arr = listed["pendingSends"].as_array().expect("pendingSends array");
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["chatId"].as_str().unwrap().chars().count(), 128);
+    assert_eq!(arr[0]["generationId"].as_str().unwrap().chars().count(), 128);
+}
+
+#[test]
+fn manifests_conflict_and_hydration_validation() {
+    use pocketrisu_server::manifests::{Activate, ManifestStore, hydrate_asset_manifests, strip_asset_manifests};
+    use pocketrisu_server::risu_save::encode_risu_save_legacy;
+
+    let temp = TempDir::new("manifests-conflict");
+    let save = temp.path().join("save");
+    fs::create_dir_all(&save).unwrap();
+    let base_manifest_id = {
+        let db = Arc::new(pocketrisu_server::db::open_db(&save).unwrap());
+        let store = ManifestStore::new(db.clone());
+        let doc = serde_json::json!({
+            "formatversion": 2,
+            "characters": [{
+                "chaId": "c1",
+                "name": "Alice",
+                "additionalAssets": [["a.png", "", "png"]],
+                "chats": []
+            }]
+        });
+        let (stripped, _) = strip_asset_manifests(&db, &store, &doc, Activate::Yes).unwrap();
+        db.kv_set("database/database.bin", &encode_risu_save_legacy(&stripped)).unwrap();
+        store.get_live_descriptor("character", "c1").expect("descriptor").id
+    };
+
+    let jwt = jwt_for(&save);
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+    let sess = http_json(
+        &server.addr,
+        "POST",
+        "/api/session",
+        &[("risu-auth", jwt.as_str()), ("x-session-id", "man-sess")],
+        b"{}",
+    );
+    assert_eq!(sess["ok"], true);
+    let auth_sess = [("risu-auth", jwt.as_str()), ("x-session-id", "man-sess"), ("content-type", "application/json")];
+
+    let patch_ok = http_json(
+        &server.addr,
+        "PATCH",
+        "/api/asset-manifests/owner/character/c1",
+        &auth_sess,
+        serde_json::json!({
+            "expectedManifestId": base_manifest_id,
+            "operations": [{ "type": "append", "item": ["b.png", "", "png"] }]
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let updated_id = patch_ok["id"].as_str().expect("updated manifest id").to_string();
+    assert_ne!(updated_id, base_manifest_id);
+
+    // Repeating with stale expectedManifestId must return 409 Conflict with live descriptor.
+    let conflict = http_exchange(
+        &server.addr,
+        "PATCH",
+        "/api/asset-manifests/owner/character/c1",
+        &auth_sess,
+        serde_json::json!({
+            "expectedManifestId": base_manifest_id,
+            "operations": [{ "type": "append", "item": ["c.png", "", "png"] }]
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(conflict.status, 409, "stale expectedManifestId must conflict: {}", String::from_utf8_lossy(&conflict.body));
+    let conflict_json: serde_json::Value = serde_json::from_slice(&conflict.body).unwrap();
+    assert_eq!(conflict_json["current"]["id"], updated_id);
+
+    // expectedKind enforced in hydrate_asset_manifests even when ownerKind is omitted, and null sha256 fails.
+    let temp2 = TempDir::new("manifests-kind");
+    let save2 = temp2.path().join("save");
+    fs::create_dir_all(&save2).unwrap();
+    let db2 = Arc::new(pocketrisu_server::db::open_db(&save2).unwrap());
+    let store2 = ManifestStore::new(db2);
+    let char_desc = store2
+        .put_manifest("character", "char-1", &serde_json::json!([["hero.png", "p", "png"]]), Activate::Yes)
+        .unwrap();
+    let wrong_slot_doc = serde_json::json!({
+        "modules": [{
+            "id": "m1",
+            "name": "Mod1",
+            "assetManifest": {
+                "version": 1,
+                "id": char_desc.id,
+                "sha256": char_desc.sha256,
+                "count": 1
+            }
+        }]
+    });
+    assert!(
+        hydrate_asset_manifests(&store2, &wrong_slot_doc).is_err(),
+        "module slot referencing a character manifest with omitted ownerKind must be rejected"
+    );
+    let null_sha_doc = serde_json::json!({
+        "characters": [{
+            "chaId": "char-1",
+            "additionalAssetManifest": {
+                "version": 1,
+                "id": char_desc.id,
+                "sha256": null,
+                "count": 1
+            }
+        }]
+    });
+    assert!(
+        hydrate_asset_manifests(&store2, &null_sha_doc).is_err(),
+        "non-string null sha256 in descriptor must be rejected"
+    );
+}
+
+#[test]
+fn public_stats_and_supporters_reject_non_object_upstream_json() {
+    use std::sync::atomic::AtomicUsize;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock update upstream");
+    let mock_addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t_stop = Arc::clone(&stop);
+    let supporter_hits = Arc::new(AtomicUsize::new(0));
+    let t_hits = Arc::clone(&supporter_hits);
+    let worker = thread::spawn(move || {
+        while !t_stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+                    let body = if path == "/api/public-stats" {
+                        "[1,2,3]".to_string()
+                    } else if path == "/supporters" {
+                        if t_hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                            "[\"bad-array\"]".to_string()
+                        } else {
+                            r#"{"enabled":true,"updatedAt":null,"tiers":[],"buckets":[],"supporters":[]}"#.to_string()
+                        }
+                    } else {
+                        "{}".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+    });
+
+    let temp = TempDir::new("non-object-json");
+    let save = temp.path().join("save");
+    fs::create_dir_all(&save).unwrap();
+    let update_url = format!("http://{mock_addr}/check");
+    let server = RunningServer::spawn_with(
+        &["--port", "0", "--save", save.to_str().unwrap()],
+        None,
+        &[("RISU_UPDATE_URL", &update_url)],
+    );
+
+    let stats_resp = server.request("GET", "/api/public-stats");
+    assert_eq!(stats_resp.status, 502, "non-object public-stats JSON must return 502: {:?}", stats_resp.body);
+
+    let supp_bad = server.request("GET", "/api/supporters");
+    assert_eq!(supp_bad.status, 502, "non-object supporters JSON must return 502: {:?}", supp_bad.body);
+
+    // Confirm 502 response was not cached and subsequent valid object returns 200.
+    let supp_ok = server.request("GET", "/api/supporters");
+    assert_eq!(supp_ok.status, 200, "subsequent valid supporters JSON must succeed: {:?}", supp_ok.body);
+    let parsed: serde_json::Value = serde_json::from_str(&supp_ok.body).unwrap();
+    assert_eq!(parsed["enabled"], true);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = worker.join();
+}
+
+#[test]
+fn remaining_409_mutual_exclusion_gates() {
+    use pocketrisu_server::risu_save::encode_risu_save_legacy;
+    use pocketrisu_server::routes::build_app;
+    use pocketrisu_server::state::AppState;
+
+    // 1. Live streaming POST /api/backup/import holds import_in_progress=true without holding patch_lock.
+    let temp = TempDir::new("gates-409");
+    let save = temp.path().join("save");
+    let bkp_dir = temp.path().join("backups");
+    fs::create_dir_all(&save).unwrap();
+    fs::create_dir_all(&bkp_dir).unwrap();
+    let doc = serde_json::json!({
+        "formatversion": 2,
+        "characters": [{ "chaId": "c1", "name": "Alice", "chats": [] }]
+    });
+    let encoded_db = encode_risu_save_legacy(&doc);
+    {
+        let db = pocketrisu_server::db::open_db(&save).unwrap();
+        db.kv_set("database/database.bin", &encoded_db).unwrap();
+        db.kv_set("config/server-backup-path", bkp_dir.to_str().unwrap().as_bytes()).unwrap();
+    }
+    let jwt = jwt_for(&save);
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+    let sess = http_json(
+        &server.addr,
+        "POST",
+        "/api/session",
+        &[("risu-auth", jwt.as_str()), ("x-session-id", "gate-sess")],
+        b"{}",
+    );
+    assert_eq!(sess["ok"], true);
+
+    let mut import_stream = TcpStream::connect_timeout(&server.addr, Duration::from_secs(5)).expect("connect import");
+    let mut partial_frame = Vec::new();
+    partial_frame.extend_from_slice(&5u32.to_le_bytes());
+    partial_frame.extend_from_slice(b"a.png");
+    partial_frame.extend_from_slice(&4096u32.to_le_bytes());
+    partial_frame.extend_from_slice(b"PARTIAL");
+    let total_cl = 4 + 5 + 4 + 4096;
+    let req_head = format!(
+        "POST /api/backup/import HTTP/1.1\r\nHost: {}\r\nrisu-auth: {}\r\nx-session-id: gate-sess\r\nContent-Type: application/octet-stream\r\nContent-Length: {total_cl}\r\n\r\n",
+        server.addr, jwt
+    );
+    import_stream.write_all(req_head.as_bytes()).unwrap();
+    import_stream.write_all(&partial_frame).unwrap();
+    import_stream.flush().unwrap();
+
+    let db_hex = hex_str("database/database.bin");
+    let mut active = false;
+    for _ in 0..40 {
+        let probe = http_exchange(
+            &server.addr,
+            "GET",
+            "/api/read",
+            &[("risu-auth", jwt.as_str()), ("file-path", db_hex.as_str())],
+            b"",
+        );
+        if probe.status == 409 {
+            active = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(active, "streaming import did not activate import_in_progress gate");
+
+    type GatedCall<'a> = (&'a str, &'a str, Vec<(&'a str, String)>, &'a [u8]);
+    let gated_calls: Vec<GatedCall<'_>> = vec![
+        ("GET", "/api/backup/export", vec![("risu-auth", jwt.clone())], b""),
+        ("GET", "/api/read", vec![("risu-auth", jwt.clone()), ("file-path", db_hex.clone())], b""),
+        ("POST", "/api/write", vec![("risu-auth", jwt.clone()), ("x-session-id", "gate-sess".into()), ("file-path", db_hex.clone()), ("content-type", "application/octet-stream".into())], &encoded_db),
+        ("POST", "/api/db/wal-checkpoint", vec![("risu-auth", jwt.clone()), ("content-type", "application/json".into())], b"{}"),
+        ("POST", "/api/db/assets/purge-orphans", vec![("risu-auth", jwt.clone()), ("x-session-id", "gate-sess".into()), ("content-type", "application/json".into())], b"{}"),
+        ("POST", "/api/db/assets/auto-sweep", vec![("risu-auth", jwt.clone()), ("x-session-id", "gate-sess".into()), ("content-type", "application/json".into())], b"{}"),
+        ("POST", "/api/db/archive/purge-orphans", vec![("risu-auth", jwt.clone()), ("x-session-id", "gate-sess".into()), ("content-type", "application/json".into())], b"{}"),
+        ("POST", "/api/characters/c1/archive", vec![("risu-auth", jwt.clone()), ("x-session-id", "gate-sess".into()), ("content-type", "application/json".into())], b"{}"),
+        ("POST", "/api/characters/archive-batch", vec![("risu-auth", jwt.clone()), ("x-session-id", "gate-sess".into()), ("content-type", "application/json".into())], br#"{"chaIds":["c1"]}"#),
+        ("POST", "/api/characters/c1/activate", vec![("risu-auth", jwt.clone()), ("x-session-id", "gate-sess".into()), ("content-type", "application/json".into())], b"{}"),
+        ("DELETE", "/api/characters/c1/archive", vec![("risu-auth", jwt.clone()), ("x-session-id", "gate-sess".into())], b""),
+        ("POST", "/api/db/snapshots/restore", vec![("risu-auth", jwt.clone()), ("x-session-id", "gate-sess".into()), ("content-type", "application/json".into())], br#"{"filename":"s1"}"#),
+        ("POST", "/api/db/optimize", vec![("risu-auth", jwt.clone()), ("x-session-id", "gate-sess".into())], b""),
+        ("POST", "/api/backup/server/restore", vec![("risu-auth", jwt.clone()), ("x-session-id", "gate-sess".into()), ("content-type", "application/json".into())], br#"{"filename":"b1.risup"}"#),
+        ("POST", "/api/migrate/save-folder/execute", vec![("risu-auth", jwt.clone()), ("x-session-id", "gate-sess".into()), ("content-type", "application/json".into())], br#"{"path":"/tmp"}"#),
+        ("POST", "/api/migrate/save-folder/upload", vec![("risu-auth", jwt.clone()), ("x-session-id", "gate-sess".into()), ("content-type", "application/zip".into())], b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"),
+    ];
+    for (method, path, hdrs, body) in &gated_calls {
+        let refs: Vec<(&str, &str)> = hdrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let resp = http_exchange(&server.addr, method, path, &refs, body);
+        assert_eq!(resp.status, 409, "{method} {path} must return 409 during import_in_progress: {}", String::from_utf8_lossy(&resp.body));
+    }
+    drop(import_stream);
+
+    // 2. Confirm inlay_compress and server_backup_in_progress flags trigger the same 409 gates cleanly.
+    let temp2 = TempDir::new("gates-flags");
+    let save2 = temp2.path().join("save");
+    fs::create_dir_all(&save2).unwrap();
+    {
+        let db2 = pocketrisu_server::db::open_db(&save2).unwrap();
+        db2.kv_set("database/database.bin", &encoded_db).unwrap();
+    }
+    let jwt2 = jwt_for(&save2);
+    let db2 = Arc::new(pocketrisu_server::db::open_db(&save2).unwrap());
+    let state2 = AppState::new(db2, save2.clone(), None);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let app_addr = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_app(state2.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await;
+        });
+        addr
+    });
+    let sess2 = http_json(
+        &app_addr,
+        "POST",
+        "/api/session",
+        &[("risu-auth", jwt2.as_str()), ("x-session-id", "flag-sess")],
+        b"{}",
+    );
+    assert_eq!(sess2["ok"], true);
+
+    for flag_name in ["inlay_compress", "server_backup_in_progress"] {
+        if flag_name == "inlay_compress" {
+            state2.inlay_compress.store(true, Ordering::Release);
+        } else {
+            state2.server_backup_in_progress.store(true, Ordering::Release);
+        }
+        for (method, path, extra_hdrs, body) in [
+            ("GET", "/api/backup/export", vec![], b"" as &[u8]),
+            ("GET", "/api/read", vec![("file-path", db_hex.as_str())], b""),
+            ("POST", "/api/write", vec![("x-session-id", "flag-sess"), ("file-path", db_hex.as_str()), ("content-type", "application/octet-stream")], &encoded_db),
+            ("POST", "/api/db/wal-checkpoint", vec![], b""),
+            ("POST", "/api/db/optimize", vec![("x-session-id", "flag-sess")], b""),
+            ("POST", "/api/db/snapshots/restore", vec![("x-session-id", "flag-sess"), ("content-type", "application/json")], br#"{"filename":"s1"}"#),
+            ("POST", "/api/backup/server/restore", vec![("x-session-id", "flag-sess"), ("content-type", "application/json")], br#"{"filename":"b1.risup"}"#),
+            ("POST", "/api/migrate/save-folder/upload", vec![("x-session-id", "flag-sess"), ("content-type", "application/zip")], b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"),
+        ] {
+            let mut hdrs = vec![("risu-auth", jwt2.as_str())];
+            hdrs.extend(extra_hdrs);
+            let resp = http_exchange(&app_addr, method, path, &hdrs, body);
+            assert_eq!(resp.status, 409, "{method} {path} must return 409 while {flag_name} active");
+        }
+        state2.inlay_compress.store(false, Ordering::Release);
+        state2.server_backup_in_progress.store(false, Ordering::Release);
+    }
 }

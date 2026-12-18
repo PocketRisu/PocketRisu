@@ -3,6 +3,7 @@
 
 use crate::db::{prefix_range, Db};
 use base64::Engine;
+use rusqlite::OptionalExtension;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -49,6 +50,20 @@ fn serialize_value(value: &Value) -> Vec<u8> {
     serde_json::to_vec(value).unwrap_or_else(|_| b"null".to_vec())
 }
 
+fn validate_snapshot_id(snapshot_id: &str) -> rusqlite::Result<()> {
+    if snapshot_id.is_empty() || snapshot_id.contains('/') || snapshot_id.contains('\0') {
+        return Err(rusqlite::Error::InvalidParameterName(format!(
+            "Invalid plugin-storage snapshot id: {snapshot_id}"
+        )));
+    }
+    Ok(())
+}
+
+pub enum PluginKvOp {
+    Set(String, Value),
+    Remove(String),
+}
+
 pub struct PluginStorage;
 
 impl PluginStorage {
@@ -78,6 +93,34 @@ impl PluginStorage {
 
     pub fn remove_all(db: &Db) -> rusqlite::Result<()> {
         db.clear_entities(&[PREFIX])
+    }
+
+    pub fn apply_ops(db: &Db, ops: &[PluginKvOp]) -> rusqlite::Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let now = crate::state::now_ms() as i64;
+        db.with(|c| {
+            let tx = c.transaction()?;
+            {
+                let mut del_stmt = tx.prepare_cached("DELETE FROM kv WHERE key = ?1")?;
+                let mut set_stmt = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO kv(key, value, updated_at) VALUES(?1, ?2, ?3)",
+                )?;
+                for op in ops {
+                    match op {
+                        PluginKvOp::Remove(key) => {
+                            del_stmt.execute(rusqlite::params![kv_key_for(key)])?;
+                        }
+                        PluginKvOp::Set(key, value) => {
+                            set_stmt.execute(rusqlite::params![kv_key_for(key), serialize_value(value), now])?;
+                        }
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     pub fn is_migrated(db: &Db) -> bool {
@@ -112,57 +155,68 @@ impl PluginStorage {
         out
     }
 
-    pub fn snapshot_to(db: &Db, snapshot_id: &str) -> rusqlite::Result<()> {
+    pub fn snapshot_to_tx(tx: &rusqlite::Transaction<'_>, snapshot_id: &str, now: i64) -> rusqlite::Result<()> {
+        validate_snapshot_id(snapshot_id)?;
         // Drop legacy-layout copies of the same id, scan live plugin rows, write blobs + map in one tx.
-        let now = crate::state::now_ms() as i64;
         let legacy_prefix = snapshot_prefix_for(snapshot_id);
         let (legacy_start, legacy_end) = prefix_range(&legacy_prefix);
         let (live_start, live_end) = prefix_range(PREFIX);
+        tx.execute(
+            "DELETE FROM kv WHERE key >= ?1 AND key < ?2",
+            rusqlite::params![legacy_start, legacy_end],
+        )?;
+        let rows: Vec<(String, Vec<u8>)> = {
+            let mut stmt = tx.prepare("SELECT key, value FROM kv WHERE key >= ?1 AND key < ?2 ORDER BY key")?;
+            let iter = stmt.query_map(rusqlite::params![live_start, live_end], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?;
+            iter.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut entries: Vec<(String, String)> = Vec::new();
+        let mut marker: Option<String> = None;
+        {
+            let mut blob_stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO kv(key, value, updated_at) VALUES(?,?,?)",
+            )?;
+            for (key, raw) in rows {
+                if key == MIGRATED_MARKER_KEY {
+                    marker = Some(String::from_utf8_lossy(&raw).into_owned());
+                    continue;
+                }
+                let sha = crate::risu_save::sha256_hex(&raw);
+                blob_stmt.execute(rusqlite::params![blob_key_for(&sha), raw, now])?;
+                entries.push((key.strip_prefix(PREFIX).unwrap_or(&key).to_string(), sha));
+            }
+        }
+        let map = serde_json::json!({
+            "v": SNAPSHOT_MAP_VERSION,
+            "marker": marker,
+            "entries": entries,
+        });
+        let map_bytes = serde_json::to_vec(&map).unwrap();
+        tx.prepare_cached("INSERT OR REPLACE INTO kv(key, value, updated_at) VALUES(?,?,?)")?
+            .execute(rusqlite::params![snapshot_map_key_for(snapshot_id), map_bytes, now])?;
+        Ok(())
+    }
+
+    pub fn snapshot_to(db: &Db, snapshot_id: &str) -> rusqlite::Result<()> {
+        validate_snapshot_id(snapshot_id)?;
+        let now = crate::state::now_ms() as i64;
         db.with(|c| {
             let tx = c.transaction()?;
-            tx.execute(
-                "DELETE FROM kv WHERE key >= ?1 AND key < ?2",
-                rusqlite::params![legacy_start, legacy_end],
-            )?;
-            let rows: Vec<(String, Vec<u8>)> = {
-                let mut stmt = tx.prepare("SELECT key, value FROM kv WHERE key >= ?1 AND key < ?2 ORDER BY key")?;
-                let iter = stmt.query_map(rusqlite::params![live_start, live_end], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-                })?;
-                iter.collect::<rusqlite::Result<Vec<_>>>()?
-            };
-            let mut entries: Vec<(String, String)> = Vec::new();
-            let mut marker: Option<String> = None;
-            {
-                let mut blob_stmt = tx.prepare_cached(
-                    "INSERT OR IGNORE INTO kv(key, value, updated_at) VALUES(?,?,?)",
-                )?;
-                for (key, raw) in rows {
-                    if key == MIGRATED_MARKER_KEY {
-                        marker = Some(String::from_utf8_lossy(&raw).into_owned());
-                        continue;
-                    }
-                    let sha = crate::risu_save::sha256_hex(&raw);
-                    blob_stmt.execute(rusqlite::params![blob_key_for(&sha), raw, now])?;
-                    entries.push((key.strip_prefix(PREFIX).unwrap_or(&key).to_string(), sha));
-                }
-            }
-            let map = serde_json::json!({
-                "v": SNAPSHOT_MAP_VERSION,
-                "marker": marker,
-                "entries": entries,
-            });
-            let map_bytes = serde_json::to_vec(&map).unwrap();
-            tx.prepare_cached("INSERT OR REPLACE INTO kv(key, value, updated_at) VALUES(?,?,?)")?
-                .execute(rusqlite::params![snapshot_map_key_for(snapshot_id), map_bytes, now])?;
+            Self::snapshot_to_tx(&tx, snapshot_id, now)?;
             tx.commit()?;
             Ok(())
         })
     }
 
-    pub fn restore_from(db: &Db, snapshot_id: &str) -> rusqlite::Result<()> {
+    pub fn restore_from_tx(tx: &rusqlite::Transaction<'_>, snapshot_id: &str, now: i64) -> rusqlite::Result<()> {
+        validate_snapshot_id(snapshot_id)?;
         let map_key = snapshot_map_key_for(snapshot_id);
-        let map = match db.kv_get(&map_key) {
+        let raw_map: Option<Vec<u8>> = tx
+            .query_row("SELECT value FROM kv WHERE key = ?1", rusqlite::params![map_key], |r| r.get(0))
+            .optional()?;
+        let map = match raw_map {
             Some(raw) => {
                 let parsed = serde_json::from_slice::<Value>(&raw).map_err(|e| {
                     rusqlite::Error::ToSqlConversionFailure(
@@ -173,63 +227,74 @@ impl PluginStorage {
             }
             None => None,
         };
-        let now = crate::state::now_ms() as i64;
         let (live_start, live_end) = prefix_range(PREFIX);
-        db.with(|c| {
-            let tx = c.transaction()?;
+        tx.execute(
+            "DELETE FROM kv WHERE key >= ?1 AND key < ?2",
+            rusqlite::params![live_start, live_end],
+        )?;
+        let Some(map) = map else {
+            // Legacy layout: copied rows under the snapshot prefix.
+            let from = snapshot_prefix_for(snapshot_id);
+            let (from_start, from_end) = prefix_range(&from);
             tx.execute(
-                "DELETE FROM kv WHERE key >= ?1 AND key < ?2",
-                rusqlite::params![live_start, live_end],
+                "INSERT OR REPLACE INTO kv(key, value, updated_at)
+                 SELECT ?1 || substr(key, ?2), value, updated_at FROM kv WHERE key >= ?3 AND key < ?4",
+                rusqlite::params![PREFIX, from.len() as i64 + 1, from_start, from_end],
             )?;
-            let Some(map) = map else {
-                // Legacy layout: copied rows under the snapshot prefix.
-                let from = snapshot_prefix_for(snapshot_id);
-                let (from_start, from_end) = prefix_range(&from);
-                tx.execute(
-                    "INSERT OR REPLACE INTO kv(key, value, updated_at)
-                     SELECT ?1 || substr(key, ?2), value, updated_at FROM kv WHERE key >= ?3 AND key < ?4",
-                    rusqlite::params![PREFIX, from.len() as i64 + 1, from_start, from_end],
-                )?;
-                tx.commit()?;
-                return Ok(());
-            };
-            let entries = map.get("entries").and_then(|e| e.as_array()).ok_or_else(|| {
-                rusqlite::Error::ToSqlConversionFailure(
-                    format!("plugin-storage snapshot {snapshot_id}: missing entries array").into(),
-                )
-            })?;
-            {
-                let mut copy_stmt = tx.prepare_cached(
-                    "INSERT OR REPLACE INTO kv(key, value, updated_at) SELECT ?1, value, ?2 FROM kv WHERE key = ?3",
-                )?;
-                for entry in entries {
-                    let enc = entry.get(0).and_then(|v| v.as_str()).unwrap_or("");
-                    let sha = entry.get(1).and_then(|v| v.as_str()).unwrap_or("");
-                    let copied = copy_stmt.execute(rusqlite::params![format!("{PREFIX}{enc}"), now, blob_key_for(sha)])?;
-                    if copied != 1 {
-                        return Err(rusqlite::Error::ToSqlConversionFailure(
-                            format!("plugin-storage snapshot {snapshot_id}: blob {sha} missing for key {enc}").into(),
-                        ));
-                    }
+            return Ok(());
+        };
+        let entries = map.get("entries").and_then(|e| e.as_array()).ok_or_else(|| {
+            rusqlite::Error::ToSqlConversionFailure(
+                format!("plugin-storage snapshot {snapshot_id}: missing entries array").into(),
+            )
+        })?;
+        {
+            let mut copy_stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO kv(key, value, updated_at) SELECT ?1, value, ?2 FROM kv WHERE key = ?3",
+            )?;
+            for entry in entries {
+                let enc = entry.get(0).and_then(|v| v.as_str()).unwrap_or("");
+                let sha = entry.get(1).and_then(|v| v.as_str()).unwrap_or("");
+                let copied = copy_stmt.execute(rusqlite::params![format!("{PREFIX}{enc}"), now, blob_key_for(sha)])?;
+                if copied != 1 {
+                    return Err(rusqlite::Error::ToSqlConversionFailure(
+                        format!("plugin-storage snapshot {snapshot_id}: blob {sha} missing for key {enc}").into(),
+                    ));
                 }
             }
-            if let Some(marker) = map.get("marker").and_then(|m| m.as_str()) {
-                tx.prepare_cached("INSERT OR REPLACE INTO kv(key, value, updated_at) VALUES(?,?,?)")?
-                    .execute(rusqlite::params![MIGRATED_MARKER_KEY, marker.as_bytes(), now])?;
-            }
+        }
+        if let Some(marker) = map.get("marker").and_then(|m| m.as_str()) {
+            tx.prepare_cached("INSERT OR REPLACE INTO kv(key, value, updated_at) VALUES(?,?,?)")?
+                .execute(rusqlite::params![MIGRATED_MARKER_KEY, marker.as_bytes(), now])?;
+        }
+        Ok(())
+    }
+
+    pub fn restore_from(db: &Db, snapshot_id: &str) -> rusqlite::Result<()> {
+        validate_snapshot_id(snapshot_id)?;
+        let now = crate::state::now_ms() as i64;
+        db.with(|c| {
+            let tx = c.transaction()?;
+            Self::restore_from_tx(&tx, snapshot_id, now)?;
             tx.commit()?;
             Ok(())
         })
     }
 
-    pub fn drop_snapshot(db: &Db, snapshot_id: &str) -> rusqlite::Result<usize> {
+    pub fn drop_snapshot_tx(tx: &rusqlite::Transaction<'_>, snapshot_id: &str) -> rusqlite::Result<usize> {
+        validate_snapshot_id(snapshot_id)?;
         let legacy_prefix = snapshot_prefix_for(snapshot_id);
         let (legacy_start, legacy_end) = prefix_range(&legacy_prefix);
+        tx.execute("DELETE FROM kv WHERE key = ?1", rusqlite::params![snapshot_map_key_for(snapshot_id)])?;
+        tx.execute("DELETE FROM kv WHERE key >= ?1 AND key < ?2", rusqlite::params![legacy_start, legacy_end])?;
+        Self::gc_blobs_in_tx(tx)
+    }
+
+    pub fn drop_snapshot(db: &Db, snapshot_id: &str) -> rusqlite::Result<usize> {
+        validate_snapshot_id(snapshot_id)?;
         db.with(|c| {
             let tx = c.transaction()?;
-            tx.execute("DELETE FROM kv WHERE key = ?1", rusqlite::params![snapshot_map_key_for(snapshot_id)])?;
-            tx.execute("DELETE FROM kv WHERE key >= ?1 AND key < ?2", rusqlite::params![legacy_start, legacy_end])?;
-            let removed = Self::gc_blobs_in_tx(&tx)?;
+            let removed = Self::drop_snapshot_tx(&tx, snapshot_id)?;
             tx.commit()?;
             Ok(removed)
         })
@@ -571,6 +636,13 @@ mod tests {
         db.kv_set(&snapshot_map_key_for("corrupt"), b"not-json").unwrap();
         assert!(PluginStorage::gc_blobs(&db).is_err());
         assert!(db.kv_get(&blob_key_for(&orphan_sha)).is_some());
+
+        // Reject invalid snapshot_id values across snapshot_to, restore_from, and drop_snapshot.
+        for bad_id in ["", "a/b", "a\0b"] {
+            assert!(PluginStorage::snapshot_to(&db, bad_id).is_err());
+            assert!(PluginStorage::restore_from(&db, bad_id).is_err());
+            assert!(PluginStorage::drop_snapshot(&db, bad_id).is_err());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

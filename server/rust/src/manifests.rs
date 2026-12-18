@@ -6,8 +6,8 @@ use crate::db::{Db, SharedDb};
 use crate::risu_save::{manifest_decode_items, manifest_encode_items, sha256_hex};
 use rusqlite::params;
 use serde_json::Value;
-use std::collections::HashSet;
-use std::sync::{Mutex, PoisonError};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
 
 pub const MANIFEST_FORMAT_VERSION: i64 = 1;
 const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -58,6 +58,64 @@ pub fn string_distance(a: &str, b: &str) -> usize {
         previous = current;
     }
     previous[bv.len()]
+}
+
+fn bounded_levenshtein(
+    av: &[char],
+    bv: &[char],
+    max_dist: usize,
+    prev: &mut Vec<usize>,
+    curr: &mut Vec<usize>,
+) -> Option<usize> {
+    let n = av.len();
+    let m = bv.len();
+    if n.abs_diff(m) > max_dist {
+        return None;
+    }
+    if n == 0 {
+        return (m <= max_dist).then_some(m);
+    }
+    if m == 0 {
+        return (n <= max_dist).then_some(n);
+    }
+    if av == bv {
+        return Some(0);
+    }
+    let inf = max_dist + 1;
+    prev.clear();
+    prev.resize(m + 1, inf);
+    curr.clear();
+    curr.resize(m + 1, inf);
+    for (j, slot) in prev.iter_mut().enumerate().take(m.min(max_dist) + 1) {
+        *slot = j;
+    }
+    for i in 1..=n {
+        let j_lo = i.saturating_sub(max_dist).max(1);
+        let j_hi = i.saturating_add(max_dist).min(m);
+        if j_lo > j_hi {
+            return None;
+        }
+        curr[j_lo - 1] = if j_lo == 1 { i } else { inf };
+        if j_hi < m {
+            curr[j_hi + 1] = inf;
+        }
+        let mut row_min = inf;
+        for j in j_lo..=j_hi {
+            let cost = usize::from(av[i - 1] != bv[j - 1]);
+            let val = (curr[j - 1] + 1)
+                .min(prev[j] + 1)
+                .min(prev[j - 1] + cost);
+            curr[j] = val;
+            if val < row_min {
+                row_min = val;
+            }
+        }
+        if row_min > max_dist {
+            return None;
+        }
+        std::mem::swap(prev, curr);
+    }
+    (prev[m] <= max_dist).then_some(prev[m])
 }
 
 pub fn manifest_id_for(kind: &str, owner_id: &str, content_hash: &str) -> String {
@@ -133,9 +191,43 @@ fn descriptor_from_row(row: &rusqlite::Row) -> rusqlite::Result<Descriptor> {
 }
 
 #[derive(Clone)]
+struct FuzzyCandidate {
+    trimmed: String,
+    chars: Vec<char>,
+    path: String,
+}
+
+#[derive(Clone)]
+struct NormalizedManifest {
+    exact: HashMap<String, Value>,
+    fuzzy: Vec<FuzzyCandidate>,
+}
+
+fn build_normalized_manifest(items: &Value) -> NormalizedManifest {
+    let mut exact: HashMap<String, Value> = HashMap::new();
+    let mut fuzzy: Vec<FuzzyCandidate> = Vec::new();
+    let mut seen_trimmed: HashSet<String> = HashSet::new();
+    if let Some(arr) = items.as_array() {
+        for item in arr {
+            let raw_name = item[0].as_str().unwrap_or("");
+            let lower = raw_name.to_lowercase();
+            exact.entry(lower.clone()).or_insert_with(|| item[1].clone());
+            let trimmed = trim_asset_name(&lower);
+            if seen_trimmed.insert(trimmed.clone()) {
+                let chars: Vec<char> = trimmed.chars().collect();
+                let path = item[1].as_str().unwrap_or("").to_string();
+                fuzzy.push(FuzzyCandidate { trimmed, chars, path });
+            }
+        }
+    }
+    NormalizedManifest { exact, fuzzy }
+}
+
+#[derive(Clone)]
 pub struct CachedItems {
     items: Value,
     raw_bytes: usize,
+    normalized: Arc<NormalizedManifest>,
 }
 
 pub struct ManifestStore {
@@ -218,6 +310,9 @@ fn decode_and_validate_row(
     if manifest_id != expected_id {
         return Err(format!("Asset manifest identity mismatch: {manifest_id}").into());
     }
+    if raw_bytes < 2 || raw_bytes > crate::risu_save::MAX_EXPANDED_BYTES as i64 || item_count < 0 {
+        return Err(format!("Asset manifest metadata out of bounds: {manifest_id}").into());
+    }
     let (items, decoded_bytes) = manifest_decode_items(payload, content_hash)?;
     assert_items(&items)?;
     if (items.as_array().unwrap().len() as i64) != item_count || decoded_bytes as i64 != raw_bytes {
@@ -282,7 +377,7 @@ impl ManifestStore {
         store
     }
 
-    fn cache_insert(&self, manifest_id: &str, items: &Value, raw_bytes: usize) {
+    fn cache_insert_with_norm(&self, manifest_id: &str, items: &Value, raw_bytes: usize, normalized: Arc<NormalizedManifest>) {
         let mut cache = lock(&self.cache);
         if cache.max_bytes == 0 || raw_bytes > cache.max_bytes {
             return;
@@ -291,12 +386,17 @@ impl ManifestStore {
             cache.bytes = cache.bytes.saturating_sub(old.raw_bytes);
         }
         cache.bytes += raw_bytes;
-        cache.entries.insert(manifest_id.to_string(), CachedItems { items: items.clone(), raw_bytes });
+        cache.entries.insert(manifest_id.to_string(), CachedItems { items: items.clone(), raw_bytes, normalized });
         while cache.bytes > cache.max_bytes && !cache.entries.is_empty() {
             if let Some((_, oldest)) = cache.entries.shift_remove_index(0) {
                 cache.bytes = cache.bytes.saturating_sub(oldest.raw_bytes);
             }
         }
+    }
+
+    fn cache_insert(&self, manifest_id: &str, items: &Value, raw_bytes: usize) {
+        let normalized = Arc::new(build_normalized_manifest(items));
+        self.cache_insert_with_norm(manifest_id, items, raw_bytes, normalized);
     }
 
     fn cache_evict(&self, ids: &[String]) {
@@ -311,12 +411,12 @@ impl ManifestStore {
         }
     }
 
-    fn load_items_shared(&self, manifest_id: &str) -> Option<Value> {
+    fn load_items_shared_with_norm(&self, manifest_id: &str) -> Option<(Value, Arc<NormalizedManifest>)> {
         {
             let mut cache = lock(&self.cache);
             if let Some(entry) = cache.entries.shift_remove(manifest_id) {
                 cache.entries.insert(manifest_id.to_string(), entry.clone());
-                return Some(entry.items);
+                return Some((entry.items, entry.normalized));
             }
         }
         let row = self.db.with(|c| {
@@ -340,8 +440,13 @@ impl ManifestStore {
         }).ok()?;
         let (mid, version, kind, owner, hash, raw_bytes, count, payload) = row;
         let (items, decoded_bytes) = decode_and_validate_row(&mid, version, &kind, &owner, &hash, raw_bytes, count, &payload).ok()?;
-        self.cache_insert(manifest_id, &items, decoded_bytes);
-        Some(items)
+        let normalized = Arc::new(build_normalized_manifest(&items));
+        self.cache_insert_with_norm(manifest_id, &items, decoded_bytes, Arc::clone(&normalized));
+        Some((items, normalized))
+    }
+
+    fn load_items_shared(&self, manifest_id: &str) -> Option<Value> {
+        self.load_items_shared_with_norm(manifest_id).map(|(items, _)| items)
     }
 
     fn load_verified_descriptor_items(
@@ -438,6 +543,94 @@ impl ManifestStore {
         self.load_items(&descriptor.id)
     }
 
+    fn put_manifest_tx(
+        tx: &rusqlite::Transaction<'_>,
+        kind: &str,
+        owner_id: &str,
+        items: &Value,
+        activate: Activate,
+        now: i64,
+    ) -> Result<(Descriptor, Vec<String>, usize), StoreError> {
+        assert_items(items)?;
+        let count = items.as_array().unwrap().len() as i64;
+        let (raw, payload, hash) = manifest_encode_items(items)?;
+        let manifest_id = manifest_id_for(kind, owner_id, &hash);
+        tx.execute(
+            "INSERT OR IGNORE INTO asset_manifests
+             (manifest_id, owner_kind, owner_id, format_version, item_count, content_hash, raw_bytes, payload, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![manifest_id, kind, owner_id, MANIFEST_FORMAT_VERSION, count, hash, raw.len() as i64, payload, now],
+        )?;
+        let found = tx.query_row(
+            "SELECT manifest_id, format_version, owner_kind, owner_id, content_hash, raw_bytes, item_count, payload
+             FROM asset_manifests WHERE manifest_id = ?",
+            params![manifest_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, Vec<u8>>(7)?,
+                ))
+            },
+        )?;
+        let (_, s_version, s_kind, s_owner, s_hash, raw_bytes, s_count, s_payload) = found;
+        decode_and_validate_row(&manifest_id, s_version, &s_kind, &s_owner, &s_hash, raw_bytes, s_count, &s_payload)?;
+        if s_kind != kind || s_owner != owner_id || s_hash != hash {
+            return Err(format!("Asset manifest owner mismatch: {manifest_id}").into());
+        }
+        let mut stale = Vec::new();
+        let mut live_unchanged = None;
+        match activate {
+            Activate::Reconcile => {
+                let live = tx
+                    .query_row(
+                        "SELECT l.manifest_id, m.format_version, m.item_count, m.content_hash, l.owner_kind, l.owner_id
+                         FROM asset_manifest_live l
+                         JOIN asset_manifests m ON m.manifest_id = l.manifest_id
+                         WHERE l.owner_kind = ?1 AND l.owner_id = ?2",
+                        params![kind, owner_id],
+                        descriptor_from_row,
+                    )
+                    .ok();
+                if live.as_ref().map(|l| l.id.as_str()) == Some(manifest_id.as_str()) {
+                    live_unchanged = live;
+                } else {
+                    stale = Self::activate_tx(tx, kind, owner_id, &manifest_id, now)?;
+                }
+            }
+            Activate::Yes => {
+                stale = Self::activate_tx(tx, kind, owner_id, &manifest_id, now)?;
+            }
+            Activate::No => {}
+        }
+        if live_unchanged.is_none() {
+            tx.execute(
+                "INSERT INTO asset_manifest_migration
+                 (owner_kind, owner_id, manifest_id, source_hash, item_count, status, error, updated_at)
+                 VALUES (?, ?, ?, ?, ?, 'verified', NULL, ?)
+                 ON CONFLICT(owner_kind, owner_id) DO UPDATE SET
+                   manifest_id = excluded.manifest_id, source_hash = excluded.source_hash,
+                   item_count = excluded.item_count, status = excluded.status,
+                   error = excluded.error, updated_at = excluded.updated_at",
+                params![kind, owner_id, manifest_id, hash, count, now],
+            )?;
+        }
+        let descriptor = live_unchanged.unwrap_or(Descriptor {
+            id: manifest_id,
+            version: MANIFEST_FORMAT_VERSION,
+            count,
+            sha256: hash,
+            owner_kind: Some(kind.to_string()),
+            owner_id: Some(owner_id.to_string()),
+        });
+        Ok((descriptor, stale, raw.len()))
+    }
+
     pub fn put_manifest(
         &self,
         kind: &str,
@@ -452,97 +645,20 @@ impl ManifestStore {
             return Err("Asset manifest owner id is required".into());
         }
         assert_items(items)?;
-        let count = items.as_array().unwrap().len() as i64;
-        let (raw, payload, hash) = manifest_encode_items(items)?;
-        let manifest_id = manifest_id_for(kind, owner_id, &hash);
         let now = crate::state::now_ms() as i64;
-        let (stale_ids, returned_live): (Vec<String>, Option<Descriptor>) = self.db.with(|c| {
+        let (descriptor, stale_ids, raw_len) = self.db.with(|c| {
             let tx = c.transaction()?;
-            tx.execute(
-                "INSERT OR IGNORE INTO asset_manifests
-                 (manifest_id, owner_kind, owner_id, format_version, item_count, content_hash, raw_bytes, payload, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![manifest_id, kind, owner_id, MANIFEST_FORMAT_VERSION, count, hash, raw.len() as i64, payload, now],
-            )?;
-            let found = tx.query_row(
-                "SELECT manifest_id, format_version, owner_kind, owner_id, content_hash, raw_bytes, item_count, payload
-                 FROM asset_manifests WHERE manifest_id = ?",
-                params![manifest_id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, i64>(5)?,
-                        r.get::<_, i64>(6)?,
-                        r.get::<_, Vec<u8>>(7)?,
-                    ))
-                },
-            )?;
-            let (_, s_version, s_kind, s_owner, s_hash, raw_bytes, s_count, s_payload) = found;
-            decode_and_validate_row(&manifest_id, s_version, &s_kind, &s_owner, &s_hash, raw_bytes, s_count, &s_payload)
-                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e.0))))?;
-            if s_kind != kind || s_owner != owner_id || s_hash != hash {
-                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("Asset manifest owner mismatch: {manifest_id}"),
-                ))));
-            }
-            let mut stale = Vec::new();
-            let mut live_unchanged = None;
-            match activate {
-                Activate::Reconcile => {
-                    let live = tx
-                        .query_row(
-                            "SELECT l.manifest_id, m.format_version, m.item_count, m.content_hash, l.owner_kind, l.owner_id
-                             FROM asset_manifest_live l
-                             JOIN asset_manifests m ON m.manifest_id = l.manifest_id
-                             WHERE l.owner_kind = ?1 AND l.owner_id = ?2",
-                            params![kind, owner_id],
-                            descriptor_from_row,
-                        )
-                        .ok();
-                    if live.as_ref().map(|l| l.id.as_str()) == Some(manifest_id.as_str()) {
-                        live_unchanged = live;
-                    } else {
-                        stale = Self::activate_tx(&tx, kind, owner_id, &manifest_id, now)?;
-                    }
+            match Self::put_manifest_tx(&tx, kind, owner_id, items, activate, now) {
+                Ok(out) => {
+                    tx.commit()?;
+                    Ok(Ok(out))
                 }
-                Activate::Yes => {
-                    stale = Self::activate_tx(&tx, kind, owner_id, &manifest_id, now)?;
-                }
-                Activate::No => {}
+                Err(err) => Ok(Err(err)),
             }
-            if live_unchanged.is_none() {
-                tx.execute(
-                    "INSERT INTO asset_manifest_migration
-                     (owner_kind, owner_id, manifest_id, source_hash, item_count, status, error, updated_at)
-                     VALUES (?, ?, ?, ?, ?, 'verified', NULL, ?)
-                     ON CONFLICT(owner_kind, owner_id) DO UPDATE SET
-                       manifest_id = excluded.manifest_id, source_hash = excluded.source_hash,
-                       item_count = excluded.item_count, status = excluded.status,
-                       error = excluded.error, updated_at = excluded.updated_at",
-                    params![kind, owner_id, manifest_id, hash, count, now],
-                )?;
-            }
-            tx.commit()?;
-            Ok((stale, live_unchanged))
-        })?;
+        })??;
         self.cache_evict(&stale_ids);
-        self.cache_insert(&manifest_id, items, raw.len());
-        if let Some(live) = returned_live {
-            return Ok(live);
-        }
-        Ok(Descriptor {
-            id: manifest_id,
-            version: MANIFEST_FORMAT_VERSION,
-            count,
-            sha256: hash,
-            owner_kind: Some(kind.to_string()),
-            owner_id: Some(owner_id.to_string()),
-        })
+        self.cache_insert(&descriptor.id, items, raw_len);
+        Ok(descriptor)
     }
 
     fn activate_tx(
@@ -622,81 +738,99 @@ impl ManifestStore {
         }))
     }
 
-    /// resolveNames: exact then trimmed fuzzy (Levenshtein ceiling).
+    /// resolveNames: exact then trimmed fuzzy (banded early-exit Levenshtein).
     pub fn resolve_names(
         &self,
         owners: &[Value],
         names: &[String],
         max_distance: u32,
     ) -> (Value, Vec<String>) {
-        let wanted: Vec<String> = names.iter().map(|n| n.to_lowercase()).collect();
-        let mut resolved: Vec<(String, Value)> = Vec::new();
-        let mut fuzzy_names = Vec::new();
-        if wanted.is_empty() {
-            return (Value::Object(serde_json::Map::new()), fuzzy_names);
+        if names.is_empty() {
+            return (Value::Object(serde_json::Map::new()), Vec::new());
         }
-        let mut loaded_owners: Vec<(Value, bool)> = Vec::new();
+        let mut unique_wanted: Vec<String> = Vec::with_capacity(names.len());
+        let mut seen_wanted: HashSet<String> = HashSet::with_capacity(names.len());
+        for n in names {
+            let lower = n.to_lowercase();
+            if seen_wanted.insert(lower.clone()) {
+                unique_wanted.push(lower);
+            }
+        }
+        let mut resolved: serde_json::Map<String, Value> = serde_json::Map::new();
+        let mut fuzzy_names = Vec::new();
+        let mut loaded_owners: Vec<(Arc<NormalizedManifest>, bool)> = Vec::new();
         for owner in owners {
-            let descriptor = match owner.get("manifestId").and_then(|v| v.as_str()) {
-                Some(id) => Some(Descriptor { id: id.to_string(), version: 0, count: 0, sha256: String::new(), owner_kind: None, owner_id: None }),
-                None => match owner.get("kind").and_then(|v| v.as_str()).zip(owner.get("ownerId").and_then(|v| v.as_str())) {
-                    Some((kind, id)) => self.get_live_descriptor(kind, id),
-                    None => None,
-                },
-            };
-            let Some(descriptor) = descriptor else { continue };
-            let mut items = self.load_items_shared(&descriptor.id);
-            if items.is_none() {
+            let mut loaded = owner
+                .get("manifestId")
+                .and_then(|v| v.as_str())
+                .and_then(|id| self.load_items_shared_with_norm(id));
+            if loaded.is_none() {
                 if let Some((kind, id)) = owner.get("kind").and_then(|v| v.as_str()).zip(owner.get("ownerId").and_then(|v| v.as_str())) {
                     if let Some(d) = self.get_live_descriptor(kind, id) {
-                        items = self.load_items_shared(&d.id);
+                        loaded = self.load_items_shared_with_norm(&d.id);
                     }
                 }
             }
-            let Some(items) = items else { continue };
+            let Some((_, norm)) = loaded else { continue };
             let fuzzy = owner.get("fuzzy").and_then(|v| v.as_bool()).unwrap_or(true);
-            for item in items.as_array().unwrap() {
-                let key = item[0].as_str().unwrap_or("").to_lowercase();
-                if wanted.contains(&key) && !resolved.iter().any(|(k, _)| *k == key) {
-                    resolved.push((key, item[1].clone()));
+            for key in &unique_wanted {
+                if !resolved.contains_key(key) {
+                    if let Some(val) = norm.exact.get(key) {
+                        resolved.insert(key.clone(), val.clone());
+                    }
                 }
             }
-            loaded_owners.push((items, fuzzy));
-            if resolved.len() >= wanted.len() {
+            loaded_owners.push((norm, fuzzy));
+            if resolved.len() >= unique_wanted.len() {
                 break;
             }
         }
-        let ceiling = max_distance;
-        for name in &wanted {
-            if resolved.iter().any(|(k, _)| k == name) {
-                continue;
-            }
-            let trimmed_name = trim_asset_name(name);
-            let mut best_distance = usize::MAX;
-            let mut best_path = String::new();
-            for (items, fuzzy) in &loaded_owners {
-                if !fuzzy {
+        let unresolved: Vec<&String> = unique_wanted.iter().filter(|k| !resolved.contains_key(*k)).collect();
+        if !unresolved.is_empty() {
+            let ceiling = max_distance as usize;
+            let mut seen_candidates: HashSet<&str> = HashSet::new();
+            let mut fuzzy_candidates: Vec<&FuzzyCandidate> = Vec::new();
+            for (norm, fuzzy) in &loaded_owners {
+                if !*fuzzy {
                     continue;
                 }
-                for item in items.as_array().unwrap() {
-                    let candidate = trim_asset_name(&item[0].as_str().unwrap_or("").to_lowercase());
-                    if candidate.chars().count().abs_diff(trimmed_name.chars().count()) > ceiling as usize {
-                        continue;
-                    }
-                    let distance = string_distance(&trimmed_name, &candidate);
-                    if distance < best_distance {
-                        best_distance = distance;
-                        best_path = item[1].as_str().unwrap_or("").to_string();
+                for cand in &norm.fuzzy {
+                    if seen_candidates.insert(cand.trimmed.as_str()) {
+                        fuzzy_candidates.push(cand);
                     }
                 }
             }
-            if !best_path.is_empty() && best_distance <= ceiling as usize {
-                resolved.push((name.clone(), Value::String(best_path.clone())));
-                fuzzy_names.push(name.clone());
+            let mut prev = Vec::new();
+            let mut curr = Vec::new();
+            for name in unresolved {
+                let trimmed_name = trim_asset_name(name);
+                let trimmed_chars: Vec<char> = trimmed_name.chars().collect();
+                let mut best_distance = usize::MAX;
+                let mut best_path = String::new();
+                for cand in &fuzzy_candidates {
+                    let cutoff = if best_distance == usize::MAX {
+                        ceiling
+                    } else {
+                        ceiling.min(best_distance - 1)
+                    };
+                    if cand.chars.len().abs_diff(trimmed_chars.len()) > cutoff {
+                        continue;
+                    }
+                    if let Some(distance) = bounded_levenshtein(&trimmed_chars, &cand.chars, cutoff, &mut prev, &mut curr) {
+                        best_distance = distance;
+                        best_path = cand.path.clone();
+                        if best_distance == 0 {
+                            break;
+                        }
+                    }
+                }
+                if !best_path.is_empty() && best_distance <= ceiling {
+                    resolved.insert(name.clone(), Value::String(best_path));
+                    fuzzy_names.push(name.clone());
+                }
             }
         }
-        let map: serde_json::Map<String, Value> = resolved.into_iter().collect();
-        (Value::Object(map), fuzzy_names)
+        (Value::Object(resolved), fuzzy_names)
     }
 
     pub fn apply_operations(
@@ -709,67 +843,114 @@ impl ManifestStore {
         if !is_owner_kind(kind) {
             return Err(format!("Unsupported asset manifest owner kind: {kind}").into());
         }
+        if owner_id.is_empty() {
+            return Err(format!("Asset manifest owner not found: {kind}/{owner_id}").into());
+        }
         let Some(ops) = operations.as_array() else {
             return Err("Asset manifest operations must contain 1-1000 entries".into());
         };
         if ops.is_empty() || ops.len() > 1000 {
             return Err("Asset manifest operations must contain 1-1000 entries".into());
         }
-        let current = self
-            .get_live_descriptor(kind, owner_id)
-            .ok_or_else(|| StoreError(format!("Asset manifest owner not found: {kind}/{owner_id}")))?;
-        if let Some(expected) = expected_manifest_id {
-            if expected != current.id {
-                return Err(format!("Asset manifest revision conflict: {}", current.id).into());
-            }
-        }
-        let Some(source) = self.load_items(&current.id) else {
-            return Err(StoreError(format!("Asset manifest payload not found: {}", current.id)));
-        };
-        let Some(source_arr) = source.as_array() else {
-            return Err(StoreError(format!("Asset manifest payload is malformed: {}", current.id)));
-        };
-        let mut next = source_arr.to_vec();
-        for operation in ops {
-            let op_type = operation.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            if op_type == "append" {
-                let item = operation.get("item").cloned().unwrap_or(Value::Array(Vec::new()));
-                assert_items(&serde_json::json!([item.clone()]))?;
-                next.push(item);
-                continue;
-            }
-            let index = operation
-                .get("index")
-                .and_then(|v| v.as_f64())
-                .map(|f| f.trunc() as i64)
-                .unwrap_or(i64::MIN);
-            let limit = if op_type == "insert" { next.len() as i64 + 1 } else { next.len() as i64 };
-            if index < 0 || index >= limit {
-                return Err(format!("Invalid asset manifest operation index: {}", operation.get("index").unwrap_or(&Value::Null)).into());
-            }
-            let index = index as usize;
-            if op_type == "insert" {
-                let item = operation.get("item").cloned().unwrap_or(Value::Array(Vec::new()));
-                assert_items(&serde_json::json!([item.clone()]))?;
-                next.insert(index, item);
-            } else if op_type == "remove" {
-                next.remove(index);
-            } else if op_type == "rename" {
-                let name = operation.get("name").and_then(|v| v.as_str()).ok_or_else(|| StoreError(format!("Invalid rename operation at index: {index}")))?;
-                if let Some(tuple) = next[index].as_array_mut() {
-                    if !tuple.is_empty() {
-                        tuple[0] = Value::String(name.to_string());
+        let now = crate::state::now_ms() as i64;
+        let (descriptor, stale_ids, next_val, raw_len) = self.db.with(|c| {
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let run = (|| -> Result<(Descriptor, Vec<String>, Value, usize), StoreError> {
+                let current = tx
+                    .query_row(
+                        "SELECT l.manifest_id, m.format_version, m.item_count, m.content_hash, l.owner_kind, l.owner_id
+                         FROM asset_manifest_live l
+                         JOIN asset_manifests m ON m.manifest_id = l.manifest_id
+                         WHERE l.owner_kind = ?1 AND l.owner_id = ?2",
+                        params![kind, owner_id],
+                        descriptor_from_row,
+                    )
+                    .map_err(|_| StoreError(format!("Asset manifest owner not found: {kind}/{owner_id}")))?;
+                if let Some(expected) = expected_manifest_id {
+                    if expected != current.id {
+                        return Err(format!("Asset manifest revision conflict: {}", current.id).into());
                     }
                 }
-            } else if op_type == "replace" {
-                let item = operation.get("item").cloned().unwrap_or(Value::Array(Vec::new()));
-                assert_items(&serde_json::json!([item.clone()]))?;
-                next[index] = item;
-            } else {
-                return Err(format!("Unsupported asset manifest operation: {op_type}").into());
+                let row = tx
+                    .query_row(
+                        "SELECT manifest_id, format_version, owner_kind, owner_id, content_hash, raw_bytes, item_count, payload
+                         FROM asset_manifests WHERE manifest_id = ?",
+                        params![&current.id],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, String>(4)?,
+                                r.get::<_, i64>(5)?,
+                                r.get::<_, i64>(6)?,
+                                r.get::<_, Vec<u8>>(7)?,
+                            ))
+                        },
+                    )
+                    .map_err(|_| StoreError(format!("Asset manifest payload not found: {}", current.id)))?;
+                let (mid, version, r_kind, r_owner, hash, raw_bytes, count, payload) = row;
+                let (source, _) = decode_and_validate_row(&mid, version, &r_kind, &r_owner, &hash, raw_bytes, count, &payload)
+                    .map_err(|_| StoreError(format!("Asset manifest payload not found: {}", current.id)))?;
+                let Some(source_arr) = source.as_array() else {
+                    return Err(StoreError(format!("Asset manifest payload is malformed: {}", current.id)));
+                };
+                let mut next = source_arr.to_vec();
+                for operation in ops {
+                    let op_type = operation.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if op_type == "append" {
+                        let item = operation.get("item").cloned().unwrap_or(Value::Array(Vec::new()));
+                        assert_items(&serde_json::json!([item.clone()]))?;
+                        next.push(item);
+                        continue;
+                    }
+                    let index = operation
+                        .get("index")
+                        .and_then(|v| v.as_f64())
+                        .map(|f| f.trunc() as i64)
+                        .unwrap_or(i64::MIN);
+                    let limit = if op_type == "insert" { next.len() as i64 + 1 } else { next.len() as i64 };
+                    if index < 0 || index >= limit {
+                        return Err(format!("Invalid asset manifest operation index: {}", operation.get("index").unwrap_or(&Value::Null)).into());
+                    }
+                    let index = index as usize;
+                    if op_type == "insert" {
+                        let item = operation.get("item").cloned().unwrap_or(Value::Array(Vec::new()));
+                        assert_items(&serde_json::json!([item.clone()]))?;
+                        next.insert(index, item);
+                    } else if op_type == "remove" {
+                        next.remove(index);
+                    } else if op_type == "rename" {
+                        let name = operation.get("name").and_then(|v| v.as_str()).ok_or_else(|| StoreError(format!("Invalid rename operation at index: {index}")))?;
+                        if let Some(tuple) = next[index].as_array_mut() {
+                            if !tuple.is_empty() {
+                                tuple[0] = Value::String(name.to_string());
+                            }
+                        }
+                    } else if op_type == "replace" {
+                        let item = operation.get("item").cloned().unwrap_or(Value::Array(Vec::new()));
+                        assert_items(&serde_json::json!([item.clone()]))?;
+                        next[index] = item;
+                    } else {
+                        return Err(format!("Unsupported asset manifest operation: {op_type}").into());
+                    }
+                }
+                let next_val = Value::Array(next);
+                let (descriptor, stale_ids, raw_len) = Self::put_manifest_tx(&tx, kind, owner_id, &next_val, Activate::Yes, now)?;
+                Ok((descriptor, stale_ids, next_val, raw_len))
+            })();
+            match run {
+                Ok(out) => {
+                    tx.commit()?;
+                    Ok(Ok(out))
+                }
+                Err(err) => Ok(Err(err)),
             }
-        }
-        self.put_manifest(kind, owner_id, &Value::Array(next), Activate::Yes)
+        })??;
+        self.cache_evict(&stale_ids);
+        self.cache_insert(&descriptor.id, &next_val, raw_len);
+        Ok(descriptor)
     }
 
     pub fn verify_manifest(&self, manifest_id: &str) -> Value {
@@ -995,13 +1176,42 @@ pub fn strip_asset_manifests(
     Ok((Value::Object(out), migrated))
 }
 
-fn load_descriptor_items(store: &ManifestStore, descriptor: &Value) -> Result<Value, StoreError> {
-    let id = descriptor.get("id").and_then(|v| v.as_str()).ok_or("Asset manifest descriptor is missing an id")?;
-    let expected_version = descriptor.get("version").and_then(|v| v.as_i64());
-    let expected_count = descriptor.get("count").and_then(|v| v.as_i64());
-    let expected_sha256 = descriptor.get("sha256").and_then(|v| v.as_str());
-    let expected_kind = descriptor.get("ownerKind").and_then(|v| v.as_str());
-    let expected_owner_id = descriptor.get("ownerId").and_then(|v| v.as_str());
+fn load_descriptor_items_with_kind(
+    store: &ManifestStore,
+    descriptor: &Value,
+    slot_kind: Option<&str>,
+) -> Result<Value, StoreError> {
+    let id = descriptor
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or("Asset manifest descriptor is missing an id")?;
+    let expected_version = match descriptor.get("version") {
+        None => None,
+        Some(v) => Some(v.as_i64().ok_or_else(|| StoreError(format!("Asset manifest version mismatch: {id}")))?),
+    };
+    let expected_count = match descriptor.get("count") {
+        None => None,
+        Some(v) => Some(v.as_i64().ok_or_else(|| StoreError(format!("Asset manifest count mismatch: {id}")))?),
+    };
+    let expected_sha256 = match descriptor.get("sha256") {
+        None => None,
+        Some(v) => Some(v.as_str().ok_or_else(|| StoreError(format!("Asset manifest hash mismatch: {id}")))?),
+    };
+    let descriptor_kind = match descriptor.get("ownerKind") {
+        None => None,
+        Some(v) => Some(v.as_str().ok_or_else(|| StoreError(format!("Asset manifest owner kind mismatch: {id}")))?),
+    };
+    if let (Some(sk), Some(dk)) = (slot_kind, descriptor_kind) {
+        if sk != dk {
+            return Err(format!("Asset manifest owner kind mismatch: {id}").into());
+        }
+    }
+    let expected_kind = slot_kind.or(descriptor_kind);
+    let expected_owner_id = match descriptor.get("ownerId") {
+        None => None,
+        Some(v) => Some(v.as_str().ok_or_else(|| StoreError(format!("Asset manifest owner id mismatch: {id}")))?),
+    };
     store.load_verified_descriptor_items(
         id,
         expected_version,
@@ -1010,6 +1220,11 @@ fn load_descriptor_items(store: &ManifestStore, descriptor: &Value) -> Result<Va
         expected_kind,
         expected_owner_id,
     )
+}
+
+#[cfg(test)]
+fn load_descriptor_items(store: &ManifestStore, descriptor: &Value) -> Result<Value, StoreError> {
+    load_descriptor_items_with_kind(store, descriptor, None)
 }
 
 pub fn hydrate_asset_manifests(store: &ManifestStore, db_obj: &Value) -> Result<Value, StoreError> {
@@ -1022,7 +1237,7 @@ pub fn hydrate_asset_manifests(store: &ManifestStore, db_obj: &Value) -> Result<
                 module.get("assetManifest").filter(|v| v.is_object()),
                 module.as_object().cloned(),
             ) {
-                next.insert("assets".into(), load_descriptor_items(store, descriptor)?);
+                next.insert("assets".into(), load_descriptor_items_with_kind(store, descriptor, Some("module"))?);
                 next.remove("assetManifest");
                 next_modules.push(Value::Object(next));
             } else {
@@ -1038,7 +1253,7 @@ pub fn hydrate_asset_manifests(store: &ManifestStore, db_obj: &Value) -> Result<
                 character.get("additionalAssetManifest").filter(|v| v.is_object()),
                 character.as_object().cloned(),
             ) {
-                next.insert("additionalAssets".into(), load_descriptor_items(store, descriptor)?);
+                next.insert("additionalAssets".into(), load_descriptor_items_with_kind(store, descriptor, Some("character"))?);
                 next.remove("additionalAssetManifest");
                 next_characters.push(Value::Object(next));
             } else {
@@ -1056,7 +1271,7 @@ pub fn hydrate_asset_manifests(store: &ManifestStore, db_obj: &Value) -> Result<
             ) {
                 let descriptor = embedded.get("assetManifest").unwrap();
                 let mut next_embedded = embedded.as_object().unwrap().clone();
-                next_embedded.insert("assets".into(), load_descriptor_items(store, descriptor)?);
+                next_embedded.insert("assets".into(), load_descriptor_items_with_kind(store, descriptor, Some("persona-module"))?);
                 next_embedded.remove("assetManifest");
                 next.insert("embeddedModule".into(), Value::Object(next_embedded));
                 next_personas.push(Value::Object(next));
@@ -1284,6 +1499,119 @@ mod tests {
             &serde_json::json!([{ "type": "append", "item": ["extra.png", "p", "png"] }]),
         );
         assert!(err.is_err(), "apply_operations must fail closed when manifest payload cannot be loaded");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_levenshtein_matches_string_distance_within_cutoff() {
+        let pairs = [
+            ("", ""),
+            ("", "abc"),
+            ("abc", ""),
+            ("kitten", "sitting"),
+            ("flaw", "lawn"),
+            ("abcdef", "azced"),
+            ("same", "same"),
+            ("catgirl", "catgril"),
+        ];
+        let mut prev = Vec::new();
+        let mut curr = Vec::new();
+        for (a, b) in pairs {
+            let av: Vec<char> = a.chars().collect();
+            let bv: Vec<char> = b.chars().collect();
+            let full = string_distance(a, b);
+            for cutoff in 0..=8 {
+                let got = bounded_levenshtein(&av, &bv, cutoff, &mut prev, &mut curr);
+                let expected = (full <= cutoff).then_some(full);
+                assert_eq!(got, expected, "pair=({a},{b}) cutoff={cutoff}");
+            }
+        }
+    }
+
+    #[test]
+    fn hydrate_enforces_kind_without_owner_kind_rejects_null_fields_and_bounds_raw_bytes() {
+        let dir = std::env::temp_dir().join(format!("prust-man-hard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(crate::db::open_db(&dir).unwrap());
+        let store = ManifestStore::new(db.clone());
+        let mod_desc = store
+            .put_manifest("module", "m1", &serde_json::json!([["a.png", "p/a"]]), Activate::Yes)
+            .unwrap();
+
+        // Omitting ownerKind still enforces slot kind ("character" != "module").
+        let cross_kind = serde_json::json!({
+            "characters": [{
+                "chaId": "c1",
+                "additionalAssetManifest": {
+                    "id": mod_desc.id,
+                    "version": 1,
+                    "count": 1,
+                    "sha256": mod_desc.sha256
+                }
+            }]
+        });
+        assert!(hydrate_asset_manifests(&store, &cross_kind).is_err());
+
+        // Non-string mismatched fields (e.g. {"sha256": null}) must fail closed.
+        let null_sha = serde_json::json!({
+            "modules": [{
+                "id": "m1",
+                "assetManifest": {
+                    "id": mod_desc.id,
+                    "version": 1,
+                    "count": 1,
+                    "sha256": Value::Null
+                }
+            }]
+        });
+        assert!(hydrate_asset_manifests(&store, &null_sha).is_err());
+
+        // Out-of-bounds raw_bytes must fail before inflating in decode_and_validate_row.
+        let err_small = decode_and_validate_row(
+            &mod_desc.id,
+            1,
+            "module",
+            "m1",
+            &mod_desc.sha256,
+            1,
+            1,
+            b"not-deflate",
+        )
+        .unwrap_err();
+        assert!(err_small.0.contains("out of bounds"), "{err_small}");
+        let err_large = decode_and_validate_row(
+            &mod_desc.id,
+            1,
+            "module",
+            "m1",
+            &mod_desc.sha256,
+            crate::risu_save::MAX_EXPANDED_BYTES as i64 + 1,
+            1,
+            b"not-deflate",
+        )
+        .unwrap_err();
+        assert!(err_large.0.contains("out of bounds"), "{err_large}");
+
+        // Concurrent apply_operations with identical expected_manifest_id: only one succeeds.
+        let store = Arc::new(store);
+        let base_id = mod_desc.id.clone();
+        let h1 = std::thread::spawn({
+            let store = store.clone();
+            let base_id = base_id.clone();
+            move || store.apply_operations("module", "m1", Some(&base_id), &serde_json::json!([{ "type": "append", "item": ["b.png", "p/b"] }]))
+        });
+        let h2 = std::thread::spawn({
+            let store = store.clone();
+            move || store.apply_operations("module", "m1", Some(&base_id), &serde_json::json!([{ "type": "append", "item": ["c.png", "p/c"] }]))
+        });
+        let r1 = h1.join().unwrap();
+        let r2 = h2.join().unwrap();
+        assert!(
+            r1.is_ok() ^ r2.is_ok(),
+            "exactly one concurrent edit must win: r1={:?}, r2={:?}",
+            r1.as_ref().map(|d| &d.id),
+            r2.as_ref().map(|d| &d.id)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

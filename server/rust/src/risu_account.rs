@@ -13,9 +13,10 @@ use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 const DEFAULT_ACCOUNT_URL: &str = "https://sv.risuai.xyz";
 const COLD_STORAGE_HEADER: &str = "\u{ef01}COLDSTORAGE\u{ef01}";
@@ -332,7 +333,7 @@ struct Job {
     phase: Option<String>,
     steps: Option<Steps>,
     missing: Vec<Value>,
-    abort: Arc<AtomicBool>,
+    abort: CancellationToken,
     handle: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -345,7 +346,7 @@ struct Started {
 }
 
 struct Preparing {
-    abort: Arc<AtomicBool>,
+    abort: CancellationToken,
     progress: Progress,
     handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -517,38 +518,55 @@ impl RisuAccountImport {
     }
 
     pub async fn status(&self) -> Value {
-        let inner = self.inner.lock().await;
-        let job = inner.job.as_ref();
-        let started = inner.started.as_ref();
-        let steps = job.and_then(|j| j.steps.as_ref());
-        let remaining = if inner.state == "downloading" {
-            steps.map(|s| estimate_seconds(
-                s.cold.total.unwrap_or(0).saturating_sub(s.cold.done) + s.assets.total.unwrap_or(0).saturating_sub(s.assets.done),
-                self.gap_ms,
-            ))
-        } else {
-            None
+        let (snapshot, staged_ctx) = {
+            let inner = self.inner.lock().await;
+            let job = inner.job.as_ref();
+            let started = inner.started.as_ref();
+            let steps = job.and_then(|j| j.steps.as_ref());
+            let remaining = if inner.state == "downloading" {
+                steps.map(|s| estimate_seconds(
+                    s.cold.total.unwrap_or(0).saturating_sub(s.cold.done) + s.assets.total.unwrap_or(0).saturating_sub(s.assets.done),
+                    self.gap_ms,
+                ))
+            } else {
+                None
+            };
+            let staged_ctx = if started.is_some() && job.is_none() {
+                Some(started.and_then(|s| s.files))
+            } else {
+                None
+            };
+            let snap = json!({
+                "state": inner.state,
+                "blocking": started.is_some(),
+                "error": inner.last_error.as_ref().map(|e| json!({ "message": e.message, "code": e.code })),
+                "accountId": job.map(|j| j.account_id.clone()).or_else(|| started.map(|s| s.account_id.clone())),
+                "summary": job.map(|j| j.summary.clone()).or_else(|| started.and_then(|s| s.summary.clone())),
+                "progress": inner.preparing.as_ref().map(|p| p.progress.json()),
+                "phase": job.and_then(|j| j.phase.clone()),
+                "steps": steps.map(|s| s.json()),
+                "remainingSeconds": remaining,
+                "missingCount": job.map(|j| j.missing.len()).unwrap_or(0),
+                "missing": job.map(|j| j.missing.iter().take(MAX_LISTED_MISSING).cloned().collect::<Vec<_>>()).unwrap_or_default(),
+                "result": inner.last_result.clone(),
+            });
+            (snap, staged_ctx)
         };
-        let staged = if started.is_some() && job.is_none() {
-            Some(json!({ "files": count_staged_files(&assets_dir(&self.staging), &cold_dir(&self.staging)), "total": started.map(|s| s.files) }))
-        } else {
-            None
+        let staged = match staged_ctx {
+            Some(total) => {
+                let staging = self.staging.clone();
+                let files = tokio::task::spawn_blocking(move || count_staged_files(&assets_dir(&staging), &cold_dir(&staging)))
+                    .await
+                    .unwrap_or(0);
+                Some(json!({ "files": files, "total": total }))
+            }
+            None => None,
         };
-        json!({
-            "state": inner.state,
-            "blocking": started.is_some(),
-            "error": inner.last_error.as_ref().map(|e| json!({ "message": e.message, "code": e.code })),
-            "accountId": job.map(|j| j.account_id.clone()).or_else(|| started.map(|s| s.account_id.clone())),
-            "summary": job.map(|j| j.summary.clone()).or_else(|| started.and_then(|s| s.summary.clone())),
-            "progress": inner.preparing.as_ref().map(|p| p.progress.json()),
-            "phase": job.and_then(|j| j.phase.clone()),
-            "steps": steps.map(|s| s.json()),
-            "remainingSeconds": remaining,
-            "missingCount": job.map(|j| j.missing.len()).unwrap_or(0),
-            "missing": job.map(|j| j.missing.iter().take(MAX_LISTED_MISSING).cloned().collect::<Vec<_>>()).unwrap_or_default(),
-            "result": inner.last_result.clone(),
-            "staged": staged,
-        })
+        let mut out = snapshot;
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("staged".into(), staged.unwrap_or(Value::Null));
+        }
+        out
     }
 }
 
@@ -564,18 +582,35 @@ fn url_origin(url: &str) -> String {
 
 // ── Requests ─────────────────────────────────────────────────────────────────
 
-fn pause_for(ms: u128, abort: &AtomicBool) -> Result<(), AccountError> {
+fn aborted_error() -> AccountError {
+    AccountError::new("aborted", "ACCOUNT_ABORTED", 400)
+}
+
+fn pause_for(ms: u128, abort: &CancellationToken) -> Result<(), AccountError> {
+    if abort.is_cancelled() {
+        return Err(aborted_error());
+    }
+    if tokio::runtime::Handle::try_current().is_ok() {
+        let dur = Duration::from_millis(ms.min(u64::MAX as u128) as u64);
+        return futures::executor::block_on(async {
+            tokio::select! {
+                biased;
+                _ = abort.cancelled() => Err(aborted_error()),
+                _ = tokio::time::sleep(dur) => Ok(()),
+            }
+        });
+    }
     let mut left = ms;
     while left > 0 {
-        if abort.load(Ordering::Relaxed) {
-            return Err(AccountError::new("aborted", "ACCOUNT_ABORTED", 400));
+        if abort.is_cancelled() {
+            return Err(aborted_error());
         }
         let step = left.min(50);
         std::thread::sleep(Duration::from_millis(step as u64));
         left -= step;
     }
-    if abort.load(Ordering::Relaxed) {
-        return Err(AccountError::new("aborted", "ACCOUNT_ABORTED", 400));
+    if abort.is_cancelled() {
+        return Err(aborted_error());
     }
     Ok(())
 }
@@ -674,20 +709,29 @@ impl RisuAccountImport {
 
     /// One request at a time, starting at least `gap_ms` after the previous
     /// one ended.
-    fn request(&self, url_path: &str, headers: &[(&str, &str)], abort: &AtomicBool) -> Result<Response, AccountError> {
+    fn request(&self, url_path: &str, headers: &[(&str, &str)], abort: &CancellationToken) -> Result<Response, AccountError> {
         let token = self.inner.blocking_lock().token.clone().unwrap_or_default();
         let wait = (self.next_request_at.load(Ordering::Relaxed) as u128).saturating_sub(now_ms());
         if wait > 0 {
             pause_for(wait, abort)?;
         }
-        let result = self.request_once(url_path, headers, &token);
+        let result = self.request_once(url_path, headers, &token, abort);
         // Node advances the pacing window in a `finally`: a failed request
         // still spaces out the next one.
         self.next_request_at.store((now_ms() + self.gap_ms as u128) as u64, Ordering::Relaxed);
         result
     }
 
-    fn request_once(&self, url_path: &str, headers: &[(&str, &str)], token: &str) -> Result<Response, AccountError> {
+    fn request_once(
+        &self,
+        url_path: &str,
+        headers: &[(&str, &str)],
+        token: &str,
+        abort: &CancellationToken,
+    ) -> Result<Response, AccountError> {
+        if abort.is_cancelled() {
+            return Err(aborted_error());
+        }
         let client = self.http_client();
         let mut req = client
             .get(format!("{}{url_path}", self.base_url))
@@ -697,10 +741,15 @@ impl RisuAccountImport {
             req = req.header(*key, *value);
         }
         // Runs on a blocking thread: the client's own runtime drives it.
-        let resp = futures::executor::block_on(req.send())
-            .map_err(|e| {
-                AccountError::new(&redact(&e.to_string(), token), "ACCOUNT_REQUEST_FAILED", 424)
-            })?;
+        let resp = futures::executor::block_on(async {
+            tokio::select! {
+                biased;
+                _ = abort.cancelled() => Err(aborted_error()),
+                res = req.send() => res.map_err(|e| {
+                    AccountError::new(&redact(&e.to_string(), token), "ACCOUNT_REQUEST_FAILED", 424)
+                }),
+            }
+        })?;
         let retry_after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(str::to_string);
         let status = resp.status().as_u16();
         // Content-Length is checked before a single byte is buffered, so an
@@ -723,17 +772,22 @@ impl RisuAccountImport {
         let mut total = 0u64;
         let mut stream = resp.bytes_stream();
         loop {
-            let chunk = match futures::executor::block_on(futures::stream::StreamExt::next(&mut stream)) {
-                Some(Ok(chunk)) => chunk,
-                Some(Err(err)) => {
-                    return Err(AccountError::new(
-                        &redact(&format!("body read failed: {err}"), token),
-                        "ACCOUNT_REQUEST_FAILED",
-                        424,
-                    ))
+            let chunk = futures::executor::block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = abort.cancelled() => Err(aborted_error()),
+                    item = futures::stream::StreamExt::next(&mut stream) => match item {
+                        Some(Ok(chunk)) => Ok(Some(chunk)),
+                        Some(Err(err)) => Err(AccountError::new(
+                            &redact(&format!("body read failed: {err}"), token),
+                            "ACCOUNT_REQUEST_FAILED",
+                            424,
+                        )),
+                        None => Ok(None),
+                    }
                 }
-                None => break,
-            };
+            })?;
+            let Some(chunk) = chunk else { break };
             total += chunk.len() as u64;
             let staged = self.downloaded_bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed) + chunk.len() as u64;
             if total > MAX_RESPONSE_BYTES || staged > MAX_STAGED_BYTES {
@@ -754,7 +808,7 @@ fn redact(message: &str, token: &str) -> String {
 }
 
 impl RisuAccountImport {
-    fn read_key(&self, key: &str, suffix: bool, abort: &AtomicBool) -> Result<Response, AccountError> {
+    fn read_key(&self, key: &str, suffix: bool, abort: &CancellationToken) -> Result<Response, AccountError> {
         let path = if suffix {
             format!("/api/account/read/{}|{}", hex_of(key), uuid())
         } else {
@@ -763,7 +817,7 @@ impl RisuAccountImport {
         self.request(&path, &[("x-risu-key", key), ("x-risu-save-date", "0")], abort)
     }
 
-    fn read_cold(&self, id: &str, abort: &AtomicBool) -> Result<Response, AccountError> {
+    fn read_cold(&self, id: &str, abort: &CancellationToken) -> Result<Response, AccountError> {
         self.request("/hub/account/coldstorage", &[("x-risu-key", id)], abort)
     }
 
@@ -772,7 +826,7 @@ impl RisuAccountImport {
         label: &str,
         mut send: impl FnMut() -> Result<Response, AccountError>,
         mut check: Option<&mut dyn FnMut(&Response) -> bool>,
-        abort: &AtomicBool,
+        abort: &CancellationToken,
     ) -> Result<Response, AccountError> {
         for attempt in 0.. {
             let mut result: Option<Response> = None;
@@ -793,7 +847,7 @@ impl RisuAccountImport {
                     // Node rethrows an abort and every AccountImportError; only
                     // transport failures are retried. Retrying a response that
                     // was refused for its size just downloads it again.
-                    if abort.load(Ordering::Relaxed) || err.code != "ACCOUNT_REQUEST_FAILED" {
+                    if abort.is_cancelled() || err.code != "ACCOUNT_REQUEST_FAILED" {
                         return Err(err);
                     }
                     failure = Some(err);
@@ -850,7 +904,7 @@ fn unexpected_status(label: &str, status: u16) -> AccountError {
 
 impl RisuAccountImport {
     pub async fn prepare(self: &Arc<Self>, new_token: String, id: Option<String>) -> Result<Value, AccountError> {
-        let abort = Arc::new(AtomicBool::new(false));
+        let abort = CancellationToken::new();
         {
             let mut inner = self.inner.lock().await;
             if inner.cancelling || matches!(inner.state.as_str(), "preparing" | "downloading" | "applying") {
@@ -878,7 +932,7 @@ impl RisuAccountImport {
                 let worker = me.clone();
                 let signal = spawn_abort.clone();
                 let outcome = tokio::task::spawn_blocking(move || worker.run_prepare(&signal, id));
-                me.finish_prepare(spawn_abort, outcome).await;
+                me.finish_prepare(spawn_abort, outcome, new_token).await;
             });
             inner.preparing = Some(Preparing {
                 abort,
@@ -889,10 +943,15 @@ impl RisuAccountImport {
         Ok(json!({ "ok": true }))
     }
 
-    async fn finish_prepare(self: &Arc<Self>, abort: Arc<AtomicBool>, outcome: tokio::task::JoinHandle<Result<(Job, Value), AccountError>>) {
+    async fn finish_prepare(
+        self: &Arc<Self>,
+        abort: CancellationToken,
+        outcome: tokio::task::JoinHandle<Result<(Job, Value), AccountError>>,
+        new_token: String,
+    ) {
         let planned = match outcome.await {
             Ok(inner) => inner,
-            Err(e) => Err(AccountError::new(&e.to_string(), "ACCOUNT_PREPARE", 400)),
+            Err(e) => Err(AccountError::new(&redact(&e.to_string(), &new_token), "ACCOUNT_PREPARE", 400)),
         };
         let _ = abort;
         let mut inner = self.inner.lock().await;
@@ -912,7 +971,10 @@ impl RisuAccountImport {
                 resume
             }
             Err(error) => {
-                inner.last_error = Some(ErrInfo { message: error.message, code: Some(error.code) });
+                inner.last_error = Some(ErrInfo {
+                    message: redact(&error.message, &new_token),
+                    code: Some(error.code),
+                });
                 inner.preparing = None;
                 inner.token = None;
                 inner.state = if inner.started.is_some() { "needs-login" } else { "idle" }.to_string();
@@ -926,7 +988,7 @@ impl RisuAccountImport {
         }
     }
 
-    fn run_prepare(&self, abort: &AtomicBool, id: Option<String>) -> Result<(Job, Value), AccountError> {
+    fn run_prepare(&self, abort: &CancellationToken, id: Option<String>) -> Result<(Job, Value), AccountError> {
         // A restart loses the in-memory counter, so a resumed import is held to
         // the quota by what is already on disk (risu-account-import.cjs).
         if self.inner.blocking_lock().started.is_some() {
@@ -963,12 +1025,18 @@ impl RisuAccountImport {
         let assets_dir = assets_dir(&self.staging);
         let cold_dir = cold_dir(&self.staging);
 
+        if abort.is_cancelled() {
+            return Err(aborted_error());
+        }
         if started.is_none() {
             let meta = read_staged_meta(&self.staging.join("meta.json"));
             let same = meta.as_ref().and_then(|m| m.get("accountId")).and_then(|v| v.as_str()) == Some(plan.account_id.as_str());
             if !same {
                 let _ = std::fs::remove_dir_all(&self.staging);
             }
+        }
+        if abort.is_cancelled() {
+            return Err(aborted_error());
         }
         let _ = std::fs::create_dir_all(&assets_dir);
         let _ = std::fs::create_dir_all(&cold_dir);
@@ -979,6 +1047,9 @@ impl RisuAccountImport {
             // encodeRisuSaveLegacy(db, 'compression'): the staged database is
             // stored compressed, the same bytes the account itself holds.
             let encoded = encode_risu_save_compressed(&db);
+            if abort.is_cancelled() {
+                return Err(aborted_error());
+            }
             self.ensure_disk_space(encoded.len() as u64)?;
             self.write_staged_prechecked(&self.staging.join("database.risudat"), &encoded)?;
         }
@@ -1012,9 +1083,12 @@ impl RisuAccountImport {
             meta.as_object_mut().unwrap().insert("files".into(), json!(started.files));
         }
         let meta_json = serde_json::to_vec(&meta).unwrap();
+        if abort.is_cancelled() {
+            return Err(aborted_error());
+        }
         self.write_staged(&self.staging.join("meta.json"), &meta_json)?;
-        if abort.load(Ordering::Relaxed) {
-            return Err(AccountError::new("aborted", "ACCOUNT_ABORTED", 400));
+        if abort.is_cancelled() {
+            return Err(aborted_error());
         }
         let job = Job {
             account_id: plan.account_id.clone(),
@@ -1026,9 +1100,13 @@ impl RisuAccountImport {
             phase: None,
             steps: None,
             missing: Vec::new(),
-            abort: Arc::new(AtomicBool::new(abort.load(Ordering::Relaxed))),
+            abort: CancellationToken::new(),
             handle: None,
         };
+        if abort.is_cancelled() {
+            job.abort.cancel();
+            return Err(aborted_error());
+        }
         Ok((job, summary))
     }
 
@@ -1059,7 +1137,7 @@ impl RisuAccountImport {
         }
     }
 
-    fn read_account_database(&self, id: Option<&str>, body: &[u8], abort: &AtomicBool) -> Result<Plan, AccountError> {
+    fn read_account_database(&self, id: Option<&str>, body: &[u8], abort: &CancellationToken) -> Result<Plan, AccountError> {
         let mut unresolved = 0u64;
         let mut remote_failure: Option<AccountError> = None;
         let mut resolved: HashSet<String> = HashSet::new();
@@ -1121,8 +1199,8 @@ impl RisuAccountImport {
         if let Some(failure) = remote_failure {
             return Err(failure);
         }
-        if abort.load(Ordering::Relaxed) {
-            return Err(AccountError::new("aborted", "ACCOUNT_ABORTED", 400));
+        if abort.is_cancelled() {
+            return Err(aborted_error());
         }
         let readable = db.get("characters").and_then(|c| c.as_array()).is_some() && db.is_object();
         if !readable {
@@ -1150,7 +1228,7 @@ impl RisuAccountImport {
         })
     }
 
-    fn read_approved_database(&self, id: Option<&str>, body: &[u8], abort: &AtomicBool) -> Result<Plan, AccountError> {
+    fn read_approved_database(&self, id: Option<&str>, body: &[u8], abort: &CancellationToken) -> Result<Plan, AccountError> {
         let started = self.inner.blocking_lock().started.clone().ok_or_else(|| unexpected_status("approved", 0))?;
         let mut account_id = id.unwrap_or("").to_string();
         if account_id.is_empty() {
@@ -1166,8 +1244,8 @@ impl RisuAccountImport {
             let mut errors: Vec<(String, u8, String)> = Vec::new();
             decode_risu_save_with(&raw, None, &mut errors).ok()
         });
-        if abort.load(Ordering::Relaxed) {
-            return Err(AccountError::new("aborted", "ACCOUNT_ABORTED", 400));
+        if abort.is_cancelled() {
+            return Err(aborted_error());
         }
         let Some(db) = db.filter(|db| db.get("characters").and_then(|c| c.as_array()).is_some()) else {
             return Err(AccountError::new(
@@ -1214,7 +1292,7 @@ fn write_started_meta(path: &Path, started: &Started) {
 
 impl RisuAccountImport {
     pub async fn start_download(self: &Arc<Self>) -> Result<Value, AccountError> {
-        {
+        let (abort, meta_to_write) = {
             let mut inner = self.inner.lock().await;
             if inner.cancelling {
                 return Err(AccountError::new("An account import is cancelling", "ACCOUNT_IMPORT_BUSY", 409));
@@ -1226,7 +1304,7 @@ impl RisuAccountImport {
             if inner.token.is_none() {
                 return Err(login_expired());
             }
-            if inner.started.is_none() {
+            let meta_to_write = if inner.started.is_none() {
                 let Some(job) = inner.job.as_ref() else {
                     return Err(AccountError::new(&format!("Cannot start downloading while {state}"), "ACCOUNT_IMPORT_STATE", 409));
                 };
@@ -1236,14 +1314,16 @@ impl RisuAccountImport {
                     summary: Some(job.summary.clone()),
                     files: Some(job.cold.len() as u64 + job.assets.len() as u64),
                 };
-                write_started_meta(&self.staging.join("meta.json"), &next);
-                inner.started = Some(next);
+                inner.started = Some(next.clone());
                 self.blocking.store(true, Ordering::Release);
-            }
+                Some(next)
+            } else {
+                None
+            };
             inner.state = "downloading".to_string();
             inner.last_error = None;
             let Some(job) = inner.job.as_mut() else {
-                return Err(AccountError::new("aborted", "ACCOUNT_ABORTED", 400));
+                return Err(aborted_error());
             };
             job.missing = Vec::new();
             job.phase = Some("cold".to_string());
@@ -1252,15 +1332,40 @@ impl RisuAccountImport {
                 assets: Progress { done: 0, total: Some(job.assets.len() as u64), bytes: 0, phase: None },
                 apply: None,
             });
-            job.abort.store(false, Ordering::Relaxed);
-            let abort = job.abort.clone();
+            job.abort = CancellationToken::new();
+            (job.abort.clone(), meta_to_write)
+        };
+        if let Some(next) = meta_to_write {
+            let meta_path = self.staging.join("meta.json");
+            let abort_write = abort.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if !abort_write.is_cancelled() {
+                    write_started_meta(&meta_path, &next);
+                }
+            })
+            .await;
+        }
+        {
+            let mut inner = self.inner.lock().await;
+            if abort.is_cancelled() || inner.cancelling || inner.state != "downloading" || inner.job.is_none() {
+                let meta_path = self.staging.join("meta.json");
+                drop(inner);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = std::fs::remove_file(meta_path);
+                })
+                .await;
+                return Err(aborted_error());
+            }
             let me = self.clone();
+            let abort_run = abort.clone();
             let handle = tokio::spawn(async move {
                 let worker = me.clone();
-                let outcome = tokio::task::spawn_blocking(move || worker.run_download(&abort));
+                let outcome = tokio::task::spawn_blocking(move || worker.run_download(&abort_run));
                 me.finish_download(outcome).await;
             });
-            job.handle = Some(handle);
+            if let Some(job) = inner.job.as_mut() {
+                job.handle = Some(handle);
+            }
         }
         Ok(json!({ "ok": true }))
     }
@@ -1302,29 +1407,38 @@ impl RisuAccountImport {
         }
     }
 
-    fn run_download(&self, abort: &AtomicBool) -> Result<(), AccountError> {
+    fn run_download(&self, abort: &CancellationToken) -> Result<(), AccountError> {
         self.download_cold(abort)?;
+        if abort.is_cancelled() {
+            return Err(aborted_error());
+        }
         // The cold items name more images and plugin values, so the number of
         // files is known only now.
-        let files = {
+        let started_snapshot = {
             let mut inner = self.inner.blocking_lock();
             let files = inner.job.as_ref().map(|j| j.cold.len() as u64 + j.assets.len() as u64);
             if let (Some(started), Some(files)) = (inner.started.as_mut(), files) {
                 started.files = Some(files);
-                write_started_meta(&self.staging.join("meta.json"), started);
+                Some(started.clone())
+            } else {
+                None
             }
-            files
         };
-        let _ = files;
+        if let Some(started) = started_snapshot {
+            if abort.is_cancelled() {
+                return Err(aborted_error());
+            }
+            write_started_meta(&self.staging.join("meta.json"), &started);
+        }
         self.download_assets(abort)
     }
 
-    fn download_cold(&self, abort: &AtomicBool) -> Result<(), AccountError> {
+    fn download_cold(&self, abort: &CancellationToken) -> Result<(), AccountError> {
         let cold_dir = cold_dir(&self.staging);
         let mut queue: Vec<String> = {
             let mut inner = self.inner.blocking_lock();
             let Some(job) = inner.job.as_mut() else {
-                return Err(AccountError::new("aborted", "ACCOUNT_ABORTED", 400));
+                return Err(aborted_error());
             };
             job.phase = Some("cold".to_string());
             let mut ordered = job.cold.clone();
@@ -1334,19 +1448,22 @@ impl RisuAccountImport {
         };
         let mut seen: HashSet<String> = queue.iter().cloned().collect();
         while !queue.is_empty() {
-            if abort.load(Ordering::Relaxed) {
-                return Err(AccountError::new("aborted", "ACCOUNT_ABORTED", 400));
+            if abort.is_cancelled() {
+                return Err(aborted_error());
             }
             let id = queue.remove(0);
             let is_plugin = {
                 let inner = self.inner.blocking_lock();
                 let Some(job) = inner.job.as_ref() else {
-                    return Err(AccountError::new("aborted", "ACCOUNT_ABORTED", 400));
+                    return Err(aborted_error());
                 };
                 job.plugin_cold.contains(&id)
             };
             let mut item = read_staged_cold(&cold_dir, &id);
             if !is_valid_cold_item(item.as_ref(), is_plugin) {
+                if abort.is_cancelled() {
+                    return Err(aborted_error());
+                }
                 let _ = std::fs::remove_file(cold_dir.join(&id));
                 let resp = self.with_retry(
                     &format!("cold {id}"),
@@ -1369,6 +1486,9 @@ impl RisuAccountImport {
                     item = None;
                     self.push_missing("cold", &id, 200, "unreadable");
                 } else {
+                    if abort.is_cancelled() {
+                        return Err(aborted_error());
+                    }
                     self.ensure_disk_space(resp.body.len() as u64)?;
                     self.write_staged_prechecked(&cold_dir.join(&id), &resp.body)?;
                     let mut inner = self.inner.blocking_lock();
@@ -1421,12 +1541,12 @@ impl RisuAccountImport {
         Ok(())
     }
 
-    fn download_assets(&self, abort: &AtomicBool) -> Result<(), AccountError> {
+    fn download_assets(&self, abort: &CancellationToken) -> Result<(), AccountError> {
         let assets_dir = assets_dir(&self.staging);
         let keys: Vec<String> = {
             let mut inner = self.inner.blocking_lock();
             let Some(job) = inner.job.as_mut() else {
-                return Err(AccountError::new("aborted", "ACCOUNT_ABORTED", 400));
+                return Err(aborted_error());
             };
             job.phase = Some("assets".to_string());
             // Insertion order, like the node Set: the fake account expires the
@@ -1440,13 +1560,16 @@ impl RisuAccountImport {
             keys
         };
         for key in &keys {
-            if abort.load(Ordering::Relaxed) {
-                return Err(AccountError::new("aborted", "ACCOUNT_ABORTED", 400));
+            if abort.is_cancelled() {
+                return Err(aborted_error());
             }
             let name = key.strip_prefix("assets/").unwrap_or(key).to_string();
             if staged_asset_matches(&assets_dir, &name) {
                 self.bump_step(|steps| steps.assets.done += 1);
                 continue;
+            }
+            if abort.is_cancelled() {
+                return Err(aborted_error());
             }
             let _ = std::fs::remove_file(assets_dir.join(&name));
             let hash = hashed_asset(&name).map(str::to_string);
@@ -1466,6 +1589,9 @@ impl RisuAccountImport {
             } else if resp.unreadable {
                 self.push_missing("asset", key, 200, "unreadable");
             } else {
+                if abort.is_cancelled() {
+                    return Err(aborted_error());
+                }
                 self.ensure_disk_space(resp.body.len() as u64)?;
                 self.write_staged_prechecked(&assets_dir.join(&name), &resp.body)?;
                 self.bump_step(|steps| steps.assets.bytes += resp.body.len() as u64);
@@ -1492,6 +1618,14 @@ impl RisuAccountImport {
 
 impl RisuAccountImport {
     pub async fn start_apply(self: &Arc<Self>) -> Result<Value, AccountError> {
+        if let Some(app_state) = self.state.get() {
+            if app_state.import_in_progress.load(Ordering::Acquire)
+                || app_state.server_backup_in_progress.load(Ordering::Acquire)
+                || app_state.inlay_compress.load(Ordering::Acquire)
+            {
+                return Err(AccountError::new("Another import or backup operation is already in progress", "ACCOUNT_IMPORT_BUSY", 409));
+            }
+        }
         {
             let mut inner = self.inner.lock().await;
             if inner.cancelling {
@@ -1572,6 +1706,9 @@ impl RisuAccountImport {
         }
 
         let state = self.state.get().unwrap().clone();
+        if state.inlay_compress.load(Ordering::Acquire) || state.server_backup_in_progress.load(Ordering::Acquire) {
+            return Err(AccountError::new("Another import or backup operation is already in progress", "ACCOUNT_IMPORT_BUSY", 409));
+        }
         if state
             .import_in_progress
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -1580,6 +1717,9 @@ impl RisuAccountImport {
             return Err(AccountError::new("Another import is already in progress", "ACCOUNT_IMPORT_BUSY", 409));
         }
         let _import_flag = AccountImportFlag(state.clone());
+        if state.inlay_compress.load(Ordering::Acquire) || state.server_backup_in_progress.load(Ordering::Acquire) {
+            return Err(AccountError::new("Another import or backup operation is already in progress", "ACCOUNT_IMPORT_BUSY", 409));
+        }
         let disk = backups::check_disk_space(&state.save_dir, total_bytes.saturating_mul(backups::BACKUP_DISK_HEADROOM));
         if !disk.0 {
             return Err(AccountError::new("Not enough free disk space to apply the import", "ACCOUNT_DISK_FULL", 507));
@@ -1596,13 +1736,13 @@ impl RisuAccountImport {
         let cold_dir = cold_dir(&self.staging);
         let me = Arc::clone(self);
         let producer = tokio::task::spawn_blocking(move || -> Result<(), AccountError> {
-            let send_entry = |entry_name: &str, data: Vec<u8>, done_inc: u64| -> Result<(), AccountError> {
+            let send_entry = |entry_name: &str, data: Vec<u8>, done_inc: u64| -> Result<bool, AccountError> {
                 let raw_len = data.len() as u64;
                 let frame = backups::try_encode_backup_entry(entry_name, &data)
                     .map_err(|msg| AccountError::new(&msg, "ACCOUNT_STAGING", 400))?;
                 let frame_len = frame.len() as u64;
                 if tx.blocking_send(Ok(bytes::Bytes::from(frame))).is_err() {
-                    return Ok(());
+                    return Ok(false);
                 }
                 if let Some(apply) = me
                     .inner
@@ -1615,8 +1755,9 @@ impl RisuAccountImport {
                     apply.done += done_inc.max(raw_len);
                     apply.bytes += frame_len;
                 }
-                Ok(())
+                Ok(true)
             };
+            let mut closed = false;
             for key in &assets {
                 let name = key.strip_prefix("assets/").unwrap_or(key);
                 let data = match std::fs::read(assets_dir.join(name)) {
@@ -1627,10 +1768,29 @@ impl RisuAccountImport {
                         return Err(AccountError::new(&msg, "ACCOUNT_STAGING", 400));
                     }
                 };
-                send_entry(name, data, 0)?;
+                if !send_entry(name, data, 0)? {
+                    closed = true;
+                    break;
+                }
             }
-            for id in &cold {
-                let data = match std::fs::read(cold_dir.join(id)) {
+            if !closed {
+                for id in &cold {
+                    let data = match std::fs::read(cold_dir.join(id)) {
+                        Ok(bytes) => bytes,
+                        Err(err) => {
+                            let msg = err.to_string();
+                            let _ = tx.blocking_send(Err(err));
+                            return Err(AccountError::new(&msg, "ACCOUNT_STAGING", 400));
+                        }
+                    };
+                    if !send_entry(&format!("coldstorage/{id}"), data, 0)? {
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+            if !closed {
+                let db_bytes = match std::fs::read(&database) {
                     Ok(bytes) => bytes,
                     Err(err) => {
                         let msg = err.to_string();
@@ -1638,17 +1798,8 @@ impl RisuAccountImport {
                         return Err(AccountError::new(&msg, "ACCOUNT_STAGING", 400));
                     }
                 };
-                send_entry(&format!("coldstorage/{id}"), data, 0)?;
+                let _ = send_entry("database.risudat", db_bytes, 0)?;
             }
-            let db_bytes = match std::fs::read(&database) {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    let msg = err.to_string();
-                    let _ = tx.blocking_send(Err(err));
-                    return Err(AccountError::new(&msg, "ACCOUNT_STAGING", 400));
-                }
-            };
-            send_entry("database.risudat", db_bytes, 0)?;
             Ok(())
         });
 
@@ -1717,11 +1868,11 @@ impl RisuAccountImport {
             self.blocking.store(false, Ordering::Release);
             let checking = inner.preparing.take();
             if let Some(preparing) = checking.as_ref() {
-                preparing.abort.store(true, Ordering::Release);
+                preparing.abort.cancel();
             }
             let job = inner.job.take();
             if let Some(job) = job.as_ref() {
-                job.abort.store(true, Ordering::Release);
+                job.abort.cancel();
             }
             inner.token = None;
             inner.state = "idle".to_string();
@@ -1849,8 +2000,9 @@ mod tests {
     fn request(import: &Arc<RisuAccountImport>) -> Result<Response, AccountError> {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let me = import.clone();
+        let abort = CancellationToken::new();
         rt.block_on(async move {
-            tokio::task::spawn_blocking(move || me.request_once("/api/account/read/x", &[], "token"))
+            tokio::task::spawn_blocking(move || me.request_once("/api/account/read/x", &[], "token", &abort))
                 .await
                 .unwrap()
         })
@@ -1993,7 +2145,7 @@ mod tests {
                     phase: Some("apply".into()),
                     steps: None,
                     handle: None,
-                    abort: Arc::new(AtomicBool::new(false)),
+                    abort: CancellationToken::new(),
                 });
             }
             let (assets, cold, database, total) = tokio::task::spawn_blocking({
@@ -2028,7 +2180,7 @@ mod tests {
 
         let import = import_for(0, &dir);
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let abort = Arc::new(AtomicBool::new(false));
+        let abort = CancellationToken::new();
         rt.block_on(async {
             {
                 let mut inner = import.inner.lock().await;
@@ -2049,11 +2201,86 @@ mod tests {
             }
             let res = import.cancel().await.unwrap();
             assert_eq!(res["ok"], json!(true));
-            assert!(abort.load(Ordering::Acquire));
+            assert!(abort.is_cancelled());
         });
         assert_eq!(import.download_cold(&abort).unwrap_err().code, "ACCOUNT_ABORTED");
         assert_eq!(import.download_assets(&abort).unwrap_err().code, "ACCOUNT_ABORTED");
         assert_eq!(import.build_apply_plan().unwrap_err().code, "ACCOUNT_ABORTED");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_prepare_redacts_token_and_request_once_aborts_cleanly() {
+        let dir = temp_dir("redact-abort");
+        let import = import_for(0, &dir);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let secret = "tok_secret_value_999";
+        rt.block_on(async {
+            {
+                let mut inner = import.inner.lock().await;
+                inner.state = "preparing".to_string();
+                inner.token = Some(secret.to_string());
+            }
+            let handle = tokio::task::spawn_blocking(move || -> Result<(Job, Value), AccountError> {
+                Err(AccountError::new(&format!("boom with {secret}"), "ACCOUNT_REQUEST_FAILED", 424))
+            });
+            import.finish_prepare(CancellationToken::new(), handle, secret.to_string()).await;
+            let status = import.status().await;
+            let err_msg = status["error"]["message"].as_str().unwrap_or("");
+            assert!(!err_msg.contains(secret), "token leaked into status error: {err_msg}");
+            assert!(err_msg.contains("<token>"), "{err_msg}");
+        });
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n");
+                let _ = s.flush();
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+        let slow_import = import_for(port, &dir);
+        let abort = CancellationToken::new();
+        let abort_trigger = abort.clone();
+        rt.block_on(async move {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                abort_trigger.cancel();
+            });
+            let started = std::time::Instant::now();
+            let err = tokio::task::spawn_blocking(move || slow_import.request_once("/api/account/read/x", &[], "token", &abort))
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err.code, "ACCOUNT_ABORTED");
+            assert!(started.elapsed() < Duration::from_secs(2));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_entries_rejects_409_when_backup_or_inlay_compress_active() {
+        let dir = temp_dir("apply-409");
+        let save_dir = dir.join("save");
+        let db = Arc::new(crate::db::open_db(&save_dir).unwrap());
+        let app_state = crate::state::AppState::new(db, save_dir.clone(), None);
+        let import = RisuAccountImport::new(&save_dir);
+        import.set_state(app_state.clone());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            app_state.server_backup_in_progress.store(true, Ordering::Release);
+            let err1 = import.apply_entries(vec![], vec![], save_dir.join("db"), 0).await.unwrap_err();
+            assert_eq!(err1.status, 409);
+            app_state.server_backup_in_progress.store(false, Ordering::Release);
+
+            app_state.inlay_compress.store(true, Ordering::Release);
+            let err2 = import.apply_entries(vec![], vec![], save_dir.join("db"), 0).await.unwrap_err();
+            assert_eq!(err2.status, 409);
+            app_state.inlay_compress.store(false, Ordering::Release);
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

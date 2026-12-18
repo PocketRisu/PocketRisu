@@ -247,29 +247,38 @@ fn snapshot_cost(conn: &Connection, key: &str, base_key: &str) -> rusqlite::Resu
     Ok(total.max(0) as u64)
 }
 
-/// snapshotValue: copy src to dst. A chunked src copies only its manifest, so
-/// chunks stay shared and the snapshot costs ~nothing.
-fn snapshot_value(conn: &mut Connection, src_key: &str, dst_key: &str, now_ms: u64) -> rusqlite::Result<()> {
-    let Some(value) = kv_get_raw(conn, src_key)? else { return Ok(()) };
-    let tx = conn.transaction()?;
+fn snapshot_value_tx(tx: &rusqlite::Transaction<'_>, src_key: &str, dst_key: &str, now_ms: u64) -> rusqlite::Result<()> {
+    let Some(value) = kv_get_raw(tx, src_key)? else { return Ok(()) };
     tx.execute("DELETE FROM manifest_chunks WHERE manifest_key=?1", params![dst_key])?;
     if is_chunked(&value) {
         tx.execute(
             "INSERT INTO manifest_chunks(manifest_key, seq, hash) SELECT ?1, seq, hash FROM manifest_chunks WHERE manifest_key = ?2",
             params![dst_key, src_key],
         )?;
-        set_kv(&tx, dst_key, CHUNK_MARKER, now_ms)?;
+        set_kv(tx, dst_key, CHUNK_MARKER, now_ms)?;
     } else {
-        set_kv(&tx, dst_key, &value, now_ms)?;
+        set_kv(tx, dst_key, &value, now_ms)?;
     }
+    Ok(())
+}
+
+/// snapshotValue: copy src to dst. A chunked src copies only its manifest, so
+/// chunks stay shared and the snapshot costs ~nothing.
+fn snapshot_value(conn: &mut Connection, src_key: &str, dst_key: &str, now_ms: u64) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    snapshot_value_tx(&tx, src_key, dst_key, now_ms)?;
     tx.commit()
+}
+
+fn drop_value_tx(tx: &rusqlite::Transaction<'_>, key: &str) -> rusqlite::Result<usize> {
+    tx.execute("DELETE FROM manifest_chunks WHERE manifest_key=?1", params![key])?;
+    tx.execute("DELETE FROM kv WHERE key=?1", params![key])
 }
 
 /// dropValue: manifest + kv row. Its chunks become orphans for the next gc.
 fn drop_value(conn: &mut Connection, key: &str) -> rusqlite::Result<usize> {
     let tx = conn.transaction()?;
-    tx.execute("DELETE FROM manifest_chunks WHERE manifest_key=?1", params![key])?;
-    let n = tx.execute("DELETE FROM kv WHERE key=?1", params![key])?;
+    let n = drop_value_tx(&tx, key)?;
     tx.commit()?;
     Ok(n)
 }
@@ -883,12 +892,30 @@ impl Db {
             key = format!("{SNAPSHOT_KEY_PREFIX}{stamp}.bin");
         }
         *lock(&self.last_snapshot_stamp) = stamp;
-        self.with(|c| snapshot_value(c, DB_BLOB_KEY, &key, now))?;
-        crate::plugin_storage::PluginStorage::snapshot_to(self, &stamp.to_string())?;
+        let stamp_str = stamp.to_string();
+        self.with(|c| {
+            let tx = c.transaction()?;
+            snapshot_value_tx(&tx, DB_BLOB_KEY, &key, now)?;
+            crate::plugin_storage::PluginStorage::snapshot_to_tx(&tx, &stamp_str, now as i64)?;
+            tx.commit()
+        })?;
         *lock(&self.last_key) = Some(key.clone());
         *lock(&self.last_backup_ms) = Some(now);
         self.trim_snapshots_to_limits()?;
         Ok(Some(key))
+    }
+
+    pub fn restore_snapshot(&self, snapshot_key: &str, plugin_id: &str) -> rusqlite::Result<()> {
+        let now = now_ms();
+        self.with(|c| {
+            let tx = c.transaction()?;
+            if kv_get_raw(&tx, snapshot_key)?.is_none() {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            snapshot_value_tx(&tx, snapshot_key, DB_BLOB_KEY, now)?;
+            crate::plugin_storage::PluginStorage::restore_from_tx(&tx, plugin_id, now as i64)?;
+            tx.commit()
+        })
     }
 
     /// trimSnapshotsToLimits: newest → oldest, keep within both limits. The
@@ -927,9 +954,13 @@ impl Db {
     }
 
     pub fn delete_snapshot(&self, key: &str) -> rusqlite::Result<()> {
-        self.with(|c| drop_value(c, key))?;
-        crate::plugin_storage::PluginStorage::drop_snapshot(self, &snapshot_id_of(key))?;
-        Ok(())
+        let snap_id = snapshot_id_of(key);
+        self.with(|c| {
+            let tx = c.transaction()?;
+            drop_value_tx(&tx, key)?;
+            crate::plugin_storage::PluginStorage::drop_snapshot_tx(&tx, &snap_id)?;
+            tx.commit()
+        })
     }
 
     pub fn snapshot_limits(&self) -> (i64, i64) {
@@ -1031,6 +1062,15 @@ mod tests {
         assert_eq!(db.kv_size(&key).unwrap(), 4);
         db.kv_del("a").unwrap();
         db.gc_chunks().unwrap();
+
+        // Failed restore_snapshot (corrupt plugin-storage map) rolls back DB_BLOB_KEY and plugin-storage atomically.
+        crate::plugin_storage::PluginStorage::set(&db, "k", &serde_json::json!("live")).unwrap();
+        let snap_id = snapshot_id_of(&key);
+        db.kv_set(&crate::plugin_storage::snapshot_map_key_for(&snap_id), b"{not-json").unwrap();
+        db.kv_set(DB_BLOB_KEY, b"live-blob").unwrap();
+        assert!(db.restore_snapshot(&key, &snap_id).is_err());
+        assert_eq!(db.kv_get(DB_BLOB_KEY).unwrap(), b"live-blob");
+        assert_eq!(crate::plugin_storage::PluginStorage::get(&db, "k").unwrap(), "live");
     }
 
     #[test]

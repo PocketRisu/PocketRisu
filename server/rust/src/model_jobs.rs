@@ -38,8 +38,15 @@ pub const MODEL_JOB_CLEANUP_INTERVAL_MS: u64 = 10 * 60 * 1000;
 pub const MODEL_JOB_MAX_RETAINED_TERMINAL: i64 = 50;
 pub const MODEL_JOB_MAX_RETAINED_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const PENDING_SEND_MAX_AGE_MS: u64 = 48 * 60 * 60 * 1000;
+const PENDING_SEND_MAX_ENTRIES: i64 = 1000;
+const PENDING_SEND_MAX_FIELD_CHARS: usize = 128;
 const PENDING_SEND_LIMIT: u32 = 30;
 const PENDING_SEND_WINDOW_MS: u64 = 30_000;
+const MODEL_JOB_WS_SEND_TIMEOUT_MS: u64 = 15_000;
+
+fn truncate_field(value: &str) -> String {
+    value.chars().take(PENDING_SEND_MAX_FIELD_CHARS).collect()
+}
 
 pub fn normalize_timeout_ms(timeout_ms: Option<f64>) -> u64 {
     match timeout_ms {
@@ -197,7 +204,26 @@ pub fn cleanup_terminal_jobs(state: &AppState) {
         let _ = conn.execute("DELETE FROM model_jobs WHERE id = ?1", params![id]);
         let _ = std::fs::remove_file(journal_path(state, &id));
     }
+    if let Ok(known_ids) = conn.prepare("SELECT id FROM model_jobs").and_then(|mut s| {
+        s.query_map([], |r| r.get::<_, String>(0))
+            .map(|rows| rows.filter_map(|r| r.ok()).collect::<std::collections::HashSet<String>>())
+    }) {
+        if let Ok(entries) = std::fs::read_dir(&state.model_jobs.journal_dir) {
+            for entry in entries.flatten() {
+                if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    continue;
+                }
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else { continue };
+                let Some(job_id) = name_str.strip_suffix(".journal") else { continue };
+                if !known_ids.contains(job_id) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
     let _ = conn.execute("DELETE FROM pending_sends WHERE created_at < ?1", params![now_ms() as i64 - PENDING_SEND_MAX_AGE_MS as i64]);
+    let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
 }
 
 // ── SSRF policy ──────────────────────────────────────────────────────────────
@@ -264,16 +290,17 @@ pub async fn create_job(state: &Arc<AppState>, args: &CreateJobArgs<'_>) -> Crea
             return fail(StatusCode::TOO_MANY_REQUESTS, json!({ "error": "Too many active model jobs" }));
         }
     }
-    let character_id = args.character_id.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.chars().take(128).collect::<String>());
+    let chat_id = truncate_field(args.chat_id);
+    let character_id = args.character_id.map(str::trim).filter(|s| !s.is_empty()).map(truncate_field);
     let conn = mj_conn(state);
     if kind == "main" {
         let running: Option<(String, Option<String>)> = conn
-            .query_row("SELECT id, generation_id FROM model_jobs WHERE chat_id = ?1 AND status = 'running' AND kind = 'main' LIMIT 1", params![args.chat_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row("SELECT id, generation_id FROM model_jobs WHERE chat_id = ?1 AND status = 'running' AND kind = 'main' LIMIT 1", params![&chat_id], |r| Ok((r.get(0)?, r.get(1)?)))
             .ok();
         if let Some((job_id, generation_id)) = running {
             return fail(
                 StatusCode::CONFLICT,
-                json!({ "error": "A job is already running for this chat", "reason": "chat", "jobId": job_id, "chatId": args.chat_id, "generationId": generation_id, "wsStream": true }),
+                json!({ "error": "A job is already running for this chat", "reason": "chat", "jobId": job_id, "chatId": &chat_id, "generationId": generation_id, "wsStream": true }),
             );
         }
         if let Some(character_id) = &character_id {
@@ -303,7 +330,7 @@ pub async fn create_job(state: &Arc<AppState>, args: &CreateJobArgs<'_>) -> Crea
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'running', ?14)",
         params![
             job_id,
-            args.chat_id.chars().take(128).collect::<String>(),
+            chat_id,
             character_id,
             trunc(args.generation_id),
             trunc(args.adapter_kind),
@@ -405,6 +432,7 @@ async fn run_job(
         }
     };
     let idle_dur = std::time::Duration::from_millis(timeout_ms);
+    let deadline_at = tokio::time::Instant::now() + idle_dur;
     let client = match validated.build_pinned_client(Some(idle_dur), true) {
         Ok(c) => c,
         Err(err) => {
@@ -423,7 +451,7 @@ async fn run_job(
         req = req.body(body);
     }
     let resp = tokio::select! {
-        res = tokio::time::timeout(idle_dur, req.send()) => match res {
+        res = tokio::time::timeout_at(deadline_at, req.send()) => match res {
             Ok(inner) => inner,
             Err(_) => {
                 finalize(state, job_id, "failed", Some(format!("Upstream stream timed out after {timeout_ms}ms")), handle);
@@ -476,7 +504,7 @@ async fn run_job(
     let mut error: Option<String> = None;
     loop {
         tokio::select! {
-            chunk = tokio::time::timeout(idle_dur, stream.next()) => match chunk {
+            chunk = tokio::time::timeout_at(deadline_at, stream.next()) => match chunk {
                 Ok(Some(Ok(bytes))) if !bytes.is_empty() => {
                     let next = handle.size.load(Ordering::Relaxed) + bytes.len() as u64;
                     if next > MODEL_JOB_MAX_JOURNAL_BYTES {
@@ -815,23 +843,37 @@ fn auth_header_value(headers: &HeaderMap) -> Option<String> {
     headers.get("risu-auth").and_then(|v| v.to_str().ok()).map(str::to_string)
 }
 
+async fn ws_send(
+    sink: &mut futures_util::stream::SplitSink<axum::extract::ws::WebSocket, axum::extract::ws::Message>,
+    msg: axum::extract::ws::Message,
+) -> Result<(), ()> {
+    match tokio::time::timeout(std::time::Duration::from_millis(MODEL_JOB_WS_SEND_TIMEOUT_MS), sink.send(msg)).await {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(()),
+    }
+}
+
 /// model-jobs.cjs heartbeat: a JSON `{"type":"ping"}` frame plus a control
 /// Ping. Browsers swallow control frames without firing `onmessage`, so the
 /// client's idle timer only resets on the text frame; without it a slow
 /// first token killed healthy streams every 45s.
 async fn send_keepalive(
     sink: &mut futures_util::stream::SplitSink<axum::extract::ws::WebSocket, axum::extract::ws::Message>,
-) -> Result<(), axum::Error> {
-    sink.send(axum::extract::ws::Message::Text(r#"{"type":"ping"}"#.into())).await?;
-    sink.send(axum::extract::ws::Message::Ping(bytes::Bytes::new())).await
+) -> Result<(), ()> {
+    ws_send(sink, axum::extract::ws::Message::Text(r#"{"type":"ping"}"#.into())).await?;
+    ws_send(sink, axum::extract::ws::Message::Ping(bytes::Bytes::new())).await
 }
 
 async fn close_ws_cleanly(
     mut sink: futures_util::stream::SplitSink<axum::extract::ws::WebSocket, axum::extract::ws::Message>,
     mut stream: futures_util::stream::SplitStream<axum::extract::ws::WebSocket>,
 ) {
-    let _ = sink.send(axum::extract::ws::Message::Close(None)).await;
-    let _ = sink.close().await;
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        sink.send(axum::extract::ws::Message::Close(None)),
+    )
+    .await;
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), sink.close()).await;
     let _ = tokio::time::timeout(std::time::Duration::from_millis(500), async {
         while let Some(Ok(msg)) = stream.next().await {
             if matches!(msg, axum::extract::ws::Message::Close(_)) {
@@ -847,7 +889,7 @@ async fn stream_job_ws(state: Arc<AppState>, job_id: String, start_offset: u64, 
     let mut job = match get_job(&state, &job_id) {
         Some(job) => job,
         None => {
-            let _ = sink.send(axum::extract::ws::Message::Text(serde_json::to_string(&json!({ "type": "end", "status": "failed", "error": "Job not found" })).unwrap().into())).await;
+            let _ = ws_send(&mut sink, axum::extract::ws::Message::Text(serde_json::to_string(&json!({ "type": "end", "status": "failed", "error": "Job not found" })).unwrap().into())).await;
             close_ws_cleanly(sink, stream).await;
             return;
         }
@@ -867,7 +909,7 @@ async fn stream_job_ws(state: Arc<AppState>, job_id: String, start_offset: u64, 
         match next {
             Some(next) => job = next,
             None => {
-                let _ = sink.send(axum::extract::ws::Message::Text(serde_json::to_string(&json!({ "type": "end", "status": "failed", "error": "Job not found" })).unwrap().into())).await;
+                let _ = ws_send(&mut sink, axum::extract::ws::Message::Text(serde_json::to_string(&json!({ "type": "end", "status": "failed", "error": "Job not found" })).unwrap().into())).await;
                 close_ws_cleanly(sink, stream).await;
                 return;
             }
@@ -899,8 +941,12 @@ async fn stream_job_ws(state: Arc<AppState>, job_id: String, start_offset: u64, 
                     continue;
                 }
                 Some(Ok(axum::extract::ws::Message::Close(frame))) => {
-                    let _ = sink.send(axum::extract::ws::Message::Close(frame)).await;
-                    let _ = sink.close().await;
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        sink.send(axum::extract::ws::Message::Close(frame)),
+                    )
+                    .await;
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), sink.close()).await;
                     return;
                 }
                 None | Some(Err(_)) => return,
@@ -908,8 +954,9 @@ async fn stream_job_ws(state: Arc<AppState>, job_id: String, start_offset: u64, 
             }
         }
     }
-    let _ = sink
-        .send(axum::extract::ws::Message::Text(
+    if ws_send(
+        &mut sink,
+        axum::extract::ws::Message::Text(
             serde_json::to_string(&json!({
                 "type": "headers",
                 "jobId": job.get("id"),
@@ -919,34 +966,53 @@ async fn stream_job_ws(state: Arc<AppState>, job_id: String, start_offset: u64, 
             }))
             .unwrap()
             .into(),
-        ))
-        .await;
+        ),
+    )
+    .await
+    .is_err()
+    {
+        return;
+    }
     let path = journal_path(&state, &job_id);
     let mut file = match tokio::fs::File::open(&path).await {
         Ok(f) => f,
         Err(_) => {
             let final_row = get_job(&state, &job_id);
-            let _ = sink
-                .send(axum::extract::ws::Message::Text(
+            let status = match final_row.as_ref().and_then(|r| r.get("status")).and_then(|v| v.as_str()) {
+                Some("aborted") => "aborted",
+                _ => "failed",
+            };
+            let error = final_row
+                .as_ref()
+                .and_then(|r| r.get("error"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Journal open failed");
+            let _ = ws_send(
+                &mut sink,
+                axum::extract::ws::Message::Text(
                     serde_json::to_string(&json!({
                         "type": "end",
-                        "status": final_row.as_ref().and_then(|r| r.get("status")).unwrap_or(&json!("failed")),
-                        "error": final_row.as_ref().and_then(|r| r.get("error")).unwrap_or(&json!("Journal open failed")),
+                        "status": status,
+                        "error": error,
                     }))
                     .unwrap()
                     .into(),
-                ))
-                .await;
+                ),
+            )
+            .await;
             close_ws_cleanly(sink, stream).await;
             return;
         }
     };
     if start_offset > 0 && file.seek(std::io::SeekFrom::Start(start_offset)).await.is_err() {
-        let _ = sink
-            .send(axum::extract::ws::Message::Text(
+        let _ = ws_send(
+            &mut sink,
+            axum::extract::ws::Message::Text(
                 serde_json::to_string(&json!({ "type": "end", "status": "failed", "error": "Journal seek failed" })).unwrap().into(),
-            ))
-            .await;
+            ),
+        )
+        .await;
         close_ws_cleanly(sink, stream).await;
         return;
     }
@@ -962,7 +1028,7 @@ async fn stream_job_ws(state: Arc<AppState>, job_id: String, start_offset: u64, 
         match file.read(&mut buf).await {
             Ok(n) if n > 0 => {
                 let bytes = bytes::Bytes::copy_from_slice(&buf[..n]);
-                if sink.send(axum::extract::ws::Message::Binary(bytes)).await.is_err() {
+                if ws_send(&mut sink, axum::extract::ws::Message::Binary(bytes)).await.is_err() {
                     return;
                 }
             }
@@ -992,8 +1058,12 @@ async fn stream_job_ws(state: Arc<AppState>, job_id: String, start_offset: u64, 
                             awaiting_pong = false;
                         }
                         Some(Ok(axum::extract::ws::Message::Close(frame))) => {
-                            let _ = sink.send(axum::extract::ws::Message::Close(frame)).await;
-                            let _ = sink.close().await;
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_millis(500),
+                                sink.send(axum::extract::ws::Message::Close(frame)),
+                            )
+                            .await;
+                            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), sink.close()).await;
                             return;
                         }
                         None | Some(Err(_)) => return,
@@ -1005,8 +1075,9 @@ async fn stream_job_ws(state: Arc<AppState>, job_id: String, start_offset: u64, 
         }
     }
     let final_row = get_job(&state, &job_id);
-    let _ = sink
-        .send(axum::extract::ws::Message::Text(
+    let _ = ws_send(
+        &mut sink,
+        axum::extract::ws::Message::Text(
             serde_json::to_string(&json!({
                 "type": "end",
                 "status": final_row.as_ref().and_then(|r| r.get("status")).unwrap_or(&json!("done")),
@@ -1014,8 +1085,9 @@ async fn stream_job_ws(state: Arc<AppState>, job_id: String, start_offset: u64, 
             }))
             .unwrap()
             .into(),
-        ))
-        .await;
+        ),
+    )
+    .await;
     close_ws_cleanly(sink, stream).await;
 }
 
@@ -1025,10 +1097,16 @@ pub fn register_pending_send(state: &AppState, chat_id: &str, generation_id: Opt
     if chat_id.is_empty() {
         return (StatusCode::BAD_REQUEST, json!({ "error": "chatId is required" }));
     }
+    let chat_id = truncate_field(chat_id);
+    let generation_id = generation_id.map(truncate_field);
     let conn = mj_conn(state);
     let _ = conn.execute(
         "INSERT INTO pending_sends (chat_id, generation_id, created_at) VALUES (?1, ?2, ?3) ON CONFLICT(chat_id) DO UPDATE SET generation_id = excluded.generation_id, created_at = excluded.created_at",
         params![chat_id, generation_id, now_ms() as i64],
+    );
+    let _ = conn.execute(
+        "DELETE FROM pending_sends WHERE chat_id NOT IN (SELECT chat_id FROM pending_sends ORDER BY created_at DESC, rowid DESC LIMIT ?1)",
+        params![PENDING_SEND_MAX_ENTRIES],
     );
     (StatusCode::OK, json!({ "success": true }))
 }
@@ -1042,12 +1120,15 @@ pub fn list_pending_sends(state: &AppState) -> Vec<Value> {
 }
 
 pub fn clear_pending_send(state: &AppState, chat_id: &str) -> Value {
+    let chat_id = truncate_field(chat_id);
     let conn = mj_conn(state);
     let _ = conn.execute("DELETE FROM pending_sends WHERE chat_id = ?1", params![chat_id]);
     json!({ "success": true })
 }
 
 pub fn clear_pending_send_generation(state: &AppState, chat_id: &str, generation_id: Option<&str>) -> Value {
+    let chat_id = truncate_field(chat_id);
+    let generation_id = generation_id.map(truncate_field);
     let conn = mj_conn(state);
     let changed = match generation_id {
         Some(gid) => conn
@@ -1063,9 +1144,10 @@ pub fn clear_pending_send_generation(state: &AppState, chat_id: &str, generation
 /// `generation_id`: `None` claims any pending send for `chat_id`;
 /// `Some(None)` matches only `generation_id IS NULL`; `Some(Some(gid))` matches exact `gid`.
 pub fn claim_pending_send(state: &AppState, chat_id: &str, generation_id: Option<Option<&str>>) -> Value {
+    let chat_id = truncate_field(chat_id);
     let conn = mj_conn(state);
     let changed = match generation_id {
-        Some(Some(gid)) => conn.execute("DELETE FROM pending_sends WHERE chat_id = ?1 AND generation_id = ?2", params![chat_id, gid]).unwrap_or(0),
+        Some(Some(gid)) => conn.execute("DELETE FROM pending_sends WHERE chat_id = ?1 AND generation_id = ?2", params![chat_id, truncate_field(gid)]).unwrap_or(0),
         Some(None) => conn.execute("DELETE FROM pending_sends WHERE chat_id = ?1 AND generation_id IS NULL", params![chat_id]).unwrap_or(0),
         None => conn.execute("DELETE FROM pending_sends WHERE chat_id = ?1", params![chat_id]).unwrap_or(0),
     };
@@ -1431,6 +1513,20 @@ mod tests {
         assert_eq!(free.status(), StatusCode::BAD_REQUEST);
         let local = with_pending_send_limit(&state, crate::httpx::MaybeConnectInfo(None), || StatusCode::BAD_REQUEST.into_response());
         assert_eq!(local.status(), StatusCode::BAD_REQUEST, "forged XFF must not open the remote's bucket");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_sweeps_orphan_journals() {
+        let dir = std::env::temp_dir().join(format!("prust-mj-orphan-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(crate::db::open_db(&dir).unwrap());
+        let state = AppState::new(db, dir.clone(), None);
+        let orphan = journal_path(&state, "orphan-id");
+        std::fs::write(&orphan, b"orphan").unwrap();
+        assert!(orphan.exists());
+        cleanup_terminal_jobs(&state);
+        assert!(!orphan.exists(), "cleanup_terminal_jobs must sweep orphan journals");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

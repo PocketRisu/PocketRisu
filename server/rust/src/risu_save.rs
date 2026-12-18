@@ -264,7 +264,11 @@ fn apply_blocks(
                     for (k, v) in root_map {
                         // utils.cjs `if (!db[rootKey] && !rootKey.startsWith('__'))`:
                         // an existing but falsy member is overwritten, not kept.
-                        if js_falsy(db.get(k)) && !k.starts_with("__") {
+                        if js_falsy(db.get(k))
+                            && !k.starts_with("__")
+                            && k != "constructor"
+                            && k != "prototype"
+                        {
                             db.insert(k.clone(), v.clone());
                         }
                     }
@@ -991,5 +995,26 @@ mod tests {
         let fallback_db = decode_risu_save(&prefixed).unwrap();
         let preset_id = fallback_db["botPresets"][0]["id"].as_str().unwrap();
         assert!(!preset_id.is_empty());
+    }
+
+    #[test]
+    fn root_block_skips_prototype_pollution_keys() {
+        let gzip = |body: &[u8]| {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            std::io::Write::write_all(&mut enc, body).unwrap();
+            enc.finish().unwrap()
+        };
+        let mut data = b"RISUSAVE\0".to_vec();
+        data.extend_from_slice(&block(
+            RISU_SAVE_TYPE_ROOT,
+            "root",
+            &gzip(br#"{"__proto__":{"polluted":true},"constructor":{"bad":1},"prototype":{"bad":2},"username":"safe"}"#),
+        ));
+        let db = decode_risu_save(&data).unwrap();
+        let obj = db.as_object().unwrap();
+        assert!(!obj.contains_key("__proto__"));
+        assert!(!obj.contains_key("constructor"));
+        assert!(!obj.contains_key("prototype"));
+        assert_eq!(obj.get("username").and_then(Value::as_str), Some("safe"));
     }
 }

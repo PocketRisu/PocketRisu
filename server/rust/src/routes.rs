@@ -31,7 +31,7 @@ use crate::manifests::{self, Activate, Descriptor};
 use crate::model_jobs;
 use crate::msgpack;
 use crate::patch::clone_patch_snapshot;
-use crate::plugin_storage::PluginStorage;
+use crate::plugin_storage::{PluginKvOp, PluginStorage};
 use crate::risu_account;
 use crate::risu_save::{
     decode_risu_save, encode_risu_save_legacy, md5_hex, sha256_hex,
@@ -295,9 +295,16 @@ fn err_json_with(status: StatusCode, error: &str, extra: Value) -> Response {
     (status, Json(Value::Object(map))).into_response()
 }
 
+pub fn import_gate_pub(state: &AppState) -> Option<Response> {
+    import_gate(state)
+}
+
 fn import_gate(state: &AppState) -> Option<Response> {
-    if state.import_in_progress.load(Ordering::Relaxed) {
+    if state.import_in_progress.load(Ordering::Acquire) {
         return Some(err_json(StatusCode::CONFLICT, "Another import is already in progress"));
+    }
+    if state.inlay_compress.load(Ordering::Acquire) || state.server_backup_in_progress.load(Ordering::Acquire) {
+        return Some(err_json(StatusCode::CONFLICT, "Another import or backup operation is already in progress"));
     }
     None
 }
@@ -1803,7 +1810,13 @@ async fn read_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     };
     let if_none_match = headers.get("if-none-match").and_then(|v| v.to_str().ok()).map(str::to_string);
     if key == DB_BLOB_KEY {
+        if let Some(resp) = import_gate(&state) {
+            return resp;
+        }
         let _patch_guard = state.patch_lock.lock().await;
+        if let Some(resp) = import_gate(&state) {
+            return resp;
+        }
         let state2 = state.clone();
         let outcome = tokio::task::spawn_blocking(move || -> Result<Option<(Vec<u8>, String, bool)>, String> {
             // server.cjs read route flushes pending persists before decoding.
@@ -1904,6 +1917,9 @@ async fn write_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
         }
         let state2 = state.clone();
         return tokio::task::spawn_blocking(move || {
+            if let Some(resp) = import_gate(&state2) {
+                return resp;
+            }
             let parsed: Value = serde_json::from_slice(&content).unwrap_or(json!({}));
             let info_type = parsed.get("type").and_then(|v| v.as_str()).unwrap_or("image").to_string();
             let ext = inlay::normalize_inlay_ext(parsed.get("ext").and_then(|v| v.as_str()).unwrap_or("bin"));
@@ -1940,6 +1956,9 @@ async fn write_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
         }
         let state2 = state.clone();
         return tokio::task::spawn_blocking(move || {
+            if let Some(resp) = import_gate(&state2) {
+                return resp;
+            }
             let Ok(parsed) = serde_json::from_slice::<Value>(&content) else {
                 return err_json(StatusCode::BAD_REQUEST, "Invalid inlay info payload");
             };
@@ -1954,6 +1973,9 @@ async fn write_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
     }
     if key == DB_BLOB_KEY {
         let _patch_guard = state.patch_lock.lock().await;
+        if let Some(resp) = import_gate(&state) {
+            return resp;
+        }
         let if_match = headers.get("x-if-match").and_then(|v| v.to_str().ok()).map(str::to_string);
         let state2 = state.clone();
         return tokio::task::spawn_blocking(move || {
@@ -2054,9 +2076,16 @@ async fn write_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
         .unwrap_or_else(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()));
     }
     let state2 = state.clone();
-    match tokio::task::spawn_blocking(move || state2.db.kv_set(&key, &content)).await {
+    match tokio::task::spawn_blocking(move || {
+        if let Some(resp) = import_gate(&state2) {
+            return Err(resp);
+        }
+        state2.db.kv_set(&key, &content).map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "Failed to write database entry"))
+    })
+    .await
+    {
         Ok(Ok(())) => Json(json!({ "success": true })).into_response(),
-        Ok(Err(_)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Failed to write database entry"),
+        Ok(Err(resp)) => resp,
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
@@ -2121,32 +2150,18 @@ fn apply_plugin_kv_ops(state: &AppState, kv_ops: &[Value]) -> Result<(), String>
     if kv_ops.is_empty() {
         return Ok(());
     }
-    let now = now_ms() as i64;
-    state
-        .db
-        .with(|c| {
-            let tx = c.transaction()?;
-            let mut del_stmt = tx.prepare_cached("DELETE FROM kv WHERE key = ?1")?;
-            let mut set_stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO kv(key, value, updated_at) VALUES(?1, ?2, ?3)",
-            )?;
-            for kv_op in kv_ops {
-                let key = kv_op.get("key").and_then(|v| v.as_str()).unwrap_or("");
-                let kv_key = crate::plugin_storage::kv_key_for(key);
-                if kv_op.get("op").and_then(|v| v.as_str()) == Some("remove") {
-                    del_stmt.execute(rusqlite::params![kv_key])?;
-                } else {
-                    let bytes = serde_json::to_vec(kv_op.get("value").unwrap_or(&Value::Null))
-                        .unwrap_or_else(|_| b"null".to_vec());
-                    set_stmt.execute(rusqlite::params![kv_key, bytes, now])?;
-                }
+    let ops: Vec<PluginKvOp> = kv_ops
+        .iter()
+        .map(|kv_op| {
+            let key = kv_op.get("key").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if kv_op.get("op").and_then(|v| v.as_str()) == Some("remove") {
+                PluginKvOp::Remove(key)
+            } else {
+                PluginKvOp::Set(key, kv_op.get("value").cloned().unwrap_or(Value::Null))
             }
-            drop(del_stmt);
-            drop(set_stmt);
-            tx.commit()?;
-            Ok(())
         })
-        .map_err(|e| e.to_string())
+        .collect();
+    PluginStorage::apply_ops(&state.db, &ops).map_err(|e| e.to_string())
 }
 
 async fn patch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Body) -> Response {
@@ -2194,6 +2209,9 @@ async fn patch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
     // storage queue. Nothing inside patch_route re-locks patch_lock (only
     // backups.rs's account-import swap does), so holding it here cannot deadlock.
     let _patch_guard = state.patch_lock.lock().await;
+    if let Some(resp) = import_gate(&state) {
+        return resp;
+    }
     let queue_ms = patch_started.elapsed().as_millis() as u64;
     let current: Arc<Value> = if is_db {
         let loaded = match load_db_cache_if_missing(&state) {
@@ -2346,6 +2364,12 @@ async fn patch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
             *state.db_etag.lock().unwrap_or_else(|e| e.into_inner()) = Some(etag.clone());
             return err_json_with(StatusCode::CONFLICT, &format!("Patch rejected: {conflict}"), json!({ "code": "ARCHIVE_GUARD_REJECTED", "currentEtag": etag }));
         }
+        // Apply plugin KV ops atomically BEFORE updating in-memory caches/ETag so an
+        // error leaves db_cache, patch_cache, db_etag, and schedule_db_persist consistent.
+        if let Err(err) = apply_plugin_kv_ops(&state, &partition.kv_ops) {
+            record_persist_failure(&state, err.clone(), None, "patch:plugin-storage");
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, &err);
+        }
         let gen = state.db_cache.lock().unwrap_or_else(|e| e.into_inner()).gen;
         state.patch_cache.lock().await.update(&current, &next, &rest, gen);
     }
@@ -2360,13 +2384,8 @@ async fn patch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
             cache.gen
         };
         state.patch_cache.lock().await.adopt_gen(next_gen);
-        // The kv writes land only after the DB patch succeeded.
-        if let Err(err) = apply_plugin_kv_ops(&state, &partition.kv_ops) {
-            record_persist_failure(&state, err.clone(), None, "patch:plugin-storage");
-            return err_json(StatusCode::INTERNAL_SERVER_ERROR, &err);
-        }
-        schedule_db_persist(state.clone(), "patch");
         *state.db_etag.lock().unwrap_or_else(|e| e.into_inner()) = Some(etag.clone());
+        schedule_db_persist(state.clone(), "patch");
         json!(etag)
     } else {
         let encoded = msgpack::encode(&next);
@@ -2408,6 +2427,9 @@ async fn db_flush_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         return resp;
     }
     let _patch_guard = state.patch_lock.lock().await;
+    if let Some(resp) = import_gate(&state) {
+        return resp;
+    }
     let state2 = state.clone();
     match tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
         flush_pending_db_unlocked(&state2)?;
@@ -3436,8 +3458,12 @@ async fn db_stats_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
             } else { 0 };
             let size = state.db.kv_size(key).unwrap_or(0) as i64 + logical;
             backup_total += size;
-            if let Some(ts) = key.strip_prefix(DB_BACKUP_PREFIX).and_then(|s| s.strip_suffix(".bin")).and_then(|s| s.parse::<i64>().ok()) {
-                let ts = ts * 100;
+            if let Some(ts) = key
+                .strip_prefix(DB_BACKUP_PREFIX)
+                .and_then(|s| s.strip_suffix(".bin"))
+                .and_then(|s| s.parse::<i64>().ok())
+                .and_then(|s| s.checked_mul(100))
+            {
                 backup_oldest = Some(backup_oldest.map(|o| o.min(ts)).unwrap_or(ts));
                 backup_newest = Some(backup_newest.map(|n| n.max(ts)).unwrap_or(ts));
             }
@@ -3813,6 +3839,9 @@ async fn db_optimize_route(State(state): State<Arc<AppState>>, headers: HeaderMa
     let res = tokio::task::spawn_blocking(move || {
         let _guard = _session_guard;
         let _patch_guard = state2.patch_lock.blocking_lock();
+        if let Some(resp) = import_gate(&state2) {
+            return resp;
+        }
         let state = &state2;
         let pre = stat_size(&state.save_dir.join("risuai.db"));
         let (free, _) = disk_free_stat(&state.save_dir);
@@ -3844,10 +3873,16 @@ async fn db_wal_checkpoint_route(State(state): State<Arc<AppState>>, headers: He
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
+    if let Some(resp) = import_gate(&state) {
+        return resp;
+    }
     let state2 = state.clone();
     let res = tokio::task::spawn_blocking(move || {
         let _guard = _session_guard;
         let _patch_guard = state2.patch_lock.blocking_lock();
+        if let Some(resp) = import_gate(&state2) {
+            return resp;
+        }
         let state = &state2;
         let wal = state.save_dir.join("risuai.db-wal");
         let pre = stat_size(&wal);
@@ -3876,7 +3911,11 @@ async fn db_snapshots_route(State(state): State<Arc<AppState>>, headers: HeaderM
             .iter()
             .filter(|key| is_snapshot_key(key))
             .map(|key| {
-                let ts = key.strip_prefix(DB_BACKUP_PREFIX).and_then(|s| s.strip_suffix(".bin")).and_then(|s| s.parse::<i64>().ok()).map(|s| s * 100);
+                let ts = key
+                    .strip_prefix(DB_BACKUP_PREFIX)
+                    .and_then(|s| s.strip_suffix(".bin"))
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .and_then(|s| s.checked_mul(100));
                 let size = state2.db.kv_size(key).unwrap_or(0) as i64
                     + plugin_sizes.get(&snapshot_plugin_id(key)).map(|s| s.1).unwrap_or(0) as i64;
                 json!({ "key": key, "size": size, "timestamp": ts })
@@ -3915,12 +3954,9 @@ async fn db_snapshot_delete_route(State(state): State<Arc<AppState>>, headers: H
             return resp;
         }
         let state2 = state.clone();
-        match tokio::task::spawn_blocking(move || {
-            let _ = state2.db.delete_snapshot(&key);
-        })
-        .await
-        {
-            Ok(()) => Json(json!({ "ok": true })).into_response(),
+        match tokio::task::spawn_blocking(move || state2.db.delete_snapshot(&key)).await {
+            Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+            Ok(Err(err)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, &format!("Snapshot delete failed: {err}")),
             Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
         }
     })
@@ -4009,6 +4045,9 @@ async fn db_snapshot_restore_route(State(state): State<Arc<AppState>>, headers: 
         return err_json(StatusCode::BAD_REQUEST, "Invalid snapshot key");
     }
     let _patch_guard = state.patch_lock.lock().await;
+    if let Some(resp) = import_gate(&state) {
+        return resp;
+    }
     let state2 = state.clone();
     tokio::task::spawn_blocking(move || {
         let Some(blob) = state2.db.kv_get(&key) else {
@@ -4026,9 +4065,12 @@ async fn db_snapshot_restore_route(State(state): State<Arc<AppState>>, headers: 
         if state2.db.kv_size(&key).is_none() {
             return err_json(StatusCode::NOT_FOUND, "Snapshot not found");
         }
-        let _ = state2.db.kv_copy_value(&key, DB_BLOB_KEY);
-        let _ = PluginStorage::restore_from(&state2.db, &snapshot_plugin_id(&key));
-        let _ = state2.db.trim_snapshots_to_limits();
+        if let Err(err) = state2.db.restore_snapshot(&key, &snapshot_plugin_id(&key)) {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, &format!("Snapshot restore failed: {err}"));
+        }
+        if let Err(err) = state2.db.trim_snapshots_to_limits() {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, &format!("Snapshot trim failed: {err}"));
+        }
         invalidate_db_cache(&state2);
         state2.session_lock.revoke_all();
         let _ = state2.db.kv_del(REMOTE_MIGRATION_MARKER_KEY);
@@ -4054,10 +4096,16 @@ async fn db_assets_purge_route(State(state): State<Arc<AppState>>, headers: Head
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
+    if let Some(resp) = import_gate(&state) {
+        return resp;
+    }
     let state2 = state.clone();
     let res = tokio::task::spawn_blocking(move || {
         let _guard = _session_guard;
         let _patch_guard = state2.patch_lock.blocking_lock();
+        if let Some(resp) = import_gate(&state2) {
+            return resp;
+        }
         let sweep = compute_asset_sweep(&state2, true, 0, false);
         if sweep.get("error").is_some() {
             return (StatusCode::BAD_REQUEST, Json(sweep)).into_response();
@@ -4077,11 +4125,17 @@ async fn db_assets_auto_sweep_route(State(state): State<Arc<AppState>>, headers:
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
+    if let Some(resp) = import_gate(&state) {
+        return resp;
+    }
     let include_assets = body.get("assets").and_then(|v| v.as_bool()) == Some(true);
     let state2 = state.clone();
     let res = tokio::task::spawn_blocking(move || {
         let _guard = _session_guard;
         let _patch_guard = state2.patch_lock.blocking_lock();
+        if let Some(resp) = import_gate(&state2) {
+            return resp;
+        }
         let sweep = compute_asset_sweep(&state2, include_assets, AUTO_SWEEP_GRACE_MS, true);
         if sweep.get("error").is_some() {
             return (StatusCode::BAD_REQUEST, Json(sweep)).into_response();
@@ -4101,10 +4155,16 @@ async fn db_archive_purge_route(State(state): State<Arc<AppState>>, headers: Hea
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
+    if let Some(resp) = import_gate(&state) {
+        return resp;
+    }
     let state2 = state.clone();
     let res = tokio::task::spawn_blocking(move || {
         let _guard = _session_guard;
         let _patch_guard = state2.patch_lock.blocking_lock();
+        if let Some(resp) = import_gate(&state2) {
+            return resp;
+        }
         let state = &state2;
         let _ = flush_pending_db_unlocked(state);
         let Some(view) = db_cache_view(state) else {
@@ -4654,6 +4714,9 @@ async fn chat_content_get_route(
                 }
             }
         }
+        if let Err(fail) = flush_pending_db_pub(&state2) {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
+        }
         let Some(raw) = state2.db.kv_get(DB_BLOB_KEY) else {
             return err_json(StatusCode::NOT_FOUND, "Database not found");
         };
@@ -4939,6 +5002,14 @@ fn import_hex_dir(state: &AppState, dir: &std::path::Path) -> Result<Value, Stri
     Ok(finalize_hex_import(state, imported))
 }
 
+fn parse_optional_string_path(body: &Value) -> Result<String, Response> {
+    match body.get("path") {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(_) => Err(err_json(StatusCode::BAD_REQUEST, "path must be a string")),
+    }
+}
+
 async fn migrate_scan_route(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Json<Value>) -> Response {
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
@@ -4948,7 +5019,10 @@ async fn migrate_scan_route(State(state): State<Arc<AppState>>, headers: HeaderM
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
-    let folder = body.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let folder = match parse_optional_string_path(&body) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     let save_dir = state.save_dir.clone();
     let res = tokio::task::spawn_blocking(move || {
         let _guard = session_guard;
@@ -4979,7 +5053,10 @@ async fn migrate_execute_route(State(state): State<Arc<AppState>>, headers: Head
         Ok(flag) => flag,
         Err(resp) => return resp,
     };
-    let folder = body.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let folder = match parse_optional_string_path(&body) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     let state2 = state.clone();
     let res = tokio::task::spawn_blocking(move || {
         let _guard = session_guard;
@@ -5032,31 +5109,30 @@ async fn migrate_upload_route(State(state): State<Arc<AppState>>, headers: Heade
     let state2 = state.clone();
     let res = tokio::task::spawn_blocking(move || {
         const SAVE_FOLDER_ZIP_MAX_ENTRIES: usize = 100_000;
-        const SAVE_FOLDER_ZIP_MAX_RAW_DIR_ENTRIES: usize = 500_000;
         let _guard = session_guard;
         let _flag = import_flag;
         let re = hex_re();
         let result = match zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)) {
             Ok(mut reader) => {
-                if reader.len() > SAVE_FOLDER_ZIP_MAX_RAW_DIR_ENTRIES {
+                if reader.len() > SAVE_FOLDER_ZIP_MAX_ENTRIES {
                     Err("Zip archive exceeds maximum entry count".to_string())
                 } else {
                     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-                    let mut hex_entry_count = 0usize;
                     let mut total_uncompressed = 0u64;
                     let cap = if max_bytes > 0 { max_bytes } else { 512 * 1024 * 1024 };
                     let mut err_msg: Option<String> = None;
                     for i in 0..reader.len() {
-                        let file = match reader.by_index(i) { Ok(f) => f, Err(_) => continue };
+                        let file = match reader.by_index(i) {
+                            Ok(f) => f,
+                            Err(_) => {
+                                err_msg = Some("Invalid or corrupted zip file".to_string());
+                                break;
+                            }
+                        };
                         let name = file.name().to_owned();
                         let basename = name.rsplit('/').next().unwrap_or(&name).to_string();
                         if !re.is_match(&basename) {
                             continue;
-                        }
-                        hex_entry_count += 1;
-                        if hex_entry_count > SAVE_FOLDER_ZIP_MAX_ENTRIES {
-                            err_msg = Some("Zip archive exceeds maximum entry count".to_string());
-                            break;
                         }
                         let remaining = cap.saturating_sub(total_uncompressed);
                         if file.size() > remaining {
@@ -5372,6 +5448,9 @@ async fn character_archive_route(State(state): State<Arc<AppState>>, headers: He
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
+    if let Some(resp) = import_gate(&state) {
+        return resp;
+    }
     if !is_archivable_cha_id(&cha_id) {
         return err_json_with(StatusCode::BAD_REQUEST, "Invalid character id", json!({ "code": "ARCHIVE_BAD_ID" }));
     }
@@ -5383,6 +5462,9 @@ async fn character_archive_route(State(state): State<Arc<AppState>>, headers: He
     match tokio::spawn(async move {
         let _session_guard = _session_guard;
         let _patch_guard = state.patch_lock.lock().await;
+        if let Some(resp) = import_gate(&state) {
+            return resp;
+        }
         let state2 = state.clone();
         match tokio::task::spawn_blocking(move || {
             if let Err(fail) = flush_pending_db_unlocked(&state2) {
@@ -5421,6 +5503,9 @@ async fn character_archive_batch_route(State(state): State<Arc<AppState>>, heade
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
+    if let Some(resp) = import_gate(&state) {
+        return resp;
+    }
     let Some(raw_ids) = body.get("chaIds").and_then(|v| v.as_array()) else {
         return err_json_with(StatusCode::BAD_REQUEST, &format!("chaIds must be 1-{ARCHIVE_BATCH_MAX} distinct character ids"), json!({ "code": "ARCHIVE_BAD_BATCH" }));
     };
@@ -5436,6 +5521,9 @@ async fn character_archive_batch_route(State(state): State<Arc<AppState>>, heade
     match tokio::spawn(async move {
         let _session_guard = _session_guard;
         let _patch_guard = state.patch_lock.lock().await;
+        if let Some(resp) = import_gate(&state) {
+            return resp;
+        }
         let state2 = state.clone();
         match tokio::task::spawn_blocking(move || {
             if let Err(fail) = flush_pending_db_unlocked(&state2) {
@@ -5488,6 +5576,9 @@ async fn character_activate_route(State(state): State<Arc<AppState>>, headers: H
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
+    if let Some(resp) = import_gate(&state) {
+        return resp;
+    }
     if !is_archivable_cha_id(&cha_id) {
         return err_json_with(StatusCode::BAD_REQUEST, "Invalid character id", json!({ "code": "ARCHIVE_BAD_ID" }));
     }
@@ -5498,6 +5589,9 @@ async fn character_activate_route(State(state): State<Arc<AppState>>, headers: H
     match tokio::spawn(async move {
         let _session_guard = _session_guard;
         let _patch_guard = state.patch_lock.lock().await;
+        if let Some(resp) = import_gate(&state) {
+            return resp;
+        }
         let state2 = state.clone();
         match tokio::task::spawn_blocking(move || {
             if let Err(fail) = flush_pending_db_unlocked(&state2) {
@@ -5640,12 +5734,18 @@ async fn character_archive_delete_route(State(state): State<Arc<AppState>>, head
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
+    if let Some(resp) = import_gate(&state) {
+        return resp;
+    }
     if !is_archivable_cha_id(&cha_id) {
         return err_json_with(StatusCode::BAD_REQUEST, "Invalid character id", json!({ "code": "ARCHIVE_BAD_ID" }));
     }
     match tokio::spawn(async move {
         let _session_guard = _session_guard;
         let _patch_guard = state.patch_lock.lock().await;
+        if let Some(resp) = import_gate(&state) {
+            return resp;
+        }
         let state2 = state.clone();
         match tokio::task::spawn_blocking(move || {
             if let Err(fail) = flush_pending_db_unlocked(&state2) {
@@ -5721,8 +5821,8 @@ async fn public_stats_route(State(state): State<Arc<AppState>>) -> Response {
         return err_json(status, "upstream error");
     }
     match resp.json::<Value>().await {
-        Ok(data) => Json(data).into_response(),
-        Err(_) => err_json(StatusCode::BAD_GATEWAY, "fetch failed"),
+        Ok(data) if data.is_object() => Json(data).into_response(),
+        Ok(_) | Err(_) => err_json(StatusCode::BAD_GATEWAY, "fetch failed"),
     }
 }
 
@@ -5762,9 +5862,10 @@ async fn supporters_route(State(state): State<Arc<AppState>>) -> Response {
     let Ok(mut data) = resp.json::<Value>().await else {
         return err_json(StatusCode::BAD_GATEWAY, "fetch failed");
     };
-    if let Some(map) = data.as_object_mut() {
-        map.insert("nameUrl".into(), json!(supporter_name_url()));
-    }
+    let Some(map) = data.as_object_mut() else {
+        return err_json(StatusCode::BAD_GATEWAY, "fetch failed");
+    };
+    map.insert("nameUrl".into(), json!(supporter_name_url()));
     *state.supporters_cache.lock().await = (now_ms() + 60_000, Some(data.clone()));
     Json(data).into_response()
 }
@@ -5965,9 +6066,8 @@ async fn tunnel_start_route(State(state): State<Arc<AppState>>, headers: HeaderM
             state_timeout.tunnel_status.store(3, Ordering::SeqCst);
             *state_timeout.tunnel_url.lock().await = None;
             *state_timeout.tunnel_error.lock().await = Some("Cloudflare tunnel failed to return a URL within 30s".into());
-            if let Some(mut c) = state_timeout.tunnel_child.lock().await.take() {
-                let _ = c.start_kill();
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(3), c.wait()).await;
+            if let Some(c) = state_timeout.tunnel_child.lock().await.take() {
+                terminate_tunnel_child(c).await;
             }
         }
     });
@@ -6028,6 +6128,31 @@ fn which_cloudflared() -> Option<std::path::PathBuf> {
     None
 }
 
+async fn terminate_tunnel_child(mut child: tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        const SIGTERM: i32 = 15;
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        if let Ok(pid_i32) = i32::try_from(pid) {
+            unsafe {
+                kill(pid_i32, SIGTERM);
+            }
+        }
+        if tokio::time::timeout(std::time::Duration::from_secs(3), child.wait())
+            .await
+            .is_err()
+        {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
+        }
+        return;
+    }
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await;
+}
+
 pub async fn stop_tunnel_pub(state: &AppState) {
     let _tunnel_guard = state.tunnel_lock.lock().await;
     state.tunnel_gen.fetch_add(1, Ordering::SeqCst);
@@ -6035,9 +6160,8 @@ pub async fn stop_tunnel_pub(state: &AppState) {
     *state.tunnel_url.lock().await = None;
     *state.tunnel_error.lock().await = None;
     let child = state.tunnel_child.lock().await.take();
-    if let Some(mut child) = child {
-        let _ = child.start_kill();
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await;
+    if let Some(child) = child {
+        terminate_tunnel_child(child).await;
     }
 }
 

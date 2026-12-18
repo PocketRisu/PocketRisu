@@ -914,3 +914,43 @@ fn backup_prepare_rejects_invalid_sizes_and_storage_key_segments() {
     assert!(pocketrisu_server::backups::resolve_backup_storage_key("inlay_meta/..").is_err());
     assert!(pocketrisu_server::backups::resolve_backup_storage_key("inlay_thumb/abc").is_ok());
 }
+
+#[test]
+fn migrate_upload_corrupt_zip_and_non_string_path_return_400() {
+    use std::io::{Cursor, Write as _};
+
+    let server = Server::start("migrate-bad-inputs", Some("parity-pass"));
+    let tok = login(&server, "parity-pass", "10.61.0.2").json()["token"].as_str().expect("token").to_string();
+    let sess = server.request("POST", "/api/session", &[("risu-auth", tok.as_str()), ("x-session-id", "mig-sess")], None);
+    assert_eq!(sess.status, 200);
+    let json_hdrs = [("risu-auth", tok.as_str()), ("x-session-id", "mig-sess"), ("content-type", "application/json")];
+
+    for (endpoint, body) in [
+        ("/api/migrate/save-folder/scan", r#"{"path":123}"#),
+        ("/api/migrate/save-folder/scan", r#"{"path":["not-string"]}"#),
+        ("/api/migrate/save-folder/execute", r#"{"path":{"nested":true}}"#),
+    ] {
+        let resp = server.request("POST", endpoint, &json_hdrs, Some(body.as_bytes()));
+        assert_eq!(resp.status, 400, "{endpoint} with {body} must return 400: {}", String::from_utf8_lossy(&resp.body));
+    }
+
+    // Craft a ZIP with unsupported compression method 99 in both local header and central directory.
+    let mut zip_bytes = Vec::new();
+    {
+        let mut w = zip::ZipWriter::new(Cursor::new(&mut zip_bytes));
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        w.start_file("database.risudat", opts).unwrap();
+        w.write_all(b"dummy").unwrap();
+        w.finish().unwrap();
+    }
+    let lh = zip_bytes.windows(4).position(|w| w == b"PK\x03\x04").expect("local header");
+    zip_bytes[lh + 8] = 99;
+    zip_bytes[lh + 9] = 0;
+    let cd = zip_bytes.windows(4).position(|w| w == b"PK\x01\x02").expect("central directory");
+    zip_bytes[cd + 10] = 99;
+    zip_bytes[cd + 11] = 0;
+
+    let upload_hdrs = [("risu-auth", tok.as_str()), ("x-session-id", "mig-sess"), ("content-type", "application/zip")];
+    let resp = server.request("POST", "/api/migrate/save-folder/upload", &upload_hdrs, Some(&zip_bytes));
+    assert_eq!(resp.status, 400, "unsupported ZIP compression entry must return 400: {}", String::from_utf8_lossy(&resp.body));
+}

@@ -128,6 +128,7 @@ impl LogStore {
         )?;
         conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON logs(timestamp DESC)", [])?;
         conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level)", [])?;
+        Self::rotate_conn(&conn)?;
         crate::db::ensure_private_sqlite_files(&save_dir.join("logs.db"));
         Ok(Self {
             inner: Mutex::new(LogStoreInner {
@@ -135,6 +136,17 @@ impl LogStore {
                 inserted_since_rotate: 0,
             }),
         })
+    }
+
+    fn rotate_conn(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+        let deleted = conn.execute(
+            "DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT ?)",
+            params![MAX_ROWS],
+        )?;
+        if deleted > 0 {
+            let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
+        }
+        Ok(())
     }
 
     pub fn checkpoint_wal(&self) -> rusqlite::Result<()> {
@@ -151,14 +163,7 @@ impl LogStore {
             return Ok(());
         }
         inner.inserted_since_rotate = 0;
-        let deleted = inner.conn.execute(
-            "DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT ?)",
-            params![MAX_ROWS],
-        )?;
-        if deleted > 0 {
-            let _ = inner.conn.execute_batch("PRAGMA incremental_vacuum;");
-        }
-        Ok(())
+        Self::rotate_conn(&inner.conn)
     }
 
     pub fn add_log(&self, entry: LogEntry) {
@@ -508,6 +513,31 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_rotates_existing_rows_above_max() {
+        let dir = std::env::temp_dir().join(format!("prust-logs-open-rot-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = rusqlite::Connection::open(dir.join("logs.db")).unwrap();
+            conn.execute(
+                "CREATE TABLE logs (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp INTEGER NOT NULL, level TEXT NOT NULL, origin TEXT NOT NULL, message TEXT NOT NULL, description TEXT, source TEXT, count INTEGER NOT NULL DEFAULT 1, platform TEXT, client_id TEXT, user_agent TEXT)",
+                [],
+            ).unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            {
+                let mut stmt = tx.prepare("INSERT INTO logs (timestamp, level, origin, message) VALUES (1, 'info', 'client', ?1)").unwrap();
+                for i in 0..(MAX_ROWS + 50) {
+                    stmt.execute(params![format!("m-{i}")]).unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+        let store = LogStore::open(&dir).unwrap();
+        let all = LogFilter { level: None, origin: None, since: None, exclude_levels: vec![], exclude_origins: vec![], exclude_background: false, before_id: None, limit: None };
+        assert_eq!(count_logs(&store, &all), MAX_ROWS);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

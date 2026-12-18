@@ -716,22 +716,31 @@ pub async fn export_backup_route(State(state): State<Arc<AppState>>, headers: He
             return err.into_response();
         }
     }
+    if let Some(resp) = crate::routes::import_gate_pub(&state) {
+        return resp;
+    }
     let q = crate::httpx::query_json(&query);
     let target_upstream = q.get("target").and_then(|t| t.as_str()) == Some("upstream");
     let settings_only = q.get("mode").and_then(|t| t.as_str()) == Some("settings");
     let include_module_assets = q.get("moduleAssets").and_then(|t| t.as_str()) != Some("0");
     let state_collect = state.clone();
-    let collected = tokio::task::spawn_blocking(move || {
+    let collected = tokio::task::spawn_blocking(move || -> Result<_, Response> {
+        let _patch_guard = state_collect.patch_lock.blocking_lock();
+        if let Some(resp) = crate::routes::import_gate_pub(&state_collect) {
+            return Err(resp);
+        }
         // Flush pending patches so the export carries the latest database.
-        let _ = crate::routes::flush_pending_db_pub(&state_collect);
+        crate::routes::flush_pending_db_unlocked_pub(&state_collect)
+            .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": err }))).into_response())?;
         collect_export_entries(&state_collect, settings_only, target_upstream, include_module_assets)
+            .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": err }))).into_response())
     })
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response())
     .and_then(|r| r);
     let (entries, db_value) = match collected {
         Ok(pair) => pair,
-        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": err }))).into_response(),
+        Err(resp) => return resp,
     };
     let db_bytes = db_value.as_ref().map(|v| v.len() as u64).unwrap_or(0);
     let total_bytes: u64 =
@@ -941,8 +950,18 @@ pub async fn import_backup_from_source_with_options(
     expected_content_length: Option<u64>,
     on_progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
 ) -> Result<ImportSummary, ImportError> {
-    let _import_lock = state.patch_lock.lock().await;
     let fail = |status: StatusCode, message: String, code: &str| ImportError { status, message, code: code.into() };
+    // Acquire patch_lock briefly to drain pending debounced DB writes before
+    // streaming, then release it during upload while `import_in_progress` gates
+    // writers with 409; re-acquire for commit.
+    {
+        let _drain_lock = state.patch_lock.lock().await;
+        let state_drain = state.clone();
+        tokio::task::spawn_blocking(move || crate::routes::flush_pending_db_unlocked_pub(&state_drain))
+            .await
+            .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Database flush failed: {e}"), "BACKUP_DB"))?
+            .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, err, "BACKUP_DB"))?;
+    }
     let inlay_dir = inlay::inlay_dir(&state.save_dir);
     let stage_id = uuid::Uuid::new_v4();
     let staging_root = inlay_dir.join(format!(".import-staging-{stage_id}"));
@@ -1106,7 +1125,7 @@ pub async fn import_backup_from_source_with_options(
             Ok(())
         };
 
-        let mut ingest_res: Result<u64, ImportError> = loop {
+        let ingest_res: Result<u64, ImportError> = loop {
             match rx.blocking_recv() {
                 Some(IngestItem::Entry(name, data)) => {
                     if let Err(err) = process_entry(
@@ -1139,92 +1158,85 @@ pub async fn import_backup_from_source_with_options(
             }
         };
 
-        let mut bytes_received = 0u64;
-        if let Ok(n) = ingest_res {
-            bytes_received = n;
-            ingest_res = (|| -> Result<u64, ImportError> {
-                let Some(database) = pending_database else {
-                    return Err(fail(StatusCode::BAD_REQUEST, "Backup does not contain database.risudat".into(), "BACKUP_NO_DATABASE"));
-                };
-                assert_backup_database_decodable(&database)?;
-                state_worker
-                    .db
-                    .commit_staged_backup_entries(
-                        &stage_prefix,
-                        REPLACED_PREFIXES,
-                        &[crate::plugin_storage::PREFIX],
-                        &[REMOTE_MIGRATION_MARKER_KEY],
-                        &database,
-                    )
-                    .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to commit backup database: {err}"), "BACKUP_DB"))?;
-                // Database and KV entries committed atomically: invalidate memory
-                // caches & sessions before inlay swap steps.
-                invalidate_db_cache(&state_worker);
-                state_worker.session_lock.revoke_all();
+        let bytes_received = ingest_res?;
+        let _commit_lock = state_worker.patch_lock.blocking_lock();
+        let Some(database) = pending_database else {
+            return Err(fail(StatusCode::BAD_REQUEST, "Backup does not contain database.risudat".into(), "BACKUP_NO_DATABASE"));
+        };
+        assert_backup_database_decodable(&database)?;
+        state_worker
+            .db
+            .commit_staged_backup_entries(
+                &stage_prefix,
+                REPLACED_PREFIXES,
+                &[crate::plugin_storage::PREFIX],
+                &[REMOTE_MIGRATION_MARKER_KEY],
+                &database,
+            )
+            .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to commit backup database: {err}"), "BACKUP_DB"))?;
+        // Database and KV entries committed atomically: invalidate memory
+        // caches & sessions before inlay swap steps.
+        invalidate_db_cache(&state_worker);
+        state_worker.session_lock.revoke_all();
 
-                let staged_inlay_dir = inlay::inlay_dir(&staging_root);
-                if staged_inlay_dir.exists() {
-                    let prev_files: Vec<(String, PathBuf, Option<String>)> = imported_inlay_ids
-                        .iter()
-                        .filter_map(|id| {
-                            let path = inlay::resolve_inlay_file_path(&state_worker.save_dir, id)?;
-                            let old_version = std::fs::metadata(&path).ok().map(|stat| {
-                                inlay::inlay_source_version(
-                                    stat.modified()
-                                        .ok()
-                                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                        .map(|d| d.as_millis() as u64)
-                                        .unwrap_or(0),
-                                    stat.len(),
-                                )
-                            });
-                            Some((id.clone(), path, old_version))
-                        })
-                        .collect();
-                    std::fs::create_dir_all(&inlay_dir)
-                        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to prepare inlay directory: {err}"), "BACKUP_IO"))?;
-                    let mut moved_names: HashSet<std::ffi::OsString> = HashSet::new();
-                    for entry in std::fs::read_dir(&staged_inlay_dir)
-                        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to read staged inlays: {err}"), "BACKUP_IO"))?
-                    {
-                        let entry = entry.map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to read staged inlay entry: {err}"), "BACKUP_IO"))?;
-                        if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
-                            continue;
-                        }
-                        let file_name = entry.file_name();
-                        let dest = inlay_dir.join(&file_name);
-                        std::fs::rename(entry.path(), &dest)
-                            .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to move staged inlay {}: {err}", file_name.to_string_lossy()), "BACKUP_IO"))?;
-                        moved_names.insert(file_name);
-                    }
-                    for (id, prev_path, old_version) in prev_files {
-                        if let Some(version) = old_version {
-                            if let Some(thumb) = inlay::inlay_thumb_path(&state_worker.save_dir, &id, &version) {
-                                let _ = std::fs::remove_file(thumb);
-                            }
-                        }
-                        if prev_path.file_name().map(|n| !moved_names.contains(n)).unwrap_or(false) {
-                            let _ = std::fs::remove_file(&prev_path);
-                        }
+        let staged_inlay_dir = inlay::inlay_dir(&staging_root);
+        if staged_inlay_dir.exists() {
+            let prev_files: Vec<(String, PathBuf, Option<String>)> = imported_inlay_ids
+                .iter()
+                .filter_map(|id| {
+                    let path = inlay::resolve_inlay_file_path(&state_worker.save_dir, id)?;
+                    let old_version = std::fs::metadata(&path).ok().map(|stat| {
+                        inlay::inlay_source_version(
+                            stat.modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_millis() as u64)
+                                .unwrap_or(0),
+                            stat.len(),
+                        )
+                    });
+                    Some((id.clone(), path, old_version))
+                })
+                .collect();
+            std::fs::create_dir_all(&inlay_dir)
+                .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to prepare inlay directory: {err}"), "BACKUP_IO"))?;
+            let mut moved_names: HashSet<std::ffi::OsString> = HashSet::new();
+            for entry in std::fs::read_dir(&staged_inlay_dir)
+                .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to read staged inlays: {err}"), "BACKUP_IO"))?
+            {
+                let entry = entry.map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to read staged inlay entry: {err}"), "BACKUP_IO"))?;
+                if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+                    continue;
+                }
+                let file_name = entry.file_name();
+                let dest = inlay_dir.join(&file_name);
+                std::fs::rename(entry.path(), &dest)
+                    .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to move staged inlay {}: {err}", file_name.to_string_lossy()), "BACKUP_IO"))?;
+                moved_names.insert(file_name);
+            }
+            for (id, prev_path, old_version) in prev_files {
+                if let Some(version) = old_version {
+                    if let Some(thumb) = inlay::inlay_thumb_path(&state_worker.save_dir, &id, &version) {
+                        let _ = std::fs::remove_file(thumb);
                     }
                 }
-
-                // Drop inlay files the backup did not bring.
-                for id in &old_inlay_ids {
-                    if !imported_inlay_ids.contains(id) {
-                        inlay::delete_inlay_file(&state_worker.save_dir, id);
-                    }
+                if prev_path.file_name().map(|n| !moved_names.contains(n)).unwrap_or(false) {
+                    let _ = std::fs::remove_file(&prev_path);
                 }
-                // fail-import-swap-preload.cjs: the swap after the commit can fail.
-                if crate::db::test_flag("fail-import-swap") {
-                    return Err(ImportError { status: StatusCode::INTERNAL_SERVER_ERROR, message: "injected inlay swap failure".into(), code: "IMPORT_SWAP".into() });
-                }
-                let _ = std::fs::write(inlay_dir.join(".migrated_to_fs"), format!("{}", now_ms()).as_bytes());
-                Ok(n)
-            })();
+            }
         }
 
-        ingest_res?;
+        // Drop inlay files the backup did not bring.
+        for id in &old_inlay_ids {
+            if !imported_inlay_ids.contains(id) {
+                inlay::delete_inlay_file(&state_worker.save_dir, id);
+            }
+        }
+        // fail-import-swap-preload.cjs: the swap after the commit can fail.
+        if crate::db::test_flag("fail-import-swap") {
+            return Err(ImportError { status: StatusCode::INTERNAL_SERVER_ERROR, message: "injected inlay swap failure".into(), code: "IMPORT_SWAP".into() });
+        }
+        let _ = std::fs::write(inlay_dir.join(".migrated_to_fs"), format!("{}", now_ms()).as_bytes());
 
         invalidate_db_cache(&state_worker);
         let db_value = state_worker.db.kv_get("database/database.bin").unwrap_or_default();

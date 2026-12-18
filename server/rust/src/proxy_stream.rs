@@ -902,7 +902,12 @@ fn is_hop_by_hop_header(lower: &str, connection_tokens: &HashSet<String>) -> boo
     ) || connection_tokens.contains(lower)
 }
 
-fn relay_response(resp: reqwest::Response, strip: &[&str], extra: &[(&'static str, &'static str)]) -> Response {
+fn relay_response(
+    resp: reqwest::Response,
+    strip: &[&str],
+    extra: &[(&'static str, &'static str)],
+    deadline: Option<tokio::time::Instant>,
+) -> Response {
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
     let is_bodyless = matches!(
         status,
@@ -935,6 +940,25 @@ fn relay_response(resp: reqwest::Response, strip: &[&str], extra: &[(&'static st
     }
     let body = if is_bodyless {
         Body::empty()
+    } else if let Some(dl) = deadline {
+        let stream = futures_util::stream::unfold((resp.bytes_stream(), false), move |(mut s, done)| async move {
+            if done {
+                return None;
+            }
+            match tokio::time::timeout_at(dl, s.next()).await {
+                Ok(Some(Ok(bytes))) => Some((Ok(bytes), (s, false))),
+                Ok(Some(Err(err))) => Some((Err(std::io::Error::other(err)), (s, true))),
+                Ok(None) => None,
+                Err(_) => Some((
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "Proxy response timed out",
+                    )),
+                    (s, true),
+                )),
+            }
+        });
+        Body::from_stream(stream)
     } else {
         Body::from_stream(resp.bytes_stream())
     };
@@ -1009,7 +1033,7 @@ pub async fn reverse_proxy(
     };
     let reject_redirects = headers.get("risu-redirect").and_then(|v| v.to_str().ok()) == Some("manual");
     let timeout_ms = get_request_timeout_ms(headers.get("risu-timeout-ms").and_then(|v| v.to_str().ok()));
-    let idle_ms = timeout_ms.map(|ms| ms.max(PROXY_IDLE_TIMEOUT_MS)).unwrap_or(PROXY_IDLE_TIMEOUT_MS);
+    let idle_ms = timeout_ms.map(|ms| ms.min(PROXY_IDLE_TIMEOUT_MS)).unwrap_or(PROXY_IDLE_TIMEOUT_MS);
     let idle_timeout = std::time::Duration::from_millis(idle_ms);
     let deadline = timeout_ms.and_then(|ms| tokio::time::Instant::now().checked_add(std::time::Duration::from_millis(ms)));
     let self_port = state.port.load(std::sync::atomic::Ordering::Relaxed);
@@ -1082,7 +1106,7 @@ pub async fn reverse_proxy(
             return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "Upstream redirects are disabled for this request" }))).into_response();
         }
         let Some(location) = redirect.then(|| location.unwrap_or_default()) else {
-            return relay_response(resp, STRIPPED_RESPONSE_HEADERS, &[("cache-control", "private, no-store")]);
+            return relay_response(resp, STRIPPED_RESPONSE_HEADERS, &[("cache-control", "private, no-store")], deadline);
         };
         if hop == PROXY_MAX_REDIRECTS {
             return (
@@ -1241,6 +1265,7 @@ pub async fn hub_proxy(State(state): State<Arc<AppState>>, method: Method, heade
                     "set-cookie", "content-security-policy", "content-security-policy-report-only", "clear-site-data",
                 ],
                 &[("x-content-type-options", "nosniff"), ("content-security-policy", "default-src 'none'; sandbox")],
+                None,
             );
         };
         // server.cjs MAX_HUB_REDIRECTS = 3.
@@ -1383,7 +1408,7 @@ async fn fanout_job(
     validated: ValidatedTarget,
     headers: Value,
     method: Method,
-    body_base64: String,
+    body_bytes: Option<Vec<u8>>,
     timeout_ms: u64,
 ) {
     use base64::Engine;
@@ -1404,10 +1429,8 @@ async fn fanout_job(
             req = req.header(name, val);
         }
     }
-    if !body_base64.is_empty() {
-        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&body_base64) {
-            req = req.body(bytes);
-        }
+    if let Some(bytes) = body_bytes {
+        req = req.body(bytes);
     }
     let resp = tokio::select! {
         res = req.send() => res,
@@ -1467,9 +1490,12 @@ async fn fanout_job(
 }
 
 async fn finish_job(_state: &AppState, job: &ProxyJob) {
-    if job.state.swap(1, Ordering::Relaxed) != 0 {
+    let mut inner = job.inner.lock().await;
+    if job.state.swap(1, Ordering::AcqRel) != 0 {
         return;
     }
+    inner.clients.clear();
+    drop(inner);
     let now = now_ms();
     job.updated_at.store(now, Ordering::Relaxed);
     job.cleanup_at
@@ -1482,10 +1508,17 @@ pub async fn create_proxy_stream_job_route(
     headers: HeaderMap,
     body: Json<Value>,
 ) -> Response {
+    use base64::Engine;
+
     if let Err(fail) = check_auth(&state, &headers, false) {
         return auth_fail_response(fail);
     }
     let raw_url = body.get("url").and_then(|u| u.as_str()).unwrap_or("");
+    if let Ok(parsed) = url::Url::parse(raw_url.trim()) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid target URL" }))).into_response();
+        }
+    }
     let Some(url) = sanitize_target_url(raw_url) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid target URL. Only local/private network http(s) endpoints are allowed." }))).into_response();
     };
@@ -1503,10 +1536,25 @@ pub async fn create_proxy_stream_job_route(
     if !["POST", "GET", "PUT", "DELETE", "PATCH"].contains(&method.as_str()) {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid method" }))).into_response();
     }
-    let body_base64 = body.get("bodyBase64").and_then(|b| b.as_str()).unwrap_or("").to_string();
-    if body_base64.len() > PROXY_STREAM_MAX_BODY_BASE64_BYTES {
-        return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": "Request body too large" }))).into_response();
-    }
+    let body_bytes: Option<Vec<u8>> = match body.get("bodyBase64") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            if s.len() > PROXY_STREAM_MAX_BODY_BASE64_BYTES {
+                return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": "Request body too large" }))).into_response();
+            }
+            if s.is_empty() {
+                None
+            } else {
+                let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(s) else {
+                    return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid bodyBase64" }))).into_response();
+                };
+                Some(bytes)
+            }
+        }
+        Some(_) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid bodyBase64" }))).into_response();
+        }
+    };
     let (job, heartbeat_sec) = {
         let mut jobs = state.proxy_jobs.jobs.lock().await;
         if jobs.len() >= PROXY_STREAM_MAX_ACTIVE_JOBS {
@@ -1556,7 +1604,7 @@ pub async fn create_proxy_stream_job_route(
         let fwd_headers = body.get("headers").cloned().unwrap_or(json!({}));
         let method_parsed = Method::from_bytes(method.as_bytes()).unwrap_or(Method::POST);
         tokio::spawn(async move {
-            fanout_job(&state_for_run, job_for_run, validated, fwd_headers, method_parsed, body_base64, timeout_ms).await;
+            fanout_job(&state_for_run, job_for_run, validated, fwd_headers, method_parsed, body_bytes, timeout_ms).await;
         });
         (job, heartbeat_sec)
     };
@@ -1611,13 +1659,16 @@ pub async fn proxy_stream_ws(State(state): State<Arc<AppState>>, ws: WebSocketUp
     ws.max_message_size(64 * 1024).on_upgrade(move |socket| async move {
         let (mut sink, mut stream) = socket.split();
         let (tx, mut rx) = mpsc::channel::<String>(1024);
-        let pending = {
+        let (pending, already_done) = {
             let mut inner = job.inner.lock().await;
-            inner.clients.push(tx);
             let taken = std::mem::take(&mut inner.events);
             inner.bytes = 0;
             job.bytes.store(0, Ordering::Relaxed);
-            taken
+            let already_done = job.state.load(Ordering::Acquire) != 0;
+            if !already_done {
+                inner.clients.push(tx);
+            }
+            (taken, already_done)
         };
         let accepted = serde_json::to_string(&json!({ "type": "job_accepted", "jobId": job_id })).unwrap();
         let heartbeat = std::time::Duration::from_secs(job.heartbeat_sec.clamp(PROXY_STREAM_HEARTBEAT_MIN_SEC, PROXY_STREAM_HEARTBEAT_MAX_SEC));
@@ -1632,7 +1683,7 @@ pub async fn proxy_stream_ws(State(state): State<Arc<AppState>>, ws: WebSocketUp
         }
         let mut peer_closed = false;
         let mut close_echo: Option<Option<axum::extract::ws::CloseFrame>> = None;
-        if send_ok {
+        if send_ok && !already_done {
             let mut tick = tokio::time::interval(heartbeat);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             tick.tick().await;
