@@ -1377,7 +1377,7 @@ fn login_inner(
         return err_json(StatusCode::BAD_REQUEST, "Password must be a string");
     };
     if auth::timing_safe_string_equal(input.trim(), password.trim()) {
-        Json(json!({ "status": "success", "token": auth::create_server_jwt(&state.jwt_secret.lock().unwrap()) })).into_response()
+        Json(json!({ "status": "success", "token": auth::create_server_jwt(&state.jwt_secret.lock().unwrap_or_else(|e| e.into_inner())) })).into_response()
     } else {
         err_json(StatusCode::BAD_REQUEST, "Password incorrect")
     }

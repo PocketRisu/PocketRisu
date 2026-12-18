@@ -39,6 +39,8 @@ pub const PROXY_STREAM_GC_INTERVAL_MS: u64 = 60_000;
 pub const PROXY_STREAM_DONE_GRACE_MS: u64 = 30_000;
 const PROXY_STREAM_MAX_PENDING_EVENTS: usize = 512;
 const PROXY_STREAM_MAX_PENDING_BYTES: usize = 2 * 1024 * 1024;
+const PROXY_STREAM_WS_SEND_TIMEOUT_MS: u64 = 15_000;
+const PROXY_STREAM_WS_CLOSE_TIMEOUT_MS: u64 = 500;
 
 fn env_u64(name: &str, default: u64, min: u64) -> u64 {
     std::env::var(name)
@@ -126,21 +128,15 @@ pub fn is_same_host_ws_request(headers: &HeaderMap) -> bool {
     else {
         return true;
     };
-    let req_host = headers
+    let Some(req_host) = headers
         .get("host")
         .and_then(|v| v.to_str().ok())
-        .map(|h| h.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    if req_host.is_empty() {
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
         return false;
-    }
-    let Ok(parsed) = url::Url::parse(origin) else { return false };
-    let Some(origin_host) = parsed.host_str() else { return false };
-    let origin_authority = match parsed.port() {
-        Some(port) => format!("{}:{}", origin_host.to_ascii_lowercase(), port),
-        None => origin_host.to_ascii_lowercase(),
     };
-    origin_authority == req_host
+    crate::auth::origin_matches_host(origin, req_host)
 }
 
 // ── Forward headers ──────────────────────────────────────────────────────────
@@ -1634,6 +1630,30 @@ pub async fn delete_proxy_stream_job(
     Json(json!({ "success": true })).into_response()
 }
 
+async fn ws_send(
+    sink: &mut futures_util::stream::SplitSink<axum::extract::ws::WebSocket, axum::extract::ws::Message>,
+    msg: axum::extract::ws::Message,
+) -> Result<(), ()> {
+    match tokio::time::timeout(
+        std::time::Duration::from_millis(PROXY_STREAM_WS_SEND_TIMEOUT_MS),
+        sink.send(msg),
+    )
+    .await
+    {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(()),
+    }
+}
+
+async fn ws_close_with_timeout(
+    sink: &mut futures_util::stream::SplitSink<axum::extract::ws::WebSocket, axum::extract::ws::Message>,
+    frame: Option<axum::extract::ws::CloseFrame>,
+) {
+    let timeout = std::time::Duration::from_millis(PROXY_STREAM_WS_CLOSE_TIMEOUT_MS);
+    let _ = tokio::time::timeout(timeout, sink.send(axum::extract::ws::Message::Close(frame))).await;
+    let _ = tokio::time::timeout(timeout, sink.close()).await;
+}
+
 pub async fn proxy_stream_ws(State(state): State<Arc<AppState>>, ws: WebSocketUpgrade, headers: HeaderMap, query: axum::extract::RawQuery, axum::extract::Path(job_id): axum::extract::Path<String>) -> Response {
     if !is_same_host_ws_request(&headers) {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": "Forbidden origin" }))).into_response();
@@ -1672,10 +1692,10 @@ pub async fn proxy_stream_ws(State(state): State<Arc<AppState>>, ws: WebSocketUp
         };
         let accepted = serde_json::to_string(&json!({ "type": "job_accepted", "jobId": job_id })).unwrap();
         let heartbeat = std::time::Duration::from_secs(job.heartbeat_sec.clamp(PROXY_STREAM_HEARTBEAT_MIN_SEC, PROXY_STREAM_HEARTBEAT_MAX_SEC));
-        let mut send_ok = sink.send(axum::extract::ws::Message::Text(accepted.into())).await.is_ok();
+        let mut send_ok = ws_send(&mut sink, axum::extract::ws::Message::Text(accepted.into())).await.is_ok();
         if send_ok {
             for event in pending {
-                if sink.send(axum::extract::ws::Message::Text(event.into())).await.is_err() {
+                if ws_send(&mut sink, axum::extract::ws::Message::Text(event.into())).await.is_err() {
                     send_ok = false;
                     break;
                 }
@@ -1692,7 +1712,7 @@ pub async fn proxy_stream_ws(State(state): State<Arc<AppState>>, ws: WebSocketUp
                 tokio::select! {
                     event = rx.recv() => match event {
                         Some(event) => {
-                            if !event.is_empty() && sink.send(axum::extract::ws::Message::Text(event.into())).await.is_err() {
+                            if !event.is_empty() && ws_send(&mut sink, axum::extract::ws::Message::Text(event.into())).await.is_err() {
                                 break 'outer;
                             }
                         }
@@ -1704,10 +1724,10 @@ pub async fn proxy_stream_ws(State(state): State<Arc<AppState>>, ws: WebSocketUp
                             break 'outer;
                         }
                         let ping_json = serde_json::to_string(&json!({ "type": "ping", "ts": now_ms() })).unwrap();
-                        if sink.send(axum::extract::ws::Message::Text(ping_json.into())).await.is_err() {
+                        if ws_send(&mut sink, axum::extract::ws::Message::Text(ping_json.into())).await.is_err() {
                             break 'outer;
                         }
-                        if sink.send(axum::extract::ws::Message::Ping(bytes::Bytes::new())).await.is_err() {
+                        if ws_send(&mut sink, axum::extract::ws::Message::Ping(bytes::Bytes::new())).await.is_err() {
                             break 'outer;
                         }
                         awaiting_pong = true;
@@ -1731,11 +1751,9 @@ pub async fn proxy_stream_ws(State(state): State<Arc<AppState>>, ws: WebSocketUp
             }
         }
         if let Some(frame) = close_echo {
-            let _ = sink.send(axum::extract::ws::Message::Close(frame)).await;
-            let _ = sink.close().await;
+            ws_close_with_timeout(&mut sink, frame).await;
         } else if !peer_closed {
-            let _ = sink.send(axum::extract::ws::Message::Close(None)).await;
-            let _ = sink.close().await;
+            ws_close_with_timeout(&mut sink, None).await;
             let _ = tokio::time::timeout(std::time::Duration::from_millis(250), async {
                 while let Some(Ok(m)) = stream.next().await {
                     if matches!(m, axum::extract::ws::Message::Close(_)) {
@@ -1840,6 +1858,20 @@ mod tests {
         assert!(is_same_host_ws_request(&h));
         h.insert("origin", HeaderValue::from_static("http://evil.example:16177"));
         assert!(!is_same_host_ws_request(&h));
+        h.insert("host", HeaderValue::from_static("example.com:443"));
+        h.insert("origin", HeaderValue::from_static("https://example.com"));
+        assert!(is_same_host_ws_request(&h));
+        h.insert("host", HeaderValue::from_static("example.com:80"));
+        h.insert("origin", HeaderValue::from_static("http://example.com"));
+        assert!(is_same_host_ws_request(&h));
+        h.insert("host", HeaderValue::from_static("[::1]:16177"));
+        h.insert("origin", HeaderValue::from_static("http://[::1]:16177"));
+        assert!(is_same_host_ws_request(&h));
+        h.insert("origin", HeaderValue::from_static("ws://[::1]:16177"));
+        assert!(!is_same_host_ws_request(&h));
+        h.insert("origin", HeaderValue::from_static("ftp://[::1]:16177"));
+        assert!(!is_same_host_ws_request(&h));
+        h.insert("host", HeaderValue::from_static("127.0.0.1:16177"));
         h.insert("origin", HeaderValue::from_static("http://127.0.0.1:16177"));
         h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
         assert!(!is_same_host_ws_request(&h));

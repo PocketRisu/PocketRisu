@@ -285,10 +285,44 @@ pub fn is_loopback_remote(addr: Option<std::net::SocketAddr>) -> bool {
     addr.map(|a| a.ip().is_loopback()).unwrap_or(true)
 }
 
+/// Normalize and compare an HTTP(S) `Origin` header against the request `Host`
+/// authority, handling default ports (`:80`/`:443`), IPv6 brackets, and case
+/// folding while rejecting non-HTTP(S) schemes and malformed `Host` headers.
+pub(crate) fn origin_matches_host(origin: &str, host: &str) -> bool {
+    let origin_trimmed = origin.trim();
+    let host_trimmed = host.trim();
+    if origin_trimmed.is_empty()
+        || host_trimmed.is_empty()
+        || host_trimmed.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '@' | '?' | '#'))
+    {
+        return false;
+    }
+    let Ok(parsed_origin) = url::Url::parse(origin_trimmed) else { return false };
+    let scheme = parsed_origin.scheme();
+    if !matches!(scheme, "http" | "https") {
+        return false;
+    }
+    let Some(origin_host) = parsed_origin.host_str() else { return false };
+    let Ok(parsed_host) = url::Url::parse(&format!("{scheme}://{host_trimmed}")) else {
+        return false;
+    };
+    if !parsed_host.username().is_empty()
+        || parsed_host.password().is_some()
+        || parsed_host.path() != "/"
+        || parsed_host.query().is_some()
+        || parsed_host.fragment().is_some()
+    {
+        return false;
+    }
+    let Some(req_host) = parsed_host.host_str() else { return false };
+    origin_host.eq_ignore_ascii_case(req_host)
+        && parsed_origin.port_or_known_default() == parsed_host.port_or_known_default()
+}
+
 /// server.cjs isSameHostBrowserRequest (167-186): an explicit cross-site
 /// fetch is rejected outright; a present Origin must match the request Host
-/// authority exactly (URL.host — default ports already omitted by `Url::port`);
-/// requests with no Origin (curl, server-to-server) are allowed through.
+/// authority (with default ports and case normalized); requests with no Origin
+/// (curl, server-to-server) are allowed through.
 pub fn is_same_host_browser_request(headers: &HeaderMap, host: Option<&str>) -> bool {
     if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
         if site.eq_ignore_ascii_case("cross-site") {
@@ -297,18 +331,10 @@ pub fn is_same_host_browser_request(headers: &HeaderMap, host: Option<&str>) -> 
     }
     if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
         if !origin.trim().is_empty() {
-            let req_host = host.map(str::to_ascii_lowercase).unwrap_or_default();
-            if req_host.is_empty() {
+            let Some(req_host) = host.map(str::trim).filter(|s| !s.is_empty()) else {
                 return false;
-            }
-            let Ok(parsed) = url::Url::parse(origin) else { return false };
-            let origin_host = parsed.host_str().unwrap_or("");
-            let origin_authority = match parsed.port() {
-                Some(port) => format!("{origin_host}:{port}"),
-                None => origin_host.to_string(),
-            }
-            .to_ascii_lowercase();
-            if origin_authority != req_host {
+            };
+            if !origin_matches_host(origin, req_host) {
                 return false;
             }
         }
@@ -322,12 +348,16 @@ pub fn set_session_cookie(headers: &mut HeaderMap, token: &str, expires_at: u64,
     let value = format!(
         "risu-session={token}; HttpOnly; SameSite=Strict{secure_flag}; Max-Age={max_age}; Path=/"
     );
-    headers.append("set-cookie", HeaderValue::from_str(&value).unwrap());
+    if let Ok(val) = HeaderValue::from_str(&value) {
+        headers.append("set-cookie", val);
+    }
 }
 
 pub fn clear_session_cookie(headers: &mut HeaderMap) {
     let value = "risu-session=; HttpOnly; SameSite=Strict; Max-Age=0; Path=/".to_string();
-    headers.append("set-cookie", HeaderValue::from_str(&value).unwrap());
+    if let Ok(val) = HeaderValue::from_str(&value) {
+        headers.append("set-cookie", val);
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -379,5 +409,42 @@ mod tests {
         let iat = payload["iat"].as_u64().unwrap();
         let exp = payload["exp"].as_u64().unwrap();
         assert_eq!(exp - iat, 5 * 60);
+    }
+
+    #[test]
+    fn same_host_origin_normalization_and_rejections() {
+        let mut h = HeaderMap::new();
+        h.insert("origin", HeaderValue::from_static("https://example.com"));
+        assert!(is_same_host_browser_request(&h, Some("example.com:443")));
+        assert!(is_same_host_browser_request(&h, Some("EXAMPLE.COM")));
+        assert!(!is_same_host_browser_request(&h, Some("example.com:80")));
+
+        h.insert("origin", HeaderValue::from_static("http://example.com"));
+        assert!(is_same_host_browser_request(&h, Some("example.com:80")));
+        assert!(!is_same_host_browser_request(&h, Some("example.com:8080")));
+
+        h.insert("origin", HeaderValue::from_static("http://[::1]:16177"));
+        assert!(is_same_host_browser_request(&h, Some("[::1]:16177")));
+        assert!(!is_same_host_browser_request(&h, Some("[::1]:16178")));
+
+        for bad in ["ftp://example.com", "ws://127.0.0.1:16177", "null"] {
+            h.insert("origin", HeaderValue::from_static(bad));
+            assert!(!is_same_host_browser_request(&h, Some("example.com")), "should reject {bad}");
+            assert!(!is_same_host_browser_request(&h, Some("127.0.0.1:16177")), "should reject {bad}");
+        }
+
+        h.insert("origin", HeaderValue::from_static("http://127.0.0.1:16177"));
+        assert!(!is_same_host_browser_request(&h, Some("evil.com@127.0.0.1:16177")));
+        assert!(!is_same_host_browser_request(&h, Some("127.0.0.1:16177/path")));
+
+        h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(!is_same_host_browser_request(&h, Some("127.0.0.1:16177")));
+    }
+
+    #[test]
+    fn set_session_cookie_skips_invalid_header_value() {
+        let mut h = HeaderMap::new();
+        set_session_cookie(&mut h, "bad\r\ntoken", now_ms() + 60_000, false);
+        assert!(h.get("set-cookie").is_none());
     }
 }
