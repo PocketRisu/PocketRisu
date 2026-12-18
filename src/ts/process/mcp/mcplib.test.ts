@@ -158,4 +158,53 @@ describe('MCPClient hardening', () => {
         expect(cancelCalled).toBe(true)
         expect(mockReader.releaseLock).toHaveBeenCalledTimes(1)
     })
+
+    test('customTransport handles responses, notifications, send errors, and timeouts with listener cleanup', async () => {
+        const listeners = new Set<(msg: any) => void>()
+        const transport = {
+            addListener: vi.fn((fn: (msg: any) => void) => { listeners.add(fn) }),
+            removeListener: vi.fn((fn: (msg: any) => void) => { listeners.delete(fn) }),
+            send: vi.fn(),
+        }
+        const client = new MCPClient('custom://local')
+        client.customTransport = transport as any
+
+        // Matching response resolves and cleans up listener
+        transport.send.mockImplementationOnce(async (msg: any) => {
+            queueMicrotask(() => {
+                for (const fn of [...listeners]) {
+                    fn({ jsonrpc: '2.0', id: 'other-id', result: { wrong: true } })
+                    fn({ jsonrpc: '2.0', id: msg.id, result: { ok: true } })
+                }
+            })
+        })
+        const okRes = await client.request('ping', undefined, { id: 'req-1' })
+        expect(okRes.rpc.result).toEqual({ ok: true })
+        expect(listeners.size).toBe(0)
+        expect(transport.removeListener).toHaveBeenCalledTimes(1)
+
+        // Notification sends without registering a listener and resolves immediately
+        transport.addListener.mockClear()
+        transport.send.mockResolvedValueOnce(undefined)
+        const notifRes = await client.request('notifications/initialized', undefined, { notifications: true })
+        expect(notifRes.http.status).toBe(200)
+        expect(transport.addListener).not.toHaveBeenCalled()
+        expect(transport.send).toHaveBeenCalledTimes(2)
+        expect(listeners.size).toBe(0)
+
+        // Rejected send rejects request and removes listener
+        transport.removeListener.mockClear()
+        transport.send.mockRejectedValueOnce(new Error('transport down'))
+        await expect(client.request('ping', undefined, { id: 'req-err' })).rejects.toThrow('transport down')
+        expect(listeners.size).toBe(0)
+        expect(transport.removeListener).toHaveBeenCalledTimes(1)
+
+        // Unresponsive transport rejects on timeoutMs and removes listener
+        transport.removeListener.mockClear()
+        transport.send.mockResolvedValueOnce(undefined)
+        await expect(client.request('ping', undefined, { id: 'req-timeout', timeoutMs: 25 }))
+            .rejects.toThrow(/timed out/i)
+        expect(listeners.size).toBe(0)
+        expect(transport.removeListener).toHaveBeenCalledTimes(1)
+    })
 })

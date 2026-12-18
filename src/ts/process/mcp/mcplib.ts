@@ -281,7 +281,8 @@ export class MCPClient{
     async request(method:string, params?:any, options:{
         notifications?:boolean,
         initMethod?:'init' | 'none',
-        id?: string|number
+        id?: string|number,
+        timeoutMs?: number
     } = {}):Promise<RPCRequestResult>{
         options ??= {}
         const initMethod = options.initMethod || 'none'
@@ -312,23 +313,58 @@ export class MCPClient{
         }
 
         if(this.customTransport){
-            return new Promise<RPCRequestResult>((resolve) => {
-                const func = (message:JsonRPC) => {
-                    if(message.id === body.id){
-                        resolve({
-                            rpc: message,
-                            http: {
-                                status: 200,
-                                headers: {}
-                            }
-                        })
-                        this.customTransport.removeListener(func)
+            if(options.notifications){
+                await this.customTransport.send(body as JsonRPC)
+                return {
+                    rpc: { jsonrpc: "2.0" } as JsonRPC,
+                    http: {
+                        status: 200,
+                        headers: {}
                     }
                 }
-                Promise.resolve(this.customTransport.addListener(func))
+            }
+            const timeoutMs = options.timeoutMs ?? 30000
+            return new Promise<RPCRequestResult>((resolve, reject) => {
+                let settled = false
+                let timer: ReturnType<typeof setTimeout> | null = null
+                const cleanup = () => {
+                    if(timer !== null){
+                        clearTimeout(timer)
+                        timer = null
+                    }
+                    try {
+                        this.customTransport?.removeListener(func)
+                    } catch {}
+                }
+                const func = (message:JsonRPC) => {
+                    if(settled || message?.id !== body.id){
+                        return
+                    }
+                    settled = true
+                    cleanup()
+                    resolve({
+                        rpc: message,
+                        http: {
+                            status: 200,
+                            headers: {}
+                        }
+                    })
+                }
+                const fail = (err: unknown) => {
+                    if(settled){
+                        return
+                    }
+                    settled = true
+                    cleanup()
+                    reject(err instanceof Error ? err : new Error(String(err)))
+                }
+                timer = setTimeout(() => {
+                    fail(new Error(`MCP custom transport request timed out after ${timeoutMs}ms`))
+                }, timeoutMs)
+                Promise.resolve()
+                    .then(() => this.customTransport.addListener(func))
                     .then(() => this.customTransport.send(body as JsonRPC))
-                    // TODO: handle send errors properly (e.g. timeout, reject with RPC error)
-                    .catch(() => {})
+                    .catch(fail)
             })
         }
 

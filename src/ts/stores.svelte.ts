@@ -140,16 +140,18 @@ export const selIdState = $state({
 
 
 CustomCSSStore.subscribe((css) => {
-    console.log(css)
+    if(typeof document === 'undefined'){
+        return
+    }
     const q = document.querySelector('#customcss')
     if(q){
-        q.innerHTML = css
+        q.textContent = css
     }
     else{
         const s = document.createElement('style')
         s.id = 'customcss'
-        s.innerHTML = css
-        document.body.appendChild(s)
+        s.textContent = css
+        document.body?.appendChild(s)
     }
 })
 
