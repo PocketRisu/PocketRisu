@@ -117,6 +117,11 @@ export type CBSRegisterArg = {
     appVer: string,
 }
 
+const MAX_CBR_COUNT = 1000;
+const MAX_RANGE_ITEMS = 10000;
+const MAX_DICE_ROLLS = 1000;
+const MAX_ARRAY_ASSERT_LENGTH = 10000;
+
 export function registerCBS(arg:CBSRegisterArg) {
     const { 
         registerFunction, 
@@ -1292,7 +1297,7 @@ export function registerCBS(arg:CBSRegisterArg) {
         callback: (str, matcherArg, args, vars) => {
             const arr = parseArray(args[0])
             const index = Number(args[1])
-            if(index >= arr.length){
+            if(Number.isInteger(index) && index >= arr.length && index < MAX_ARRAY_ASSERT_LENGTH){
                 arr[index] = args[2]
             }
             return makeArray(arr)
@@ -1402,7 +1407,8 @@ export function registerCBS(arg:CBSRegisterArg) {
         callback: (str, matcherArg, args, vars) => {
             if(args.length > 0){
                 const count = Math.floor(Number(args[0]))
-                return '\\n'.repeat(Number.isFinite(count) && count >= 1 ? count : 1)
+                const clamped = Number.isFinite(count) && count >= 1 ? Math.min(count, MAX_CBR_COUNT) : 1
+                return '\\n'.repeat(clamped)
             }
             return '\\n'
         },
@@ -1570,13 +1576,23 @@ export function registerCBS(arg:CBSRegisterArg) {
             }
 
             if(step > 0){
-                for(let i=start;i<end;i+=step){
+                for(let i = start; i < end && out.length < MAX_RANGE_ITEMS; ){
                     out.push(i.toString())
+                    const next = i + step
+                    if(!Number.isFinite(next) || next <= i){
+                        break
+                    }
+                    i = next
                 }
             }
             else{
-                for(let i=start;i>end;i+=step){
+                for(let i = start; i > end && out.length < MAX_RANGE_ITEMS; ){
                     out.push(i.toString())
+                    const next = i + step
+                    if(!Number.isFinite(next) || next >= i){
+                        break
+                    }
+                    i = next
                 }
             }
             
@@ -1856,11 +1872,12 @@ export function registerCBS(arg:CBSRegisterArg) {
             const notation = args[0].split('d')
             const num = Number(notation[0])
             const sides = Number(notation[1])
-            if(isNaN(num) || isNaN(sides)){
+            if(!Number.isFinite(num) || !Number.isFinite(sides)){
                 return 'NaN'
             }
+            const rolls = Math.min(num, MAX_DICE_ROLLS)
             let total = 0
-            for(let i = 0; i < num; i++){
+            for(let i = 0; i < rolls; i++){
                 total += Math.floor(Math.random() * sides) + 1
             }
             return total.toString()
@@ -2088,11 +2105,12 @@ export function registerCBS(arg:CBSRegisterArg) {
             else if(notation.length === 1){
                 sides = Number(notation[0])
             }
-            if(isNaN(num) || isNaN(sides) || num < 1 || sides < 1){
+            if(!Number.isFinite(num) || !Number.isFinite(sides) || num < 1 || sides < 1){
                 return 'NaN'
             }
+            const rolls = Math.min(num, MAX_DICE_ROLLS)
             let total = 0
-            for(let i = 0; i < num; i++){
+            for(let i = 0; i < rolls; i++){
                 total += Math.floor(Math.random() * sides) + 1
             }
             return total.toString()
@@ -2117,11 +2135,12 @@ export function registerCBS(arg:CBSRegisterArg) {
             else if(notation.length === 1){
                 sides = Number(notation[0])
             }
-            if(isNaN(num) || isNaN(sides) || num < 1 || sides < 1){
+            if(!Number.isFinite(num) || !Number.isFinite(sides) || num < 1 || sides < 1){
                 return 'NaN'
             }
+            const rolls = Math.min(num, MAX_DICE_ROLLS)
             let total = 0
-            for(let i = 0; i < num; i++){
+            for(let i = 0; i < rolls; i++){
                 const db = getDatabase()
                 const { selchar, chat: selChat } = resolveTarget(db)
                 const cid = selChat.message.length + (i * 15)
