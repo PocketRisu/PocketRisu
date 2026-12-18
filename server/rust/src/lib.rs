@@ -13,6 +13,7 @@ pub mod manifests;
 pub mod model_jobs;
 pub mod msgpack;
 pub mod patch;
+pub mod path_guard;
 pub mod plugin_storage;
 pub mod proxy_stream;
 pub mod request_logs;

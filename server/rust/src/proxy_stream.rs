@@ -1127,86 +1127,340 @@ pub async fn reverse_proxy(
 
 // ── Hub proxy ────────────────────────────────────────────────────────────────
 
-pub async fn hub_proxy(State(state): State<Arc<AppState>>, method: Method, headers: HeaderMap, uri: Uri, body: Body) -> Response {
-    let hub = url::Url::parse(HUB_URL).unwrap();
-    let path = uri.path().strip_prefix("/hub-proxy").unwrap_or(uri.path()).to_string();
-    let path_and_query = match uri.query() {
-        Some(q) => format!("{path}?{q}"),
-        None => path,
-    };
-    let external = match hub.join(path_and_query.trim_start_matches('/')) {
-        Ok(u) => u,
-        Err(_) => return bad_request("Invalid hub path"),
-    };
-    if external.origin() != hub.origin() {
-        return bad_request("Invalid hub path");
+pub const HUB_PROXY_MAX_REDIRECTS: usize = 1;
+
+const HUB_EXTRA_REQ_STRIP_HEADERS: &[&str] = &[
+    "origin",
+    "referer",
+    "x-risu-node-path",
+    "x-session-id",
+    "x-user-active",
+];
+
+const HUB_STRIP_RESPONSE_HEADERS: &[&str] = &[
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "upgrade",
+    "set-cookie",
+    "content-security-policy",
+    "content-security-policy-report-only",
+    "clear-site-data",
+    "content-encoding",
+    "content-length",
+];
+
+pub fn same_hub_origin(a: &url::Url, b: &url::Url) -> bool {
+    if (a.scheme() != "https" && a.scheme() != "http") || a.scheme() != b.scheme() {
+        return false;
     }
-    let needs_password = headers.get("authorization").and_then(|v| v.to_str().ok()) == Some("X-Node-Server-Auth");
+    if !a.username().is_empty()
+        || a.password().is_some()
+        || !b.username().is_empty()
+        || b.password().is_some()
+    {
+        return false;
+    }
+    if a.origin() != b.origin() {
+        return false;
+    }
+    let (Some(pa), Some(pb)) = (a.port_or_known_default(), b.port_or_known_default()) else {
+        return false;
+    };
+    if pa != pb {
+        return false;
+    }
+    let (Some(ca), Some(cb)) = (
+        canonical_origin_from_url(a, false),
+        canonical_origin_from_url(b, false),
+    ) else {
+        return false;
+    };
+    if ca != cb {
+        return false;
+    }
+    match (a.host_str(), b.host_str()) {
+        (Some(ha), Some(hb)) => normalize_target_host(ha) == normalize_target_host(hb),
+        _ => false,
+    }
+}
+
+pub fn build_validated_hub_url(original_uri: &str, base_hub_url: &str) -> Option<(url::Url, url::Url)> {
+    let hub_base = url::Url::parse(base_hub_url).ok()?;
+    if hub_base.scheme() != "https" && hub_base.scheme() != "http" {
+        return None;
+    }
+    if !hub_base.username().is_empty() || hub_base.password().is_some() {
+        return None;
+    }
+    let path_and_query = original_uri.strip_prefix("/hub-proxy")?;
+    if !path_and_query.starts_with('/') {
+        return None;
+    }
+    if path_and_query.contains('\r') || path_and_query.contains('\n') || path_and_query.contains('\0') {
+        return None;
+    }
+    let raw_path = path_and_query.split('?').next().unwrap_or(path_and_query);
+    if raw_path.contains("//") || raw_path.contains("/\\") || raw_path.contains('\\') {
+        return None;
+    }
+    let lower_path = raw_path.to_ascii_lowercase();
+    if lower_path.contains("%00")
+        || lower_path.contains("%0d")
+        || lower_path.contains("%0a")
+        || lower_path.contains("%5c")
+    {
+        return None;
+    }
+    let external = hub_base.join(path_and_query).ok()?;
+    if !same_hub_origin(&external, &hub_base) {
+        return None;
+    }
+    Some((hub_base, external))
+}
+
+fn relay_hub_response(resp: reqwest::Response, method: &Method) -> Response {
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
+    let mut conn_tokens = HashSet::new();
+    for val in resp.headers().get_all(axum::http::header::CONNECTION) {
+        if let Ok(text) = val.to_str() {
+            for token in text.split(',') {
+                let clean = token.trim().to_ascii_lowercase();
+                if !clean.is_empty() {
+                    conn_tokens.insert(clean);
+                }
+            }
+        }
+    }
+    let mut out_headers = HeaderMap::new();
+    for (name, value) in resp.headers().iter() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if HUB_STRIP_RESPONSE_HEADERS.contains(&lower.as_str()) || conn_tokens.contains(&lower) {
+            continue;
+        }
+        out_headers.append(name.clone(), value.clone());
+    }
+    out_headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    out_headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    let is_null_body =
+        status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED || *method == Method::HEAD;
+    let body = if is_null_body {
+        Body::empty()
+    } else {
+        Body::from_stream(resp.bytes_stream())
+    };
+    let mut out = Response::new(body);
+    *out.status_mut() = status;
+    *out.headers_mut() = out_headers;
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn hub_proxy_with<F, Fut, L>(
+    state: Arc<AppState>,
+    base_hub_url: &str,
+    method: Method,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Body,
+    allow_private_origins: Option<&HashSet<String>>,
+    lookup: F,
+    local_addrs_fn: L,
+) -> Response
+where
+    F: Fn(String, u16) -> Fut,
+    Fut: Future<Output = Result<Vec<IpAddr>, std::io::Error>>,
+    L: Fn() -> HashSet<IpAddr>,
+{
+    let original_uri = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or_else(|| uri.path());
+    let Some((hub_base, external)) = build_validated_hub_url(original_uri, base_hub_url) else {
+        return bad_request("Invalid hub path");
+    };
+    let exclude_port = state.port.load(Ordering::Relaxed);
+    let mut current_target = match validate_outbound_target_url_with(
+        external.as_str(),
+        allow_private_origins,
+        exclude_port,
+        StatusCode::BAD_REQUEST,
+        "Disallowed target URL",
+        &lookup,
+        &local_addrs_fn,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(err) => return (err.status, Json(json!({ "error": err.message }))).into_response(),
+    };
+
+    let needs_password = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        == Some("X-Node-Server-Auth");
     if needs_password {
         if let Err(fail) = check_auth(&state, &headers, false) {
             return auth_fail_response(fail);
         }
     }
-    let mut forwarded_headers: Vec<(HeaderName, HeaderValue)> = Vec::new();
+
+    let mut req_map = Map::new();
     for (k, v) in headers.iter() {
-        let lower = k.as_str().to_lowercase();
-        if matches!(
-            lower.as_str(),
-            "host" | "connection" | "content-length" | "x-risu-node-path" | "risu-auth" | "cookie" | "authorization" | "content-encoding" | "transfer-encoding"
-        ) {
-            continue;
-        }
-        if let Ok(name) = HeaderName::from_bytes(k.as_str().as_bytes()) {
-            forwarded_headers.push((name, v.clone()));
+        if let Ok(val) = v.to_str() {
+            req_map.insert(k.as_str().to_string(), json!(val));
         }
     }
-    if let Ok(origin_val) = HeaderValue::from_str(&hub.origin().ascii_serialization()) {
-        forwarded_headers.push((HeaderName::from_static("origin"), origin_val));
-    }
+    let mut forwarded_headers: Vec<(String, String)> = normalize_forward_headers(&Value::Object(req_map))
+        .into_iter()
+        .filter(|(k, _)| !HUB_EXTRA_REQ_STRIP_HEADERS.contains(&k.to_ascii_lowercase().as_str()))
+        .collect();
+    forwarded_headers.push(("origin".to_string(), hub_base.origin().ascii_serialization()));
     if needs_password {
+        forwarded_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
         let token = match sionyw_access_token(&state).await {
             Ok(token) => token,
             Err(err) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": err }))).into_response(),
         };
-        if let Ok(auth_val) = HeaderValue::from_str(&format!("Bearer {token}")) {
-            forwarded_headers.push((HeaderName::from_static("authorization"), auth_val));
-        }
+        forwarded_headers.push(("authorization".to_string(), format!("Bearer {token}")));
     }
-    let body_bytes = axum::body::to_bytes(body, 2 * 1024 * 1024 * 1024).await.ok();
-    let send_hub = |url_str: &str| {
-        let mut req = state.proxy_http.request(method.clone(), url_str).timeout(std::time::Duration::from_secs(60));
+
+    let mut current_method = method;
+    let mut current_body = if current_method != Method::GET && current_method != Method::HEAD {
+        axum::body::to_bytes(body, 2 * 1024 * 1024 * 1024).await.ok()
+    } else {
+        None
+    };
+
+    for hop in 0..=HUB_PROXY_MAX_REDIRECTS {
+        let client = match build_pinned_client(&state, &current_target) {
+            Ok(c) => c,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "error": format!("Proxy request failed: {err}") })),
+                )
+                    .into_response()
+            }
+        };
+        let mut req = client
+            .request(current_method.clone(), current_target.url.as_str())
+            .timeout(std::time::Duration::from_secs(60));
         for (name, val) in &forwarded_headers {
-            req = req.header(name.clone(), val.clone());
+            if let (Ok(hname), Ok(hval)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(val)) {
+                req = req.header(hname, hval);
+            }
         }
-        if let Some(bytes) = body_bytes.clone() {
-            req = req.body(bytes);
+        if current_method != Method::GET && current_method != Method::HEAD {
+            if let Some(bytes) = current_body.clone() {
+                req = req.body(bytes);
+            }
         }
-        req.send()
-    };
-    let mut resp = match send_hub(external.as_str()).await {
-        Ok(resp) => resp,
-        Err(err) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": format!("Proxy request failed: {err}") }))).into_response(),
-    };
-    if resp.status().is_redirection() {
-        if let Some(loc) = resp.headers().get(axum::http::header::LOCATION).and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()) {
-            let redirect_url = match external.join(loc) {
-                Ok(u) if u.origin() == hub.origin() => u,
-                _ => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "Hub redirected to a different origin" }))).into_response(),
-            };
-            drop(resp);
-            resp = match send_hub(redirect_url.as_str()).await {
-                Ok(resp) => resp,
-                Err(err) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": format!("Proxy request failed: {err}") }))).into_response(),
-            };
+        let resp = match req.send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "error": format!("Proxy request failed: {err}") })),
+                )
+                    .into_response()
+            }
+        };
+
+        if resp.status().is_redirection() {
+            if let Some(loc) = resp
+                .headers()
+                .get(axum::http::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if hop >= HUB_PROXY_MAX_REDIRECTS {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({ "error": format!("Too many hub redirects (limit: {HUB_PROXY_MAX_REDIRECTS})") })),
+                    )
+                        .into_response();
+                }
+                let Ok(redirect_url) = current_target.url.join(loc) else {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({ "error": "Invalid hub redirect location" })),
+                    )
+                        .into_response();
+                };
+                if !same_hub_origin(&redirect_url, &hub_base) {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({ "error": "Hub redirected to a different origin" })),
+                    )
+                        .into_response();
+                }
+                let status_u16 = resp.status().as_u16();
+                if (status_u16 == 303 && current_method != Method::GET && current_method != Method::HEAD)
+                    || ((status_u16 == 301 || status_u16 == 302) && current_method == Method::POST)
+                {
+                    current_method = Method::GET;
+                    current_body = None;
+                    forwarded_headers
+                        .retain(|(k, _)| !BODY_RELATED_HEADERS.contains(&k.to_ascii_lowercase().as_str()));
+                }
+                drop(resp);
+                current_target = match validate_outbound_target_url_with(
+                    redirect_url.as_str(),
+                    allow_private_origins,
+                    exclude_port,
+                    StatusCode::BAD_GATEWAY,
+                    "Disallowed hub redirect target",
+                    &lookup,
+                    &local_addrs_fn,
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return (err.status, Json(json!({ "error": err.message }))).into_response()
+                    }
+                };
+                continue;
+            }
         }
+
+        return relay_hub_response(resp, &current_method);
     }
-    relay_response(
-        resp,
-        &[
-            "content-encoding", "content-length", "transfer-encoding", "set-cookie", "content-security-policy", "content-security-policy-report-only",
-        ],
-        &[("x-content-type-options", "nosniff"), ("content-security-policy", "default-src 'none'; sandbox")],
+
+    unreachable!("hub proxy redirect loop exits via return")
+}
+
+pub async fn hub_proxy(
+    State(state): State<Arc<AppState>>,
+    method: Method,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Body,
+) -> Response {
+    hub_proxy_with(
+        state,
+        HUB_URL,
+        method,
+        headers,
+        uri,
+        body,
+        None,
+        default_dns_lookup,
+        collect_local_interface_ips,
     )
+    .await
 }
 
 /// getSionywAccessToken: oauth refresh-token flow, cached in memory.
@@ -1961,5 +2215,39 @@ mod tests {
         assert!(cache.get_at(&key_a, t0 + Duration::from_secs(4)).is_some());
         assert!(cache.get_at(&key_b, t0 + Duration::from_secs(4)).is_none());
         assert!(cache.get_at(&key_c, t0 + Duration::from_secs(4)).is_some());
+    }
+
+    #[test]
+    fn hub_url_and_origin_validation() {
+        let (_, ok) = build_validated_hub_url("/hub-proxy/api/list?page=1", HUB_URL).unwrap();
+        assert_eq!(ok.as_str(), "https://sv.risuai.xyz/api/list?page=1");
+        assert!(build_validated_hub_url("/hub-proxy/", HUB_URL).is_some());
+
+        for bad in [
+            "/hub-proxy",
+            "/other/echo",
+            "/hub-proxy//evil.example/secret",
+            "/hub-proxy/a//b",
+            "/hub-proxy/\\evil.example/secret",
+            "/hub-proxy/a\\b",
+            "/hub-proxy/%5cevil.example/secret",
+            "/hub-proxy/echo%0d%0aInjected:1",
+            "/hub-proxy/echo%00bad",
+            "/hub-proxy/echo\r\nBad:1",
+            "/hub-proxy/echo\0bad",
+        ] {
+            assert!(
+                build_validated_hub_url(bad, HUB_URL).is_none(),
+                "expected hub path rejection for {bad:?}"
+            );
+        }
+
+        let hub = url::Url::parse(HUB_URL).unwrap();
+        assert!(same_hub_origin(&hub, &url::Url::parse("https://SV.RISUAI.XYZ:443/v1").unwrap()));
+        assert!(!same_hub_origin(&hub, &url::Url::parse("https://sv.risuai.xyz./v1").unwrap()));
+        assert!(!same_hub_origin(&hub, &url::Url::parse("http://sv.risuai.xyz/v1").unwrap()));
+        assert!(!same_hub_origin(&hub, &url::Url::parse("https://sv.risuai.xyz:8443/v1").unwrap()));
+        assert!(!same_hub_origin(&hub, &url::Url::parse("https://user@sv.risuai.xyz/v1").unwrap()));
+        assert!(!same_hub_origin(&hub, &url::Url::parse("https://evil.example/v1").unwrap()));
     }
 }
