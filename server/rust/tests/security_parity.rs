@@ -79,6 +79,15 @@ impl Server {
             let mut line = String::new();
             let res = reader.read_line(&mut line).map(|n| (n, line));
             let _ = tx.send(res);
+            // Keep draining stdout so `main.rs`'s subsequent `println!` calls
+            // never panic with BrokenPipe while the server is still booting.
+            let mut sink = String::new();
+            while let Ok(n) = reader.read_line(&mut sink) {
+                if n == 0 {
+                    break;
+                }
+                sink.clear();
+            }
         });
         let (read_bytes, line) = rx.recv_timeout(Duration::from_secs(10)).expect("server startup").expect("read startup line");
         assert!(read_bytes > 0, "server exited before reporting listen address");

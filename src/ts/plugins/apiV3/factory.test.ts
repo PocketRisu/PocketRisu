@@ -43,7 +43,7 @@ test('a guest can detect optional root methods without breaking available method
         window.finish();
     `)
     try {
-        const script = iframe.srcdoc.match(/<script[^>]*>([\s\S]*?)<\/script>/)?.[1]
+        const script = new DOMParser().parseFromString(iframe.srcdoc, 'text/html').querySelector('script')?.textContent ?? ''
         expect(script).toBeTruthy()
         const callbacks: ((event: unknown) => Promise<void>)[] = []
         const parent = {
@@ -286,7 +286,9 @@ describe('abort during a V3 stream', () => {
                     dispatch = data => cb({ data, source: parent, ports: [] })
                 },
             }
-            runInNewContext(iframe.srcdoc.match(/<script[^>]*>([\s\S]*?)<\/script>/)![1], {
+            const script = new DOMParser().parseFromString(iframe.srcdoc, 'text/html').querySelector('script')?.textContent
+            expect(script).toBeTruthy()
+            runInNewContext(script!, {
                 window: guest, document: { querySelector: () => null },
                 console, MessagePort, MessageChannel, ImageBitmap, ReadableStream, AbortController, AbortSignal,
             })

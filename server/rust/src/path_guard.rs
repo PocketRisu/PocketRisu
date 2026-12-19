@@ -787,6 +787,7 @@ pub fn resolve_allowed_migration_dir(
     }
 }
 
+#[cfg(unix)]
 fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
     let mut cur = normalize_lexical(path);
     loop {
@@ -830,7 +831,6 @@ pub fn same_filesystem(a: &Path, b: &Path) -> bool {
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = nearest_existing_ancestor;
         false
     }
 }

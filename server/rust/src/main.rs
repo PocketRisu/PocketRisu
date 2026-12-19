@@ -94,8 +94,9 @@ async fn async_main(config: pocketrisu_server::routes::Config) {
         Some(h) => h.to_string(),
         None => "127.0.0.1".into(),
     };
-    println!("listening on {scheme}://{host_str}:{bound_port}");
-    println!(
+    let _ = writeln!(std::io::stdout(), "listening on {scheme}://{host_str}:{bound_port}");
+    let _ = writeln!(
+        std::io::stdout(),
         "PocketRisu server listening on {scheme}://{host_str}:{bound_port} (save dir: {})",
         save_dir.display()
     );
@@ -132,7 +133,7 @@ async fn async_main(config: pocketrisu_server::routes::Config) {
 
     let shutdown = async move {
         let sig = wait_for_shutdown_signal().await;
-        println!("Received {sig}, flushing pending data...");
+        let _ = writeln!(std::io::stdout(), "Received {sig}, flushing pending data...");
     };
 
     match acceptor {
@@ -184,7 +185,7 @@ async fn async_main(config: pocketrisu_server::routes::Config) {
     drop(patch_guard);
     state.sessions.persist();
     for (ms, level, message) in state.logs.lines.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
-        println!("[{ms} {}] {message}", level);
+        let _ = writeln!(std::io::stdout(), "[{ms} {}] {message}", level);
     }
     let _ = std::io::stdout().flush();
 }
