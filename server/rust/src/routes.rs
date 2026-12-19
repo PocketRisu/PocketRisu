@@ -3065,6 +3065,7 @@ async fn inlay_path_put_inner(state: Arc<AppState>, headers: HeaderMap, body: Js
     let _guard = ResetGuard(&state.inlay_path_change_in_progress);
 
     let reset = body.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
+    let inlay_roots_env = std::env::var("POCKETRISU_ALLOWED_INLAY_ROOTS").ok();
     let resolved = if reset {
         state.default_inlay_dir.clone()
     } else {
@@ -3072,14 +3073,17 @@ async fn inlay_path_put_inner(state: Arc<AppState>, headers: HeaderMap, body: Js
         if next.is_empty() {
             return err_json(StatusCode::BAD_REQUEST, "Path required");
         }
-        if next.chars().any(|c| c.is_control()) || next.split(['/', '\\']).any(|seg| seg == "..") {
-            return err_json(StatusCode::BAD_REQUEST, "Path must be an absolute path without traversal segments");
-        }
-        let p = std::path::PathBuf::from(next);
-        if !p.is_absolute() {
-            return err_json(StatusCode::BAD_REQUEST, "Path must be absolute");
-        }
-        crate::path_guard::lexical_resolve(&server_root_dir(), &p)
+        let (candidate, _root) = match crate::path_guard::validate_inlay_dir_path(
+            next,
+            &server_root_dir(),
+            &state.default_inlay_dir,
+            inlay_roots_env.as_deref(),
+            &state.save_dir,
+        ) {
+            Ok(pair) => pair,
+            Err(msg) => return err_json(StatusCode::BAD_REQUEST, &msg),
+        };
+        candidate
     };
     if is_managed_inlay_path(&resolved, &state.default_inlay_dir, &state.save_dir) {
         return err_json(

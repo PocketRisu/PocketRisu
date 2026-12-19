@@ -1789,3 +1789,144 @@ async fn termux_notify_enforces_peer_loopback_rejects_forwarded_and_rate_limits(
         Some("30")
     );
 }
+
+#[tokio::test]
+async fn inlay_path_allowlist_enforcement_and_symlink_rejection() {
+    // Spawn with POCKETRISU_ALLOWED_INLAY_ROOTS pointing to an allowed root
+    let allowed_root = TempDir::new("inlay-allowed");
+    let outside = TempDir::new("inlay-outside");
+    let env_val = allowed_root.0.to_string_lossy().to_string();
+    let srv = SpawnedBinServer::spawn(
+        "inlay-allow",
+        &[("POCKETRISU_ALLOWED_INLAY_ROOTS", &env_val)],
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // Outside directory (not in allowed roots, not inside server root) -> 400
+    let res = client
+        .put(format!("{}/api/inlays/path", srv.base_url))
+        .header("risu-auth", &srv.jwt)
+        .header("cookie", &srv.session_cookie)
+        .header("x-session-id", "primary-session")
+        .json(&json!({ "path": outside.0.to_string_lossy(), "migrate": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST, "outside dir should be 400");
+
+    // Allowed root child -> 200
+    let custom_dir = allowed_root.0.join("my-inlays");
+    let res = client
+        .put(format!("{}/api/inlays/path", srv.base_url))
+        .header("risu-auth", &srv.jwt)
+        .header("cookie", &srv.session_cookie)
+        .header("x-session-id", "primary-session")
+        .json(&json!({ "path": custom_dir.to_string_lossy(), "migrate": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK, "allowed root child should be 200");
+
+    // Symlink inside allowed_root pointing outside -> 400
+    let link = allowed_root.0.join("evil-link");
+    if create_dir_link(&outside.0, &link) {
+        let res = client
+            .put(format!("{}/api/inlays/path", srv.base_url))
+            .header("risu-auth", &srv.jwt)
+            .header("cookie", &srv.session_cookie)
+            .header("x-session-id", "primary-session")
+            .json(&json!({ "path": link.join("inlays").to_string_lossy(), "migrate": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "symlink escape should be 400");
+    } else {
+        #[cfg(unix)]
+        panic!("POSIX directory symlink failed");
+    }
+
+    // Reset to default -> 200
+    let res = client
+        .put(format!("{}/api/inlays/path", srv.base_url))
+        .header("risu-auth", &srv.jwt)
+        .header("cookie", &srv.session_cookie)
+        .header("x-session-id", "primary-session")
+        .json(&json!({ "reset": true, "migrate": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn inlay_path_without_allowed_roots_rejects_outside() {
+    // Spawn WITHOUT POCKETRISU_ALLOWED_INLAY_ROOTS
+    let srv = SpawnedBinServer::spawn("inlay-noallow", &[]).await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    let outside = TempDir::new("inlay-noallow-out");
+    let res = client
+        .put(format!("{}/api/inlays/path", srv.base_url))
+        .header("risu-auth", &srv.jwt)
+        .header("cookie", &srv.session_cookie)
+        .header("x-session-id", "primary-session")
+        .json(&json!({ "path": outside.0.to_string_lossy(), "migrate": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST, "outside dir without allowlist should be 400");
+
+    // Subfolder inside server root succeeds
+    let sub_dir = srv.root().join("data").join("inlays");
+    let res = client
+        .put(format!("{}/api/inlays/path", srv.base_url))
+        .header("risu-auth", &srv.jwt)
+        .header("cookie", &srv.session_cookie)
+        .header("x-session-id", "primary-session")
+        .json(&json!({ "path": sub_dir.to_string_lossy(), "migrate": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK, "inside server root should be 200");
+}
+
+#[test]
+fn copy_inlay_directory_skips_symlinks_integration() {
+    let dir = TempDir::new("inlay-copy");
+    let dst = TempDir::new("inlay-copy-dst");
+    let outside = TempDir::new("inlay-copy-out");
+
+    pocketrisu_server::inlay::write_inlay_file(&dir.0, "ok", "png", b"ok-bytes", None).unwrap();
+
+    let outside_file = outside.0.join("evil.png");
+    std::fs::write(&outside_file, b"leaked").unwrap();
+    let link = dir.0.join("evil.png");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_file, &link).unwrap();
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_file(&outside_file, &link).is_err() {
+            // Symlinks may need admin on Windows; skip
+            let _ = std::fs::remove_dir_all(&dir.0);
+            let _ = std::fs::remove_dir_all(&dst.0);
+            let _ = std::fs::remove_dir_all(&outside.0);
+            return;
+        }
+    }
+
+    let (migrated, skipped, sources) =
+        pocketrisu_server::inlay::copy_inlay_directory(&dir.0, &dst.0).unwrap();
+    assert_eq!(migrated, 2); // ok.png + ok.meta.json
+    assert_eq!(skipped, 0);
+    assert!(pocketrisu_server::inlay::read_inlay_file(&dst.0, "ok").is_some());
+    assert!(pocketrisu_server::inlay::read_inlay_file(&dst.0, "evil").is_none());
+
+    pocketrisu_server::inlay::cleanup_migrated_inlay_source(&dir.0, &sources);
+}

@@ -335,18 +335,33 @@ impl AppState {
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| save_dir.clone()).join("backups"));
         let cwd = std::env::current_dir().unwrap_or_else(|_| save_dir.clone());
         let default_inlay_dir = save_dir.join(crate::inlay::INLAY_DIR_NAME);
+        let inlay_roots_env = std::env::var("POCKETRISU_ALLOWED_INLAY_ROOTS").ok();
         let mut inlay_dir = db
             .kv_get("config/inlay-dir-path")
             .map(|v| String::from_utf8_lossy(&v).trim().to_string())
-            .filter(|v| !v.is_empty() && !v.chars().any(|c| c.is_control()) && !v.split(['/', '\\']).any(|seg| seg == ".."))
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .filter(|p| {
-                crate::path_guard::paths_equal(p, &default_inlay_dir)
-                    || (!crate::path_guard::is_restricted_system_dir(p)
-                        && !crate::path_guard::is_managed_backup_path(p, &cwd, Some(&save_dir)))
+            .filter(|v| !v.is_empty())
+            .and_then(|text| {
+                let raw = std::path::Path::new(&text);
+                if !raw.is_absolute() || text.chars().any(|c| c.is_control()) {
+                    return None;
+                }
+                // Validate against allowlist; fall back to default on error
+                crate::path_guard::validate_inlay_dir_path(
+                    &text,
+                    &cwd,
+                    &default_inlay_dir,
+                    inlay_roots_env.as_deref(),
+                    &save_dir,
+                ).ok()
             })
+            .map(|(p, _)| p)
             .unwrap_or_else(|| default_inlay_dir.clone());
+        // Reject symlinks at startup
+        if let Ok(meta) = std::fs::symlink_metadata(&inlay_dir) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                inlay_dir = default_inlay_dir.clone();
+            }
+        }
         if std::fs::create_dir_all(&inlay_dir).is_err() {
             inlay_dir = default_inlay_dir.clone();
             let _ = std::fs::create_dir_all(&inlay_dir);

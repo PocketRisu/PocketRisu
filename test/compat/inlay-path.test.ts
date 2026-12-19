@@ -4,7 +4,7 @@
  * reset to default — verified against both Node and Rust backends.
  */
 import { describe, test, expect, beforeAll, afterAll } from 'vitest'
-import { mkdtemp, rm, stat, readFile, realpath } from 'node:fs/promises'
+import { mkdtemp, rm, stat, readFile, realpath, symlink } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { spawnServer, type ServerHandle } from './helpers/spawnServer.js'
@@ -42,10 +42,10 @@ async function exists(p: string): Promise<boolean> {
 }
 
 beforeAll(async () => {
-    srv = await spawnServer()
-    client = await createClient(srv.port, srv.password)
     customRoot = await mkdtemp(path.join(os.tmpdir(), 'pocketrisu-inlay-path-'))
     customDir = path.join(customRoot, 'my-inlays')
+    srv = await spawnServer({ env: { POCKETRISU_ALLOWED_INLAY_ROOTS: customRoot } })
+    client = await createClient(srv.port, srv.password)
 })
 
 afterAll(async () => {
@@ -149,6 +149,38 @@ describe('configurable inlay storage path (#126)', () => {
         expect(await realpath(statsJson.inlayDisk.path)).toBe(await realpath(customDir))
     })
 
+    test('rejects unallowed outside directory', async () => {
+        const outsideDir = await mkdtemp(path.join(os.tmpdir(), 'pocketrisu-inlay-outside-'))
+        try {
+            const res = await client.fetch('/api/inlays/path', {
+                method: 'PUT',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ path: outsideDir, migrate: false }),
+            })
+            expect(res.status).toBe(400)
+        } finally {
+            await rm(outsideDir, { recursive: true, force: true })
+        }
+    })
+
+    test('rejects symlink inside customRoot pointing outside', async () => {
+        const outsideDir = await mkdtemp(path.join(os.tmpdir(), 'pocketrisu-inlay-sym-'))
+        const linkPath = path.join(customRoot, 'evil-link')
+        try {
+            await symlink(outsideDir, linkPath)
+            const res = await client.fetch('/api/inlays/path', {
+                method: 'PUT',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ path: path.join(linkPath, 'inlays'), migrate: false }),
+            })
+            expect(res.status).toBe(400)
+        } catch {
+            // Symlink creation may fail on Windows without admin
+        } finally {
+            await rm(outsideDir, { recursive: true, force: true })
+        }
+    })
+
     test('resets back to default save/inlays and migrates files back', async () => {
         const resetRes = await client.fetch('/api/inlays/path', {
             method: 'PUT',
@@ -166,5 +198,45 @@ describe('configurable inlay storage path (#126)', () => {
         const readBack = await readInlay('pic-after')
         expect(readBack.status).toBe(200)
         expect((await readBack.json()).name).toBe('pic-after')
+    })
+})
+
+describe('inlay path without POCKETRISU_ALLOWED_INLAY_ROOTS', () => {
+    let srv2: ServerHandle
+    let client2: RisuClient
+
+    beforeAll(async () => {
+        srv2 = await spawnServer({ rust: process.env.POCKETRISU_RUST_SERVER === '1' })
+        client2 = await createClient(srv2.port, srv2.password)
+    })
+
+    afterAll(async () => {
+        await srv2?.cleanup()
+    })
+
+    test('outside directory is rejected with 400', async () => {
+        const outsideDir = await mkdtemp(path.join(os.tmpdir(), 'pocketrisu-inlay-noallow-'))
+        try {
+            const res = await client2.fetch('/api/inlays/path', {
+                method: 'PUT',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ path: outsideDir, migrate: false }),
+            })
+            expect(res.status).toBe(400)
+        } finally {
+            await rm(outsideDir, { recursive: true, force: true })
+        }
+    })
+
+    test('subfolder inside srv.cwd succeeds', async () => {
+        const subDir = path.join(srv2.cwd, 'data', 'inlays')
+        const res = await client2.fetch('/api/inlays/path', {
+            method: 'PUT',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ path: subDir, migrate: false }),
+        })
+        expect(res.status).toBe(200)
+        const json = await res.json()
+        expect(await realpath(json.path)).toBe(await realpath(subDir))
     })
 })

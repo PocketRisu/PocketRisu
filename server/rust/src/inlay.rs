@@ -183,23 +183,35 @@ pub fn resolve_inlay_file_path(dir: &Path, id: &str) -> Option<PathBuf> {
     if let Some(sidecar) = read_inlay_sidecar(dir, id) {
         let candidate = inlay_file_path(dir, id, &sidecar.ext)?;
         if candidate.exists() {
-            return Some(candidate);
+            if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+                if !meta.file_type().is_symlink() && meta.is_file() {
+                    return Some(candidate);
+                }
+            }
         }
     }
     let entries = std::fs::read_dir(dir).ok()?;
     let prefix = format!("{id}.");
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(&prefix) && name != format!("{id}.meta.json")
-            && entry.metadata().map(|m| m.is_file()).unwrap_or(false) {
-                return Some(entry.path());
+        if name.starts_with(&prefix) && name != format!("{id}.meta.json") {
+            if let Ok(meta) = entry.file_type() {
+                if !meta.is_symlink() && meta.is_file() {
+                    return Some(entry.path());
+                }
             }
+        }
     }
     None
 }
 
 pub fn read_inlay_file(save_dir: &Path, id: &str) -> Option<InlayFile> {
     let file_path = resolve_inlay_file_path(save_dir, id)?;
+    // Reject symlinks at the resolved file path
+    let symlink_meta = std::fs::symlink_metadata(&file_path).ok()?;
+    if symlink_meta.file_type().is_symlink() {
+        return None;
+    }
     let ext = file_path
         .extension()
         .and_then(|e| e.to_str())
@@ -269,6 +281,12 @@ pub fn write_inlay_file(dir: &Path, id: &str, ext: &str, buffer: &[u8], info: Op
 
 pub fn delete_inlay_raw_file(save_dir: &Path, id: &str) {
     let Some(file_path) = resolve_inlay_file_path(save_dir, id) else { return };
+    // Reject symlinks
+    if let Ok(meta) = std::fs::symlink_metadata(&file_path) {
+        if meta.file_type().is_symlink() {
+            return;
+        }
+    }
     if let Ok(stat) = std::fs::metadata(&file_path) {
         let version = inlay_source_version(
             stat.modified().ok().map(|t| t.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64).unwrap_or(0),
@@ -300,6 +318,10 @@ pub fn list_inlay_files(dir: &Path) -> Vec<InlayListEntry> {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name == INLAY_MIGRATION_MARKER || name.ends_with(".meta.json") {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else { continue };
+        if !file_type.is_file() || file_type.is_symlink() {
             continue;
         }
         let Ok(metadata) = entry.metadata() else { continue };
@@ -415,6 +437,8 @@ pub fn migrate_inlays_to_filesystem(db: &crate::db::Db, dir: &Path) {
 /// Cross-drive safe migration of inlay assets and `.meta.json` sidecars from
 /// `from_dir` to `to_dir`. Returns `(migrated_count, skipped_count, source_files)`
 /// so callers only delete source files after the config switch is persisted.
+///
+/// Symlinks and non-regular files are skipped. Destination symlinks are rejected.
 pub fn copy_inlay_directory(from_dir: &Path, to_dir: &Path) -> std::io::Result<(usize, usize, Vec<PathBuf>)> {
     std::fs::create_dir_all(to_dir)?;
     if !from_dir.exists() {
@@ -423,7 +447,7 @@ pub fn copy_inlay_directory(from_dir: &Path, to_dir: &Path) -> std::io::Result<(
     let mut files_to_move: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
     for entry in std::fs::read_dir(from_dir)? {
         let entry = entry?;
-        let meta = entry.metadata()?;
+        let meta = entry.file_type()?;
         if !meta.is_file() {
             continue;
         }
@@ -432,10 +456,26 @@ pub fn copy_inlay_directory(from_dir: &Path, to_dir: &Path) -> std::io::Result<(
             continue;
         }
         let src_path = entry.path();
+        // Validate source is a non-symlink regular file inside from_dir
+        let resolved = match crate::path_guard::resolve_existing_regular_file_in_dir(from_dir, &name) {
+            Ok(r) => r,
+            Err(_) => continue, // invalid or symlinked name — skip
+        };
+        match resolved {
+            Some((_canon, _src_meta)) => {}
+            None => continue, // vanished
+        }
+        let src_meta = std::fs::symlink_metadata(&src_path)?;
         let dst_path = to_dir.join(&name);
+        // Reject destination symlinks
+        if let Ok(dst_meta) = std::fs::symlink_metadata(&dst_path) {
+            if dst_meta.file_type().is_symlink() {
+                continue; // skip symlinked destination
+            }
+        }
         let skip = dst_path
-            .metadata()
-            .map(|m| m.is_file() && m.len() == meta.len())
+            .symlink_metadata()
+            .map(|m| m.is_file() && m.len() == src_meta.len())
             .unwrap_or(false);
         files_to_move.push((src_path, dst_path, skip));
     }
@@ -462,9 +502,23 @@ pub fn copy_inlay_directory(from_dir: &Path, to_dir: &Path) -> std::io::Result<(
 
 pub fn cleanup_migrated_inlay_source(from_dir: &Path, sources: &[PathBuf]) {
     for src in sources {
+        // Verify each source is a non-symlink regular file strictly inside from_dir
+        let Ok(meta) = std::fs::symlink_metadata(src) else { continue };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        if !crate::path_guard::is_path_inside_dir(from_dir, src, false, true) {
+            continue;
+        }
         let _ = std::fs::remove_file(src);
     }
-    let _ = std::fs::remove_dir_all(thumb_dir(from_dir));
+    // Verify .thumbs dir is a real directory (not a symlink) before removing
+    let td = thumb_dir(from_dir);
+    if let Ok(meta) = std::fs::symlink_metadata(&td) {
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            let _ = std::fs::remove_dir_all(&td);
+        }
+    }
 }
 
 /// Lazy webp thumbnail, cached by source version (inlay/.thumbs).
@@ -503,7 +557,21 @@ pub fn ensure_inlay_thumb(save_dir: &Path, id: &str, width: u32) -> Option<(Vec<
         .ok()?;
     }
     let buffer = cursor.into_inner();
-    let _ = std::fs::write(&thumb_path, &buffer);
+    if buffer.is_empty() {
+        return None;
+    }
+    // Atomic write: write to a unique temp file then rename
+    let tmp_path = std::path::Path::new(&thumb_path).with_file_name(
+        format!(".{}.{}.tmp", id, uuid::Uuid::new_v4()),
+    );
+    if std::fs::write(&tmp_path, &buffer).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Some((buffer, version));
+    }
+    if std::fs::rename(&tmp_path, &thumb_path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Some((buffer, version));
+    }
     Some((buffer, version))
 }
 
@@ -551,5 +619,46 @@ mod tests {
         assert!(read_inlay_file(&dst, "pic").is_none());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn copy_inlay_directory_skips_symlinks() {
+        let dir = std::env::temp_dir().join(format!("prust-inlay-sym-{}", uuid::Uuid::new_v4()));
+        let dst = std::env::temp_dir().join(format!("prust-inlay-sym-dst-{}", uuid::Uuid::new_v4()));
+        let outside = std::env::temp_dir().join(format!("prust-inlay-sym-out-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        write_inlay_file(&dir, "ok", "png", b"ok-bytes", None).unwrap();
+
+        // Create a symlink inside dir pointing to an outside file
+        let outside_file = outside.join("evil.png");
+        std::fs::write(&outside_file, b"leaked").unwrap();
+        let link = dir.join("evil.png");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_file, &link).unwrap();
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_file(&outside_file, &link).is_err() {
+                // Symlinks may need admin; skip the symlink-specific assertions
+                let _ = std::fs::remove_dir_all(&dir);
+                let _ = std::fs::remove_dir_all(&dst);
+                let _ = std::fs::remove_dir_all(&outside);
+                return;
+            }
+        }
+
+        let (migrated, skipped, sources) = copy_inlay_directory(&dir, &dst).unwrap();
+        // ok.png + ok.meta.json migrated, evil.png symlink skipped
+        assert_eq!(migrated, 2);
+        assert_eq!(skipped, 0);
+        assert!(read_inlay_file(&dst, "ok").is_some());
+        // evil.png should not exist in dst (symlink was skipped)
+        assert!(read_inlay_file(&dst, "evil").is_none());
+
+        cleanup_migrated_inlay_source(&dir, &sources);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dst);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

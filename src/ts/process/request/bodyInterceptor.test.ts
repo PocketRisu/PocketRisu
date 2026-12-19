@@ -159,4 +159,90 @@ describe('bodyInterceptor', () => {
         expect(cb).not.toHaveBeenCalled()
         expect(JSON.parse(String(inner.mock.calls[0]?.[1]?.body))).toEqual({ serviceAccountJson: 'secret' })
     })
+
+    test('absolute same-origin /api/ URL is skipped (never leaks to interceptors)', async () => {
+        const cb = vi.fn((body) => ({ ...body, leaked: true }))
+        interceptors.push({ id: '1', callback: cb })
+
+        const inner = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => new Response('{}'))
+        const wrapped = wrapPresetBodyInterceptor(inner as unknown as typeof fetch, 'google-gemini')
+
+        // Simulate globalThis.location.origin
+        const origOrigin = globalThis.location?.origin
+        Object.defineProperty(globalThis, 'location', {
+            value: { origin: 'http://localhost:6001' },
+            writable: true,
+            configurable: true,
+        })
+
+        await wrapped('http://localhost:6001/api/model-preset/google-service-account/token', {
+            method: 'POST',
+            body: JSON.stringify({ serviceAccountJson: 'secret' }),
+        })
+
+        expect(cb).not.toHaveBeenCalled()
+
+        // Restore
+        if (origOrigin !== undefined) {
+            Object.defineProperty(globalThis, 'location', {
+                value: { origin: origOrigin },
+                writable: true,
+                configurable: true,
+            })
+        }
+    })
+
+    test('external HTTPS provider URLs are still intercepted', async () => {
+        const cb = vi.fn((body) => ({ ...body, touched: true }))
+        interceptors.push({ id: '1', callback: cb })
+
+        const inner = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => new Response('{}'))
+        const wrapped = wrapPresetBodyInterceptor(inner as unknown as typeof fetch, 'openai-chat')
+
+        const origOrigin = globalThis.location?.origin
+        Object.defineProperty(globalThis, 'location', {
+            value: { origin: 'http://localhost:6001' },
+            writable: true,
+            configurable: true,
+        })
+
+        await wrapped('https://api.openai.com/v1/chat/completions', {
+            method: 'POST',
+            body: JSON.stringify({ model: 'gpt-4o' }),
+        })
+
+        expect(cb).toHaveBeenCalledTimes(1)
+
+        if (origOrigin !== undefined) {
+            Object.defineProperty(globalThis, 'location', {
+                value: { origin: origOrigin },
+                writable: true,
+                configurable: true,
+            })
+        }
+    })
+
+    test('stripDangerousKeys removes __proto__, constructor, prototype from plugin JSON string returns', async () => {
+        interceptors.push({
+            id: 'poison',
+            callback: () => JSON.stringify({
+                model: 'x',
+                __proto__: { polluted: true },
+                constructor: { bad: true },
+                prototype: { alsoBad: true },
+                safe: 'value',
+            }),
+        })
+
+        const out = await applyBodyInterceptorsToString(JSON.stringify({ model: 'x' }), 'openai_basic')
+        const parsed = JSON.parse(out)
+        expect(parsed.model).toBe('x')
+        expect(parsed.safe).toBe('value')
+        // __proto__ is the prototype slot — stripDangerousKeys removes own keys
+        expect(Object.hasOwn(parsed, '__proto__')).toBe(false)
+        expect(Object.hasOwn(parsed, 'constructor')).toBe(false)
+        expect(Object.hasOwn(parsed, 'prototype')).toBe(false)
+        // The polluted prototype should not propagate
+        expect(({} as Record<string, unknown>).polluted).toBeUndefined()
+    })
 })

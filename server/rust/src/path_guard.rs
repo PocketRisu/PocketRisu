@@ -435,6 +435,87 @@ pub fn get_allowed_backup_roots(
     roots
 }
 
+pub fn get_allowed_inlay_roots(
+    server_root: &Path,
+    extra_roots_env: Option<&str>,
+) -> Vec<PathBuf> {
+    get_allowed_backup_roots(server_root, extra_roots_env)
+}
+
+/// Validate `PUT /api/inlays/path` — allow only `default_inlay_dir` (equal),
+/// strict-inside `server_root`, or inside an explicit `POCKETRISU_ALLOWED_INLAY_ROOTS` entry.
+pub fn validate_inlay_dir_path(
+    raw_path: &str,
+    server_root: &Path,
+    default_inlay_dir: &Path,
+    extra_roots_env: Option<&str>,
+    save_dir: &Path,
+) -> Result<(PathBuf, PathBuf), String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("Path required".into());
+    }
+    if trimmed.contains('\0') || trimmed.contains('\r') || trimmed.contains('\n') {
+        return Err("Invalid inlay path".into());
+    }
+    let raw_as_path = Path::new(trimmed);
+    if !raw_as_path.is_absolute() {
+        return Err("Path must be absolute".into());
+    }
+    if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err("Inlay path cannot contain parent traversal segments".into());
+    }
+
+    let cwd = std::env::current_dir().map_err(|_| "Invalid working directory".to_string())?;
+    let resolved_server_root = lexical_resolve(&cwd, server_root);
+    let resolved_default = lexical_resolve(&cwd, default_inlay_dir);
+    let candidate = lexical_resolve(&cwd, raw_as_path);
+
+    // Case 1: equal to default_inlay_dir (save/inlays)
+    if paths_equal(&candidate, &resolved_default) {
+        return Ok((candidate, resolved_default.clone()));
+    }
+
+    // Reject managed app folders (unless equal to default_inlay_dir — already checked
+    // above). The default_inlay_dir is always save/inlays, so the save_dir
+    // boundary check in is_managed_backup_path must not reject it.
+    if !paths_equal(&candidate, &resolved_default)
+        && is_managed_backup_path(&candidate, &resolved_server_root, Some(save_dir))
+    {
+        return Err(
+            "Inlay path cannot be inside PocketRisu app files. Choose a separate folder such as data/inlays."
+                .into(),
+        );
+    }
+    if is_restricted_system_dir(&candidate) {
+        return Err("Inlay path cannot point to a system or root directory.".into());
+    }
+
+    for root in get_allowed_inlay_roots(&resolved_server_root, extra_roots_env) {
+        let allow_equal = !paths_equal(&root, &resolved_server_root);
+        if !has_path_boundary(&root, &candidate, allow_equal) {
+            continue;
+        }
+        let Ok(real_target) = resolve_real_ancestor_path(&candidate) else {
+            continue;
+        };
+        if is_managed_backup_path(&real_target, &resolved_server_root, Some(save_dir))
+            || is_restricted_system_dir(&real_target)
+        {
+            continue;
+        }
+        if !is_path_inside_dir(&root, &candidate, allow_equal, true) {
+            continue;
+        }
+        return Ok((candidate, root));
+    }
+
+    Err(
+        "Inlay path must be inside the PocketRisu directory (or a directory listed in POCKETRISU_ALLOWED_INLAY_ROOTS)."
+            .into(),
+    )
+}
+
 /// Validate `PUT /api/backup/server/path` mirroring Node PR #61 `validateBackupDirPath`.
 pub fn validate_backup_dir_path(
     raw_path: &str,
@@ -787,6 +868,89 @@ mod tests {
                 Some(&save_dir),
             )
             .is_err());
+        }
+    }
+
+    #[test]
+    fn inlay_dir_validation_enforces_roots_managed_and_symlinks() {
+        let server_root = TempDir::new("inlay-srv");
+        let save_dir = server_root.0.join("save");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let default_inlay_dir = save_dir.join("inlays");
+        let allowed_root = TempDir::new("inlay-allowed");
+        let outside = TempDir::new("inlay-outside");
+
+        // Relative, traversal, NUL, managed dirs, system dirs, outside dirs fail.
+        assert!(validate_inlay_dir_path("relative/inlays", &server_root.0, &default_inlay_dir, None, &save_dir).is_err());
+        assert!(validate_inlay_dir_path(
+            &server_root.0.join("..").join("escaped").to_string_lossy(),
+            &server_root.0, &default_inlay_dir, None, &save_dir,
+        ).is_err());
+        assert!(validate_inlay_dir_path(
+            &format!("{}/bad\0dir", server_root.0.display()),
+            &server_root.0, &default_inlay_dir, None, &save_dir,
+        ).is_err());
+        for managed in MANAGED_BACKUP_PATH_ROOTS {
+            let p = server_root.0.join(managed).join("inlays");
+            // save/inlays is the default inlay dir — it should succeed
+            if paths_equal(&p, &default_inlay_dir) {
+                assert!(validate_inlay_dir_path(
+                    &p.to_string_lossy(),
+                    &server_root.0, &default_inlay_dir, None, &save_dir,
+                ).is_ok(), "default inlay dir should be ok");
+                continue;
+            }
+            let err = validate_inlay_dir_path(
+                &p.to_string_lossy(),
+                &server_root.0, &default_inlay_dir, None, &save_dir,
+            ).unwrap_err();
+            assert!(err.contains("PocketRisu app files"), "for {managed}: {err}");
+        }
+        assert!(validate_inlay_dir_path(
+            &server_root.0.to_string_lossy(),
+            &server_root.0, &default_inlay_dir, None, &save_dir,
+        ).is_err());
+        assert!(validate_inlay_dir_path(
+            &outside.0.join("arb").to_string_lossy(),
+            &server_root.0, &default_inlay_dir, None, &save_dir,
+        ).is_err());
+
+        // Safe folder inside server_root succeeds.
+        let safe = server_root.0.join("data").join("inlays");
+        let (ok_path, _) = validate_inlay_dir_path(
+            &safe.to_string_lossy(),
+            &server_root.0, &default_inlay_dir, None, &save_dir,
+        ).unwrap();
+        assert!(paths_equal(&ok_path, &safe));
+
+        // Default inlay dir (save/inlays) accepted.
+        let (dflt, _) = validate_inlay_dir_path(
+            &default_inlay_dir.to_string_lossy(),
+            &server_root.0, &default_inlay_dir, None, &save_dir,
+        ).unwrap();
+        assert!(paths_equal(&dflt, &default_inlay_dir));
+
+        // POCKETRISU_ALLOWED_INLAY_ROOTS allows itself and children.
+        let env_val = allowed_root.0.to_string_lossy().into_owned();
+        assert!(validate_inlay_dir_path(
+            &allowed_root.0.join("custom").to_string_lossy(),
+            &server_root.0, &default_inlay_dir, Some(&env_val), &save_dir,
+        ).is_ok());
+        assert!(validate_inlay_dir_path(
+            &outside.0.join("nope").to_string_lossy(),
+            &server_root.0, &default_inlay_dir, Some(&env_val), &save_dir,
+        ).is_err());
+
+        // Symlink / junction escape from inside server_root to outside is rejected.
+        let link = server_root.0.join("escape-inlay");
+        if create_dir_link(&outside.0, &link) {
+            assert!(validate_inlay_dir_path(
+                &link.join("inlays").to_string_lossy(),
+                &server_root.0, &default_inlay_dir, None, &save_dir,
+            ).is_err());
+        } else {
+            #[cfg(unix)]
+            panic!("POSIX symlink creation unexpectedly failed");
         }
     }
 

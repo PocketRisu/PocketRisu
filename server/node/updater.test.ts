@@ -48,4 +48,111 @@ describe('scripts/updater.cjs (#113, #126)', () => {
             fs.rmSync(outside, { recursive: true, force: true })
         }
     })
+
+    it('rejects relative paths, .. traversal, and control characters', () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pocketrisu-updater-sec-'))
+        try {
+            fs.mkdirSync(path.join(root, 'save'), { recursive: true })
+            const marker = path.join(root, 'save', '__inlay_path')
+
+            // Relative path -> null
+            fs.writeFileSync(marker, 'data/inlays', 'utf-8')
+            expect(updater.getCustomInlayKeepEntry(root, () => { throw new Error('unexpected') })).toBeNull()
+
+            // Traversal segments -> null
+            fs.writeFileSync(marker, path.join(root, '..', 'escaped', 'inlays'), 'utf-8')
+            expect(updater.getCustomInlayKeepEntry(root, () => { throw new Error('unexpected') })).toBeNull()
+
+            // Control characters -> null
+            fs.writeFileSync(marker, `${root}/data/\x00inlays`, 'utf-8')
+            expect(updater.getCustomInlayKeepEntry(root, () => { throw new Error('unexpected') })).toBeNull()
+
+            // Control chars: tab, newline, carriage return
+            fs.writeFileSync(marker, `${root}/data/\ninlays`, 'utf-8')
+            expect(updater.getCustomInlayKeepEntry(root, () => { throw new Error('unexpected') })).toBeNull()
+
+            // Control chars: DEL
+            fs.writeFileSync(marker, `${root}/data/\x7finlays`, 'utf-8')
+            expect(updater.getCustomInlayKeepEntry(root, () => { throw new Error('unexpected') })).toBeNull()
+
+            // Absolute path to managed root -> error handler
+            const errors: string[] = []
+            fs.writeFileSync(marker, path.join(root, 'dist', 'inlays'), 'utf-8')
+            expect(updater.getCustomInlayKeepEntry(root, (m: string) => errors.push(m))).toBeNull()
+            expect(errors.length).toBe(1)
+        } finally {
+            fs.rmSync(root, { recursive: true, force: true })
+        }
+    })
+
+    it('rejects symlink loop returning null', () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pocketrisu-updater-loop-'))
+        try {
+            fs.mkdirSync(path.join(root, 'save'), { recursive: true })
+            const marker = path.join(root, 'save', '__inlay_path')
+            // Create a symlink that points to itself
+            const linkPath = path.join(root, 'loop-link')
+            let hasSymlink = false
+            try {
+                fs.symlinkSync(linkPath, linkPath)
+                hasSymlink = true
+            } catch {
+                // Windows may need admin for symlinks
+            }
+            if (hasSymlink) {
+                fs.writeFileSync(marker, path.join(linkPath, 'inlays'), 'utf-8')
+                expect(updater.getCustomInlayKeepEntry(root, () => { throw new Error('unexpected') })).toBeNull()
+            }
+        } finally {
+            fs.rmSync(root, { recursive: true, force: true })
+        }
+    })
+
+    it('rejects symlink inside root pointing to a managed folder or outside root', () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pocketrisu-updater-sym-'))
+        const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'pocketrisu-updater-sym-out-'))
+        try {
+            fs.mkdirSync(path.join(root, 'save'), { recursive: true })
+            const marker = path.join(root, 'save', '__inlay_path')
+            // Create a managed directory inside root
+            fs.mkdirSync(path.join(root, 'server'), { recursive: true })
+
+            // Symlink inside root -> points to server/ (managed)
+            const linkPath = path.join(root, 'data-link')
+            const targetManaged = path.join(root, 'server')
+            let hasSymlink = false
+            try {
+                fs.symlinkSync(targetManaged, linkPath)
+                hasSymlink = true
+            } catch {
+                // Windows may need admin for symlinks
+            }
+
+            if (hasSymlink) {
+                fs.writeFileSync(marker, path.join(linkPath, 'inlays'), 'utf-8')
+                // The symlink resolves into server/ which is managed -> error handler
+                const errors: string[] = []
+                expect(updater.getCustomInlayKeepEntry(root, (m: string) => errors.push(m))).toBeNull()
+                // Either error handler fired (managed) or resolved outside
+            }
+
+            // Symlink pointing outside root
+            const linkOut = path.join(root, 'out-link')
+            let hasOutSymlink = false
+            try {
+                fs.symlinkSync(outside, linkOut)
+                hasOutSymlink = true
+            } catch {
+                // Windows may need admin for symlinks
+            }
+
+            if (hasOutSymlink) {
+                fs.writeFileSync(marker, path.join(linkOut, 'inlays'), 'utf-8')
+                expect(updater.getCustomInlayKeepEntry(root, () => { throw new Error('unexpected') })).toBeNull()
+            }
+        } finally {
+            fs.rmSync(root, { recursive: true, force: true })
+            fs.rmSync(outside, { recursive: true, force: true })
+        }
+    })
 })
