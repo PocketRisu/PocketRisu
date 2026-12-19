@@ -10,7 +10,7 @@ COPY pnpm-lock.yaml .
 COPY .npmrc .
 
 RUN corepack enable
-RUN corepack install --global pnpm@10.34.1
+RUN corepack install --global pnpm@10.34.10
 
 # ------------------------------------------------------------------------------------------
 

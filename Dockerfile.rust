@@ -6,7 +6,7 @@ ENV PNPM_HOME="/pnpm"
 ENV PATH="$PNPM_HOME:$PATH"
 
 RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ && rm -rf /var/lib/apt/lists/*
-RUN corepack enable && corepack install --global pnpm@10.34.1
+RUN corepack enable && corepack install --global pnpm@10.34.10
 
 COPY package.json pnpm-lock.yaml .npmrc ./
 COPY patches ./patches
