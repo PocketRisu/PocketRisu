@@ -40,6 +40,10 @@ Get the file for your OS from the [Releases page](https://github.com/PocketRisu/
 | macOS (Apple Silicon)   | `PocketRisu-vX.X.X-macos-arm64.tar.gz`    |
 | Linux (x64)             | `PocketRisu-vX.X.X-linux-x64.tar.gz`      |
 | Linux (ARM)             | `PocketRisu-vX.X.X-linux-arm64.tar.gz`    |
+| Android / Termux (ARM64, Rust) | `pocketrisu-server-vX.X.X-android-arm64.tar.gz` |
+| Android / Termux (ARM64, Node) | `PocketRisu-vX.X.X-android-arm64.tar.gz` |
+
+See the [Termux guide](./termux.md) for Android ARM64 setup and manual update instructions (automatic updater scripts are disabled on Android/Termux).
 
 ### Run
 

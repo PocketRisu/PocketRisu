@@ -78,6 +78,8 @@ jobs:
           for f in \
             scripts/termux/build-rust.sh \
             scripts/termux/build.sh \
+            scripts/termux/start-android.sh \
+            scripts/termux/start-android-rust.sh \
             update.sh \
             install.sh \
             scripts/docker/rust-entrypoint.sh; do

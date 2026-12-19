@@ -2055,6 +2055,7 @@ const SAFE_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
 function getSelfUpdateAssetInfo(version) {
     if (typeof version !== 'string' || !SAFE_SEMVER_RE.test(version)) return null;
+    // Android/Termux intentionally returns null so updater logic never selects glibc linux-* assets.
     const platformMap = { win32: 'win', linux: 'linux', darwin: 'macos' };
     const platformName = platformMap[process.platform];
     if (!platformName) return null;

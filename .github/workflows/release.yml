@@ -396,6 +396,91 @@ jobs:
             RisuAI-NodeOnly-*
           retention-days: 1
 
+  portable-android:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            scripts
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Download build artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: app-build
+          path: portable/
+
+      - name: Install server dependencies without native glibc scripts
+        shell: bash
+        run: |
+          mkdir -p portable/scripts
+          cp scripts/updater.cjs portable/scripts/updater.cjs
+          node scripts/portable/gen-server-deps.cjs portable server-deps-check
+          if ! diff -q --strip-trailing-cr server-deps-check/package.json scripts/portable/server-deps/package.json >/dev/null; then
+            echo "scripts/portable/server-deps/ is stale — server dependencies changed."
+            exit 1
+          fi
+          mkdir server-deps
+          cp scripts/portable/server-deps/package.json scripts/portable/server-deps/pnpm-lock.yaml server-deps/
+          cd server-deps
+          echo "node-linker=hoisted" > .npmrc
+          pnpm install --prod --frozen-lockfile --ignore-scripts
+          rm -rf node_modules/@msgpackr-extract/msgpackr-extract-linux-*
+          # Refuse any glibc-linked .node/ELF binaries inside the Android bundle
+          while IFS= read -r -d '' bin; do
+            if file "$bin" | grep -q 'ELF'; then
+              if readelf -d "$bin" 2>/dev/null | grep -Eq 'libc\.so\.6|ld-linux'; then
+                echo "Found glibc ELF binary in Android portable package: $bin" >&2
+                exit 1
+              fi
+            fi
+          done < <(find node_modules -type f \( -name '*.node' -o -name '*.so' -o -name '*.so.*' \) -print0)
+          mv node_modules ../portable/node_modules
+
+      - name: Extract version
+        id: version
+        shell: bash
+        run: |
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [[ "$GITHUB_REF_NAME" == v* ]]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=$(node -e "console.log(require('./portable/package.json').version)")" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Add Termux launcher and portable marker
+        shell: bash
+        run: |
+          cp scripts/termux/start-android.sh portable/start.sh
+          chmod +x portable/start.sh
+          touch portable/.portable
+
+      - name: Package Android ARM64 Node portable
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          NAME="PocketRisu-v${VERSION}-android-arm64"
+          mv portable "$NAME"
+          tar -czf "${NAME}.tar.gz" "$NAME"
+          rm -rf "$NAME"
+
+      - name: Upload Android ARM64 Node portable artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: portable-android-arm64
+          path: PocketRisu-v*-android-arm64.tar.gz
+          retention-days: 1
+
   rust-server:
     needs: build
     strategy:
@@ -568,8 +653,113 @@ jobs:
           path: pocketrisu-server-v*
           retention-days: 1
 
+  rust-server-android:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Rust toolchain (Android ARM64 target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server/rust -> target
+          shared-key: android-arm64
+
+      - name: Install Android NDK 28.2.13676358
+        shell: bash
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT" ]; then
+            echo "Android SDK root not found on runner" >&2
+            exit 1
+          fi
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358"
+          NDK_BIN="$SDK_ROOT/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$NDK_BIN/aarch64-linux-android24-clang"
+          echo "NDK_BIN=$NDK_BIN" >> "$GITHUB_ENV"
+
+      - name: Build Rust server binaries for Android ARM64 (API 24)
+        shell: bash
+        env:
+          CC_aarch64_linux_android: ${{ env.NDK_BIN }}/aarch64-linux-android24-clang
+          CXX_aarch64_linux_android: ${{ env.NDK_BIN }}/aarch64-linux-android24-clang++
+          AR_aarch64_linux_android: ${{ env.NDK_BIN }}/llvm-ar
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: ${{ env.NDK_BIN }}/aarch64-linux-android24-clang
+        run: |
+          cargo build --release --locked \
+            --manifest-path server/rust/Cargo.toml \
+            --target aarch64-linux-android \
+            -p pocketrisu-server -p pocketrisu-backup
+
+      - name: Verify Android ARM64 ELF binaries
+        shell: bash
+        run: |
+          for bin in \
+            server/rust/target/aarch64-linux-android/release/pocketrisu-server \
+            server/rust/target/aarch64-linux-android/release/pocketrisu-backup; do
+            echo "Checking $bin..."
+            readelf -h "$bin" | grep -q 'AArch64' || { echo "$bin is not AArch64" >&2; exit 1; }
+            readelf -l "$bin" | grep -q '/system/bin/linker64' || { echo "$bin does not use /system/bin/linker64" >&2; exit 1; }
+            if readelf -d "$bin" | grep -q 'libc\.so\.6'; then
+              echo "$bin links glibc libc.so.6" >&2
+              exit 1
+            fi
+          done
+
+      - name: Download build artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: app-build
+          path: app-build/
+
+      - name: Extract version
+        id: version
+        shell: bash
+        run: |
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [[ "$GITHUB_REF_NAME" == v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' app-build/package.json | head -n 1)"
+          fi
+          if [ -z "$VERSION" ]; then
+            echo "Failed to determine release version" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Assemble and package Android ARM64 Rust portable
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          NAME="pocketrisu-server-v${VERSION}-android-arm64"
+          mkdir -p "$NAME"
+          cp -R app-build/dist "$NAME/dist"
+          cp app-build/package.json "$NAME/package.json"
+          cp server/rust/target/aarch64-linux-android/release/pocketrisu-server "$NAME/"
+          cp server/rust/target/aarch64-linux-android/release/pocketrisu-backup "$NAME/"
+          cp scripts/termux/start-android-rust.sh "$NAME/start.sh"
+          chmod +x "$NAME/pocketrisu-server" "$NAME/pocketrisu-backup" "$NAME/start.sh"
+          touch "$NAME/.portable"
+          tar -czf "${NAME}.tar.gz" "$NAME"
+          rm -rf "$NAME"
+
+      - name: Upload Android ARM64 Rust portable artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-server-android-arm64
+          path: pocketrisu-server-v*-android-arm64.tar.gz
+          retention-days: 1
+
   release:
-    needs: [portable, rust-server]
+    needs: [portable, portable-android, rust-server, rust-server-android]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

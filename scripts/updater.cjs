@@ -206,11 +206,15 @@ function downloadToFile(url, dest, redirectCount = 0) {
     });
 }
 
-function getPlatformSuffix() {
-    const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
-    if (isWin) return `win-${arch}`;
-    if (process.platform === 'darwin') return `macos-${arch}`;
-    return `linux-${arch}`;
+function getPlatformSuffix(platform = process.platform, rawArch = process.arch) {
+    // Android/Termux is intentionally excluded from automatic release suffix
+    // matching so it never falls through to glibc linux-* packages.
+    const platformMap = { win32: 'win', darwin: 'macos', linux: 'linux' };
+    const osName = Object.prototype.hasOwnProperty.call(platformMap, platform) ? platformMap[platform] : null;
+    if (!osName) return null;
+    const arch = rawArch === 'arm64' ? 'arm64' : rawArch === 'x64' ? 'x64' : null;
+    if (!arch) return null;
+    return `${osName}-${arch}`;
 }
 
 function resolveExtractedRoot(extractedDir) {
@@ -317,6 +321,9 @@ async function main() {
     log(`New version available: ${latest}`);
 
     const suffix = getPlatformSuffix();
+    if (!suffix) {
+        error(`Automatic updates are not supported on ${process.platform}-${process.arch}. Download a compatible package manually from:\n  ${release.html_url}`);
+    }
     const assets = release.assets || [];
     const asset = assets.find(a => typeof a.name === 'string' && a.name.startsWith('PocketRisu-v') && a.name.includes(suffix))
         || assets.find(a => typeof a.name === 'string' && a.name.startsWith('RisuAI-NodeOnly-') && a.name.includes(suffix));
@@ -550,4 +557,12 @@ async function main() {
     }
 }
 
-main().catch((e) => error(e.message));
+module.exports = {
+    getPlatformSuffix,
+    getCustomBackupKeepEntry,
+    getCustomInlayKeepEntry,
+};
+
+if (require.main === module) {
+    main().catch((e) => error(e.message));
+}

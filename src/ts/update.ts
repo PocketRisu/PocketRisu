@@ -13,7 +13,7 @@ export interface UpdateInfo {
     publishedAt: string
     popupMessage?: string
     disabled?: boolean
-    deploymentType?: 'portable' | 'git' | 'docker'
+    deploymentType?: 'portable' | 'git' | 'docker' | 'termux' | 'unknown'
     canSelfUpdate?: boolean
     manualOnly?: boolean
 }
