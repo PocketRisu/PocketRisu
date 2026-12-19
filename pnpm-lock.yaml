@@ -46,7 +46,7 @@ importers:
         version: 0.2.2
       '@huggingface/transformers':
         specifier: ^3.8.1
-        version: 3.8.1(@types/node@22.19.3)
+        version: 3.8.1(@types/node@22.20.8)
       '@lucide/svelte':
         specifier: ^0.562.0
         version: 0.562.0(svelte@5.56.8)
@@ -58,10 +58,10 @@ importers:
         version: 0.1.6
       '@protontech/crypto':
         specifier: 2.2.0
-        version: 2.2.0(patch_hash=618e06298d530afbd6f519eaad7d2cd99832f6d08f327eedf69f233727b7899c)(@types/node@22.19.3)(typescript@5.9.3)
+        version: 2.2.0(patch_hash=618e06298d530afbd6f519eaad7d2cd99832f6d08f327eedf69f233727b7899c)(@types/node@22.20.8)(typescript@5.9.3)
       '@protontech/drive-sdk':
         specifier: 0.23.0
-        version: 0.23.0(@protontech/crypto@2.2.0(patch_hash=618e06298d530afbd6f519eaad7d2cd99832f6d08f327eedf69f233727b7899c)(@types/node@22.19.3)(typescript@5.9.3))
+        version: 0.23.0(@protontech/crypto@2.2.0(patch_hash=618e06298d530afbd6f519eaad7d2cd99832f6d08f327eedf69f233727b7899c)(@types/node@22.20.8)(typescript@5.9.3))
       '@risuai/ccardlib':
         specifier: ^0.4.2
         version: 0.4.2
@@ -73,7 +73,7 @@ importers:
         version: 2.3.0
       '@tailwindcss/vite':
         specifier: ^4.2.2
-        version: 4.2.2(vite@8.3.7(@types/node@22.19.3)(esbuild@0.27.2)(jiti@2.6.1))
+        version: 4.2.2(vite@8.3.7(@types/node@22.20.8)(esbuild@0.27.2)(jiti@2.6.1))
       '@types/markdown-it':
         specifier: ^14.1.2
         version: 14.1.2
@@ -235,11 +235,11 @@ importers:
         version: 8.23.3
     devDependencies:
       '@rollup/plugin-strip':
-        specifier: ^3.0.4
-        version: 3.0.4
+        specifier: ^3.1.0
+        version: 3.1.0
       '@sveltejs/vite-plugin-svelte':
         specifier: ^7.0.0
-        version: 7.0.0(svelte@5.56.8)(vite@8.3.7(@types/node@22.19.3)(esbuild@0.27.2)(jiti@2.6.1))
+        version: 7.0.0(svelte@5.56.8)(vite@8.3.7(@types/node@22.20.8)(esbuild@0.27.2)(jiti@2.6.1))
       '@swc/core':
         specifier: 1.5.7
         version: 1.5.7(@swc/helpers@0.5.21)
@@ -255,9 +255,6 @@ importers:
       '@types/diff':
         specifier: ^6.0.0
         version: 6.0.0
-      '@types/libsodium-wrappers-sumo':
-        specifier: ^0.7.8
-        version: 0.7.8
       '@types/lodash':
         specifier: ^4.17.21
         version: 4.17.21
@@ -265,8 +262,8 @@ importers:
         specifier: ^4.5.8
         version: 4.5.8
       '@types/node':
-        specifier: ^22.19.3
-        version: 22.19.3
+        specifier: ^22.20.8
+        version: 22.20.8
       '@types/qrcode':
         specifier: ^1.5.6
         version: 1.5.6
@@ -320,13 +317,13 @@ importers:
         version: 5.9.3
       vite:
         specifier: ^8.3.7
-        version: 8.3.7(@types/node@22.19.3)(esbuild@0.27.2)(jiti@2.6.1)
+        version: 8.3.7(@types/node@22.20.8)(esbuild@0.27.2)(jiti@2.6.1)
       vite-plugin-wasm:
         specifier: 3.6.0
-        version: 3.6.0(vite@8.3.7(@types/node@22.19.3)(esbuild@0.27.2)(jiti@2.6.1))
+        version: 3.6.0(vite@8.3.7(@types/node@22.20.8)(esbuild@0.27.2)(jiti@2.6.1))
       vitest:
         specifier: ^4.1.12
-        version: 4.1.12(@types/node@22.19.3)(happy-dom@20.1.0)(vite@8.3.7(@types/node@22.19.3)(esbuild@0.27.2)(jiti@2.6.1))
+        version: 4.1.12(@types/node@22.20.8)(happy-dom@20.1.0)(vite@8.3.7(@types/node@22.20.8)(esbuild@0.27.2)(jiti@2.6.1))
 
 packages:
 
@@ -1058,8 +1055,8 @@ packages:
   '@rolldown/pluginutils@1.0.1':
     resolution: {integrity: sha512-2j9bGt5Jh8hj+vPtgzPtl72j0yRxHAyumoo6TNfAjsLB04UtpSvPbPcDcBMxz7n+9CYB0c1GxQFxYRg2jimqGw==}
 
-  '@rollup/plugin-strip@3.0.4':
-    resolution: {integrity: sha512-LDRV49ZaavxUo2YoKKMQjCxzCxugu1rCPQa0lDYBOWLj6vtzBMr8DcoJjsmg+s450RbKbe3qI9ZLaSO+O1oNbg==}
+  '@rollup/plugin-strip@3.1.0':
+    resolution: {integrity: sha512-4P9L9cYpndeVT1EUxujbN9+7PDZtQcKUxLLGMU0KvXkghS+yva0tCZ92c14P9qiU1/tv873Ji4PvUOW0IQuFlw==}
     engines: {node: '>=14.0.0'}
     peerDependencies:
       rollup: ^4.59.0
@@ -1067,8 +1064,8 @@ packages:
       rollup:
         optional: true
 
-  '@rollup/pluginutils@5.3.0':
-    resolution: {integrity: sha512-5EdhGZtnu3V88ces7s53hhfK5KSASnJZv8Lulpc04cWO3REESroJXg73DFsOmgbU2BhwV0E20bu2IDZb3VKW4Q==}
+  '@rollup/pluginutils@5.6.1':
+    resolution: {integrity: sha512-UlITTvTz384lAedpWucinI8jncqZ8tTf4CqupMVwu5NAoLYkugx4qQuw6WhST2gYKjg5UKiklmg32imWF2bX8Q==}
     engines: {node: '>=14.0.0'}
     peerDependencies:
       rollup: ^4.59.0
@@ -1412,12 +1409,6 @@ packages:
   '@types/estree@1.0.8':
     resolution: {integrity: sha512-dWHzHa2WqEXI/O1E9OjrocMTKJl2mSrEolh1Iomrv6U+JuNwaHXsXx9bLu5gG7BUWFIN0skIQJQ/L1rIex4X6w==}
 
-  '@types/libsodium-wrappers-sumo@0.7.8':
-    resolution: {integrity: sha512-N2+df4MB/A+W0RAcTw7A5oxKgzD+Vh6Ye7lfjWIi5SdTzVLfHPzxUjhwPqHLO5Ev9fv/+VHl+sUaUuTg4fUPqw==}
-
-  '@types/libsodium-wrappers@0.7.14':
-    resolution: {integrity: sha512-5Kv68fXuXK0iDuUir1WPGw2R9fOZUlYlSAa0ztMcL0s0BfIDTqg9GXz8K30VJpPP3sxWhbolnQma2x+/TfkzDQ==}
-
   '@types/linkify-it@5.0.0':
     resolution: {integrity: sha512-sVDA58zAw4eWAffKOaQH5/5j3XeayukzDk+ewSsnv3p4yJEZHCCzMDiZM8e0OUrRvmpGZ85jf4yDHkHsgBNr9Q==}
 
@@ -1436,8 +1427,8 @@ packages:
   '@types/node@20.19.27':
     resolution: {integrity: sha512-N2clP5pJhB2YnZJ3PIHFk5RkygRX5WO/5f0WC08tp0wd+sv0rsJk3MqWn3CbNmT2J505a5336jaQj4ph1AdMug==}
 
-  '@types/node@22.19.3':
-    resolution: {integrity: sha512-1N9SBnWYOJTrNZCdh/yJE+t910Y128BoyY+zBLWhL3r0TYzlTmFdXrPwHL9DyFZmlEXNQQolTZh3KHV31QDhyA==}
+  '@types/node@22.20.8':
+    resolution: {integrity: sha512-HIbu2jGjtyPQptTmB/D/rtGXwdz5ZRxQ9AkMJCT/t7jNNg/+91X+pOBGV9/PC1Qt78QXrnptUfkssoDQyWgsAA==}
 
   '@types/qrcode@1.5.6':
     resolution: {integrity: sha512-te7NQcV2BOvdj2b1hCAHzAoMNuj65kNBMz0KBaxM6c3VGBOhU0dURQKOtH8CFNI/dsKkwlv32p26qYQTWoB5bw==}
@@ -3143,12 +3134,12 @@ snapshots:
 
   '@huggingface/jinja@0.5.3': {}
 
-  '@huggingface/transformers@3.8.1(@types/node@22.19.3)':
+  '@huggingface/transformers@3.8.1(@types/node@22.20.8)':
     dependencies:
       '@huggingface/jinja': 0.5.3
       onnxruntime-node: 1.21.0
       onnxruntime-web: 1.22.0-dev.20250409-89f8206ba4
-      sharp: 0.35.6(@types/node@22.19.3)
+      sharp: 0.35.6(@types/node@22.20.8)
     transitivePeerDependencies:
       - '@types/node'
 
@@ -3380,9 +3371,9 @@ snapshots:
 
   '@noble/hashes@2.4.0': {}
 
-  '@openpgp/web-stream-tools@0.3.1(@types/node@22.19.3)(typescript@5.9.3)':
+  '@openpgp/web-stream-tools@0.3.1(@types/node@22.20.8)(typescript@5.9.3)':
     optionalDependencies:
-      '@types/node': 22.19.3
+      '@types/node': 22.20.8
       typescript: 5.9.3
 
   '@oxc-project/types@0.156.0': {}
@@ -3409,23 +3400,23 @@ snapshots:
 
   '@protobufjs/utf8@1.1.2': {}
 
-  '@protontech/crypto@2.2.0(patch_hash=618e06298d530afbd6f519eaad7d2cd99832f6d08f327eedf69f233727b7899c)(@types/node@22.19.3)(typescript@5.9.3)':
+  '@protontech/crypto@2.2.0(patch_hash=618e06298d530afbd6f519eaad7d2cd99832f6d08f327eedf69f233727b7899c)(@types/node@22.20.8)(typescript@5.9.3)':
     dependencies:
       '@noble/hashes': 2.4.0
-      '@openpgp/web-stream-tools': 0.3.1(@types/node@22.19.3)(typescript@5.9.3)
+      '@openpgp/web-stream-tools': 0.3.1(@types/node@22.20.8)(typescript@5.9.3)
       bcryptjs: 3.0.3
       comlink: 4.4.2
       core-js: 3.51.0
-      openpgp: '@protontech/openpgp@6.3.1(@openpgp/web-stream-tools@0.3.1(@types/node@22.19.3)(typescript@5.9.3))'
+      openpgp: '@protontech/openpgp@6.3.1(@openpgp/web-stream-tools@0.3.1(@types/node@22.20.8)(typescript@5.9.3))'
     transitivePeerDependencies:
       - '@types/node'
       - typescript
 
-  '@protontech/drive-sdk@0.23.0(@protontech/crypto@2.2.0(patch_hash=618e06298d530afbd6f519eaad7d2cd99832f6d08f327eedf69f233727b7899c)(@types/node@22.19.3)(typescript@5.9.3))':
+  '@protontech/drive-sdk@0.23.0(@protontech/crypto@2.2.0(patch_hash=618e06298d530afbd6f519eaad7d2cd99832f6d08f327eedf69f233727b7899c)(@types/node@22.20.8)(typescript@5.9.3))':
     dependencies:
       '@boltffi/runtime': 0.31.0
       '@noble/hashes': 1.8.0
-      '@protontech/crypto': 2.2.0(patch_hash=618e06298d530afbd6f519eaad7d2cd99832f6d08f327eedf69f233727b7899c)(@types/node@22.19.3)(typescript@5.9.3)
+      '@protontech/crypto': 2.2.0(patch_hash=618e06298d530afbd6f519eaad7d2cd99832f6d08f327eedf69f233727b7899c)(@types/node@22.20.8)(typescript@5.9.3)
       comlink: 4.4.2
       ttag: 1.8.12
     optionalDependencies:
@@ -3434,9 +3425,9 @@ snapshots:
     transitivePeerDependencies:
       - babel-plugin-macros
 
-  '@protontech/openpgp@6.3.1(@openpgp/web-stream-tools@0.3.1(@types/node@22.19.3)(typescript@5.9.3))':
+  '@protontech/openpgp@6.3.1(@openpgp/web-stream-tools@0.3.1(@types/node@22.20.8)(typescript@5.9.3))':
     optionalDependencies:
-      '@openpgp/web-stream-tools': 0.3.1(@types/node@22.19.3)(typescript@5.9.3)
+      '@openpgp/web-stream-tools': 0.3.1(@types/node@22.20.8)(typescript@5.9.3)
 
   '@risuai/ccardlib@0.4.2': {}
 
@@ -3494,13 +3485,13 @@ snapshots:
 
   '@rolldown/pluginutils@1.0.1': {}
 
-  '@rollup/plugin-strip@3.0.4':
+  '@rollup/plugin-strip@3.1.0':
     dependencies:
-      '@rollup/pluginutils': 5.3.0
+      '@rollup/pluginutils': 5.6.1
       estree-walker: 2.0.2
       magic-string: 0.30.21
 
-  '@rollup/pluginutils@5.3.0':
+  '@rollup/pluginutils@5.6.1':
     dependencies:
       '@types/estree': 1.0.8
       estree-walker: 2.0.2
@@ -3562,14 +3553,14 @@ snapshots:
     dependencies:
       acorn: 8.15.0
 
-  '@sveltejs/vite-plugin-svelte@7.0.0(svelte@5.56.8)(vite@8.3.7(@types/node@22.19.3)(esbuild@0.27.2)(jiti@2.6.1))':
+  '@sveltejs/vite-plugin-svelte@7.0.0(svelte@5.56.8)(vite@8.3.7(@types/node@22.20.8)(esbuild@0.27.2)(jiti@2.6.1))':
     dependencies:
       deepmerge: 4.3.1
       magic-string: 0.30.21
       obug: 2.1.1
       svelte: 5.56.8
-      vite: 8.3.7(@types/node@22.19.3)(esbuild@0.27.2)(jiti@2.6.1)
-      vitefu: 1.1.3(vite@8.3.7(@types/node@22.19.3)(esbuild@0.27.2)(jiti@2.6.1))
+      vite: 8.3.7(@types/node@22.20.8)(esbuild@0.27.2)(jiti@2.6.1)
+      vitefu: 1.1.3(vite@8.3.7(@types/node@22.20.8)(esbuild@0.27.2)(jiti@2.6.1))
 
   '@swc/core-darwin-arm64@1.5.7':
     optional: true
@@ -3694,12 +3685,12 @@ snapshots:
       postcss-selector-parser: 6.1.6
       tailwindcss: 4.2.2
 
-  '@tailwindcss/vite@4.2.2(vite@8.3.7(@types/node@22.19.3)(esbuild@0.27.2)(jiti@2.6.1))':
+  '@tailwindcss/vite@4.2.2(vite@8.3.7(@types/node@22.20.8)(esbuild@0.27.2)(jiti@2.6.1))':
     dependencies:
       '@tailwindcss/node': 4.2.2
       '@tailwindcss/oxide': 4.2.2
       tailwindcss: 4.2.2
-      vite: 8.3.7(@types/node@22.19.3)(esbuild@0.27.2)(jiti@2.6.1)
+      vite: 8.3.7(@types/node@22.20.8)(esbuild@0.27.2)(jiti@2.6.1)
 
   '@tauri-apps/cli-darwin-arm64@2.13.1':
     optional: true
@@ -3770,12 +3761,6 @@ snapshots:
 
   '@types/estree@1.0.8': {}
 
-  '@types/libsodium-wrappers-sumo@0.7.8':
-    dependencies:
-      '@types/libsodium-wrappers': 0.7.14
-
-  '@types/libsodium-wrappers@0.7.14': {}
-
   '@types/linkify-it@5.0.0': {}
 
   '@types/lodash.isequal@4.5.8':
@@ -3795,13 +3780,13 @@ snapshots:
     dependencies:
       undici-types: 6.21.0
 
-  '@types/node@22.19.3':
+  '@types/node@22.20.8':
     dependencies:
       undici-types: 6.21.0
 
   '@types/qrcode@1.5.6':
     dependencies:
-      '@types/node': 22.19.3
+      '@types/node': 22.20.8
 
   '@types/showdown@2.0.6': {}
 
@@ -3832,7 +3817,7 @@ snapshots:
 
   '@types/ws@8.18.1':
     dependencies:
-      '@types/node': 22.19.3
+      '@types/node': 22.20.8
 
   '@vitest/expect@4.1.12':
     dependencies:
@@ -3843,13 +3828,13 @@ snapshots:
       chai: 6.2.2
       tinyrainbow: 3.1.0
 
-  '@vitest/mocker@4.1.12(vite@8.3.7(@types/node@22.19.3)(esbuild@0.27.2)(jiti@2.6.1))':
+  '@vitest/mocker@4.1.12(vite@8.3.7(@types/node@22.20.8)(esbuild@0.27.2)(jiti@2.6.1))':
     dependencies:
       '@vitest/spy': 4.1.12
       estree-walker: 3.0.3
       magic-string: 0.30.21
     optionalDependencies:
-      vite: 8.3.7(@types/node@22.19.3)(esbuild@0.27.2)(jiti@2.6.1)
+      vite: 8.3.7(@types/node@22.20.8)(esbuild@0.27.2)(jiti@2.6.1)
 
   '@vitest/pretty-format@4.1.12':
     dependencies:
@@ -4755,7 +4740,7 @@ snapshots:
       '@protobufjs/path': 1.1.2
       '@protobufjs/pool': 1.1.0
       '@protobufjs/utf8': 1.1.2
-      '@types/node': 22.19.3
+      '@types/node': 22.20.8
       long: 5.3.2
 
   proxy-addr@2.0.7:
@@ -4892,7 +4877,7 @@ snapshots:
 
   setprototypeof@1.2.0: {}
 
-  sharp@0.35.6(@types/node@22.19.3):
+  sharp@0.35.6(@types/node@22.20.8):
     dependencies:
       '@img/colour': 1.1.0
       detect-libc: 2.1.2
@@ -4923,7 +4908,7 @@ snapshots:
       '@img/sharp-win32-arm64': 0.35.6
       '@img/sharp-win32-ia32': 0.35.6
       '@img/sharp-win32-x64': 0.35.6
-      '@types/node': 22.19.3
+      '@types/node': 22.20.8
 
   side-channel-list@1.0.1:
     dependencies:
@@ -5148,11 +5133,11 @@ snapshots:
 
   vary@1.1.2: {}
 
-  vite-plugin-wasm@3.6.0(vite@8.3.7(@types/node@22.19.3)(esbuild@0.27.2)(jiti@2.6.1)):
+  vite-plugin-wasm@3.6.0(vite@8.3.7(@types/node@22.20.8)(esbuild@0.27.2)(jiti@2.6.1)):
     dependencies:
-      vite: 8.3.7(@types/node@22.19.3)(esbuild@0.27.2)(jiti@2.6.1)
+      vite: 8.3.7(@types/node@22.20.8)(esbuild@0.27.2)(jiti@2.6.1)
 
-  vite@8.3.7(@types/node@22.19.3)(esbuild@0.27.2)(jiti@2.6.1):
+  vite@8.3.7(@types/node@22.20.8)(esbuild@0.27.2)(jiti@2.6.1):
     dependencies:
       lightningcss: 1.33.0
       picomatch: 4.0.7
@@ -5160,19 +5145,19 @@ snapshots:
       rolldown: 1.2.19
       tinyglobby: 0.2.17
     optionalDependencies:
-      '@types/node': 22.19.3
+      '@types/node': 22.20.8
       esbuild: 0.27.2
       fsevents: 2.3.3
       jiti: 2.6.1
 
-  vitefu@1.1.3(vite@8.3.7(@types/node@22.19.3)(esbuild@0.27.2)(jiti@2.6.1)):
+  vitefu@1.1.3(vite@8.3.7(@types/node@22.20.8)(esbuild@0.27.2)(jiti@2.6.1)):
     optionalDependencies:
-      vite: 8.3.7(@types/node@22.19.3)(esbuild@0.27.2)(jiti@2.6.1)
+      vite: 8.3.7(@types/node@22.20.8)(esbuild@0.27.2)(jiti@2.6.1)
 
-  vitest@4.1.12(@types/node@22.19.3)(happy-dom@20.1.0)(vite@8.3.7(@types/node@22.19.3)(esbuild@0.27.2)(jiti@2.6.1)):
+  vitest@4.1.12(@types/node@22.20.8)(happy-dom@20.1.0)(vite@8.3.7(@types/node@22.20.8)(esbuild@0.27.2)(jiti@2.6.1)):
     dependencies:
       '@vitest/expect': 4.1.12
-      '@vitest/mocker': 4.1.12(vite@8.3.7(@types/node@22.19.3)(esbuild@0.27.2)(jiti@2.6.1))
+      '@vitest/mocker': 4.1.12(vite@8.3.7(@types/node@22.20.8)(esbuild@0.27.2)(jiti@2.6.1))
       '@vitest/pretty-format': 4.1.12
       '@vitest/runner': 4.1.12
       '@vitest/snapshot': 4.1.12
@@ -5189,10 +5174,10 @@ snapshots:
       tinyexec: 1.0.2
       tinyglobby: 0.2.17
       tinyrainbow: 3.1.0
-      vite: 8.3.7(@types/node@22.19.3)(esbuild@0.27.2)(jiti@2.6.1)
+      vite: 8.3.7(@types/node@22.20.8)(esbuild@0.27.2)(jiti@2.6.1)
       why-is-node-running: 2.3.0
     optionalDependencies:
-      '@types/node': 22.19.3
+      '@types/node': 22.20.8
       happy-dom: 20.1.0
     transitivePeerDependencies:
       - msw
