@@ -124,9 +124,16 @@ export async function* streamAnthropicChatRequest(
     }
 
     try {
+        // Drain to EOF after message_stop (see openaiCompatible.ts): the
+        // job-backed body claims the job only when it reaches the end frame.
+        let streamDone = false
         for await (const event of parseSseStream(response.body)) {
+            if (streamDone) continue
             if (event.event === 'ping') continue
-            if (event.event === 'message_stop') return
+            if (event.event === 'message_stop') {
+                streamDone = true
+                continue
+            }
             if (event.event === 'error') {
                 throw deriveStreamError(event.data)
             }

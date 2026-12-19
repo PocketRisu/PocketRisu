@@ -49,6 +49,25 @@
 
     /** ShDialog.onOpenChange close path — routes through handleDone when an
      *  update has finished (so reload fires) and through dismiss otherwise. */
+    function escapeHtml(value: string): string {
+        return value
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;')
+    }
+
+    function isSafeHttpUrl(url: string | undefined): url is string {
+        if (!url) return false
+        try {
+            const parsed = new URL(url)
+            return parsed.protocol === 'https:' || parsed.protocol === 'http:'
+        } catch {
+            return false
+        }
+    }
+
     function handleClose() {
         if (isUpdating) handleDone()
         else dismissUpdatePopup()
@@ -125,8 +144,8 @@
         {:else}
             <p class="text-sm text-textcolor2 leading-relaxed">
                 {@html language.updatePopupDesc
-                    .replace('{{latest}}', info.latestVersion)
-                    .replace('{{current}}', info.currentVersion)}
+                    .replace('{{latest}}', escapeHtml(info.latestVersion ?? ''))
+                    .replace('{{current}}', escapeHtml(info.currentVersion ?? ''))}
             </p>
 
             {#if info.releaseName}
@@ -177,10 +196,11 @@
                 <Download size={14} />
                 {language.selfUpdateNow}
             </ShButton>
-        {:else}
+        {:else if isSafeHttpUrl(info.releaseUrl)}
+            {@const releaseUrl = info.releaseUrl}
             <ShButton
                 variant={info.severity === 'optional' ? 'success' : 'destructive'}
-                onclick={() => { openURL(info.releaseUrl); dismissUpdatePopup(); }}
+                onclick={() => { if (isSafeHttpUrl(releaseUrl)) openURL(releaseUrl); dismissUpdatePopup(); }}
             >
                 {language.updatePopupViewRelease}
             </ShButton>

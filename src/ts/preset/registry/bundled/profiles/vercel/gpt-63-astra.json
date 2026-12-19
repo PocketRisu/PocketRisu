@@ -1,0 +1,135 @@
+{
+  "id": "vercel:gpt-63-astra",
+  "version": 1,
+  "updatedAt": 1797075345920,
+  "displayName": "GPT-6.3 Astra",
+  "displayNameI18n": {
+    "ko": "GPT-6.3 Astra"
+  },
+  "providerBaseId": "vercel",
+  "description": "GPT-6.3 Astra via Vercel AI Gateway (openai/gpt-6.3-astra).",
+  "descriptionI18n": {
+    "ko": "GPT-6.3 Astra (Vercel AI Gateway, openai/gpt-6.3-astra)."
+  },
+  "tags": [
+    "vercel",
+    "openai",
+    "gpt",
+    "reasoning"
+  ],
+  "sortOrder": 597,
+  "modelId": "openai/gpt-6.3-astra",
+  "endpoint": {
+    "kind": "static",
+    "url": "https://ai-gateway.vercel.sh/v1/chat/completions"
+  },
+  "auth": {
+    "kind": "bearer",
+    "fields": [
+      "apiKey"
+    ]
+  },
+  "defaults": {},
+  "schema": [
+    {
+      "key": "reasoning_effort",
+      "type": "string",
+      "label": "Reasoning Effort",
+      "enum": [
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "medium",
+          "label": "Medium"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        },
+        {
+          "value": "xhigh",
+          "label": "Extra High"
+        },
+        {
+          "value": "max",
+          "label": "Max"
+        }
+      ],
+      "mapsTo": {
+        "target": "body",
+        "path": "reasoning.effort"
+      }
+    }
+  ],
+  "uiSchema": {
+    "groups": [],
+    "fields": [
+      {
+        "key": "temperature",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 1
+      },
+      {
+        "key": "top_p",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 3
+      },
+      {
+        "key": "frequency_penalty",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 4
+      },
+      {
+        "key": "presence_penalty",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 5
+      },
+      {
+        "key": "stop",
+        "widget": "string-array",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 6
+      },
+      {
+        "key": "seed",
+        "widget": "number-input",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 7
+      }
+    ]
+  },
+  "capabilities": [
+    "streaming",
+    "reasoning",
+    "vision",
+    "tools",
+    "json"
+  ],
+  "sourceUrls": [
+    "https://ai-gateway.vercel.sh/v1/models",
+    "https://vercel.com/docs/ai-gateway",
+    "https://vercel.com/docs/ai-gateway/sdks-and-apis/openai-chat-completions/reasoning"
+  ],
+  "limits": {
+    "known": true,
+    "contextWindowTokens": 1050000,
+    "maxOutputTokens": 128000,
+    "sourceUrls": [
+      "https://ai-gateway.vercel.sh/v1/models"
+    ]
+  },
+  "recommendedTokenizer": "tik",
+  "profileStatus": "current"
+}

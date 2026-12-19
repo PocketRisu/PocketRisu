@@ -191,7 +191,7 @@
     }
 
     async function loadMore() {
-        if (loadingMore || !hasMore || entries.length === 0) return
+        if (loading || loadingMore || !hasMore || entries.length === 0) return
         const filter = serverFilter
         const gen = fetchGen
         loadingMore = true
@@ -220,9 +220,10 @@
         if (!open) return
         const current = details[entry.id]
         if (current && current !== 'error') return
-        details = { ...details, [entry.id]: 'loading' }
+        const page = details
+        page[entry.id] = 'loading'
         const full = await fetchRequestLogEntry(entry.id)
-        details = { ...details, [entry.id]: full ?? 'error' }
+        if (page === details) page[entry.id] = full ?? 'error'
     }
 
     async function handleClearAll() {
@@ -232,6 +233,10 @@
             notifyError(language.requestLogsFailedLoad, { source: 'request-logs-page' })
             return
         }
+        // Ignore page and detail reads issued before the successful clear.
+        fetchGen++
+        loading = false
+        loadError = null
         entries = []
         totalCount = 0
         hasMore = false
@@ -588,7 +593,7 @@
 
 {#if hasMore}
     <div class="flex justify-center mt-3">
-        <ShButton variant="outline" size="default" disabled={loadingMore} onclick={loadMore}>
+        <ShButton variant="outline" size="default" disabled={loading || loadingMore} onclick={loadMore}>
             {loadingMore ? language.requestLogsLoading : language.requestLogsLoadMore}
         </ShButton>
     </div>

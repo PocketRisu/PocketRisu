@@ -47,14 +47,14 @@ impl PatchCache {
         root_hash
     }
 
-    /// hash(database): the per-key state belongs to `gen`; a new generation
-    /// (a replaced document) starts from scratch.
+    /// hash(database): reuses per-key hashes as long as `gen` matches; a new
+    /// generation (a replaced document) rebuilds once from scratch.
     pub fn hash(&mut self, database: &Value, gen: u64) -> u32 {
-        // Node keys the state on the document's identity (a WeakMap), and the
-        // cache hands out a fresh clone each read — so rebuild every time.
-        // Gating on the generation misses a document that changed in place.
-        self.build(database);
-        self.gen = gen;
+        if self.gen != gen {
+            let h = self.build(database);
+            self.gen = gen;
+            return h;
+        }
         self.compose(database)
     }
 
@@ -80,7 +80,8 @@ impl PatchCache {
         }
         let (keys, touches_root) = collect_touched_top_level_keys(patch);
         let previous_is_object = previous.as_object().is_some();
-        if touches_root || !previous_is_object {
+        // patch-hash-cache.cjs: a non-array patch cannot be attributed to keys.
+        if touches_root || !previous_is_object || !patch.is_array() {
             self.hashes.clear();
             for (k, v) in next_map {
                 self.hashes.insert(k.clone(), calculate_hash(v));
@@ -108,21 +109,8 @@ impl Default for PatchCache {
 
 /// clonePatchSnapshot: root stays independent; untouched branches are shared
 /// (deep clone here — Rust shares nothing, so the result is always safe).
-pub fn clone_patch_snapshot(database: &Value, patch: &Value) -> Value {
-    let Value::Object(map) = database else {
-        return database.clone();
-    };
-    let (keys, touches_root) = collect_touched_top_level_keys(patch);
-    if touches_root {
-        return database.clone();
-    }
-    let mut snapshot = map.clone();
-    for key in &keys {
-        if let Some(value) = snapshot.get_mut(key) {
-            *value = value.clone();
-        }
-    }
-    Value::Object(snapshot)
+pub fn clone_patch_snapshot(database: &Value, _patch: &Value) -> Value {
+    database.clone()
 }
 
 pub fn use_hashmap() {
@@ -143,6 +131,12 @@ mod tests {
         let patch = serde_json::json!([{ "op": "replace", "path": "/a", "value": 9 }]);
         let updated = cache.update(&prev, &next, &patch, 7);
         assert_eq!(updated, cache.hash(&next, 7));
+        // Cache hit: modifying value with stale gen=7 keeps cached per-key hashes until gen bumps.
+        assert_eq!(cache.gen, 7);
+        assert_eq!(cache.hashes.get("a").copied(), Some(calculate_hash(&next["a"])));
+        let stale_probe = serde_json::json!({ "a": 12345, "b": 2, "c": [3] });
+        assert_eq!(cache.hash(&stale_probe, 7), updated, "same gen should hit cache");
+        assert_eq!(cache.hash(&stale_probe, 8), calculate_hash(&stale_probe), "bumped gen rebuilds");
     }
 
     #[test]
@@ -153,6 +147,9 @@ mod tests {
         let next = serde_json::json!({ "b": 2 });
         let patch = serde_json::json!([{ "op": "add", "path": "", "value": { "b": 2 } }]);
         let updated = cache.update(&prev, &next, &patch, 7);
+        assert_eq!(updated, calculate_hash(&next));
         assert_eq!(updated, cache.hash(&next, 7));
+        assert!(!cache.hashes.contains_key("a"));
+        assert_eq!(cache.hashes.get("b").copied(), Some(calculate_hash(&next["b"])));
     }
 }

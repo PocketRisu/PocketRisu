@@ -269,16 +269,25 @@ async fn delete_proxy_stream_job_requires_auth() {
     // Insert a synthetic active proxy job directly so it stays present for DELETE checks.
     let job_id = "job-auth-check-1".to_string();
     {
+        let now = pocketrisu_server::state::now_ms();
         let job = Arc::new(pocketrisu_server::state::ProxyJob {
             id: job_id.clone(),
             target: format!("{}/echo", upstream.base_url),
             kind: "POST".to_string(),
-            created_at: pocketrisu_server::state::now_ms(),
+            created_at: now,
+            updated_at: std::sync::atomic::AtomicU64::new(now),
+            cleanup_at: std::sync::atomic::AtomicU64::new(0),
+            timeout_ms: pocketrisu_server::proxy_stream::PROXY_STREAM_DEFAULT_TIMEOUT_MS,
+            heartbeat_sec: pocketrisu_server::proxy_stream::PROXY_STREAM_DEFAULT_HEARTBEAT_SEC,
             state: std::sync::atomic::AtomicU8::new(0),
             bytes: std::sync::atomic::AtomicU64::new(0),
             notify: Arc::new(tokio::sync::Notify::new()),
-            abort: tokio::sync::Mutex::new(None),
-            events: tokio::sync::Mutex::new(Vec::new()),
+            abort: tokio_util::sync::CancellationToken::new(),
+            inner: tokio::sync::Mutex::new(pocketrisu_server::state::ProxyJobInner {
+                clients: Vec::new(),
+                events: Vec::new(),
+                bytes: 0,
+            }),
             done: Arc::new(tokio::sync::Notify::new()),
         });
         srv.state.proxy_jobs.jobs.lock().await.push(job);
@@ -1474,6 +1483,11 @@ async fn save_folder_migration_confines_paths_and_skips_symlinks() {
     let valid_dir = srv.root().join("legacy-save");
     std::fs::create_dir_all(&valid_dir).unwrap();
     std::fs::write(valid_dir.join(hex_encode("assets/ok.txt")), b"hello-ok").unwrap();
+    std::fs::write(
+        valid_dir.join(hex_encode("database/database.bin")),
+        risu_save::encode_risu_save_legacy(&json!({ "characters": [] })),
+    )
+    .unwrap();
 
     let outside_secret = outside.0.join("outside.bin");
     std::fs::write(&outside_secret, b"leaked-secret").unwrap();
@@ -1493,7 +1507,7 @@ async fn save_folder_migration_confines_paths_and_skips_symlinks() {
         .unwrap();
     assert_eq!(ok_scan.status(), StatusCode::OK);
     let scan_body: Value = ok_scan.json().await.unwrap();
-    assert_eq!(scan_body["count"], 1);
+    assert_eq!(scan_body["count"], 2);
 
     let mut bad_dirs = vec![
         json!(outside.0.to_string_lossy()),
@@ -1544,7 +1558,7 @@ async fn save_folder_migration_confines_paths_and_skips_symlinks() {
         .unwrap();
     assert_eq!(exec_ok.status(), StatusCode::OK);
     let exec_json: Value = exec_ok.json().await.unwrap();
-    assert_eq!(exec_json["imported"], 1);
+    assert_eq!(exec_json["imported"], 2);
 
     let read_ok = client
         .get(format!("{}/api/read", srv.base_url))

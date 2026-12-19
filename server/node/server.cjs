@@ -41,8 +41,10 @@ const {
     normalizeForwardHeaders,
     asSingleString,
     hasRemoteBlocks,
+    hasSplitChatBlocks,
     timingSafeStringEqual,
     resolveRealAncestorPath,
+    resolveRealAncestorWithinRoot,
     isPathInsideDir,
     resolvePathInsideDir,
     isRestrictedSystemDir,
@@ -1648,38 +1650,124 @@ const resolvedServerRoot = path.resolve(process.cwd());
 const resolvedServerRootPrefix = resolvedServerRoot.endsWith(path.sep)
     ? resolvedServerRoot
     : resolvedServerRoot + path.sep;
+const realServerRoot = resolveRealAncestorPath(resolvedServerRoot);
+
+function getDarwinPrivateAlias(absPath) {
+    if (process.platform !== 'darwin') return null;
+    if (absPath.startsWith('/private/tmp/') || absPath.startsWith('/private/var/')) {
+        return absPath.slice('/private'.length);
+    }
+    return null;
+}
+
+const serverRootAliases = new Set([resolvedServerRoot, realServerRoot]);
+{
+    const alias = getDarwinPrivateAlias(realServerRoot) || getDarwinPrivateAlias(resolvedServerRoot);
+    if (alias) serverRootAliases.add(alias);
+}
+
+function hasUnsafePathChars(raw) {
+    if (typeof raw !== 'string') return true;
+    if (/[\x00-\x1f\x7f]/.test(raw)) return true;
+    return raw.split(/[\\/]/).some((seg) => seg === '..');
+}
+
+function normalizePathForCompare(p) {
+    const resolved = path.resolve(p);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function sameNormalizedPath(a, b) {
+    return normalizePathForCompare(a) === normalizePathForCompare(b);
+}
+
+function pathsOverlapLexical(a, b) {
+    const na = normalizePathForCompare(a);
+    const nb = normalizePathForCompare(b);
+    const relAB = path.relative(na, nb);
+    const relBA = path.relative(nb, na);
+    const bInsideA = !relAB || (relAB !== '..' && !relAB.startsWith('..' + path.sep) && !path.isAbsolute(relAB));
+    const aInsideB = !relBA || (relBA !== '..' && !relBA.startsWith('..' + path.sep) && !path.isAbsolute(relBA));
+    return bInsideA || aInsideB;
+}
+
+// Only call on trusted server-configured paths (never on unvalidated user input).
+function sameRealPath(a, b) {
+    return normalizePathForCompare(resolveRealAncestorPath(a))
+        === normalizePathForCompare(resolveRealAncestorPath(b));
+}
+
+function nearestExistingAncestor(targetPath) {
+    let cur = path.resolve(targetPath);
+    while (!existsSync(cur)) {
+        const parent = path.dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+    }
+    return cur;
+}
+
+// Only call on trusted server-configured paths (e.g. saveDir, activeBackupsDir, inlayDir).
+function sameFilesystem(a, b) {
+    if (sameRealPath(a, b)) return true;
+    const fsSync = require('fs');
+    if (process.platform === 'win32') {
+        return path.parse(resolveRealAncestorPath(a)).root.toLowerCase()
+            === path.parse(resolveRealAncestorPath(b)).root.toLowerCase();
+    }
+    try {
+        const sa = fsSync.statSync(nearestExistingAncestor(a));
+        const sb = fsSync.statSync(nearestExistingAncestor(b));
+        return sa.dev === sb.dev;
+    } catch {
+        return false;
+    }
+}
+
+function isInternalReservedKey(key) {
+    return key.startsWith('config/') || key.startsWith('__import_stage/');
+}
+
+function pushAllowedRoot(roots, candidate) {
+    if (isRestrictedSystemDir(candidate)) return;
+    if (!roots.includes(candidate)) {
+        roots.push(candidate);
+    }
+    const canonical = resolveRealAncestorPath(candidate);
+    if (!isRestrictedSystemDir(canonical, { checkRealpath: false }) && !roots.includes(canonical)) {
+        roots.push(canonical);
+    }
+    const darwinAlias = getDarwinPrivateAlias(canonical) || getDarwinPrivateAlias(candidate);
+    if (darwinAlias && !isRestrictedSystemDir(darwinAlias, { checkRealpath: false }) && !roots.includes(darwinAlias)) {
+        roots.push(darwinAlias);
+    }
+}
 
 function getAllowedBackupRoots() {
-    const roots = [resolvedServerRoot];
+    const roots = [];
+    pushAllowedRoot(roots, resolvedServerRoot);
     const extraRaw = process.env.POCKETRISU_ALLOWED_BACKUP_ROOTS;
     if (typeof extraRaw === 'string' && extraRaw.trim()) {
         for (const entry of extraRaw.split(path.delimiter)) {
             const trimmed = entry.trim();
             if (!trimmed || trimmed.includes('\0') || /[\r\n]/.test(trimmed)) continue;
             if (!path.isAbsolute(trimmed)) continue;
-            const resolved = path.resolve(trimmed);
-            if (isRestrictedSystemDir(resolved)) continue;
-            if (!roots.includes(resolved)) {
-                roots.push(resolved);
-            }
+            pushAllowedRoot(roots, path.resolve(trimmed));
         }
     }
     return roots;
 }
 
 function getAllowedInlayRoots() {
-    const roots = [resolvedServerRoot];
+    const roots = [];
+    pushAllowedRoot(roots, resolvedServerRoot);
     const extraRaw = process.env.POCKETRISU_ALLOWED_INLAY_ROOTS;
     if (typeof extraRaw === 'string' && extraRaw.trim()) {
         for (const entry of extraRaw.split(path.delimiter)) {
             const trimmed = entry.trim();
             if (!trimmed || trimmed.includes('\0') || /[\r\n]/.test(trimmed)) continue;
             if (!path.isAbsolute(trimmed)) continue;
-            const resolved = path.resolve(trimmed);
-            if (isRestrictedSystemDir(resolved)) continue;
-            if (!roots.includes(resolved)) {
-                roots.push(resolved);
-            }
+            pushAllowedRoot(roots, path.resolve(trimmed));
         }
     }
     return roots;
@@ -1687,13 +1775,16 @@ function getAllowedInlayRoots() {
 
 let backupsDirFallbackToDefault = false;
 
-function isManagedBackupPath(absPath) {
-    const cwdReal = resolveRealAncestorPath(process.cwd());
-    const targetReal = resolveRealAncestorPath(absPath);
-    const rel = path.relative(cwdReal, targetReal);
+function isManagedSubpathOf(rootDir, absPath) {
+    const rel = path.relative(normalizePathForCompare(rootDir), normalizePathForCompare(absPath));
     if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return false;
     if (!rel) return true;
     return MANAGED_BACKUP_PATH_ROOTS.has(rel.split(path.sep)[0].toLowerCase());
+}
+
+function isManagedBackupPath(absPath) {
+    return isManagedSubpathOf(resolvedServerRoot, absPath)
+        || isManagedSubpathOf(realServerRoot, absPath);
 }
 
 function validateBackupDirPath(rawPath) {
@@ -1701,50 +1792,45 @@ function validateBackupDirPath(rawPath) {
     if (!str) {
         return { error: 'Path required' };
     }
+    if (hasUnsafePathChars(str)) {
+        return { error: 'Invalid backup path' };
+    }
     const trimmed = str.trim();
     if (!trimmed) {
         return { error: 'Path required' };
     }
-    if (trimmed.includes('\0') || /[\r\n]/.test(trimmed)) {
-        return { error: 'Invalid backup path' };
-    }
     if (!path.isAbsolute(trimmed)) {
         return { error: 'Path must be absolute' };
     }
-    if (trimmed.split(/[/\\]/).includes('..')) {
-        return { error: 'Backup path cannot contain parent traversal segments' };
-    }
     const candidate = path.resolve(trimmed);
     for (const root of getAllowedBackupRoots()) {
-        const allowEqual = root !== resolvedServerRoot;
-        const rel = path.relative(root, candidate);
+        const resolvedRoot = path.resolve(root);
+        const rootPrefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : resolvedRoot + path.sep;
+        const allowEqual = !serverRootAliases.has(resolvedRoot);
+        const rel = path.relative(resolvedRoot, candidate);
         if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
             continue;
         }
-        const rootPrefix = root.endsWith(path.sep) ? root : root + path.sep;
-        let safeTarget;
-        if (!rel) {
-            safeTarget = root;
-        } else {
-            const resolved = path.resolve(root, rel);
-            if (!resolved.startsWith(rootPrefix)) {
-                continue;
-            }
-            safeTarget = resolved;
+        const safeTarget = rel ? path.resolve(resolvedRoot, rel) : resolvedRoot;
+        if (safeTarget !== resolvedRoot && !safeTarget.startsWith(rootPrefix)) {
+            continue;
         }
-        const realTarget = resolveRealAncestorPath(safeTarget);
+        const realTarget = resolveRealAncestorWithinRoot(resolvedRoot, safeTarget);
+        if (!realTarget) {
+            continue;
+        }
         if (isManagedBackupPath(safeTarget) || isManagedBackupPath(realTarget)) {
             return {
                 error: 'Backup path cannot be inside PocketRisu app files. Choose a separate folder such as data/backups.',
             };
         }
-        if (isRestrictedSystemDir(safeTarget) || isRestrictedSystemDir(realTarget)) {
+        if (isRestrictedSystemDir(safeTarget, { checkRealpath: false }) || isRestrictedSystemDir(realTarget, { checkRealpath: false })) {
             return { error: 'Backup path cannot point to a system or root directory.' };
         }
-        if (!isPathInsideDir(root, safeTarget, { allowEqual, checkRealpath: true })) {
+        if (!isPathInsideDir(resolvedRoot, safeTarget, { allowEqual, checkRealpath: true })) {
             continue;
         }
-        return { path: safeTarget, root };
+        return { path: safeTarget, realPath: realTarget, root: resolvedRoot };
     }
     return {
         error: 'Backup path must be inside the PocketRisu directory (or a directory listed in POCKETRISU_ALLOWED_BACKUP_ROOTS).',
@@ -1832,15 +1918,25 @@ function sweepStaleBackupTmp() {
 }
 sweepStaleBackupTmp();
 
-// Top-level app-root entry holding a custom backup directory (null when the
-// directory is the default, outside the app root, or inside managed files),
+// Top-level app-root entry holding a custom backup/inlay directory (null when
+// the directory is the default, outside the app root, or inside managed files),
 // so an in-app self-update preserves it exactly like scripts/updater.cjs does.
-function customBackupKeepEntry(rootDir) {
-    const rel = path.relative(rootDir, path.resolve(getBackupsDir()));
+function customKeepEntryForDir(rootDir, targetDir) {
+    const rel = path.relative(rootDir, path.resolve(targetDir));
     if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return null;
     const top = rel.split(path.sep)[0];
     if (!top || MANAGED_BACKUP_PATH_ROOTS.has(top.toLowerCase())) return null;
     return top;
+}
+
+function customBackupKeepEntry(rootDir) {
+    return customKeepEntryForDir(rootDir, getBackupsDir());
+}
+
+function customInlayKeepEntry(rootDir) {
+    const resolved = path.resolve(inlayDir);
+    if (sameRealPath(resolved, DEFAULT_INLAY_DIR)) return null;
+    return customKeepEntryForDir(rootDir, resolved);
 }
 
 const passwordPath = path.join(process.cwd(), 'save', '__password')
@@ -1884,49 +1980,13 @@ const authCodePath = path.join(process.cwd(), 'save', '__authcode')
 const DEFAULT_INLAY_DIR = path.join(savePath, 'inlays');
 const INLAY_PATH_CONFIG_KEY = 'config/inlay-dir-path';
 const INLAY_PATH_MARKER = path.join(savePath, '__inlay_path');
-
-function hasUnsafePathChars(raw) {
-    return /[\x00-\x1f\x7f]/.test(raw) || raw.split(/[\\/]/).includes('..');
-}
-
-function sameRealPath(a, b) {
-    const ra = resolveRealAncestorPath(a);
-    const rb = resolveRealAncestorPath(b);
-    return process.platform === 'win32'
-        ? ra.toLowerCase() === rb.toLowerCase()
-        : ra === rb;
-}
-
-function readInlayDirConfig() {
-    try {
-        const raw = kvGet(INLAY_PATH_CONFIG_KEY);
-        if (!raw) return DEFAULT_INLAY_DIR;
-        const text = Buffer.from(raw).toString('utf-8').trim();
-        if (!text || hasUnsafePathChars(text) || !path.isAbsolute(text)) return DEFAULT_INLAY_DIR;
-        const checked = validateInlayDirPath(text);
-        if (checked.error) return DEFAULT_INLAY_DIR;
-        const dir = path.resolve(checked.path);
-        // Reject symlinks at startup
-        try {
-            const st = lstatSync(dir);
-            if (st.isSymbolicLink() || !st.isDirectory()) return DEFAULT_INLAY_DIR;
-        } catch { /* does not exist yet — allow */ }
-        return dir;
-    } catch { return DEFAULT_INLAY_DIR; }
-}
-
-function writeInlayPathMarker(absPath) {
-    try {
-        if (sameRealPath(absPath, DEFAULT_INLAY_DIR)) {
-            if (existsSync(INLAY_PATH_MARKER)) unlinkSync(INLAY_PATH_MARKER);
-            return;
-        }
-        writeFileSync(INLAY_PATH_MARKER, absPath, 'utf-8');
-    } catch { /* best-effort */ }
-}
+let inlayDir = DEFAULT_INLAY_DIR;
 
 function isManagedInlayPath(absPath) {
-    if (sameRealPath(absPath, DEFAULT_INLAY_DIR)) return false;
+    const normTarget = normalizePathForCompare(absPath);
+    const defaultLex = normalizePathForCompare(DEFAULT_INLAY_DIR);
+    const defaultReal = normalizePathForCompare(resolveRealAncestorPath(DEFAULT_INLAY_DIR));
+    if (normTarget === defaultLex || normTarget === defaultReal) return false;
     return isManagedBackupPath(absPath);
 }
 
@@ -1935,102 +1995,141 @@ function validateInlayDirPath(rawPath) {
     if (!str) {
         return { error: 'Path required' };
     }
+    if (hasUnsafePathChars(str)) {
+        return { error: 'Path contains invalid characters or traversal segments' };
+    }
     const trimmed = str.trim();
     if (!trimmed) {
         return { error: 'Path required' };
     }
-    if (trimmed.includes('\0') || /[\r\n]/.test(trimmed)) {
-        return { error: 'Invalid inlay path' };
-    }
     if (!path.isAbsolute(trimmed)) {
-        return { error: 'Path must be absolute' };
-    }
-    if (trimmed.split(/[/\\]/).includes('..')) {
-        return { error: 'Inlay path cannot contain parent traversal segments' };
+        return { error: 'Inlay path must be an absolute path' };
     }
     const candidate = path.resolve(trimmed);
     const defaultResolved = path.resolve(DEFAULT_INLAY_DIR);
-    // Case 1: equal to default_inlay_dir
-    if (sameRealPath(candidate, defaultResolved)) {
-        return { path: candidate, root: defaultResolved };
-    }
-    // Reject managed app folders
-    if (isManagedInlayPath(candidate)) {
-        return {
-            error: 'Inlay path cannot be inside PocketRisu app files. Choose a separate folder such as data/inlays.',
-        };
-    }
-    if (isRestrictedSystemDir(candidate)) {
-        return { error: 'Inlay path cannot point to a system or root directory.' };
-    }
-    const realTarget = resolveRealAncestorPath(candidate);
-    if (isManagedInlayPath(realTarget) || isRestrictedSystemDir(realTarget)) {
-        return { error: 'Inlay path cannot point to a system or root directory.' };
+    const defaultReal = resolveRealAncestorPath(defaultResolved);
+    const defaultDarwinAlias = getDarwinPrivateAlias(defaultReal) || getDarwinPrivateAlias(defaultResolved);
+    // Lexical equality against default inlay dir (and its trusted canonical/alias forms)
+    // before touching the filesystem on untrusted candidate (CodeQL #238).
+    if (
+        sameNormalizedPath(candidate, defaultResolved)
+        || sameNormalizedPath(candidate, defaultReal)
+        || (defaultDarwinAlias && sameNormalizedPath(candidate, defaultDarwinAlias))
+    ) {
+        return { path: defaultResolved, realPath: defaultReal, root: path.dirname(defaultResolved) };
     }
     for (const root of getAllowedInlayRoots()) {
-        const allowEqual = root !== resolvedServerRoot;
-        const rel = path.relative(root, candidate);
+        const resolvedRoot = path.resolve(root);
+        const rootPrefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : resolvedRoot + path.sep;
+        const allowEqual = !serverRootAliases.has(resolvedRoot);
+        const rel = path.relative(resolvedRoot, candidate);
         if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
             continue;
         }
-        const rootPrefix = root.endsWith(path.sep) ? root : root + path.sep;
-        let safeTarget;
-        if (!rel) {
-            safeTarget = root;
-        } else {
-            const resolved = path.resolve(root, rel);
-            if (!resolved.startsWith(rootPrefix)) {
-                continue;
-            }
-            safeTarget = resolved;
-        }
-        const realTarget = resolveRealAncestorPath(safeTarget);
-        if (isManagedInlayPath(safeTarget) || isManagedInlayPath(realTarget)) {
-            return { error: 'Inlay path cannot be inside PocketRisu app files.' };
-        }
-        if (isRestrictedSystemDir(safeTarget) || isRestrictedSystemDir(realTarget)) {
-            return { error: 'Inlay path cannot point to a system or root directory.' };
-        }
-        if (!isPathInsideDir(root, safeTarget, { allowEqual, checkRealpath: true })) {
+        const safeTarget = rel ? path.resolve(resolvedRoot, rel) : resolvedRoot;
+        if (safeTarget !== resolvedRoot && !safeTarget.startsWith(rootPrefix)) {
             continue;
         }
-        return { path: safeTarget, root };
+        const realTarget = resolveRealAncestorWithinRoot(resolvedRoot, safeTarget);
+        if (!realTarget) {
+            continue;
+        }
+        if (sameNormalizedPath(realTarget, defaultReal)) {
+            return { path: defaultResolved, realPath: defaultReal, root: path.dirname(defaultResolved) };
+        }
+        if (isManagedInlayPath(safeTarget) || isManagedInlayPath(realTarget)) {
+            return {
+                error: 'Inlay path cannot be inside PocketRisu app files or save/ (except the default save/inlays folder).',
+            };
+        }
+        if (isRestrictedSystemDir(safeTarget, { checkRealpath: false }) || isRestrictedSystemDir(realTarget, { checkRealpath: false })) {
+            return { error: 'Inlay path cannot point to a system or root directory.' };
+        }
+        if (!isPathInsideDir(resolvedRoot, safeTarget, { allowEqual, checkRealpath: true })) {
+            continue;
+        }
+        return { path: safeTarget, realPath: realTarget, root: resolvedRoot };
     }
     return {
         error: 'Inlay path must be inside the PocketRisu directory (or a directory listed in POCKETRISU_ALLOWED_INLAY_ROOTS).',
     };
 }
 
-function customInlayKeepEntry(rootDir) {
-    const resolved = path.resolve(inlayDir);
-    if (sameRealPath(resolved, DEFAULT_INLAY_DIR)) return null;
-    const rel = path.relative(rootDir, resolved);
-    if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return null;
-    const top = rel.split(path.sep)[0];
-    if (!top || MANAGED_BACKUP_PATH_ROOTS.has(top.toLowerCase())) return null;
-    return top;
+function writeInlayPathMarker(absPath, isDefault = sameNormalizedPath(absPath, DEFAULT_INLAY_DIR)) {
+    try {
+        if (isDefault) {
+            if (existsSync(INLAY_PATH_MARKER)) unlinkSync(INLAY_PATH_MARKER);
+            return;
+        }
+        writeFileSync(INLAY_PATH_MARKER, path.resolve(absPath), 'utf-8');
+    } catch { /* best-effort marker for updater */ }
 }
 
-let inlayDir = readInlayDirConfig();
-if (isManagedInlayPath(inlayDir) || isRestrictedSystemDir(inlayDir)) {
-    inlayDir = DEFAULT_INLAY_DIR;
-}
-// Reject symlinks at startup — anchor to resolvedServerRoot to satisfy CodeQL
-const inlayDirRel = path.relative(resolvedServerRoot, inlayDir);
-if (inlayDirRel !== '..' && !inlayDirRel.startsWith('..' + path.sep) && !path.isAbsolute(inlayDirRel)) {
-    const safeInlayDir = path.resolve(resolvedServerRoot, inlayDirRel);
+function initInlayDirFromConfig() {
+    let raw = null;
     try {
-        const st = lstatSync(safeInlayDir);
-        if (st.isSymbolicLink() || !st.isDirectory()) {
-            inlayDir = DEFAULT_INLAY_DIR;
+        const val = kvGet(INLAY_PATH_CONFIG_KEY);
+        raw = val ? Buffer.from(val).toString('utf-8').trim() : null;
+    } catch { raw = null; }
+    if (!raw) {
+        inlayDir = DEFAULT_INLAY_DIR;
+    } else {
+        const checked = validateInlayDirPath(raw);
+        const activeBackupsDir = getBackupsDir();
+        const backupsReal = resolveRealAncestorPath(activeBackupsDir);
+        const defaultReal = resolveRealAncestorPath(DEFAULT_INLAY_DIR);
+        let candidate = null;
+        if (!checked.error) {
+            const safeRoot = path.resolve(checked.root);
+            const safeRootPrefix = safeRoot.endsWith(path.sep) ? safeRoot : safeRoot + path.sep;
+            const rel = path.relative(safeRoot, checked.path);
+            if (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel)) {
+                const safeDir = rel ? path.resolve(safeRoot, rel) : safeRoot;
+                if (safeDir === safeRoot || safeDir.startsWith(safeRootPrefix)) {
+                    const isDefault = sameNormalizedPath(safeDir, DEFAULT_INLAY_DIR)
+                        || sameNormalizedPath(checked.realPath, defaultReal);
+                    const overlapsBackup = pathsOverlapLexical(safeDir, activeBackupsDir)
+                        || pathsOverlapLexical(checked.realPath, backupsReal);
+                    if (isDefault) {
+                        candidate = DEFAULT_INLAY_DIR;
+                    } else if (!overlapsBackup) {
+                        let invalidTarget = false;
+                        try {
+                            const st = lstatSync(safeDir);
+                            if (st.isSymbolicLink() || !st.isDirectory()) {
+                                invalidTarget = true;
+                            }
+                        } catch (err) {
+                            if (err?.code !== 'ENOENT') invalidTarget = true;
+                        }
+                        if (!invalidTarget) {
+                            candidate = safeDir;
+                        }
+                    }
+                }
+            }
         }
-    } catch { /* does not exist yet */ }
+        if (!candidate) {
+            logger.warn(`[inlays] Ignoring invalid configured inlay directory '${raw}'; using default ${DEFAULT_INLAY_DIR}`);
+            inlayDir = DEFAULT_INLAY_DIR;
+        } else {
+            inlayDir = candidate;
+        }
+    }
+    if (!existsSync(inlayDir)) {
+        try {
+            mkdirSync(inlayDir, { recursive: true });
+        } catch (err) {
+            logger.warn(`[inlays] Failed to create configured inlay directory '${inlayDir}': ${err?.message || err}; falling back to default ${DEFAULT_INLAY_DIR}`);
+            inlayDir = DEFAULT_INLAY_DIR;
+            if (!existsSync(inlayDir)) {
+                mkdirSync(inlayDir, { recursive: true });
+            }
+        }
+    }
+    writeInlayPathMarker(inlayDir);
 }
-if (!existsSync(inlayDir)) {
-    try { mkdirSync(inlayDir, { recursive: true }); }
-    catch { inlayDir = DEFAULT_INLAY_DIR; mkdirSync(inlayDir, { recursive: true }); }
-}
-writeInlayPathMarker(inlayDir);
+initInlayDirFromConfig();
 const hexRegex = /^[0-9a-fA-F]+$/;
 const configuredBackupLimit = Number(process.env.RISU_BACKUP_IMPORT_MAX_BYTES);
 const BACKUP_IMPORT_MAX_BYTES = Number.isSafeInteger(configuredBackupLimit) && configuredBackupLimit > 0
@@ -2053,6 +2152,17 @@ const BACKUP_NDJSON_HEARTBEAT_MS = Math.max(
 );
 
 let importInProgress = false;
+let inlayCompressInProgress = false;
+let serverBackupInProgress = false;
+let inlayPathChangeInProgress = false;
+
+function storageBusyMessage() {
+    if (importInProgress) return 'Another import is already in progress';
+    if (inlayCompressInProgress || serverBackupInProgress || inlayPathChangeInProgress) {
+        return 'Another import or backup operation is already in progress';
+    }
+    return null;
+}
 
 // ── Cloudflare Quick Tunnel ─────────────────────────────────────────────────
 const TUNNEL_DISABLED = process.env.RISU_TUNNEL_DISABLED === 'true';
@@ -2141,6 +2251,7 @@ function stopTunnel() {
 // ── Update check ─────────────────────────────────────────────────────────────
 const UPDATE_CHECK_DISABLED = process.env.RISU_UPDATE_CHECK === 'false';
 const UPDATE_CHECK_URL = process.env.RISU_UPDATE_URL || 'https://risu-update-worker.nodridan.workers.dev/check';
+const PUBLIC_STATS_DISABLED = process.env.RISU_PUBLIC_STATS_CHECK === 'false';
 const PUBLIC_STATS_URL = (process.env.RISU_UPDATE_URL || 'https://risu-update-worker.nodridan.workers.dev/check').replace(/\/check$/, '/api/public-stats');
 
 // Re-read on each call so non-portable updates (docker/git pull) without a
@@ -2176,6 +2287,7 @@ const SAFE_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
 function getSelfUpdateAssetInfo(version) {
     if (typeof version !== 'string' || !SAFE_SEMVER_RE.test(version)) return null;
+    // Android/Termux intentionally returns null so updater logic never selects glibc linux-* assets.
     const platformMap = { win32: 'win', linux: 'linux', darwin: 'macos' };
     const platformName = platformMap[process.platform];
     if (!platformName) return null;
@@ -2233,9 +2345,10 @@ function getInlaySidecarPath(id) {
 }
 
 // Derived thumbnails live in a subfolder (inlay scans only look at files; the
-// import swap replaces the whole inlay folder, cache included). A thumbnail is
-// named after the exact source version it was built from, so a cache hit can
-// never be stale; removing a source file removes its version's thumbnail.
+// import swap replaces the contents of the inlay folder, cache included). A
+// thumbnail is named after the exact source version it was built from, so a
+// cache hit can never be stale; removing a source file removes its version's
+// thumbnail.
 function inlaySourceVersion(stat) {
     return `${Math.floor(stat.mtimeMs)}-${stat.size}`;
 }
@@ -2245,82 +2358,6 @@ function getInlayThumbPath(id, version) {
     const p = path.join(getInlayThumbDir(), `${id}.${version}.webp`);
     assertInsideInlayDir(p);
     return p;
-}
-
-async function moveDirCrossDevice(src, dst) {
-    try {
-        await fs.rename(src, dst);
-    } catch (err) {
-        if (err?.code !== 'EXDEV') throw err;
-        await fs.cp(src, dst, { recursive: true, force: true, dereference: false });
-        await fs.rm(src, { recursive: true, force: true });
-    }
-}
-
-async function migrateInlayDirectory(fromDir, toDir) {
-    await fs.mkdir(toDir, { recursive: true });
-    if (!existsSync(fromDir)) return { migratedCount: 0, skippedCount: 0 };
-    const entries = await fs.readdir(fromDir, { withFileTypes: true });
-    const filesToMove = [];
-    for (const entry of entries) {
-        if (!entry.isFile()) continue;
-        if (entry.name.startsWith('.')) continue;
-        const srcPath = resolvePathInsideDir(fromDir, entry.name);
-        const dstPath = resolvePathInsideDir(toDir, entry.name);
-        const srcStat = await fs.lstat(srcPath);
-        if (!srcStat.isFile()) continue;
-        let skip = false;
-        try {
-            const dstStat = await fs.lstat(dstPath);
-            if (dstStat.isSymbolicLink()) continue; // reject symlinked destination
-            if (dstStat.isFile() && dstStat.size === srcStat.size) {
-                skip = true;
-            }
-        } catch { /* destination does not exist yet */ }
-        filesToMove.push({ name: entry.name, srcPath, dstPath, skip });
-    }
-
-    let migratedCount = 0;
-    let skippedCount = 0;
-    for (const item of filesToMove) {
-        if (item.skip) {
-            skippedCount++;
-            continue;
-        }
-        const tmpDst = resolvePathInsideDir(toDir, `.tmp-migrate-${Date.now()}-${nodeCrypto.randomBytes(4).toString('hex')}`);
-        try {
-            await fs.copyFile(item.srcPath, tmpDst);
-            await fs.rename(tmpDst, item.dstPath);
-            migratedCount++;
-        } catch (err) {
-            await fs.unlink(tmpDst).catch(() => {});
-            throw err;
-        }
-    }
-
-    return {
-        migratedCount,
-        skippedCount,
-        cleanupSource: async () => {
-            for (const item of filesToMove) {
-                // Verify each source is a non-symlink regular file strictly inside fromDir
-                try {
-                    const st = await fs.lstat(item.srcPath);
-                    if (st.isSymbolicLink() || !st.isFile()) continue;
-                    if (!isPathInsideDir(fromDir, item.srcPath, { allowEqual: false, checkRealpath: true })) continue;
-                } catch { continue; }
-                await fs.unlink(item.srcPath).catch(() => {});
-            }
-            // Verify .thumbs is a real non-symlink directory before removing
-            const thumbsPath = resolvePathInsideDir(fromDir, '.thumbs');
-            try {
-                const thStat = await fs.lstat(thumbsPath);
-                if (!thStat.isSymbolicLink() && thStat.isDirectory()) {
-                    await fs.rm(thumbsPath, { recursive: true, force: true }).catch(() => {});
-                }
-            } catch { /* does not exist */ }
-        },
-    };
 }
 
 async function ensureInlayDir() {
@@ -2371,7 +2408,12 @@ async function resolveInlayFilePath(id) {
     const sidecar = await readInlaySidecar(id);
     if (sidecar) {
         const candidate = getInlayFilePath(id, sidecar.ext);
-        try { await fs.access(candidate); return candidate; } catch {}
+        try {
+            const st = await fs.lstat(candidate);
+            if (!st.isSymbolicLink() && st.isFile() && isPathInsideDir(inlayDir, candidate, { allowEqual: false, checkRealpath: true })) {
+                return candidate;
+            }
+        } catch {}
     }
     // Fallback: scan directory (covers pre-sidecar files or mismatched ext)
     try {
@@ -2381,7 +2423,11 @@ async function resolveInlayFilePath(id) {
             entry.name.startsWith(`${id}.`) &&
             entry.name !== `${id}.meta.json`
         ));
-        return match ? path.join(inlayDir, match.name) : null;
+        if (!match) return null;
+        const full = resolvePathInsideDir(inlayDir, match.name);
+        const st = await fs.lstat(full);
+        if (st.isSymbolicLink() || !st.isFile()) return null;
+        return full;
     } catch {
         return null;
     }
@@ -2390,9 +2436,10 @@ async function resolveInlayFilePath(id) {
 async function readInlayFile(id) {
     const filePath = await resolveInlayFilePath(id);
     if (!filePath) return null;
+    const stat = await fs.lstat(filePath).catch(() => null);
+    if (!stat || stat.isSymbolicLink() || !stat.isFile()) return null;
     const ext = normalizeInlayExt(path.extname(filePath).slice(1));
     const buffer = await fs.readFile(filePath);
-    const stat = await fs.stat(filePath);
     return {
         buffer,
         ext,
@@ -2445,8 +2492,10 @@ async function writeInlayFile(id, ext, buffer, info = null) {
 async function deleteInlayRawFile(id) {
     const filePath = await resolveInlayFilePath(id);
     if (!filePath) return;
-    const stat = await fs.stat(filePath).catch(() => null);
-    if (stat) await fs.unlink(getInlayThumbPath(id, inlaySourceVersion(stat))).catch(() => {});
+    const stat = await fs.lstat(filePath).catch(() => null);
+    if (!stat || stat.isSymbolicLink() || !stat.isFile()) return;
+    if (!isPathInsideDir(inlayDir, filePath, { allowEqual: false, checkRealpath: true })) return;
+    await fs.unlink(getInlayThumbPath(id, inlaySourceVersion(stat))).catch(() => {});
     await fs.unlink(filePath).catch(() => {});
 }
 
@@ -2461,7 +2510,7 @@ async function listInlayFiles() {
     return entries
         .filter((entry) => (
             entry.isFile() &&
-            entry.name !== '.migrated_to_fs' &&
+            !entry.name.startsWith('.') &&
             !entry.name.endsWith('.meta.json')
         ))
         .map((entry) => {
@@ -2472,6 +2521,125 @@ async function listInlayFiles() {
             return { id, ext, filePath: path.join(inlayDir, entry.name) };
         })
         .filter((entry) => isSafeInlayId(entry.id));
+}
+
+async function sha256File(filePath) {
+    const hash = nodeCrypto.createHash('sha256');
+    const data = await fs.readFile(filePath);
+    hash.update(data);
+    return hash.digest('hex');
+}
+
+async function copyInlayDirectory(fromDir, toDir) {
+    await fs.mkdir(toDir, { recursive: true });
+    if (!existsSync(fromDir)) {
+        return { migrated: 0, skipped: 0, sources: [] };
+    }
+    const entries = await fs.readdir(fromDir, { withFileTypes: true });
+    const plan = [];
+    for (const entry of entries) {
+        if (entry.name.startsWith('.')) continue;
+        let srcPath;
+        let dstPath;
+        try {
+            srcPath = resolvePathInsideDir(fromDir, entry.name);
+            dstPath = resolvePathInsideDir(toDir, entry.name);
+        } catch { continue; }
+        const srcStat = await fs.lstat(srcPath).catch(() => null);
+        if (!srcStat || srcStat.isSymbolicLink() || !srcStat.isFile()) continue;
+        let skip = false;
+        let blockedBySymlink = false;
+        try {
+            const dstStat = await fs.lstat(dstPath);
+            if (dstStat.isSymbolicLink()) {
+                blockedBySymlink = true;
+            } else if (dstStat.isFile() && dstStat.size === srcStat.size) {
+                skip = (await sha256File(srcPath)) === (await sha256File(dstPath));
+            }
+        } catch { /* destination missing */ }
+        if (blockedBySymlink) continue;
+        plan.push({ srcPath, dstPath, skip });
+    }
+    let migrated = 0;
+    let skipped = 0;
+    const sources = [];
+    for (const item of plan) {
+        if (item.skip) {
+            skipped++;
+            sources.push(item.srcPath);
+            continue;
+        }
+        const tmpDst = resolvePathInsideDir(toDir, `.tmp-migrate-${Date.now()}-${nodeCrypto.randomBytes(4).toString('hex')}`);
+        try {
+            await fs.copyFile(item.srcPath, tmpDst);
+            await fs.rename(tmpDst, item.dstPath);
+        } catch (err) {
+            await fs.rm(tmpDst, { force: true }).catch(() => {});
+            throw err;
+        }
+        migrated++;
+        sources.push(item.srcPath);
+    }
+    return { migrated, skipped, sources };
+}
+
+async function cleanupMigratedInlaySource(fromDir, sources) {
+    for (const src of sources) {
+        try {
+            const st = await fs.lstat(src);
+            if (st.isSymbolicLink() || !st.isFile()) continue;
+            if (!isPathInsideDir(fromDir, src, { allowEqual: false, checkRealpath: true })) continue;
+        } catch { continue; }
+        await fs.unlink(src).catch(() => {});
+    }
+    try {
+        const thumbsPath = resolvePathInsideDir(fromDir, '.thumbs');
+        const thStat = await fs.lstat(thumbsPath);
+        if (!thStat.isSymbolicLink() && thStat.isDirectory()) {
+            await fs.rm(thumbsPath, { recursive: true, force: true }).catch(() => {});
+        }
+    } catch { /* does not exist or escapes */ }
+}
+
+async function clearInlayDirectoryContents(dir) {
+    let entries;
+    try {
+        entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+        return;
+    }
+    for (const entry of entries) {
+        let full;
+        try {
+            full = resolvePathInsideDir(dir, entry.name);
+        } catch { continue; }
+        if (entry.name === '.thumbs') {
+            try {
+                const st = await fs.lstat(full);
+                if (st.isSymbolicLink()) {
+                    await fs.unlink(full).catch(() => {});
+                } else if (st.isDirectory()) {
+                    await fs.rm(full, { recursive: true, force: true }).catch(() => {});
+                }
+            } catch { /* ignore */ }
+            continue;
+        }
+        if (entry.name === '.migrated_to_fs') {
+            try {
+                const st = await fs.lstat(full);
+                if (st.isFile() || st.isSymbolicLink()) {
+                    await fs.unlink(full).catch(() => {});
+                }
+            } catch { /* ignore */ }
+            continue;
+        }
+        try {
+            const st = await fs.lstat(full);
+            if (st.isFile() || st.isSymbolicLink()) {
+                await fs.unlink(full).catch(() => {});
+            }
+        } catch { /* ignore */ }
+    }
 }
 
 async function readInlayLegacyInfo(id) {
@@ -2665,10 +2833,9 @@ const ASSET_EXT_MIME = {
     mp3: 'audio/mpeg', ogg: 'audio/ogg', wav: 'audio/wav',
 }
 
-async function checkDiskSpace(requiredBytes) {
+async function checkDiskSpace(requiredBytes, dirPath = savePath) {
     try {
-        const saveDir = path.join(process.cwd(), 'save');
-        const stats = await fs.statfs(saveDir);
+        const stats = await fs.statfs(dirPath);
         const availableBytes = stats.bavail * stats.bsize;
         return { ok: availableBytes >= requiredBytes, available: availableBytes };
     } catch {
@@ -3642,8 +3809,11 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
     const importedKeys = new Set();
     const createdKeys = new Set();
 
-    const stagingDir = path.join(savePath, 'inlays_import_staging');
-    const backupInlayDir = path.join(savePath, 'inlays_import_backup');
+    await ensureInlayDir();
+    const targetInlayDir = inlayDir;
+    const swapStageId = nodeCrypto.randomUUID();
+    const stagingDir = path.join(targetInlayDir, `.import-staging-${swapStageId}`);
+    const backupInlayDir = path.join(targetInlayDir, `.import-backup-${swapStageId}`);
     await fs.rm(stagingDir, { recursive: true, force: true });
     await fs.rm(backupInlayDir, { recursive: true, force: true });
     await fs.mkdir(stagingDir, { recursive: true });
@@ -3939,18 +4109,34 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
     sessionLock.revokeAll();
 
     await ensureInlayDir();
+    const stagingBasename = path.basename(stagingDir);
+    const backupBasename = path.basename(backupInlayDir);
+    const movedToBackup = [];
+    const movedFromStaging = [];
     try {
-        if (existsSync(inlayDir)) {
-            await moveDirCrossDevice(inlayDir, backupInlayDir);
+        await fs.mkdir(backupInlayDir, { recursive: true });
+        const existingEntries = await fs.readdir(targetInlayDir, { withFileTypes: true }).catch(() => []);
+        for (const entry of existingEntries) {
+            if (entry.name === stagingBasename || entry.name === backupBasename) continue;
+            await fs.rename(path.join(targetInlayDir, entry.name), path.join(backupInlayDir, entry.name));
+            movedToBackup.push(entry.name);
         }
-        await moveDirCrossDevice(stagingDir, inlayDir);
-        await fs.writeFile(getInlayMigrationMarker(), new Date().toISOString(), 'utf-8');
+        const stagedEntries = await fs.readdir(stagingDir, { withFileTypes: true }).catch(() => []);
+        for (const entry of stagedEntries) {
+            await fs.rename(path.join(stagingDir, entry.name), path.join(targetInlayDir, entry.name));
+            movedFromStaging.push(entry.name);
+        }
+        await fs.writeFile(path.join(targetInlayDir, '.migrated_to_fs'), new Date().toISOString(), 'utf-8');
         await fs.rm(backupInlayDir, { recursive: true, force: true }).catch(() => {});
+        await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
     } catch (swapError) {
-        if (existsSync(backupInlayDir)) {
-            await fs.rm(inlayDir, { recursive: true, force: true }).catch(() => {});
-            await moveDirCrossDevice(backupInlayDir, inlayDir).catch(() => {});
+        for (const name of movedFromStaging) {
+            await fs.rm(path.join(targetInlayDir, name), { recursive: true, force: true }).catch(() => {});
         }
+        for (const name of movedToBackup) {
+            await fs.rename(path.join(backupInlayDir, name), path.join(targetInlayDir, name)).catch(() => {});
+        }
+        await fs.rm(backupInlayDir, { recursive: true, force: true }).catch(() => {});
         await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
         throw swapError;
     }
@@ -4259,8 +4445,8 @@ const reverseProxyFunc = async (req, res, next) => {
             abortMessage: 'Proxy request aborted',
         });
         sendProxyResponseHeaders(originalResponse, res);
-        // Send response body to client (204/304/HEAD responses have null body).
-        if (originalResponse.status === 204 || originalResponse.status === 304 || req.method === 'HEAD' || !originalResponse.body) {
+        // Send response body to client (204/205/304/HEAD responses have null body).
+        if (originalResponse.status === 204 || originalResponse.status === 205 || originalResponse.status === 304 || req.method === 'HEAD' || !originalResponse.body) {
             originalResponse.body?.resume?.();
             res.end();
         } else {
@@ -4942,6 +5128,9 @@ app.get('/api/asset/:hexKey', sessionAuthMiddleware, async (req, res) => {
         }
 
         if (key.startsWith('inlay/')) {
+            if (inlayPathChangeInProgress) {
+                return res.status(409).set('Cache-Control', 'no-store').json({ error: 'Inlay storage path change is in progress' });
+            }
             const id = key.slice('inlay/'.length)
             const file = await readInlayFile(id)
             if (file) {
@@ -4965,6 +5154,9 @@ app.get('/api/asset/:hexKey', sessionAuthMiddleware, async (req, res) => {
         }
 
         if (key.startsWith('inlay_thumb/')) {
+            if (inlayPathChangeInProgress) {
+                return res.status(409).set('Cache-Control', 'no-store').json({ error: 'Inlay storage path change is in progress' });
+            }
             const id = key.slice('inlay_thumb/'.length)
             const sidecar = await readInlaySidecar(id);
             if (!sidecar || sidecar.type !== 'image' || !THUMB_IMAGE_EXTS.has(sidecar.ext)) {
@@ -5186,6 +5378,11 @@ app.get('/api/read', async (req, res, next) => {
             return res.send(value);
         }
         let value = null;
+        if (key.startsWith('inlay/') || key.startsWith('inlay_info/')) {
+            if (inlayPathChangeInProgress) {
+                return res.status(409).json({ error: 'Inlay storage path change is in progress' });
+            }
+        }
         if (key.startsWith('inlay/')) {
             value = await readInlayAssetPayload(key.slice('inlay/'.length));
         } else if (key.startsWith('inlay_info/')) {
@@ -5260,8 +5457,9 @@ app.get('/api/remove', async (req, res, next) => {
         return;
     }
     if (!checkActiveSession(req, res)) return;
-    if (importInProgress) {
-        return res.status(409).json({ error: 'Another import is already in progress' });
+    const busyMsg = storageBusyMessage();
+    if (busyMsg) {
+        return res.status(409).json({ error: busyMsg });
     }
     const filePath = normalizeFilePathHeader(req.headers['file-path']);
     if (!filePath) {
@@ -5275,6 +5473,9 @@ app.get('/api/remove', async (req, res, next) => {
     try {
         await queueStorageOperation(async () => {
             const key = Buffer.from(filePath, 'hex').toString('utf-8');
+            if (isInternalReservedKey(key)) {
+                return res.status(400).json({ error: 'Invalid key prefix' });
+            }
             if (key.startsWith('assets/') || key.startsWith('remotes/')) {
                 return res.status(409).send({ error: 'asset removal must go through server-side cleanup' });
             }
@@ -5320,6 +5521,9 @@ app.get('/api/list', async (req, res, next) => {
         const keyPrefix = req.headers['key-prefix'] || '';
         let data;
         if (keyPrefix === 'inlay/') {
+            if (inlayPathChangeInProgress) {
+                return res.status(409).json({ error: 'Inlay storage path change is in progress' });
+            }
             const fileKeys = (await listInlayFiles()).map((entry) => `inlay/${entry.id}`);
             data = [...new Set([
                 ...fileKeys,
@@ -5415,8 +5619,9 @@ app.post('/api/write', async (req, res, next) => {
         return;
     }
     if (!checkActiveSession(req, res)) return;
-    if (importInProgress) {
-        return res.status(409).json({ error: 'Another import is already in progress' });
+    const busyMsg = storageBusyMessage();
+    if (busyMsg) {
+        return res.status(409).json({ error: busyMsg });
     }
     const filePath = normalizeFilePathHeader(req.headers['file-path']);
     const fileContent = req.body;
@@ -5435,6 +5640,9 @@ app.post('/api/write', async (req, res, next) => {
     try {
         await queueStorageOperation(async () => {
             const key = Buffer.from(filePath, 'hex').toString('utf-8');
+            if (isInternalReservedKey(key)) {
+                return res.status(400).json({ error: 'Invalid key prefix' });
+            }
 
             // ETag conflict detection for database.bin
             if (key === 'database/database.bin') {
@@ -5658,13 +5866,13 @@ app.post('/api/db/flush', sessionAuthMiddleware, async (req, res, next) => {
     if (!isSameHostBrowserRequest(req)) {
         return res.status(403).json({ error: 'Cross-origin request rejected' });
     }
-    if (importInProgress) {
-        return res.status(409).json({ error: 'Another import is already in progress' });
+    if (storageBusyMessage()) {
+        return res.status(409).json({ error: storageBusyMessage() });
     }
     try {
         await queueStorageOperation(async () => {
-            if (importInProgress) {
-                return res.status(409).json({ error: 'Another import is already in progress' });
+            if (storageBusyMessage()) {
+                return res.status(409).json({ error: storageBusyMessage() });
             }
             await flushPendingDb('flush');
             res.send({
@@ -5687,8 +5895,8 @@ app.post('/api/patch', async (req, res, next) => {
         return;
     }
     if (!checkActiveSession(req, res)) return;
-    if (importInProgress) {
-        return res.status(409).json({ error: 'Another import is already in progress' });
+    if (storageBusyMessage()) {
+        return res.status(409).json({ error: storageBusyMessage() });
     }
     const filePath = normalizeFilePathHeader(req.headers['file-path']);
     let patch = req.body.patch;
@@ -6177,6 +6385,9 @@ app.post('/api/assets/bulk-read', async (req, res, next) => {
             res.status(413).send({ error: `Too many keys requested in bulk-read (max ${BULK_READ_MAX_KEYS})` });
             return;
         }
+        if (inlayPathChangeInProgress && keys.some((k) => typeof k === 'string' && k.startsWith('inlay_info/'))) {
+            return res.status(409).json({ error: 'Inlay storage path change is in progress' });
+        }
 
         const acceptsBinary = (req.headers['accept'] || '').includes('application/octet-stream');
 
@@ -6253,8 +6464,8 @@ app.post('/api/assets/bulk-read', async (req, res, next) => {
 app.post('/api/assets/bulk-write', async (req, res, next) => {
     if(!await checkAuth(req, res)){ return; }
     if (!checkActiveSession(req, res)) return;
-    if (importInProgress) {
-        return res.status(409).json({ error: 'Another import is already in progress' });
+    if (storageBusyMessage()) {
+        return res.status(409).json({ error: storageBusyMessage() });
     }
     try {
         const entries = req.body; // {key: string, value: base64}[]
@@ -6276,8 +6487,8 @@ app.post('/api/assets/bulk-write', async (req, res, next) => {
             }
         }
         await queueStorageOperation(async () => {
-            if (importInProgress) {
-                return res.status(409).json({ error: 'Another import is already in progress' });
+            if (storageBusyMessage()) {
+                return res.status(409).json({ error: storageBusyMessage() });
             }
             for(let i = 0; i < entries.length; i += BULK_BATCH){
                 const batch = entries.slice(i, i + BULK_BATCH);
@@ -6395,7 +6606,9 @@ async function buildFullExportDbValue() {
     // (which importers would silently drop).
     const hasArchive = kvList(ARCHIVE_META_PREFIX).length > 0 || kvList(ARCHIVE_PREFIX).length > 0
         || (dbCache[DB_HEX_KEY] ? archivedStubsOf(dbCache[DB_HEX_KEY]).length > 0 : false);
-    if (!hasPluginRows && !hasArchive) return raw;
+    // A copied upstream folder can still hold split chats before the first
+    // PocketRisu save. Older readers need ordinary inline chats in the export.
+    if (!hasPluginRows && !hasArchive && !hasSplitChatBlocks(raw)) return raw;
     const dbObj = await decodeRisuSave(raw);
     if (hasPluginRows) {
         const fromDb = dbObj.pluginCustomStorage;
@@ -6600,8 +6813,8 @@ app.post('/api/backup/import/prepare', async (req, res, next) => {
     if (!await checkAuth(req, res)) { return; }
     if (!checkActiveSession(req, res)) return;
     try {
-        if (importInProgress) {
-            res.status(409).json({ error: 'Another import is already in progress' });
+        if (storageBusyMessage()) {
+            res.status(409).json({ error: storageBusyMessage() });
             return;
         }
 
@@ -6612,12 +6825,16 @@ app.post('/api/backup/import/prepare', async (req, res, next) => {
         }
 
         if (size > 0) {
-            const disk = await checkDiskSpace(size * BACKUP_DISK_HEADROOM);
+            const required = size * BACKUP_DISK_HEADROOM;
+            let disk = await checkDiskSpace(required, savePath);
+            if (disk.ok && !sameFilesystem(savePath, inlayDir)) {
+                disk = await checkDiskSpace(required, inlayDir);
+            }
             if (!disk.ok) {
                 res.status(507).json({
                     error: 'Insufficient disk space',
                     available: disk.available,
-                    required: size * BACKUP_DISK_HEADROOM,
+                    required,
                 });
                 return;
             }
@@ -6633,8 +6850,8 @@ app.post('/api/backup/import', async (req, res, next) => {
     if(!await checkAuth(req, res)){ return; }
     if (!checkActiveSession(req, res, { replacesData: true })) return;
 
-    if (importInProgress) {
-        res.status(409).json({ error: 'Another import is already in progress' });
+    if (storageBusyMessage()) {
+        res.status(409).json({ error: storageBusyMessage() });
         return;
     }
     importInProgress = true;
@@ -6748,8 +6965,8 @@ const risuAccountImport = createRisuAccountImport({
 });
 
 async function applyRisuAccountEntries(entries, { totalBytes, onProgress }) {
-    if (importInProgress) {
-        throw new AccountImportError('Another import is already in progress', 'ACCOUNT_IMPORT_BUSY', 409);
+    if (storageBusyMessage()) {
+        throw new AccountImportError(storageBusyMessage(), 'ACCOUNT_IMPORT_BUSY', 409);
     }
     importInProgress = true;
     try {
@@ -6850,6 +7067,10 @@ app.post('/api/risu-account/apply', async (req, res, next) => {
 app.post('/api/backup/server/save', async (req, res, next) => {
     if (!await checkAuth(req, res)) { return; }
     if (!checkActiveSession(req, res, { changesData: false })) return;
+    if (storageBusyMessage()) {
+        return res.status(409).json({ error: storageBusyMessage() });
+    }
+    serverBackupInProgress = true;
     try {
         await flushPendingDb();
 
@@ -6974,6 +7195,8 @@ app.post('/api/backup/server/save', async (req, res, next) => {
             res.write(JSON.stringify({ type: 'error', message: error.message }) + '\n');
             res.end();
         }
+    } finally {
+        serverBackupInProgress = false;
     }
 });
 
@@ -7014,8 +7237,8 @@ app.post('/api/backup/server/restore', async (req, res, next) => {
     if (!await checkAuth(req, res)) { return; }
     if (!checkActiveSession(req, res, { replacesData: true })) return;
 
-    if (importInProgress) {
-        res.status(409).json({ error: 'Another import is already in progress' });
+    if (storageBusyMessage()) {
+        res.status(409).json({ error: storageBusyMessage() });
         return;
     }
     importInProgress = true;
@@ -7433,13 +7656,13 @@ app.get('/api/chat-content/:chaId/:chatIndex', async (req, res, next) => {
 app.post('/api/chat-content/:chaId/:chatIndex', async (req, res, next) => {
     if (!await checkAuth(req, res)) { return; }
     if (!checkActiveSession(req, res)) return;
-    if (importInProgress) {
-        return res.status(409).json({ error: 'Another import is already in progress' });
+    if (storageBusyMessage()) {
+        return res.status(409).json({ error: storageBusyMessage() });
     }
     try {
         await queueStorageOperation(async () => {
-            if (importInProgress) {
-                return res.status(409).json({ error: 'Another import is already in progress' });
+            if (storageBusyMessage()) {
+                return res.status(409).json({ error: storageBusyMessage() });
             }
             const chaId = req.params.chaId;
             const chatIndex = parseInt(req.params.chatIndex, 10);
@@ -7512,7 +7735,13 @@ function resolveAllowedMigrationDir(rawPath) {
         return savePath;
     }
     const candidate = path.resolve(trimmed);
-    const rel = path.relative(resolvedServerRoot, candidate);
+    let rel = path.relative(resolvedServerRoot, candidate);
+    if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+        const darwinAlias = getDarwinPrivateAlias(realServerRoot) || getDarwinPrivateAlias(resolvedServerRoot);
+        if (darwinAlias) {
+            rel = path.relative(darwinAlias, candidate);
+        }
+    }
     if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
         return null;
     }
@@ -7623,7 +7852,7 @@ async function importHexFilesFromDir(dirPath) {
     });
     run();
     sessionLock.revokeAll();
-    await fs.rm(inlayDir, { recursive: true, force: true }).catch(() => {});
+    await clearInlayDirectoryContents(inlayDir);
     await migrateInlaysToFilesystem();
 
     writeFileSync(migrationMarkerPath, new Date().toISOString(), 'utf-8');
@@ -7655,7 +7884,7 @@ async function importHexEntries(entries) {
     });
     run();
     sessionLock.revokeAll();
-    await fs.rm(inlayDir, { recursive: true, force: true }).catch(() => {});
+    await clearInlayDirectoryContents(inlayDir);
     await migrateInlaysToFilesystem();
 
     writeFileSync(migrationMarkerPath, new Date().toISOString(), 'utf-8');
@@ -7691,8 +7920,8 @@ app.post('/api/migrate/save-folder/scan', async (req, res, next) => {
 app.post('/api/migrate/save-folder/execute', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res, { replacesData: true })) return;
-    if (importInProgress) {
-        res.status(409).json({ error: 'Another import is already in progress' });
+    if (storageBusyMessage()) {
+        res.status(409).json({ error: storageBusyMessage() });
         return;
     }
     importInProgress = true;
@@ -7724,8 +7953,8 @@ app.post('/api/migrate/save-folder/execute', async (req, res, next) => {
 app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res, { replacesData: true })) return;
-    if (importInProgress) {
-        res.status(409).json({ error: 'Another import is already in progress' });
+    if (storageBusyMessage()) {
+        res.status(409).json({ error: storageBusyMessage() });
         return;
     }
     importInProgress = true;
@@ -9037,40 +9266,19 @@ app.get('/api/db/stats', dbStatsRouteLimiter, async (req, res, next) => {
         };
 
         const disk = await diskFreeStat(saveDir);
-        // Backup destination disk — same as save/ in the default config but
-        // can diverge when the user points backupsDir at a different mount.
-        // Surfaced separately so backup-side warnings target the right disk.
-        // `sameAsSaveDir` is true when both paths land on the same filesystem
-        // (compared by Stat.dev). Dashboard uses this to decide whether to
-        // count file backups against the save/ disk in the storage chart.
         const activeBackupsDir = getBackupsDir();
-        let backupDisk;
-        if (activeBackupsDir === DEFAULT_BACKUPS_DIR) {
-            backupDisk = { ...disk, path: activeBackupsDir, sameAsSaveDir: true };
-        } else {
-            const bDisk = await diskFreeStat(activeBackupsDir);
-            let sameAsSaveDir = false;
-            try {
-                const saveStat = require('fs').statSync(saveDir);
-                const bStat = require('fs').statSync(activeBackupsDir);
-                sameAsSaveDir = saveStat.dev === bStat.dev;
-            } catch { /* non-fatal */ }
-            backupDisk = { ...bDisk, path: activeBackupsDir, sameAsSaveDir };
-        }
-
-        let inlayDisk;
-        if (sameRealPath(inlayDir, DEFAULT_INLAY_DIR)) {
-            inlayDisk = { ...disk, path: inlayDir, sameAsSaveDir: true };
-        } else {
-            const iDisk = await diskFreeStat(inlayDir);
-            let sameAsSaveDir = false;
-            try {
-                const saveStat = require('fs').statSync(saveDir);
-                const iStat = require('fs').statSync(inlayDir);
-                sameAsSaveDir = saveStat.dev === iStat.dev;
-            } catch { /* non-fatal */ }
-            inlayDisk = { ...iDisk, path: inlayDir, sameAsSaveDir };
-        }
+        const bDisk = activeBackupsDir === DEFAULT_BACKUPS_DIR ? disk : await diskFreeStat(activeBackupsDir);
+        const backupDisk = {
+            ...bDisk,
+            path: activeBackupsDir,
+            sameAsSaveDir: activeBackupsDir === DEFAULT_BACKUPS_DIR ? true : sameFilesystem(saveDir, activeBackupsDir),
+        };
+        const iDisk = sameRealPath(inlayDir, DEFAULT_INLAY_DIR) ? disk : await diskFreeStat(inlayDir);
+        const inlayDisk = {
+            ...iDisk,
+            path: inlayDir,
+            sameAsSaveDir: sameRealPath(inlayDir, DEFAULT_INLAY_DIR) ? true : sameFilesystem(saveDir, inlayDir),
+        };
 
         const pageSize = sqliteDb.pragma('page_size', { simple: true });
         const pageCount = sqliteDb.pragma('page_count', { simple: true });
@@ -9456,8 +9664,8 @@ app.post('/api/db/assets/auto-sweep', async (req, res, next) => {
 app.post('/api/db/optimize', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res, { changesData: false })) return;
-    if (importInProgress) {
-        return res.status(409).json({ error: 'Another import is already in progress' });
+    if (storageBusyMessage()) {
+        return res.status(409).json({ error: storageBusyMessage() });
     }
     try {
         const saveDir = path.join(process.cwd(), 'save');
@@ -9787,6 +9995,9 @@ app.get('/api/backup/server/path', async (req, res, next) => {
 app.put('/api/backup/server/path', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res)) return;
+    if (storageBusyMessage()) {
+        return res.status(409).json({ error: storageBusyMessage() });
+    }
     try {
         const checked = validateBackupDirPath(req.body?.path);
         if (checked.error) {
@@ -9795,12 +10006,19 @@ app.put('/api/backup/server/path', async (req, res, next) => {
         const allowedRoot = checked.root;
         const allowedRootPrefix = allowedRoot.endsWith(path.sep) ? allowedRoot : allowedRoot + path.sep;
         const resolved = checked.path;
+        const realTarget = checked.realPath;
         if (resolved !== allowedRoot && !resolved.startsWith(allowedRootPrefix)) {
             return res.status(400).json({ error: 'Invalid backup path' });
         }
-        if (sameRealPath(resolved, inlayDir)) {
+        const inlayReal = resolveRealAncestorPath(inlayDir);
+        if (sameNormalizedPath(resolved, inlayDir) || sameNormalizedPath(realTarget, inlayReal)) {
             return res.status(400).json({
                 error: 'Backup path cannot be the same as the inlay asset directory.',
+            });
+        }
+        if (pathsOverlapLexical(resolved, inlayDir) || pathsOverlapLexical(realTarget, inlayReal)) {
+            return res.status(400).json({
+                error: 'Backup path cannot overlap with the inlay asset storage directory.',
             });
         }
         // Ensure parent exists / target is writable. Create the dir if missing.
@@ -9836,7 +10054,6 @@ app.put('/api/backup/server/path', async (req, res, next) => {
 });
 
 // ── Inlay directory configuration (Issue #126) ───────────────────────────────
-let inlayPathChangeInProgress = false;
 const inlayPathRouteLimiter = rateLimit({
     windowMs: 60 * 1000,
     max: 30,
@@ -9863,109 +10080,172 @@ app.put('/api/inlays/path', inlayPathRouteLimiter, async (req, res, next) => {
         return res.status(403).json({ error: 'Cross-origin request rejected' });
     }
     if (!checkActiveSession(req, res)) return;
-    if (importInProgress || inlayCompressInProgress || inlayPathChangeInProgress) {
-        return res.status(409).json({ error: 'Another storage operation is already in progress' });
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return res.status(400).json({ error: 'Request body must be a JSON object' });
+    }
+    const reset = body.reset === true;
+    let nextRaw = '';
+    if (!reset) {
+        const rawStr = asSingleString(body.path);
+        if (rawStr === null) {
+            return res.status(400).json({ error: 'Path must be a non-empty string' });
+        }
+        if (hasUnsafePathChars(rawStr)) {
+            return res.status(400).json({ error: 'Path contains invalid characters or traversal segments' });
+        }
+        nextRaw = rawStr.trim();
+        if (!nextRaw) {
+            return res.status(400).json({ error: 'Path required' });
+        }
+    }
+    let migrate = true;
+    if (body.migrate !== undefined && body.migrate !== null) {
+        if (typeof body.migrate !== 'boolean') {
+            return res.status(400).json({ error: 'migrate must be a boolean' });
+        }
+        migrate = body.migrate;
+    }
+    const busyMsg = storageBusyMessage();
+    if (busyMsg) {
+        return res.status(409).json({ error: busyMsg });
     }
     inlayPathChangeInProgress = true;
     try {
-        const reset = req.body?.reset === true;
-        const pathInput = reset ? DEFAULT_INLAY_DIR : asSingleString(req.body?.path);
-        const rawPath = typeof pathInput === 'string' ? pathInput.trim() : '';
-        if (!rawPath) {
-            return res.status(400).json({ error: 'Path required' });
-        }
-        // Full validation BEFORE any KV mutation
-        let allowedRoot = path.dirname(path.resolve(DEFAULT_INLAY_DIR));
-        let candidate;
+        const defaultResolved = path.resolve(DEFAULT_INLAY_DIR);
+        const defaultReal = resolveRealAncestorPath(defaultResolved);
+        let allowedRoot;
+        let safeCand;
+        let realCand;
+        let isDefault;
         if (reset) {
-            candidate = path.resolve(DEFAULT_INLAY_DIR);
+            allowedRoot = path.dirname(defaultResolved);
+            safeCand = defaultResolved;
+            realCand = defaultReal;
+            isDefault = true;
         } else {
-            const checked = validateInlayDirPath(rawPath);
+            const checked = validateInlayDirPath(nextRaw);
             if (checked.error) {
                 return res.status(400).json({ error: checked.error });
             }
-            allowedRoot = checked.root;
-            candidate = checked.path;
+            allowedRoot = path.resolve(checked.root);
+            const allowedRootPrefix = allowedRoot.endsWith(path.sep) ? allowedRoot : allowedRoot + path.sep;
+            const candRel = path.relative(allowedRoot, checked.path);
+            if (candRel === '..' || candRel.startsWith('..' + path.sep) || path.isAbsolute(candRel)) {
+                return res.status(400).json({ error: 'Path is not inside an allowed inlay root' });
+            }
+            safeCand = candRel ? path.resolve(allowedRoot, candRel) : allowedRoot;
+            if (safeCand !== allowedRoot && !safeCand.startsWith(allowedRootPrefix)) {
+                return res.status(400).json({ error: 'Path is not inside an allowed inlay root' });
+            }
+            realCand = checked.realPath;
+            isDefault = sameNormalizedPath(safeCand, defaultResolved)
+                || sameNormalizedPath(realCand, defaultReal);
         }
-        const defaultResolved = path.resolve(DEFAULT_INLAY_DIR);
-        const isDefault = reset || sameRealPath(candidate, defaultResolved);
 
-        if (isManagedInlayPath(candidate)) {
-            return res.status(400).json({
-                error: 'Inlay path cannot be inside PocketRisu app files. Choose a separate folder or reset to the default save/inlays folder.',
-            });
-        }
-        if (isRestrictedSystemDir(candidate)) {
-            return res.status(400).json({
-                error: 'Inlay path cannot point to a system or root directory.',
-            });
-        }
-        if (sameRealPath(candidate, getBackupsDir())) {
-            return res.status(400).json({
-                error: 'Inlay path cannot be the same as the server backup directory.',
-            });
-        }
-        // Reject symlinks at the resolved path — anchor via allowlisted root (preserves POCKETRISU_ALLOWED_INLAY_ROOTS and satisfies CodeQL)
-        const candRel = path.relative(allowedRoot, candidate);
-        if (candRel === '..' || candRel.startsWith('..' + path.sep) || path.isAbsolute(candRel)) {
-            return res.status(400).json({ error: 'Path is not inside an allowed inlay root' });
-        }
-        const safeCand = candRel ? path.resolve(allowedRoot, candRel) : allowedRoot;
+        // Reject symlinks or non-directory targets at the anchored path
         try {
-            const st = lstatSync(safeCand);
-            if (st.isSymbolicLink() || !st.isDirectory()) {
+            const st = await fs.lstat(safeCand);
+            if (st.isSymbolicLink()) {
+                return res.status(400).json({ error: 'Inlay path cannot be a symbolic link' });
+            }
+            if (!st.isDirectory()) {
                 return res.status(400).json({ error: 'Path is not a directory' });
             }
-        } catch (e) {
-            if (e?.code !== 'ENOENT') {
-                return res.status(400).json({ error: 'Path is not a directory' });
+        } catch (err) {
+            if (err?.code !== 'ENOENT') {
+                return res.status(400).json({ error: 'Path is not accessible' });
             }
         }
+
+        const activeBackupsDir = getBackupsDir();
+        const backupsReal = resolveRealAncestorPath(activeBackupsDir);
+        if (pathsOverlapLexical(safeCand, activeBackupsDir) || pathsOverlapLexical(realCand, backupsReal)) {
+            return res.status(400).json({
+                error: 'Inlay path cannot overlap with the server backup directory.',
+            });
+        }
+
+        const previous = inlayDir;
+        const prevReal = resolveRealAncestorPath(previous);
+        const sameAsPrevious = sameNormalizedPath(safeCand, previous)
+            || sameNormalizedPath(realCand, prevReal);
+        if (!sameAsPrevious && (pathsOverlapLexical(safeCand, previous) || pathsOverlapLexical(realCand, prevReal))) {
+            return res.status(400).json({
+                error: 'Inlay path cannot be inside or contain the current inlay storage directory.',
+            });
+        }
+
         // Directory creation & write probe
         try {
-            if (!existsSync(safeCand)) {
-                mkdirSync(safeCand, { recursive: true });
-            }
-            const probe = resolvePathInsideDir(safeCand, `.risu-write-probe-${Date.now()}`);
-            writeFileSync(probe, '');
-            unlinkSync(probe);
+            await fs.mkdir(safeCand, { recursive: true });
+            const probe = resolvePathInsideDir(safeCand, `.risu-write-probe-${Date.now()}-${nodeCrypto.randomBytes(4).toString('hex')}`);
+            await fs.writeFile(probe, '');
+            await fs.unlink(probe);
         } catch (e) {
             return res.status(400).json({ error: 'Path is not writable: ' + (e?.message || String(e)) });
         }
 
-        const previous = inlayDir;
-        const isSameDir = sameRealPath(safeCand, previous);
-        const shouldMigrate = req.body?.migrate !== false;
-        let migratedCount = 0;
-        let skippedCount = 0;
-        let cleanupSource = null;
-
-        if (!isSameDir && shouldMigrate) {
-            const migrated = await migrateInlayDirectory(previous, safeCand);
-            migratedCount = migrated.migratedCount;
-            skippedCount = migrated.skippedCount;
-            cleanupSource = migrated.cleanupSource;
+        let migrated = 0;
+        let skipped = 0;
+        let sourcesToCleanup = [];
+        if (!sameAsPrevious && migrate) {
+            const needed = await sumInlayFsBytes();
+            if (needed > 0) {
+                const required = needed + Math.floor(needed / 20);
+                const disk = await diskFreeStat(safeCand);
+                if (disk.free !== null && disk.free < required) {
+                    return res.status(507).json({
+                        error: 'Insufficient disk space at the destination inlay directory',
+                    });
+                }
+            }
+            try {
+                const copied = await copyInlayDirectory(previous, safeCand);
+                migrated = copied.migrated;
+                skipped = copied.skipped;
+                sourcesToCleanup = copied.sources;
+            } catch (copyErr) {
+                return res.status(500).json({
+                    error: `Failed to migrate inlay files: ${copyErr?.message || String(copyErr)}`,
+                });
+            }
         }
 
-        // ALL validation passed — commit KV state
-        if (isDefault) {
-            kvDel(INLAY_PATH_CONFIG_KEY);
-        } else {
-            kvSet(INLAY_PATH_CONFIG_KEY, Buffer.from(safeCand, 'utf-8'));
-        }
+        // Write .migrated_to_fs BEFORE mutating KV so a write failure never
+        // leaves KV pointing at a directory that wasn't committed.
         await fs.writeFile(resolvePathInsideDir(safeCand, '.migrated_to_fs'), new Date().toISOString(), 'utf-8');
+        const previousKv = kvGet(INLAY_PATH_CONFIG_KEY);
+        try {
+            if (isDefault) {
+                kvDel(INLAY_PATH_CONFIG_KEY);
+            } else {
+                kvSet(INLAY_PATH_CONFIG_KEY, Buffer.from(safeCand, 'utf-8'));
+            }
+        } catch (kvErr) {
+            try {
+                if (previousKv) {
+                    kvSet(INLAY_PATH_CONFIG_KEY, previousKv);
+                } else {
+                    kvDel(INLAY_PATH_CONFIG_KEY);
+                }
+            } catch { /* best-effort rollback */ }
+            throw kvErr;
+        }
         inlayDir = safeCand;
-        writeInlayPathMarker(safeCand);
-        if (cleanupSource) {
-            await cleanupSource();
+        writeInlayPathMarker(safeCand, isDefault);
+        if (!sameAsPrevious && migrate) {
+            await cleanupMigratedInlaySource(previous, sourcesToCleanup);
         }
         res.json({
-            path: inlayDir,
+            path: safeCand,
             previous,
             default: DEFAULT_INLAY_DIR,
             isDefault,
-            migratedCount,
-            skippedCount,
+            migrated,
+            skipped,
+            migratedCount: migrated,
+            skippedCount: skipped,
         });
     } catch (err) {
         next(err);
@@ -9976,15 +10256,14 @@ app.put('/api/inlays/path', inlayPathRouteLimiter, async (req, res, next) => {
 
 // ── Inlay bulk compression endpoint ──────────────────────────────────────────
 const COMPRESS_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'bmp']);
-let inlayCompressInProgress = false;
 
 app.post('/api/inlays/compress', sessionAuthMiddleware, async (req, res) => {
     if (!isSameHostBrowserRequest(req)) {
         return res.status(403).json({ error: 'Cross-origin request rejected' });
     }
     if (!checkActiveSession(req, res)) return;
-    if (inlayCompressInProgress || importInProgress || inlayPathChangeInProgress) {
-        return res.status(409).json({ error: 'Inlay compression or import is already in progress' });
+    if (storageBusyMessage()) {
+        return res.status(409).json({ error: storageBusyMessage() });
     }
     inlayCompressInProgress = true;
     const rawQuality = Number(req.body?.quality);
@@ -10071,6 +10350,7 @@ app.post('/api/inlays/compress', sessionAuthMiddleware, async (req, res) => {
 
 // ── Public stats proxy ───────────────────────────────────────────────────────
 app.get('/api/public-stats', async (req, res) => {
+    if (PUBLIC_STATS_DISABLED) return res.json({ disabled: true });
     try {
         const r = await fetch(PUBLIC_STATS_URL);
         if (!r.ok) { res.status(r.status).json({ error: 'upstream error' }); return; }

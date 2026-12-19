@@ -1,0 +1,83 @@
+# ------------------------------------------------------------------------------------------
+
+FROM node:24-slim AS frontend
+WORKDIR /app
+ENV PNPM_HOME="/pnpm"
+ENV PATH="$PNPM_HOME:$PATH"
+
+RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ && rm -rf /var/lib/apt/lists/*
+RUN corepack enable && corepack install --global pnpm@10.34.1
+
+COPY package.json pnpm-lock.yaml .npmrc ./
+COPY patches ./patches
+RUN --mount=type=cache,id=pnpm,target=/pnpm/store pnpm install --frozen-lockfile
+
+COPY index.html tsconfig.json tsconfig.node.json vite.config.ts version.json ./
+COPY src ./src
+COPY public ./public
+COPY assets ./assets
+COPY i18n ./i18n
+COPY util ./util
+COPY server/node/splitChats.mjs ./server/node/splitChats.mjs
+ENV NODE_OPTIONS="--max-old-space-size=4096"
+RUN pnpm build
+
+# ------------------------------------------------------------------------------------------
+
+FROM rust:1-bookworm AS rust-builder
+ARG TARGETARCH
+WORKDIR /app
+COPY server/rust ./server/rust
+RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=rust-target-${TARGETARCH},sharing=locked,target=/app/server/rust/target \
+    cargo build --release --locked --manifest-path server/rust/Cargo.toml --workspace \
+    && mkdir -p /out \
+    && cp /app/server/rust/target/release/pocketrisu-server /app/server/rust/target/release/pocketrisu-backup /out/
+
+# ------------------------------------------------------------------------------------------
+
+FROM debian:bookworm-slim AS runtime
+ARG TARGETARCH
+ARG CLOUDFLARED_VERSION=2026.12.1
+ARG CLOUDFLARED_SHA256_AMD64=0b11d07d65a43a66da5f9a883a8defe8aa5da0d69b4cfcf461601cd32cbf7657
+ARG CLOUDFLARED_SHA256_ARM64=b577984c074b37547753266775915340caf31b43893d26f62093bec172b89ae9
+WORKDIR /app
+
+RUN set -eu \
+    && case "${TARGETARCH:-}" in \
+        amd64) CLOUDFLARED_SHA256="${CLOUDFLARED_SHA256_AMD64}" ;; \
+        arm64) CLOUDFLARED_SHA256="${CLOUDFLARED_SHA256_ARM64}" ;; \
+        *) echo "Unsupported TARGETARCH: ${TARGETARCH:-}" >&2; exit 1 ;; \
+       esac \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends curl ca-certificates \
+    && curl -fsSL "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-${TARGETARCH}" \
+       -o /usr/local/bin/cloudflared \
+    && echo "${CLOUDFLARED_SHA256}  /usr/local/bin/cloudflared" | sha256sum -c - \
+    && chmod +x /usr/local/bin/cloudflared \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --create-home pocketrisu
+
+COPY package.json .
+COPY --from=frontend /app/dist ./dist
+COPY --from=rust-builder /out/pocketrisu-server /app/pocketrisu-server
+COPY --from=rust-builder /out/pocketrisu-backup /app/pocketrisu-backup
+COPY scripts/docker/rust-entrypoint.sh /app/docker-entrypoint.sh
+
+RUN mkdir -p /app/save /app/backups \
+    && chown -R pocketrisu:pocketrisu /app/save /app/backups \
+    && chmod +x /app/docker-entrypoint.sh
+
+ENV HOST=0.0.0.0
+ENV PORT=6001
+ENV POCKETRISU_ALLOW_NON_LOOPBACK=true
+ENV POCKETRISU_APP_DIR=/app
+ENV POCKETRISU_DEPLOYMENT_TYPE=docker
+ENV SQLITE_TMPDIR=/app/save
+
+EXPOSE 6001
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 CMD ["sh", "-c", "curl -fsS \"http://127.0.0.1:${PORT:-6001}/healthz\" || curl -fsSk \"https://127.0.0.1:${PORT:-6001}/healthz\""]
+
+ENTRYPOINT ["/app/docker-entrypoint.sh"]
+CMD ["/app/pocketrisu-server", "--dist", "/app/dist", "--save", "/app/save"]

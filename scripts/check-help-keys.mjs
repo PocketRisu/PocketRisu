@@ -25,6 +25,7 @@
  * See `.agent/notes/help-audit/` (workspace) and `.agent/guide/ui.md` for context.
  */
 
+import { readdirSync } from 'node:fs'
 import { readFile, readdir } from 'node:fs/promises'
 import { join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -35,10 +36,18 @@ const HELP_EN = 'src/lang/help.en.ts'
 const HELP_KO = 'src/lang/help.ko.ts'
 const SCAN_DIRS = ['src']
 const SCAN_EXTS = ['.ts', '.svelte']
+const isDuplicateCopy = (name) => / \(\d+\)\./.test(name)
+
 // Files that intentionally define the keys themselves — exclude from
-// "reference scan". Otherwise every help.en.ts entry counts as referencing
+// "reference scan". Otherwise every help.<lang>.ts entry counts as referencing
 // itself.
-const SELF_FILES = new Set([HELP_EN, HELP_KO])
+const SELF_FILES = new Set([
+    HELP_EN,
+    HELP_KO,
+    ...readdirSync(join(ROOT, 'src', 'lang'))
+        .filter((name) => /^help\.[^/]+\.ts$/.test(name) && !isDuplicateCopy(name))
+        .map((name) => `src/lang/${name}`),
+])
 
 const args = process.argv.slice(2)
 const strict = args.includes('--strict')
@@ -110,7 +119,7 @@ async function* walkSource(dir) {
             // Skip irrelevant trees
             if (['node_modules', '.svelte-kit', 'dist', 'build', '.git'].includes(e.name)) continue
             yield* walkSource(path)
-        } else if (SCAN_EXTS.some((ext) => e.name.endsWith(ext))) {
+        } else if (!isDuplicateCopy(e.name) && SCAN_EXTS.some((ext) => e.name.endsWith(ext))) {
             yield path
         }
     }
@@ -121,7 +130,7 @@ async function collectReferences() {
     const refs = new Map()
     for (const scanDir of SCAN_DIRS) {
         for await (const filePath of walkSource(join(ROOT, scanDir))) {
-            const rel = relative(ROOT, filePath)
+            const rel = relative(ROOT, filePath).replaceAll('\\', '/')
             if (SELF_FILES.has(rel)) continue
             const text = await readFile(filePath, 'utf8')
             const lines = text.split('\n')

@@ -1,0 +1,94 @@
+{
+  "id": "openrouter:qwen4-35b-a3b",
+  "version": 1,
+  "updatedAt": 1797075345920,
+  "displayName": "Qwen4 35B A3B",
+  "displayNameI18n": {
+    "ko": "Qwen4 35B A3B"
+  },
+  "providerBaseId": "openrouter",
+  "description": "Qwen4 35B A3B via OpenRouter (qwen/qwen4-35b-a3b).",
+  "descriptionI18n": {
+    "ko": "Qwen4 35B A3B (OpenRouter, qwen/qwen4-35b-a3b)."
+  },
+  "tags": [
+    "openrouter",
+    "qwen"
+  ],
+  "sortOrder": 562,
+  "modelId": "qwen/qwen4-35b-a3b",
+  "endpoint": {
+    "kind": "static",
+    "url": "https://openrouter.ai/api/v1/chat/completions"
+  },
+  "auth": {
+    "kind": "bearer",
+    "fields": [
+      "apiKey"
+    ]
+  },
+  "defaults": {},
+  "schema": [
+    {
+      "key": "reasoning_effort",
+      "type": "string",
+      "label": "Reasoning Effort",
+      "enum": [
+        {
+          "value": "none",
+          "label": "None"
+        },
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        },
+        {
+          "value": "xhigh",
+          "label": "Extra High"
+        }
+      ],
+      "mapsTo": {
+        "target": "body",
+        "path": "reasoning.effort"
+      }
+    }
+  ],
+  "uiSchema": {
+    "groups": [],
+    "fields": [
+      {
+        "key": "top_a",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 6
+      }
+    ]
+  },
+  "capabilities": [
+    "streaming",
+    "reasoning",
+    "vision",
+    "tools",
+    "json"
+  ],
+  "sourceUrls": [
+    "https://openrouter.ai/api/v1/models",
+    "https://openrouter.ai/docs",
+    "https://openrouter.ai/qwen/qwen4-35b-a3b"
+  ],
+  "limits": {
+    "known": true,
+    "contextWindowTokens": 1048576,
+    "maxOutputTokens": 65536,
+    "sourceUrls": [
+      "https://openrouter.ai/api/v1/models"
+    ]
+  },
+  "recommendedTokenizer": "tik",
+  "profileStatus": "current"
+}

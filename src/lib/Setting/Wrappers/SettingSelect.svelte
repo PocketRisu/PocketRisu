@@ -49,7 +49,7 @@
 {#if ctx.layout === 'row'}
     <SettingRowLayout {item}>
         {#snippet control()}
-            <SelectInput className="w-48" size="sm" bind:value={localValue}>
+            <SelectInput className="w-full" size="sm" bind:value={localValue}>
                 {#each processedOptions as opt}
                     <OptionInput value={opt.value}>
                         {opt.labelKey ? (language as any)[opt.labelKey] : opt.label}

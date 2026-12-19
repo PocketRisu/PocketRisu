@@ -1,0 +1,86 @@
+{
+  "id": "vercel:qwen4-max",
+  "version": 1,
+  "updatedAt": 1797075345920,
+  "displayName": "Qwen4 Max",
+  "displayNameI18n": {
+    "ko": "Qwen4 Max"
+  },
+  "providerBaseId": "vercel",
+  "description": "Qwen4 Max via Vercel AI Gateway (alibaba/qwen4-max).",
+  "descriptionI18n": {
+    "ko": "Qwen4 Max (Vercel AI Gateway, alibaba/qwen4-max)."
+  },
+  "tags": [
+    "vercel",
+    "qwen"
+  ],
+  "sortOrder": 600,
+  "modelId": "alibaba/qwen4-max",
+  "endpoint": {
+    "kind": "static",
+    "url": "https://ai-gateway.vercel.sh/v1/chat/completions"
+  },
+  "auth": {
+    "kind": "bearer",
+    "fields": [
+      "apiKey"
+    ]
+  },
+  "defaults": {},
+  "schema": [
+    {
+      "key": "reasoning_effort",
+      "type": "string",
+      "label": "Reasoning Effort",
+      "enum": [
+        {
+          "value": "none",
+          "label": "None"
+        },
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        },
+        {
+          "value": "xhigh",
+          "label": "Extra High"
+        }
+      ],
+      "mapsTo": {
+        "target": "body",
+        "path": "reasoning.effort"
+      }
+    }
+  ],
+  "uiSchema": {
+    "groups": [],
+    "fields": []
+  },
+  "capabilities": [
+    "streaming",
+    "reasoning",
+    "vision",
+    "tools",
+    "json"
+  ],
+  "sourceUrls": [
+    "https://ai-gateway.vercel.sh/v1/models",
+    "https://vercel.com/docs/ai-gateway",
+    "https://vercel.com/docs/ai-gateway/sdks-and-apis/openai-chat-completions/reasoning"
+  ],
+  "limits": {
+    "known": true,
+    "contextWindowTokens": 1000000,
+    "maxOutputTokens": 384000,
+    "sourceUrls": [
+      "https://ai-gateway.vercel.sh/v1/models"
+    ]
+  },
+  "recommendedTokenizer": "tik",
+  "profileStatus": "current"
+}

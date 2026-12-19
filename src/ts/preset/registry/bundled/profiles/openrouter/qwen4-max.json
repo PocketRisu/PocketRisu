@@ -1,0 +1,108 @@
+{
+  "id": "openrouter:qwen4-max",
+  "version": 1,
+  "updatedAt": 1797075345920,
+  "displayName": "Qwen4 Max",
+  "displayNameI18n": {
+    "ko": "Qwen4 Max"
+  },
+  "providerBaseId": "openrouter",
+  "description": "Qwen4 Max via OpenRouter (qwen/qwen4-max).",
+  "descriptionI18n": {
+    "ko": "Qwen4 Max (OpenRouter, qwen/qwen4-max)."
+  },
+  "tags": [
+    "openrouter",
+    "qwen"
+  ],
+  "sortOrder": 561,
+  "modelId": "qwen/qwen4-max",
+  "endpoint": {
+    "kind": "static",
+    "url": "https://openrouter.ai/api/v1/chat/completions"
+  },
+  "auth": {
+    "kind": "bearer",
+    "fields": [
+      "apiKey"
+    ]
+  },
+  "defaults": {},
+  "schema": [
+    {
+      "key": "reasoning_effort",
+      "type": "string",
+      "label": "Reasoning Effort",
+      "enum": [
+        {
+          "value": "none",
+          "label": "None"
+        },
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        },
+        {
+          "value": "xhigh",
+          "label": "Extra High"
+        }
+      ],
+      "mapsTo": {
+        "target": "body",
+        "path": "reasoning.effort"
+      }
+    }
+  ],
+  "uiSchema": {
+    "groups": [],
+    "fields": [
+      {
+        "key": "min_p",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 5
+      },
+      {
+        "key": "top_a",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 6
+      },
+      {
+        "key": "repetition_penalty",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 9
+      }
+    ]
+  },
+  "capabilities": [
+    "streaming",
+    "reasoning",
+    "vision",
+    "tools",
+    "json"
+  ],
+  "sourceUrls": [
+    "https://openrouter.ai/api/v1/models",
+    "https://openrouter.ai/docs",
+    "https://openrouter.ai/qwen/qwen4-max"
+  ],
+  "limits": {
+    "known": true,
+    "contextWindowTokens": 1000000,
+    "maxOutputTokens": 131072,
+    "sourceUrls": [
+      "https://openrouter.ai/api/v1/models"
+    ]
+  },
+  "recommendedTokenizer": "tik",
+  "profileStatus": "current"
+}

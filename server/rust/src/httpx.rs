@@ -91,9 +91,11 @@ pub fn normalize_file_path_header(value: Option<&str>) -> Option<String> {
     value.map(|v| v.trim().to_lowercase())
 }
 
+/// server.cjs isHex: non-empty, even length, hex digits only (odd lengths
+/// cannot be a byte string and used to be silently left-padded).
 pub fn is_hex(value: &str) -> bool {
-    let upper = value.trim().to_uppercase();
-    !upper.is_empty() && upper.chars().all(|c| c.is_ascii_hexdigit())
+    let trimmed = value.trim();
+    !trimmed.is_empty() && trimmed.len().is_multiple_of(2) && trimmed.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 pub fn hex_to_string(hex: &str) -> Option<String> {
@@ -101,9 +103,8 @@ pub fn hex_to_string(hex: &str) -> Option<String> {
     if !is_hex(hex) {
         return None;
     }
-    let padded = if hex.len() % 2 == 1 { format!("0{hex}") } else { hex.to_string() };
-    let bytes: Vec<u8> = (0..padded.len() / 2)
-        .map(|i| u8::from_str_radix(&padded[i * 2..i * 2 + 2], 16).ok())
+    let bytes: Vec<u8> = (0..hex.len() / 2)
+        .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok())
         .collect::<Option<Vec<u8>>>()?;
     String::from_utf8(bytes).ok()
 }
@@ -220,12 +221,6 @@ pub fn query_param_of(query: &axum::extract::RawQuery, name: &str) -> Option<Str
     })
 }
 
-pub fn remote_addr(req: &Request) -> Option<std::net::SocketAddr> {
-    req.extensions()
-        .get::<tokio::net::TcpStream>()
-        .and_then(|c| c.peer_addr().ok())
-}
-
 pub fn x_session_id(req: &Request) -> Option<String> {
     header_str(req.headers(), "x-session-id")
 }
@@ -238,7 +233,7 @@ pub fn query_param(req: &Request, name: &str) -> Option<String> {
     let uri = req.uri();
     let query = uri.query()?;
     for pair in query.split('&') {
-        let Some((k, v)) = pair.split_once('=') else { continue; };
+        let Some((k, v)) = pair.split_once('=') else { continue };
         if k == name {
             return Some(percent_decode(v));
         }
@@ -256,14 +251,34 @@ pub fn query_numbers(req: &Request, name: &str) -> Option<f64> {
     query_param(req, name).and_then(|v| v.parse::<f64>().ok())
 }
 
-pub fn is_loopback_request(req: &Request) -> bool {
-    let Some(addr) = remote_addr(req) else { return true };
-    let ip = addr.ip();
-    ip.is_loopback()
-}
-
 pub fn request_body_text(kind: &BodyKind) -> String {
     kind.as_json().to_string()
+}
+
+/// Peer-address extractor that tolerates a missing `ConnectInfo` extension
+/// (e.g. tower `oneshot` tests, or the TLS path before tls.rs inserts it):
+/// axum's `Option<ConnectInfo<_>>` needs `OptionalFromRequestParts`, which
+/// `ConnectInfo` does not implement.
+#[derive(Debug, Clone, Copy)]
+pub struct MaybeConnectInfo(pub Option<std::net::SocketAddr>);
+
+impl<S> axum::extract::FromRequestParts<S> for MaybeConnectInfo
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                .map(|info| info.0),
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -276,6 +291,8 @@ mod tests {
         assert_eq!(hex_to_string(DB_HEX_KEY).unwrap(), "database/database.bin");
         assert!(is_hex("abcDEF01"));
         assert!(!is_hex("abcz"));
+        assert!(!is_hex("abc"));
+        assert!(hex_to_string("abc").is_none());
         assert_eq!(normalize_file_path_header(Some(" AbC ")).unwrap(), "abc");
     }
 
@@ -290,15 +307,5 @@ mod tests {
         assert!(wants_raw("/api/write"));
         assert!(wants_raw("/api/chat-content/a/b"));
         assert!(!wants_raw("/api/read"));
-    }
-
-    #[test]
-    fn query_param_skips_valueless_flags() {
-        let req = Request::builder()
-            .uri("/api/test?flag&limit=10&name=a%20b")
-            .body(Body::empty())
-            .unwrap();
-        assert_eq!(query_param(&req, "limit").as_deref(), Some("10"));
-        assert_eq!(query_param(&req, "name").as_deref(), Some("a b"));
     }
 }

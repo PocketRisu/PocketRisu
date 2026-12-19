@@ -1,0 +1,64 @@
+{
+  "id": "nanogpt:solar-mini-45",
+  "version": 1,
+  "updatedAt": 1797075345920,
+  "displayName": "Solar Mini 4.5",
+  "displayNameI18n": {
+    "ko": "Solar Mini 4.5"
+  },
+  "providerBaseId": "nanogpt",
+  "description": "Solar Mini 4.5 via NanoGPT (upstage/solar-mini-4-5).",
+  "descriptionI18n": {
+    "ko": "Solar Mini 4.5 (NanoGPT, upstage/solar-mini-4-5)."
+  },
+  "tags": [
+    "nanogpt",
+    "upstage",
+    "solar"
+  ],
+  "sortOrder": 560,
+  "modelId": "upstage/solar-mini-4-5",
+  "endpoint": {
+    "kind": "static",
+    "url": "https://nano-gpt.com/api/v1/chat/completions"
+  },
+  "auth": {
+    "kind": "bearer",
+    "fields": [
+      "apiKey"
+    ]
+  },
+  "defaults": {},
+  "schema": [],
+  "uiSchema": {
+    "groups": [],
+    "fields": [
+      {
+        "key": "reasoning_effort",
+        "widget": "combobox",
+        "visibility": "hidden",
+        "group": "reasoning",
+        "order": 1
+      }
+    ]
+  },
+  "capabilities": [
+    "streaming",
+    "tools",
+    "json"
+  ],
+  "sourceUrls": [
+    "https://nano-gpt.com/api/v1/models?detailed=true",
+    "https://nano-gpt.com/docs"
+  ],
+  "limits": {
+    "known": true,
+    "contextWindowTokens": 524288,
+    "maxOutputTokens": 131072,
+    "sourceUrls": [
+      "https://nano-gpt.com/api/v1/models?detailed=true"
+    ]
+  },
+  "recommendedTokenizer": "tik",
+  "profileStatus": "current"
+}

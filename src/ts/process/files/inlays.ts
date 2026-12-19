@@ -3,7 +3,7 @@ import { getImageType } from "src/ts/media";
 import { getDatabase } from "../../storage/database.svelte";
 import { getModelInfo, LLMFlags, LLMFormat } from "src/ts/model/modellist";
 import { asBuffer } from "../../util";
-import { NodeStorage } from "../../storage/nodeStorage";
+import type { NodeStorage } from "../../storage/nodeStorage";
 import { forageStorage } from "../../globalApi.svelte";
 import {
     type InlayAssetMeta,
@@ -166,8 +166,6 @@ export function __resetInlayStorageForTest(): void {
 // ── NodeInlayStorage ──
 
 class NodeInlayStorage {
-    private nodeStorage = new NodeStorage()
-
     private serverKey(id: string): string {
         return `${INLAY_PREFIX}${id}`
     }
@@ -210,7 +208,7 @@ class NodeInlayStorage {
 
     async setItem(id: string, asset: InlayAsset): Promise<void> {
         const bytes = await this.serializeAsset(asset)
-        await this.nodeStorage.setItem(this.serverKey(id), bytes)
+        await forageStorage.setItem(this.serverKey(id), bytes)
         lruSet(id, toCoreInlayAsset(asset))
     }
 
@@ -221,7 +219,7 @@ class NodeInlayStorage {
 
         // 2. Fetch from server
         try {
-            const buf = await this.nodeStorage.getItem(this.serverKey(id))
+            const buf = await forageStorage.getItem(this.serverKey(id))
             if (!buf || buf.length === 0) return null
             const asset = this.deserializeAsset(buf)
             lruSet(id, toCoreInlayAsset(asset))
@@ -233,7 +231,7 @@ class NodeInlayStorage {
 
     async removeItem(id: string): Promise<void> {
         try {
-            await this.nodeStorage.removeItem(this.serverKey(id))
+            await forageStorage.removeItem(this.serverKey(id))
             lruDelete(id)
         } catch {
             // ignore if not found
@@ -241,18 +239,18 @@ class NodeInlayStorage {
     }
 
     async keys(): Promise<string[]> {
-        const allKeys = await this.nodeStorage.keys(INLAY_PREFIX)
+        const allKeys = await forageStorage.keys(INLAY_PREFIX)
         return allKeys.map(k => k.replace(INLAY_PREFIX, ''))
     }
 
     async iterate<T, U>(callback: (value: T, key: string, iterationNumber: number) => U): Promise<U> {
-        const allKeys = await this.nodeStorage.keys(INLAY_PREFIX)
+        const allKeys = await forageStorage.keys(INLAY_PREFIX)
         let result: U
         let i = 0
         for (const decodedKey of allKeys) {
             const id = decodedKey.replace(INLAY_PREFIX, '')
             try {
-                const buf = await this.nodeStorage.getItem(decodedKey)
+                const buf = await forageStorage.getItem(decodedKey)
                 if (buf && buf.length > 0) {
                     const asset = this.deserializeAsset(buf)
                     result = callback(asset as unknown as T, id, i)
@@ -269,20 +267,18 @@ class NodeInlayStorage {
 // ── NodeInlayInfoStorage ──
 
 class NodeInlayInfoStorage {
-    private nodeStorage = new NodeStorage()
-
     private serverKey(id: string): string {
         return `${INLAY_INFO_PREFIX}${id}`
     }
 
     async setItem(id: string, info: InlayExplorerInfo): Promise<void> {
         const bytes = new TextEncoder().encode(JSON.stringify(info))
-        await this.nodeStorage.setItem(this.serverKey(id), bytes)
+        await forageStorage.setItem(this.serverKey(id), bytes)
     }
 
     async getItem<T>(id: string): Promise<T | null> {
         try {
-            const buf = await this.nodeStorage.getItem(this.serverKey(id))
+            const buf = await forageStorage.getItem(this.serverKey(id))
             if (!buf || buf.length === 0) return null
             return JSON.parse(new TextDecoder().decode(buf)) as T
         } catch {
@@ -294,7 +290,7 @@ class NodeInlayInfoStorage {
         const result: Record<string, T> = {}
         if (!Array.isArray(ids) || ids.length === 0) return result
         try {
-            const rows = await this.nodeStorage.getItems(ids.map((id) => this.serverKey(id)))
+            const rows = await forageStorage.getItems(ids.map((id) => this.serverKey(id)))
             for (const row of rows) {
                 try {
                     const id = row.key.replace(INLAY_INFO_PREFIX, '')
@@ -311,7 +307,7 @@ class NodeInlayInfoStorage {
 
     async removeItem(id: string): Promise<void> {
         try {
-            await this.nodeStorage.removeItem(this.serverKey(id))
+            await forageStorage.removeItem(this.serverKey(id))
         } catch {
             // ignore if not found
         }
@@ -412,11 +408,13 @@ function getSafeCharacterName(name: unknown, fallbackId: string, index: number):
 
 export async function postInlayAsset(img: { name: string, data: Uint8Array }) {
     const extention = img.name.split('.').at(-1)
-    const imgObj = new Image()
-
     if (inlayImageExts.includes(extention)) {
-        imgObj.src = URL.createObjectURL(new Blob([asBuffer(img.data)], { type: `image/${extention}` }))
-        return await writeInlayImage(imgObj, { name: img.name, ext: extention })
+        const src = URL.createObjectURL(new Blob([asBuffer(img.data)], { type: `image/${extention}` }))
+        try {
+            return await writeInlayImageFromSrc(src, img.name)
+        } finally {
+            URL.revokeObjectURL(src)
+        }
     }
 
     if (inlayAudioExts.includes(extention)) {
@@ -445,8 +443,8 @@ export async function writeInlayImage(imgObj: HTMLImageElement, arg: { name?: st
         throw new Error('Canvas 2D context is unavailable')
     }
     await new Promise((resolve, reject) => {
-        imgObj.onload = () => {
-            // A throw inside this callback would otherwise leave the promise pending forever.
+        const prevOnError = imgObj.onerror
+        const finishDraw = () => {
             try {
                 drawHeight = imgObj.height
                 drawWidth = imgObj.width
@@ -464,6 +462,24 @@ export async function writeInlayImage(imgObj: HTMLImageElement, arg: { name?: st
             } catch (error) {
                 reject(error)
             }
+        }
+        imgObj.onload = () => {
+            imgObj.onload = null
+            imgObj.onerror = prevOnError
+            finishDraw()
+        }
+        imgObj.onerror = (event) => {
+            imgObj.onload = null
+            imgObj.onerror = prevOnError
+            if (typeof prevOnError === 'function') {
+                prevOnError.call(imgObj, event)
+            }
+            reject(new Error('Failed to decode inlay image'))
+        }
+        if (imgObj.complete && imgObj.naturalWidth > 0) {
+            imgObj.onload = null
+            imgObj.onerror = prevOnError
+            finishDraw()
         }
     })
     const db = getDatabase()
@@ -547,6 +563,13 @@ export async function getInlayAsset(id: string) {
         await getInlayInfoStorage().setItem(id, buildInlayExplorerInfo(toCoreInlayAsset(img)))
     }
     return { ...toCoreInlayAsset(img), data }
+}
+
+// Keep the additional metadata read off the chat rendering path.
+export async function getInlayAssetForPlugin(id: string) {
+    const [asset, meta] = await Promise.all([getInlayAsset(id), getInlayMeta(id)])
+    if (!asset || !(meta?.createdAt > 0)) return asset
+    return { ...asset, created: meta.createdAt }
 }
 
 // Returns with Blob
@@ -805,15 +828,16 @@ export async function reencodeImage(img: Uint8Array) {
     if (getImageType(img) === 'PNG') return img
     const canvas = document.createElement('canvas')
     const imgObj = new Image()
-    imgObj.src = URL.createObjectURL(new Blob([asBuffer(img)], { type: `image/png` }))
-    await imgObj.decode()
-    let drawHeight = imgObj.height
-    let drawWidth = imgObj.width
-    canvas.width = drawWidth
-    canvas.height = drawHeight
-    const ctx = canvas.getContext('2d')
-    ctx.drawImage(imgObj, 0, 0, drawWidth, drawHeight)
-    const b64 = canvas.toDataURL('image/png').split(',')[1]
-    const b = Buffer.from(b64, 'base64')
-    return b
+    const src = URL.createObjectURL(new Blob([asBuffer(img)], { type: 'image/png' }))
+    try {
+        imgObj.src = src
+        await imgObj.decode()
+        canvas.width = imgObj.width
+        canvas.height = imgObj.height
+        const ctx = canvas.getContext('2d')
+        ctx.drawImage(imgObj, 0, 0, imgObj.width, imgObj.height)
+        return Buffer.from(canvas.toDataURL('image/png').split(',')[1], 'base64')
+    } finally {
+        URL.revokeObjectURL(src)
+    }
 }

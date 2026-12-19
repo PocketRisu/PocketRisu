@@ -4,7 +4,7 @@ Native Tauri 2 client shells for connecting **macOS**, **Windows**, and **Androi
 
 ## Architecture: 1 Central Backend + Multi-Platform Clients
 
-All user data (SQLite database, characters, chats, assets, password auth, backups, and AI model jobs) lives on your self-hosted PocketRisu Node backend (`server/node/server.cjs`). Each client app embeds the Svelte frontend (`dist/`) and starts an in-process Rust `axum` loopback bridge (`127.0.0.1:31000..46999`) that proxies `/api/*`, `/proxy*`, `/hub-proxy/*`, SSE streams, and WebSockets to the configured backend URL:
+All user data (SQLite database, characters, chats, assets, password auth, backups, and AI model jobs) lives on your self-hosted PocketRisu backend (`server/node/server.cjs`, or the wire-compatible Rust server `pocketrisu-server` in `server/rust`). Each client app embeds the Svelte frontend (`dist/`) and starts an in-process Rust `axum` loopback bridge (`127.0.0.1:31000..46999`) that proxies `/api/*`, `/proxy*`, `/hub-proxy/*`, SSE streams, and WebSockets to the configured backend URL:
 
 - **Stable Per-Backend Loopback Origins & Cookie Isolation**: Each backend URL gets a deterministic loopback port and `__pr_<hash>_` cookie namespace so `localStorage`, IndexedDB, and session cookies stay isolated across multiple servers.
 - **No Native Local Database**: Client apps do not embed SQLite or run local Node processes; connecting another device to the same backend shares the exact same library and active generations.
@@ -13,16 +13,23 @@ All user data (SQLite database, characters, chats, assets, password auth, backup
   - Inside the app, open **Settings → Remote Access → Backend Server Settings** (or the **Backend Server Settings** button on login/connection error dialogs) at any time to switch servers. On desktop, **PocketRisu → Backend Settings…** in the menu bar also opens it.
 - **Android Downloads**: Server exports (e.g. `/api/backup/export`) and client-generated exports (`.charx`, `.risum`, `.risup`, `.json`, staged via same-origin `/__client/download`) stream natively into Android `Downloads` via `MainActivity.kt`.
 
-> **Note**: The experimental Rust server prototype (`server/rust`) currently only serves `/healthz` and static files, returning `404` for `/api/*`. Connect client apps to `server/node/server.cjs` (via `pnpm runserver`, Docker, or a portable release).
+> **Note**: Two wire-compatible server implementations are maintained: `server/node/server.cjs` (`pnpm runserver`) and the Rust `pocketrisu-server` (`server/rust`, `pnpm build:rust` then `pnpm runserver:rust`). **Both implement the full PocketRisu application API** (password/JWT auth and sessions, SQLite storage, character/chat/asset routes, backups, update and tunnel endpoints, AI model jobs, proxy streams, SSE and WebSockets) and are verified against the same compatibility suite (`test/compat/`, `POCKETRISU_RUST_SERVER=1 pnpm test:compat`). Older `pocketrisu-server` prototype builds served only `/healthz` and static files; those legacy binaries are what the setup page reports as a "limited" backend. Connect client apps to either current backend (also available via Docker or a portable release).
 
 ---
 
 ## 1. Central Backend Server Setup
 
-Start the PocketRisu Node backend on your host machine or server (binds all interfaces on port `6001` by default; optional `HOST` env var restricts binding):
+Start the PocketRisu backend on your host machine or server (binds all interfaces on port `6001` by default; optional `HOST` env var restricts binding):
 
 ```sh
 corepack pnpm run runserver
+```
+
+The Rust implementation serves the same API and the same `save/` directory (it binds `127.0.0.1:16177` by default; pass `--host`/`--port`/`--save`, `--allow-non-loopback` for LAN or Docker binds, and `--tls-cert`/`--tls-key` for HTTPS):
+
+```sh
+corepack pnpm run build:rust     # builds server/rust (pocketrisu-server)
+corepack pnpm run runserver:rust # serves http://127.0.0.1:16177
 ```
 
 At startup the server prints its local and LAN addresses (for example `http://192.168.x.x:6001/`). You can also inspect and copy the detected **Local Network (Same Wi-Fi / LAN)** URLs or start a **Cloudflare Quick Tunnel** from **Settings → Remote Access**.

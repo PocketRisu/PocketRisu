@@ -79,6 +79,8 @@
         'data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95';
 </script>
 
+<!--Synchronous unmount: bits-ui gates Dialog.Portal teardown on requestAnimationFrame exit-animation detection, which never fires in a paused Tauri WKWebView (dialogs stuck open forever). No animation plugin is installed, so destroying the whole root when open === false loses nothing; ScrollLock/focus-restore cleanups still run on destroy. -->
+{#if open}
 <Dialog.Root bind:open {onOpenChange}>
     <Dialog.Portal>
         <Dialog.Overlay
@@ -133,3 +135,4 @@
         </Dialog.Content>
     </Dialog.Portal>
 </Dialog.Root>
+{/if}

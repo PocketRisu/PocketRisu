@@ -1166,8 +1166,25 @@ describe('model-jobs security and WS heartbeat', () => {
         }
     })
 
-    it('persists decoupledStreaming and escapeOutput flags on model jobs', async () => {
+    it('migrates legacy schema and persists decoupledStreaming and escapeOutput flags', async () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-jobs-flags-'))
+        const Database = require('better-sqlite3')
+        const legacyDb = new Database(path.join(dir, 'model-jobs.db'))
+        legacyDb.exec(`
+            CREATE TABLE model_jobs (
+                id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, character_id TEXT, generation_id TEXT,
+                adapter_kind TEXT, model TEXT, model_label TEXT, target_origin TEXT,
+                kind TEXT NOT NULL DEFAULT 'main', streaming INTEGER NOT NULL DEFAULT 0,
+                input_tokens INTEGER, output_tokens INTEGER, max_context INTEGER,
+                status TEXT NOT NULL, upstream_status INTEGER, content_type TEXT, error TEXT,
+                created_at INTEGER NOT NULL, ended_at INTEGER, bytes INTEGER NOT NULL DEFAULT 0,
+                claimed INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO model_jobs (id, chat_id, kind, streaming, status, created_at)
+            VALUES ('legacy-job', 'chat-legacy', 'main', 1, 'done', 1000);
+        `)
+        legacyDb.close()
+
         const upstream = http.createServer((_req, res) => {
             res.writeHead(200, { 'content-type': 'application/json' })
             res.end(JSON.stringify({ ok: true }))
@@ -1179,6 +1196,10 @@ describe('model-jobs security and WS heartbeat', () => {
             getAllowedPrivateOrigins: async () => new Set([`http://127.0.0.1:${upstreamPort}`]),
         })
         try {
+            const legacy = store.getJob('legacy-job')
+            expect(legacy.decoupledStreaming).toBe(false)
+            expect(legacy.escapeOutput).toBe(false)
+
             const created = await store.createJob({
                 targetUrl: `http://127.0.0.1:${upstreamPort}/v1/chat`,
                 method: 'POST',
@@ -1197,7 +1218,7 @@ describe('model-jobs security and WS heartbeat', () => {
             expect(job.decoupledStreaming).toBe(true)
             expect(job.escapeOutput).toBe(true)
 
-            const legacy = await store.createJob({
+            const defaultCreated = await store.createJob({
                 targetUrl: `http://127.0.0.1:${upstreamPort}/v1/chat`,
                 method: 'POST',
                 chatId: 'chat-defaults',
@@ -1205,10 +1226,10 @@ describe('model-jobs security and WS heartbeat', () => {
                 streaming: false,
                 body: '{}',
             })
-            await legacy.runPromise
-            const legacyJob = store.getJob(legacy.jobId)
-            expect(legacyJob.decoupledStreaming).toBe(false)
-            expect(legacyJob.escapeOutput).toBe(false)
+            await defaultCreated.runPromise
+            const defaultJob = store.getJob(defaultCreated.jobId)
+            expect(defaultJob.decoupledStreaming).toBe(false)
+            expect(defaultJob.escapeOutput).toBe(false)
 
             // Verify HTTP POST /api/model-jobs forwards decoupledStreaming & escapeOutput too
             const app = express()

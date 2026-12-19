@@ -72,24 +72,33 @@ import ShButton from "../UI/GUI/ShButton.svelte";
         const seq = ++timerRef.seq
         if (timerRef.t) clearTimeout(timerRef.t)
         timerRef.t = setTimeout(() => {
-            tokenizeAccurate(value).then(n => { if (seq === timerRef.seq) apply(n) })
+            timerRef.t = null
+            tokenizeAccurate(value)
+                .then(n => { if (seq === timerRef.seq) apply(n) })
+                .catch(() => {})
         }, 400)
+        return () => {
+            if (timerRef.t) {
+                clearTimeout(timerRef.t)
+                timerRef.t = null
+            }
+        }
     }
     const descTok = { t: null as ReturnType<typeof setTimeout> | null, seq: 0 }
     const firstMsgTok = { t: null as ReturnType<typeof setTimeout> | null, seq: 0 }
     const localNoteTok = { t: null as ReturnType<typeof setTimeout> | null, seq: 0 }
     $effect.pre(() => {
         if (!currentCharacter) return
-        tokenizeField(() => (DBState.db.characters[$selectedCharID] as character).desc ?? '', n => tokens.desc = n, descTok)
+        return tokenizeField(() => (DBState.db.characters[$selectedCharID] as character).desc ?? '', n => tokens.desc = n, descTok)
     });
     $effect.pre(() => {
         if (!currentCharacter) return
-        tokenizeField(() => DBState.db.characters[$selectedCharID].firstMessage ?? '', n => tokens.firstMsg = n, firstMsgTok)
+        return tokenizeField(() => DBState.db.characters[$selectedCharID].firstMessage ?? '', n => tokens.firstMsg = n, firstMsgTok)
     });
     $effect.pre(() => {
         const chara = DBState.db.characters[$selectedCharID]
         if (!chara) return
-        tokenizeField(() => chara.chats[chara.chatPage].note ?? '', n => tokens.localNote = n, localNoteTok)
+        return tokenizeField(() => chara.chats[chara.chatPage]?.note ?? '', n => tokens.localNote = n, localNoteTok)
     });
 
 

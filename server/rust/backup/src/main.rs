@@ -31,7 +31,7 @@ fn run(args: Vec<OsString>) -> ExitCode {
             match inspect_file(input, Limits::default()) {
                 Ok(summary) => {
                     let mut out = io::stdout().lock();
-                    if let Err(e) = summary.write_report(&mut out) {
+                    if let Err(e) = summary.write_report(&mut out).and_then(|()| out.flush()) {
                         let _ =
                             writeln!(io::stderr(), "error: failed to write report ({})", e.kind());
                         return ExitCode::from(1);
@@ -50,7 +50,7 @@ fn run(args: Vec<OsString>) -> ExitCode {
             match roundtrip_file(input, output, Limits::default()) {
                 Ok(summary) => {
                     let mut out = io::stdout().lock();
-                    if let Err(e) = summary.write_report(&mut out) {
+                    if let Err(e) = summary.write_report(&mut out).and_then(|()| out.flush()) {
                         let _ =
                             writeln!(io::stderr(), "error: failed to write report ({})", e.kind());
                         return ExitCode::from(1);

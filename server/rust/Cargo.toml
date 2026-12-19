@@ -14,6 +14,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time", "sync", "io-util", "process", "fs", "parking_lot"] }
 tokio-stream = "0.1"
 tokio-util = "0.7"
+tower = { version = "0.5", default-features = false, features = ["util"] }
 tower-http = { version = "0.6", features = ["fs", "compression-gzip"] }
 futures = "0.3"
 futures-util = "0.3"
@@ -34,9 +35,14 @@ regex = "1"
 url = "2"
 percent-encoding = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "charset"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
-image = { version = "0.25", default-features = false, features = ["webp", "png", "jpeg", "gif"] }
+image = { version = "0.25", default-features = false, features = ["webp", "png", "jpeg", "gif", "bmp"] }
+webp-lossy = { version = "0.2", features = ["vp8l"] }
 fs4 = "1.1"
+hyper = { version = "1", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["service", "tokio"] }
 if-addrs = "0.14"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 rand = "0.8"

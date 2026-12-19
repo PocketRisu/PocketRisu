@@ -222,7 +222,7 @@
     }
 
     async function loadMore() {
-        if (loadingMore || !hasMore || entries.length === 0) return
+        if (loading || loadingMore || !hasMore || entries.length === 0) return
         const filter = serverFilter
         const gen = fetchGen
         loadingMore = true
@@ -276,6 +276,10 @@
                 headers: { 'risu-auth': auth },
             })
             if (!res.ok) throw new Error(`HTTP ${res.status}`)
+            // Ignore page and detail reads issued before the successful clear.
+            fetchGen++
+            loading = false
+            loadError = null
             entries = []
             totalCount = 0
             hasMore = false
@@ -697,7 +701,7 @@
          search filters may still collapse a page even after server filter). -->
     {#if hasMore}
         <div class="flex justify-center mt-3">
-            <ShButton variant="outline" size="default" disabled={loadingMore} onclick={loadMore}>
+            <ShButton variant="outline" size="default" disabled={loading || loadingMore} onclick={loadMore}>
                 {loadingMore ? language.systemLogsLoading : language.systemLogsLoadMore}
             </ShButton>
         </div>

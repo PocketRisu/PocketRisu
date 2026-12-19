@@ -74,6 +74,7 @@ import { isMobile } from 'src/ts/platform'
     let loadPages = $state(getInitialChatLoadPages(DBState.db))
     let doingChatInputTranslate = false
     let lastBlockedSendToastAt = 0
+    const inFlightSendKeys = new Set<string>()
     const BLOCKED_SEND_STOP_OFFER_MS = 180_000
     let toggleStickers:boolean = $state(false)
     let fileInput:string[] = $state([])
@@ -189,6 +190,15 @@ import { isMobile } from 'src/ts/platform'
         if (scrollNavTimer) clearTimeout(scrollNavTimer)
         scrollNavTimer = setTimeout(() => { showScrollNav = false }, 1500)
     }
+
+    $effect(() => {
+        return () => {
+            if (scrollNavTimer) {
+                clearTimeout(scrollNavTimer)
+                scrollNavTimer = null
+            }
+        }
+    })
 
     function getLoadedMessages(container: HTMLElement) {
         return Array.from(container.querySelectorAll('[data-chat-index]'))
@@ -310,8 +320,13 @@ import { isMobile } from 'src/ts/platform'
                     const promises = images.map(img => {
                         if (img.complete) return Promise.resolve();
                         return new Promise(resolve => {
-                            img.onload = () => resolve(null);
-                            img.onerror = () => resolve(null);
+                            const done = () => {
+                                img.removeEventListener('load', done);
+                                img.removeEventListener('error', done);
+                                resolve(null);
+                            };
+                            img.addEventListener('load', done, { once: true });
+                            img.addEventListener('error', done, { once: true });
                         });
                     });
                     // Wait for all images or timeout after 4 seconds
@@ -350,9 +365,17 @@ import { isMobile } from 'src/ts/platform'
         const selectedCharObj = DBState.db.characters[selectedChar]
         const selectedChaId = selectedCharObj?.chaId
         const curGenKey = currentChatGenKey()
+        const sendLockKeys: string[] = []
+        if (curGenKey) sendLockKeys.push(curGenKey)
+        if (selectedChaId) sendLockKeys.push(`char:${selectedChaId}`)
+
         // Per-character / per-chat guard: allow other characters to send
         // concurrently while keeping at most one active request per character.
-        if($generationStates.has(curGenKey) || (selectedChaId && [...$generationStates.values()].some((e) => e.chaId === selectedChaId))){
+        if(
+            sendLockKeys.some((k) => inFlightSendKeys.has(k)) ||
+            $generationStates.has(curGenKey) ||
+            (selectedChaId && [...$generationStates.values()].some((e) => e.chaId === selectedChaId))
+        ){
             // Throttled (Enter auto-repeat re-enters here every keydown) and
             // skipped while a modal is up: notifyInfo clears transitional
             // alerts, which would dismiss an unrelated alertWait.
@@ -361,7 +384,7 @@ import { isMobile } from 'src/ts/platform'
                 return
             }
             lastBlockedSendToastAt = now
-            if($generationStates.has(curGenKey)){
+            if(inFlightSendKeys.has(curGenKey) || $generationStates.has(curGenKey)){
                 notifyInfo(language.errors.chatStillGenerating)
                 return
             }
@@ -376,94 +399,98 @@ import { isMobile } from 'src/ts/platform'
             return
         }
 
-        const originalInput = messageInput
-        const originalTranslation = messageInputTranslate
-        const originalFiles = [...fileInput]
-        if(!selectedCharObj) return
-        const prepared = await prepareComposerTarget(selectedCharObj)
-        if(!prepared) return
-        const { target: sendTarget, char: startCharObj, chat: activeChat } = prepared
-        const sendContext = createSendContext(startCharObj, activeChat, DBState.db)
-        const targetIsSelected = () => {
-            const selected = DBState.db.characters[$selectedCharID]
-            return selected?.chaId === sendTarget.chaId && selected.chats?.[selected.chatPage]?.id === sendTarget.chatId
-        }
-
-        let cha = activeChat.message
-        let input = originalInput
-        const clearSentDraft = async () => {
-            if(!targetIsSelected()){
-                const saved = await loadChatDraft(sendTarget.chaId, sendTarget.chatId)
-                if(saved && (saved.m !== originalInput || saved.t !== originalTranslation)) return
+        for (const k of sendLockKeys) inFlightSendKeys.add(k)
+        try {
+            const originalInput = messageInput
+            const originalTranslation = messageInputTranslate
+            const originalFiles = [...fileInput]
+            if(!selectedCharObj) return
+            const prepared = await prepareComposerTarget(selectedCharObj)
+            if(!prepared) return
+            const { target: sendTarget, char: startCharObj, chat: activeChat } = prepared
+            const sendContext = createSendContext(startCharObj, activeChat, DBState.db)
+            const targetIsSelected = () => {
+                const selected = DBState.db.characters[$selectedCharID]
+                return selected?.chaId === sendTarget.chaId && selected.chats?.[selected.chatPage]?.id === sendTarget.chatId
             }
-            if(targetIsSelected()){
-                if(messageInput !== originalInput || messageInputTranslate !== originalTranslation) return
-                messageInput = ''
-                messageInputTranslate = ''
+
+            let cha = activeChat.message
+            let input = originalInput
+            const clearSentDraft = async () => {
+                if(!targetIsSelected()){
+                    const saved = await loadChatDraft(sendTarget.chaId, sendTarget.chatId)
+                    if(saved && (saved.m !== originalInput || saved.t !== originalTranslation)) return
+                }
+                if(targetIsSelected()){
+                    if(messageInput !== originalInput || messageInputTranslate !== originalTranslation) return
+                    messageInput = ''
+                    messageInputTranslate = ''
+                }
+                removeChatDraft(sendTarget.chaId, sendTarget.chatId)
             }
-            removeChatDraft(sendTarget.chaId, sendTarget.chatId)
-        }
 
-        if(input.startsWith('/')){
-            if(!targetIsSelected()) return
-            const commandProcessed = await processMultiCommand(input)
-            if(commandProcessed !== false){
-                await clearSentDraft()
-                return
+            if(input.startsWith('/')){
+                if(!targetIsSelected()) return
+                const commandProcessed = await processMultiCommand(input)
+                if(commandProcessed !== false){
+                    await clearSentDraft()
+                    return
+                }
+                if(!targetIsSelected()) return
             }
-            if(!targetIsSelected()) return
-        }
 
-        for(const file of originalFiles){
-            input += `{{inlayed::${file}}}`
-            const index = fileInput.indexOf(file)
-            if(index !== -1) fileInput.splice(index, 1)
-        }
+            for(const file of originalFiles){
+                input += `{{inlayed::${file}}}`
+                const index = fileInput.indexOf(file)
+                if(index !== -1) fileInput.splice(index, 1)
+            }
 
-        if(input === ''){
-            if(cha.length === 0 || cha[cha.length - 1].role !== 'user'){
-                if(DBState.db.useSayNothing){
+            if(input === ''){
+                if(cha.length === 0 || cha[cha.length - 1].role !== 'user'){
+                    if(DBState.db.useSayNothing){
+                        cha.push({
+                            role: 'user',
+                            data: '*says nothing*',
+                            name: null
+                        })
+                    }
+                }
+            }
+            else{
+                const char = resolveSendTarget(sendTarget)?.char ?? DBState.db.characters[selectedChar]
+                if(char.type === 'character'){
+                    let triggerResult = await runTrigger(char,'input', {chat: activeChat, sendContext})
+                    if(triggerResult){
+                        cha = triggerResult.chat.message
+                    }
+
                     cha.push({
                         role: 'user',
-                        data: '*says nothing*',
+                        data: await processScript(char,input,'editinput', {}, sendContext),
+                        time: Date.now(),
+                        name: null
+                    })
+                }
+                else{
+                    cha.push({
+                        role: 'user',
+                        data: input,
+                        time: Date.now(),
                         name: null
                     })
                 }
             }
+            const targetChatForPush = resolveSendTarget(sendTarget)?.chat
+            if(!targetChatForPush) return
+            targetChatForPush.message = cha
+            await clearSentDraft()
+
+            await sleep(10)
+            updateInputSizeAll()
+            await sendChatMain(continueResponse, sendTarget, sendContext)
+        } finally {
+            for (const k of sendLockKeys) inFlightSendKeys.delete(k)
         }
-        else{
-            const char = resolveSendTarget(sendTarget)?.char ?? DBState.db.characters[selectedChar]
-            if(char.type === 'character'){
-                let triggerResult = await runTrigger(char,'input', {chat: activeChat, sendContext})
-                if(triggerResult){
-                    cha = triggerResult.chat.message
-                }
-
-                cha.push({
-                    role: 'user',
-                    data: await processScript(char,input,'editinput', {}, sendContext),
-                    time: Date.now(),
-                    name: null
-                })
-            }
-            else{
-                cha.push({
-                    role: 'user',
-                    data: input,
-                    time: Date.now(),
-                    name: null
-                })
-            }
-        }
-        const targetChatForPush = resolveSendTarget(sendTarget)?.chat
-        if(!targetChatForPush) return
-        targetChatForPush.message = cha
-        await clearSentDraft()
-
-        await sleep(10)
-        updateInputSizeAll()
-        await sendChatMain(continueResponse, sendTarget, sendContext)
-
     }
 
     // Fullscreen compose mode: the same messageInput, just shown in a full-screen
@@ -776,8 +803,8 @@ import { isMobile } from 'src/ts/platform'
         const selectedPersonaIndex = DBState.db.selectedPersona
         return {
             currentUsername: DBState.db.username,
-            userIconPortrait: DBState.db.personas[selectedPersonaIndex].largePortrait,
-            userIcon: DBState.db.personas[selectedPersonaIndex].icon
+            userIconPortrait: DBState.db.personas[selectedPersonaIndex]?.largePortrait,
+            userIcon: DBState.db.personas[selectedPersonaIndex]?.icon
         }
     })
 
@@ -1456,14 +1483,14 @@ import { isMobile } from 'src/ts/platform'
             {:else}
 
             {#if chatFoldedStateMessageIndex.index !== -1}
-                <button class="w-full flex justify-center max-w-full p-4">
+                <div class="w-full flex justify-center max-w-full p-4">
                     <Button className="max-w-xl w-full" onclick={() => {
                         loadPages += chatFoldedStateMessageIndex.index + 1
                         chatFoldedState.data = null
                     }}>
                         {language.loadMore}
                     </Button>
-                </button>
+                </div>
             {/if}
             
             <Chats

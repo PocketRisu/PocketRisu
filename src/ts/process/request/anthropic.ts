@@ -802,7 +802,7 @@ export async function requestClaude(arg:RequestDataArgumentExtended):Promise<req
     return requestClaudeHTTP(replacerURL, headers, body, arg)
 }
 
-async function requestClaudeHTTP(replacerURL:string, headers:{[key:string]:string}, body:any, arg:RequestDataArgumentExtended):Promise<requestDataResponse> {
+export async function requestClaudeHTTP(replacerURL:string, headers:{[key:string]:string}, body:any, arg:RequestDataArgumentExtended):Promise<requestDataResponse> {
     const db = getDatabase()
     if(arg.useStreaming){
         
@@ -823,17 +823,28 @@ async function requestClaudeHTTP(replacerURL:string, headers:{[key:string]:strin
                 result: await textifyReadableStream(res.body)
             }
         }
-        let breakError = ''
         let thinking = false
+        let reader: ReadableStreamDefaultReader<Uint8Array> | null = res.body!.getReader()
+        let cancelled = false
+        let done = false
+        const cleanupReader = async () => {
+            const activeReader = reader
+            reader = null
+            if (activeReader) {
+                if (!done) {
+                    await activeReader.cancel().catch(() => {})
+                }
+                try { activeReader.releaseLock() } catch {}
+            }
+        }
 
         const stream = new ReadableStream<StreamResponseChunk>({
             async start(controller){
                 let text = ''
-                let reader = res.body.getReader()
                 let parserData = ''
-                const decoder = new TextDecoder()
+                let decoder = new TextDecoder()
                 const parseEvent = ((e:string) => {
-                    try {               
+                    try {
                         const parsedData = JSON.parse(e)
 
                         if(parsedData?.type === 'content_block_delta'){
@@ -844,7 +855,7 @@ async function requestClaudeHTTP(replacerURL:string, headers:{[key:string]:strin
                                 }
                                 text += parsedData.delta?.text ?? ''
                             }
-    
+
                             if(parsedData?.delta?.type === 'thinking' || parsedData.delta?.type === 'thinking_delta'){
                                 if(!thinking){
                                     text += "<Thoughts>\n"
@@ -852,7 +863,7 @@ async function requestClaudeHTTP(replacerURL:string, headers:{[key:string]:strin
                                 }
                                 text += parsedData.delta?.thinking ?? ''
                             }
-    
+
                             if(parsedData?.delta?.type === 'redacted_thinking'){
                                 if(!thinking){
                                     text += "<Thoughts>\n"
@@ -875,33 +886,80 @@ async function requestClaudeHTTP(replacerURL:string, headers:{[key:string]:strin
                             text += "Error:" + parsedData?.error?.message
 
                         }
-                        
                     }
                     catch (error) {
                     }
-
-                        
-                        
                 })
                 let breakWhile = false
-                while(!breakWhile){
-                    if(arg?.abortSignal?.aborted){
-                        break
+                try {
+                    while(!breakWhile && !cancelled){
+                        if(arg?.abortSignal?.aborted || !reader){
+                            break
+                        }
+                        const readResult = await reader.read()
+                        if(readResult.done){
+                            done = true
+                            break
+                        }
+                        parserData += decoder.decode(readResult.value, { stream: true })
+                        const parts = parserData.split('\n')
+                        parserData = parts.pop() ?? ''
+
+                        let retriedOverload = false
+                        for(const part of parts){
+                            const line = part.trimEnd()
+                            if(line.startsWith('data: ')){
+                                const d = parseEvent(line.slice(6))
+                                if(d === 'overload'){
+                                    parserData = ''
+                                    text = ''
+                                    thinking = false
+                                    decoder = new TextDecoder()
+                                    await cleanupReader()
+                                    const retryRes = await fetchNative(replacerURL, {
+                                        logCategory: 'llm',
+                                        logSource: 'sub',
+                                        body: JSON.stringify(body),
+                                        headers: headers,
+                                        method: "POST",
+                                        chatId: arg.chatId,
+                                        signal: arg.abortSignal,
+                                        interceptor: 'anthropic_streaming_retry'
+                                    })
+
+                                    if(retryRes.status !== 200){
+                                        controller.enqueue({
+                                            "0": retryRes.body ? await textifyReadableStream(retryRes.body) : ''
+                                        })
+                                        breakWhile = true
+                                        break
+                                    }
+                                    if(!retryRes.body){
+                                        throw new Error('Empty response body on Anthropic overload retry')
+                                    }
+
+                                    done = false
+                                    reader = retryRes.body.getReader()
+                                    retriedOverload = true
+                                    break
+                                }
+                            }
+                        }
+                        if(retriedOverload || breakWhile || cancelled){
+                            continue
+                        }
+
+                        controller.enqueue({
+                            "0": text
+                        })
                     }
-                    let readResult: ReadableStreamReadResult<Uint8Array>
-                    try {
-                        readResult = await reader.read()
-                    } catch {
-                        break
-                    }
-                    const {done, value} = readResult
-                    if(done){
+                    if(done && !breakWhile && !cancelled){
                         parserData += decoder.decode()
                         const prevLen = text.length
                         for(const rawLine of parserData.split('\n')){
-                            const line = rawLine.replace(/\r$/, '')
+                            const line = rawLine.trimEnd()
                             if(line.startsWith('data: ')){
-                                await parseEvent(line.slice(6))
+                                parseEvent(line.slice(6))
                             }
                         }
                         if(text.length !== prevLen){
@@ -909,60 +967,29 @@ async function requestClaudeHTTP(replacerURL:string, headers:{[key:string]:strin
                                 "0": text
                             })
                         }
-                        break
-                    }
-                    parserData += decoder.decode(value, { stream: true })
-                    const parts = parserData.split('\n')
-                    parserData = parts.pop() ?? ''
-                    let retried = false
-                    for(const rawLine of parts){
-                        const line = rawLine.replace(/\r$/, '')
-                        if(!line.startsWith('data: ')) continue
-                        const d = await parseEvent(line.slice(6))
-                        if(d === 'overload'){
-                            parserData = ''
-                            text = ''
-                            thinking = false
-                            await reader.cancel().catch(() => {})
-                            const res = await fetchNative(replacerURL, {
-                                logCategory: 'llm',
-                                logSource: 'sub',
-                                body: JSON.stringify(body),
-                                headers: headers,
-                                method: "POST",
-                                chatId: arg.chatId,
-                                signal: arg.abortSignal,
-                                interceptor: 'anthropic_streaming_retry'
+                        if(thinking){
+                            text += "</Thoughts>\n\n"
+                            controller.enqueue({
+                                "0": text
                             })
-
-                            if(res.status !== 200){
-                                controller.enqueue({
-                                    "0": await textifyReadableStream(res.body)
-                                })
-                                breakWhile = true
-                                break
-                            }
-
-                            reader = res.body.getReader()
-                            retried = true
-                            break
                         }
                     }
-                    if(!retried && !breakWhile){
-                        controller.enqueue({
-                            "0": text
-                        })
+                    if(!cancelled){
+                        controller.close()
                     }
+                } catch (error) {
+                    if(cancelled){
+                        try { controller.close() } catch {}
+                    } else {
+                        try { controller.error(error) } catch {}
+                    }
+                } finally {
+                    await cleanupReader()
                 }
-                if(thinking){
-                    text += "</Thoughts>\n\n"
-                    controller.enqueue({
-                        "0": text
-                    })
-                }
-                controller.close()
             },
-            cancel(){
+            async cancel(){
+                cancelled = true
+                await cleanupReader()
             }
         })
 

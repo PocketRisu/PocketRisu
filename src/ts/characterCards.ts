@@ -18,6 +18,7 @@ import type { OnnxModelFiles } from "./process/transformers"
 import { CharXImporter, CharXSkippableChecker, CharXWriter } from "./process/processzip"
 import { exportModuleLegacy, readModule, type RisuModule } from "./process/modules"
 import { filterBlockedRealmCards, isRealmCreatorBlocked } from "./realmBlocking"
+import { cardDownloadName } from "./cardExport"
 import { normalizeOnboarding } from "./onboarding"
 
 
@@ -32,10 +33,10 @@ export function isTrustedHubOrigin(origin: string) {
     return import.meta.env.DEV && (origin === 'http://127.0.0.1' || origin.startsWith('http://127.0.0.1:'));
 }
 
-export async function importCharacter() {
+export async function importCharacter(pickedFiles?: File[]) {
     try {
-        const files = await selectFileByDom(["*"], 'multiple')
-        if(!files){
+        const files = pickedFiles ?? await selectFileByDom(["*"], 'multiple')
+        if(!files.length){
             return
         }
 
@@ -472,9 +473,31 @@ export async function characterURLImport() {
         location.hash = ''
         const url = hash.replace('#import=', '')
         try {
-            const res = await fetch(url, {
+            const parsed = new URL(url)
+            const hostname = parsed.hostname.toLowerCase()
+            const isDisallowedHost = parsed.origin === location.origin
+                || hostname === 'localhost'
+                || hostname.endsWith('.localhost')
+                || hostname.startsWith('127.')
+                || hostname === '0.0.0.0'
+                || hostname === '[::1]'
+                || hostname === '[::]'
+            if(parsed.protocol !== 'https:' || isDisallowedHost){
+                notifyError(language.errors.noData)
+                return null
+            }
+            const conf = await alertConfirm(`Import external data from ${parsed.href}?`)
+            if(!conf){
+                return false
+            }
+            const res = await fetch(parsed.href, {
                 method: 'GET',
+                credentials: 'omit',
             })
+            if(!res.ok){
+                notifyError(language.errors.noData)
+                return null
+            }
             const data = new Uint8Array(await res.arrayBuffer())
             await importFileByName(getFileName(res), data)
             checkCharOrder()
@@ -484,10 +507,32 @@ export async function characterURLImport() {
         }
     }
     if(hash.startsWith('#import_module=')){
+        location.hash = ''
         const data = hash.replace('#import_module=', '')
-        const importData = JSON.parse(Buffer.from(decodeURIComponent(data), 'base64').toString('utf-8'))
+        let importData: any
+        try {
+            importData = JSON.parse(Buffer.from(decodeURIComponent(data), 'base64').toString('utf-8'))
+        } catch {
+            notifyError(language.errors.noData)
+            return null
+        }
+        if(
+            !importData
+            || typeof importData !== 'object'
+            || Array.isArray(importData)
+            || typeof importData.name !== 'string'
+            || importData.name.trim().length === 0
+        ){
+            notifyError(language.errors.noData)
+            return null
+        }
         importData.id = v4()
         delete importData.mcp
+
+        const confImport = await alertConfirm(`Import module "${importData.name.trim()}"?`)
+        if(!confImport){
+            return false
+        }
 
         const db = getDatabase()
         if(importData.lowLevelAccess){
@@ -502,8 +547,19 @@ export async function characterURLImport() {
         return
     }
     if(hash.startsWith('#import_preset=')){
+        location.hash = ''
         const data = hash.replace('#import_preset=', '')
-        const importData =Buffer.from(decodeURIComponent(data), 'base64')
+        let importData: Buffer
+        try {
+            importData = Buffer.from(decodeURIComponent(data), 'base64')
+        } catch {
+            notifyError(language.errors.noData)
+            return null
+        }
+        const confImport = await alertConfirm('Import preset from URL?')
+        if(!confImport){
+            return false
+        }
         await importPreset({
             name: 'imported.risupreset',
             data: importData
@@ -658,21 +714,17 @@ function convertOffSpecCards(charaData:OldTavernChar|CharacterCardV2Risu, imgp:s
 }
 
 export async function exportChar(charaID:number):Promise<string> {
-    const db = getDatabase({snapshot: true})
-    let char = safeStructuredClone(db.characters[charaID])
-
-    if(!char.image){
-        const res = await fetch('/none.webp')
-        const data = new Uint8Array(await res.arrayBuffer())
-        char.image = await saveAsset(data)
-    }
-
-    const option = await alertCardExport()
+    const source = getDatabase().characters[charaID]
+    if (!source) return 'cancel'
+    // Cards never include chat history. Keep the clicked character stable
+    // across the dialog without traversing unrelated characters or messages.
+    const char = safeStructuredClone({ ...source, chats: [] })
+    const option = await alertCardExport('', { name: char.name, hasAssets: isCharacterHasAssets(char) })
     if(option.type === ''){
-        exportCharacterCard(char, option.type2 === 'json' ? 'json' : (option.type2 === 'charx' ? 'charx' : option.type2 === 'charxJpeg' ? 'charxJpeg' : 'png'), {spec: 'v3'})
+        await exportCharacterCard(char, option.type2 === 'json' ? 'json' : (option.type2 === 'charx' ? 'charx' : option.type2 === 'charxJpeg' ? 'charxJpeg' : 'png'), {spec: 'v3'})
     }
     else if(option.type === 'ccv2'){
-        exportCharacterCard(char,'png', {spec: 'v2'})
+        await exportCharacterCard(char,'png', {spec: 'v2'})
     }
     else if(option.type !== ''){
         return option.type
@@ -1248,8 +1300,6 @@ export async function exportCharacterCard(char:character, type:'png'|'json'|'cha
     spec?:'v2'|'v3'
     onProgress?:(msg:string, pct:number) => void
 } = {}) {
-    char = await hydrateCharacterAssets(safeStructuredClone(char))
-    let img = await readCardExportImage(char.image)
     const spec:'v2'|'v3' = arg.spec ?? 'v2' //backward compatibility
     const onProgress = arg.onProgress ?? ((msg:string, pct:number) => {
         if (pct >= 100) {
@@ -1259,18 +1309,14 @@ export async function exportCharacterCard(char:character, type:'png'|'json'|'cha
         }
     })
     try{
+        char = await hydrateCharacterAssets(safeStructuredClone({ ...char, chats: [] }))
+        let img = await readCardExportImage(char.image)
         char.image = ''
         img = type === 'png' ? (await reencodeImage(img)) : img
         const localWriter = arg.writer ?? (new LocalWriter())
         if(!arg.writer && type !== 'json'){
-            const nameExt = {
-                'png': ['Image File', 'png'],
-                'json': ['JSON File', 'json'],
-                'charx': ['CharX File', 'charx'],
-                'charxJpeg': ['CharX Embeded Jpeg', 'jpeg']
-            }
-            const ext = nameExt[type]
-            await (localWriter as LocalWriter).init(ext[0], [ext[1]])
+            const { base, extension } = cardDownloadName(char.name, type)
+            await (localWriter as LocalWriter).init(base, [extension])
         }
         const writer = (type === 'charx' || type === 'charxJpeg') ? (new CharXWriter(localWriter)) : type === 'json' ? (new BlankWriter()) : (new PngChunk.streamWriter(img, localWriter))
         await writer.init()
@@ -1506,6 +1552,8 @@ export async function exportCharacterCard(char:character, type:'png'|'json'|'cha
 
     }
     catch(e){
+        // Only the outer exporter can decide whether the package completed.
+        if (arg.writer) throw e
         alertError(e)
     }
 }

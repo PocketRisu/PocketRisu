@@ -15,6 +15,13 @@ static void wait_for_enter(void) {
     (void)getwchar();
 }
 
+static BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
+    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT) {
+        return TRUE;
+    }
+    return FALSE;
+}
+
 int wmain(void) {
     WCHAR dir[MAX_PATH], buf[MAX_PATH + 32], cmd[MAX_PATH * 3 + 64], port[16];
 
@@ -26,9 +33,21 @@ int wmain(void) {
         return 1;
     }
     WCHAR *sep = wcsrchr(dir, L'\\');
-    if (sep) *sep = L'\0';
+    if (!sep) {
+        wprintf(L"[Error] Failed to resolve executable directory.\n");
+        wait_for_enter();
+        return 1;
+    }
+    if ((sep == dir + 2 && dir[1] == L':') ||
+        (wcsncmp(dir, L"\\\\?\\", 4) == 0 && sep == dir + 6 && dir[5] == L':')) {
+        sep[1] = L'\0';
+    } else {
+        *sep = L'\0';
+    }
+    size_t dirLen = wcslen(dir);
+    const WCHAR *joinSep = (dirLen > 0 && dir[dirLen - 1] == L'\\') ? L"" : L"\\";
 
-    SetConsoleTitleW(L"RisuAI NodeOnly");
+    SetConsoleTitleW(L"PocketRisu");
     if (!SetCurrentDirectoryW(dir)) {
         wprintf(L"[Error] Failed to set working directory (error %lu).\n",
                 GetLastError());
@@ -56,7 +75,7 @@ int wmain(void) {
 
     /* Verify bin\node.exe exists */
     size_t bufCap = sizeof(buf) / sizeof(buf[0]);
-    int n = swprintf(buf, bufCap, L"%ls\\bin\\node.exe", dir);
+    int n = swprintf(buf, bufCap, L"%ls%lsbin\\node.exe", dir, joinSep);
     if (n < 0 || (size_t)n >= bufCap) {
         wprintf(L"[Error] Executable path is too long.\n");
         wait_for_enter();
@@ -68,17 +87,13 @@ int wmain(void) {
         return 1;
     }
 
-    /* Open default browser */
-    n = swprintf(buf, bufCap, L"http://localhost:%ls", port);
-    if (n >= 0 && (size_t)n < bufCap) {
-        ShellExecuteW(NULL, L"open", buf, NULL, NULL, SW_SHOWNORMAL);
-    }
+    SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
 
     /* Launch: bin\node.exe server\node\server.cjs */
     size_t cmdCap = sizeof(cmd) / sizeof(cmd[0]);
     n = swprintf(cmd, cmdCap,
-                 L"\"%ls\\bin\\node.exe\" \"%ls\\server\\node\\server.cjs\"",
-                 dir, dir);
+                 L"\"%ls%lsbin\\node.exe\" \"%ls%lsserver\\node\\server.cjs\"",
+                 dir, joinSep, dir, joinSep);
     if (n < 0 || (size_t)n >= cmdCap) {
         wprintf(L"[Error] Launch command line is too long.\n");
         wait_for_enter();
@@ -98,7 +113,15 @@ int wmain(void) {
         return 1;
     }
 
-    WaitForSingleObject(pi.hProcess, INFINITE);
+    if (WaitForSingleObject(pi.hProcess, 1000) == WAIT_TIMEOUT) {
+        /* Open default browser once the server survives initial startup */
+        n = swprintf(buf, bufCap, L"http://localhost:%ls", port);
+        if (n >= 0 && (size_t)n < bufCap) {
+            ShellExecuteW(NULL, L"open", buf, NULL, NULL, SW_SHOWNORMAL);
+        }
+        WaitForSingleObject(pi.hProcess, INFINITE);
+    }
+
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
 

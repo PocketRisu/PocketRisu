@@ -266,3 +266,18 @@ describe('autosave deadline (#114)', () => {
         expect(state.db).toMatchObject({ remote: 2, items: ['a', 'b'] })
     })
 })
+
+test('loadAsset only reads asset keys and keeps legacy names intact', async () => {
+    const { loadAsset, forageStorage } = await import('./globalApi.svelte')
+    const read = vi.spyOn(forageStorage, 'getItem').mockResolvedValue(Buffer.from([1]))
+    try {
+        for (const key of ['database/database.bin', 'assets/../other', 'assets/a\\..\\other']) {
+            await expect(loadAsset(key)).rejects.toThrow('Invalid asset id')
+        }
+        expect(read).not.toHaveBeenCalled()
+        await loadAsset('assets/old.name.png')
+        expect(read).toHaveBeenCalledWith('assets/old.name.png')
+    } finally {
+        read.mockRestore()
+    }
+})

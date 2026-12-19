@@ -1,4 +1,4 @@
-import { globalFetch } from "./globalApi.svelte";
+import { downloadFile, globalFetch } from "./globalApi.svelte";
 
 let bgmElement:HTMLAudioElement|null = null;
 let domObserver: MutationObserver | null = null;
@@ -36,10 +36,7 @@ function nodeObserve(node:HTMLElement){
             downloadOption.textContent = 'Download';
             downloadOption.setAttribute('class', 'px-4 py-2 text-sm text-gray-300 hover:bg-gray-700 cursor-pointer')
             downloadOption.addEventListener('click', ()=>{
-                const a = document.createElement('a')
-                a.href = URL.createObjectURL(new Blob([node.textContent ?? ''], {type: 'text/plain'}))
-                a.download = 'code.' + hlLang
-                a.click()
+                void downloadFile('code.' + hlLang, node.textContent ?? '').catch(() => {})
                 menu.remove()
             })
 
@@ -63,15 +60,21 @@ function nodeObserve(node:HTMLElement){
 
         switch(split[0]){
             case 'bgm':{
-                const volume = split[1] === 'auto' ? 0.5 : parseFloat(split[1]);
+                const rawVolume = split[1] === 'auto' ? 0.5 : parseFloat(split[1]);
+                const volume = Number.isFinite(rawVolume) ? Math.min(1, Math.max(0, rawVolume)) : 0.5;
                 if(!bgmElement){
-                    bgmElement = new Audio(split[2]);
-                    bgmElement.volume = volume
-                    bgmElement.addEventListener('ended', ()=>{
-                        bgmElement.remove();
-                        bgmElement = null;
-                    })
-                    bgmElement.play();
+                    const el = new Audio(split[2]);
+                    bgmElement = el;
+                    el.volume = volume;
+                    const cleanupBgm = () => {
+                        el.remove();
+                        if (bgmElement === el) {
+                            bgmElement = null;
+                        }
+                    };
+                    el.addEventListener('ended', cleanupBgm);
+                    el.addEventListener('error', cleanupBgm);
+                    el.play().catch(cleanupBgm);
                 }
                 break
             }

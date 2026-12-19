@@ -3,7 +3,5 @@
   "identifier": "default",
   "description": "Minimal native permissions for PocketRisu Desktop",
   "windows": ["main"],
-  "permissions": [
-    "core:default"
-  ]
+  "permissions": []
 }

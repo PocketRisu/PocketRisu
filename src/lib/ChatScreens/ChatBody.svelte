@@ -66,7 +66,7 @@
     let translationPendingRetranslate = false
     let translationActiveRequest: TranslationRequest | null = null
 
-    const translationLoadingHTML = `<div style="display:flex;justify-content:center;align-items:center;height:48px;"><div style="animation: spin 1s linear infinite; border-radius: 50%; height: 32px; width: 32px; border: 2px solid #3b82f6; border-top: 2px solid transparent;"></div></div><style>@keyframes spin { to { transform: rotate(360deg); } }</style>`
+    const translationLoadingHTML = `<div style="display:flex;justify-content:center;align-items:center;height:48px;"><div class="animate-spin rounded-full h-8 w-8 border-2 border-blue-500 border-t-transparent"></div></div>`
 
     const hasRenderableResult = (result: string | null | undefined) => {
         return typeof result === 'string' && result.trim().length > 0
@@ -437,13 +437,19 @@
         if(shouldRenderRawStreaming){
             return
         }
+        let cancelled = false
         markParsingResult
         void checkImg()
         markParsingResult.then(async () => {
+            if (cancelled) return
             await checkImg()
+            if (cancelled) return
             await tick() // Wait for Svelte to re-render the {:then} block into DOM
-            if (bodyRoot) resolveInlayPlaceholders(bodyRoot)
-        })
+            if (!cancelled && bodyRoot) resolveInlayPlaceholders(bodyRoot)
+        }).catch(() => {})
+        return () => {
+            cancelled = true
+        }
     })
 </script>
 

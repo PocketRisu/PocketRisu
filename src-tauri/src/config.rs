@@ -18,9 +18,10 @@ pub const ENV_BRIDGE_ADDR_FILE: &str = "POCKETRISU_DESKTOP_BRIDGE_ADDR_FILE";
 const CONFIG_FILENAME: &str = "backend.json";
 const MAX_BACKEND_URL_LEN: usize = 2048;
 
-/// Stable non-privileged loopback port band below the IANA/Windows ephemeral port range (49152..65535).
-pub const STABLE_ORIGIN_PORT_BASE: u16 = 31_000;
-pub const STABLE_ORIGIN_PORT_SPAN: u16 = 16_000;
+/// Stable non-privileged loopback port band (`18000..29999`) below Linux/Android
+/// `ip_local_port_range` (`32768..60999`) and IANA/Windows ephemeral ports (`49152..65535`).
+pub const STABLE_ORIGIN_PORT_BASE: u16 = 18_000;
+pub const STABLE_ORIGIN_PORT_SPAN: u16 = 12_000;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -29,6 +30,8 @@ pub struct BackendConfig {
     pub backend_url: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub backend_ports: BTreeMap<String, u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookie_salt: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -134,6 +137,36 @@ pub fn backend_cookie_prefix(normalized_backend_url: &str) -> String {
     format!("__pr_{hex}_")
 }
 
+/// Returns a per-installation salted per-backend cookie name prefix (`__pr_<64hex>_`).
+///
+/// Computing `SHA-256(cookie_salt || 0x00 || normalized_backend_url)` prevents predictable
+/// fixed-prefix collisions across installations while keeping cookies isolated per backend.
+pub fn backend_cookie_prefix_with_salt(cookie_salt: &str, normalized_backend_url: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(cookie_salt.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(normalized_backend_url.as_bytes());
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("__pr_{hex}_")
+}
+
+fn is_valid_cookie_salt(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Loads or initializes the per-installation 256-bit (64-hex) cookie salt persisted in `backend.json`.
+pub fn ensure_cookie_salt(config_dir: &Path) -> Result<String, String> {
+    let mut cfg = load_saved_config(config_dir).unwrap_or_default();
+    if let Some(salt) = cfg.cookie_salt.as_deref().filter(|s| is_valid_cookie_salt(s)) {
+        return Ok(salt.to_string());
+    }
+    let salt = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    cfg.cookie_salt = Some(salt.clone());
+    write_config_file(config_dir, &cfg)?;
+    Ok(salt)
+}
+
 pub fn config_file_path(config_dir: &Path) -> PathBuf {
     config_dir.join(CONFIG_FILENAME)
 }
@@ -157,12 +190,14 @@ pub fn load_saved_config(config_dir: &Path) -> Option<BackendConfig> {
             }
         }
     }
-    if backend_url.is_none() && normalized_ports.is_empty() {
+    let cookie_salt = parsed.cookie_salt.filter(|s| is_valid_cookie_salt(s));
+    if backend_url.is_none() && normalized_ports.is_empty() && cookie_salt.is_none() {
         return None;
     }
     Some(BackendConfig {
         backend_url,
         backend_ports: normalized_ports,
+        cookie_salt,
     })
 }
 
@@ -225,14 +260,8 @@ fn write_config_file(config_dir: &Path, cfg: &BackendConfig) -> Result<(), Strin
 
 pub fn save_config(config_dir: &Path, backend_url: &str) -> Result<String, String> {
     let normalized = validate_and_normalize_backend_url(backend_url)?;
-    let existing_ports = load_saved_config(config_dir)
-        .map(|c| c.backend_ports)
-        .unwrap_or_default();
-
-    let cfg = BackendConfig {
-        backend_url: Some(normalized.clone()),
-        backend_ports: existing_ports,
-    };
+    let mut cfg = load_saved_config(config_dir).unwrap_or_default();
+    cfg.backend_url = Some(normalized.clone());
     write_config_file(config_dir, &cfg)?;
     Ok(normalized)
 }
@@ -289,7 +318,7 @@ pub fn clear_saved_config_and_persist_port(
         cfg.backend_ports.insert(normalized_fallback, p);
     }
 
-    if !cfg.backend_ports.is_empty() {
+    if !cfg.backend_ports.is_empty() || cfg.cookie_salt.is_some() {
         return write_config_file(config_dir, &cfg);
     }
 
@@ -337,7 +366,7 @@ pub fn remove_saved_config(config_dir: &Path) -> Result<(), String> {
     }
     if let Some(mut cfg) = load_saved_config(config_dir) {
         cfg.backend_url = None;
-        if !cfg.backend_ports.is_empty() {
+        if !cfg.backend_ports.is_empty() || cfg.cookie_salt.is_some() {
             return write_config_file(config_dir, &cfg);
         }
     }
@@ -604,5 +633,91 @@ mod tests {
             fs::metadata(new_dir).unwrap().permissions().mode() & 0o777,
             0o700
         );
+    }
+
+    #[test]
+    fn ensures_and_preserves_per_installation_cookie_salt() {
+        let dir = tempfile::tempdir().unwrap();
+        let salt = ensure_cookie_salt(dir.path()).unwrap();
+        assert_eq!(salt.len(), 64);
+        assert!(salt.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(ensure_cookie_salt(dir.path()).unwrap(), salt);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(config_file_path(dir.path()))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+
+        // All config mutation helpers preserve cookie_salt
+        save_config(dir.path(), "http://127.0.0.1:6001").unwrap();
+        assert_eq!(
+            load_saved_config(dir.path()).unwrap().cookie_salt.as_deref(),
+            Some(salt.as_str())
+        );
+
+        persist_backend_port(dir.path(), "http://127.0.0.1:6001", 35001).unwrap();
+        assert_eq!(
+            load_saved_config(dir.path()).unwrap().cookie_salt.as_deref(),
+            Some(salt.as_str())
+        );
+
+        save_config_and_port(dir.path(), "http://127.0.0.1:6002", Some(35002)).unwrap();
+        assert_eq!(
+            load_saved_config(dir.path()).unwrap().cookie_salt.as_deref(),
+            Some(salt.as_str())
+        );
+
+        clear_saved_config_and_persist_port(dir.path(), "http://127.0.0.1:6001", Some(35001))
+            .unwrap();
+        assert_eq!(
+            load_saved_config(dir.path()).unwrap().cookie_salt.as_deref(),
+            Some(salt.as_str())
+        );
+
+        remove_saved_config(dir.path()).unwrap();
+        let after_remove = load_saved_config(dir.path()).unwrap();
+        assert!(after_remove.backend_url.is_none());
+        assert_eq!(after_remove.cookie_salt.as_deref(), Some(salt.as_str()));
+
+        // Salted prefixes differ across salts and across URLs
+        let other_salt = "a".repeat(64);
+        let p1 = backend_cookie_prefix_with_salt(&salt, "http://127.0.0.1:6001");
+        let p2 = backend_cookie_prefix_with_salt(&other_salt, "http://127.0.0.1:6001");
+        let p3 = backend_cookie_prefix_with_salt(&salt, "http://127.0.0.1:6002");
+        assert!(p1.starts_with("__pr_"));
+        assert!(p1.ends_with('_'));
+        assert_eq!(p1.len(), 70);
+        assert_ne!(p1, p2);
+        assert_ne!(p1, p3);
+        assert_ne!(p1, backend_cookie_prefix("http://127.0.0.1:6001"));
+    }
+
+    #[test]
+    fn replaces_invalid_cookie_salt_while_preserving_valid_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            config_file_path(dir.path()),
+            r#"{
+  "backendUrl": "http://127.0.0.1:6001",
+  "cookieSalt": "too-short"
+}"#,
+        )
+        .unwrap();
+
+        let loaded = load_saved_config(dir.path()).unwrap();
+        assert!(loaded.cookie_salt.is_none());
+        let regenerated = ensure_cookie_salt(dir.path()).unwrap();
+        assert_eq!(regenerated.len(), 64);
+        let reloaded = load_saved_config(dir.path()).unwrap();
+        assert_eq!(reloaded.backend_url.as_deref(), Some("http://127.0.0.1:6001"));
+        assert_eq!(reloaded.cookie_salt.as_deref(), Some(regenerated.as_str()));
     }
 }

@@ -13,7 +13,14 @@ import path from 'node:path'
 const PROJECT_ROOT = path.resolve(import.meta.dirname, '..', '..', '..')
 const SERVER_SCRIPT = path.join(PROJECT_ROOT, 'server', 'node', 'server.cjs')
 const RUST_SERVER_BIN = process.env.POCKETRISU_RUST_BIN
-  || path.join(PROJECT_ROOT, 'server', 'rust', 'target', 'debug', 'pocketrisu-server')
+  || path.join(
+    PROJECT_ROOT,
+    'server',
+    'rust',
+    'target',
+    'debug',
+    process.platform === 'win32' ? 'pocketrisu-server.exe' : 'pocketrisu-server',
+  )
 
 const TEST_PASSWORD = 'compat-test-pass'
 
@@ -25,24 +32,6 @@ export interface ServerHandle {
   child: ChildProcess
   /** Kill the server and clean up the temp directory. */
   cleanup: () => Promise<void>
-}
-
-/** Find a free port by binding to 0 and immediately closing. */
-async function getFreePort(): Promise<number> {
-  const { createServer } = await import('node:net')
-  return new Promise((resolve, reject) => {
-    const srv = createServer()
-    srv.listen(0, () => {
-      const addr = srv.address()
-      if (addr && typeof addr === 'object') {
-        const port = addr.port
-        srv.close(() => resolve(port))
-      } else {
-        srv.close(() => reject(new Error('Unable to determine port')))
-      }
-    })
-    srv.on('error', reject)
-  })
 }
 
 export interface SpawnServerOptions {
@@ -65,60 +54,109 @@ export async function spawnServer(opts: SpawnServerOptions = {}): Promise<Server
   await writeFile(path.join(tempDir, 'save', '__password'), TEST_PASSWORD, 'utf-8')
   if (opts.seedSave) await opts.seedSave(path.join(tempDir, 'save'))
 
-  const port = await getFreePort()
-
+  const requestedPort = opts.env?.PORT ?? '0'
   const useRust = opts.rust ?? process.env.POCKETRISU_RUST_SERVER === '1'
   const child: ChildProcess = spawn(
     useRust ? RUST_SERVER_BIN : process.execPath,
     useRust
-      ? ['--port', String(port), '--save', path.join(tempDir, 'save')]
+      ? ['--port', requestedPort, '--save', path.join(tempDir, 'save')]
       : [SERVER_SCRIPT],
     {
       cwd: tempDir,
-      env: { ...process.env, PORT: String(port), NODE_ENV: 'test', ...opts.env },
+      env: { ...process.env, NODE_ENV: 'test', ...opts.env, PORT: requestedPort },
       stdio: ['ignore', 'pipe', 'pipe'],
     },
   )
 
-  // Collect stderr for diagnostics on failure
+  // Track exit state early so startup failures and cleanup never hang
+  let exited = child.exitCode !== null
+  child.on('exit', () => { exited = true })
+
+  const waitForExit = (ms: number) =>
+    exited
+      ? Promise.resolve()
+      : new Promise<void>((resolve) => {
+          const onExit = () => {
+            clearTimeout(timer)
+            resolve()
+          }
+          const timer = setTimeout(() => {
+            child.off('exit', onExit)
+            resolve()
+          }, ms)
+          timer.unref?.()
+          child.once('exit', onExit)
+        })
+
+  let stdoutBuf = ''
   let stderrBuf = ''
   child.stderr?.on('data', (chunk: Buffer) => { stderrBuf += chunk.toString() })
 
-  // Wait for the server to print its "running" message
-  await new Promise<void>((resolve, reject) => {
+  const port = await new Promise<number>((resolve, reject) => {
+    let settled = false
+    let spawnFailed = false
+    const finishErr = async (err: Error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timeout)
+      child.stdout?.off('data', onStdout)
+      child.off('error', onError)
+      child.off('exit', onEarlyExit)
+      if (!exited && !spawnFailed && child.pid !== undefined) {
+        try { child.kill('SIGKILL') } catch {}
+        await waitForExit(1000)
+      }
+      await rm(tempDir, { recursive: true, force: true }).catch(() => {})
+      reject(err)
+    }
+
     const timeout = setTimeout(() => {
-      reject(new Error(`Server did not start within 10 s.\nstderr: ${stderrBuf}`))
+      void finishErr(new Error(`Server did not start within 10 s.\nstdout: ${stdoutBuf}\nstderr: ${stderrBuf}`))
     }, 10_000)
 
-    child.stdout?.on('data', (chunk: Buffer) => {
-      const text = chunk.toString()
-      if (useRust ? text.includes('listening on http://') : text.includes('[Server]') && text.includes('server is running')) {
-        clearTimeout(timeout)
-        resolve()
+    const onStdout = (chunk: Buffer) => {
+      stdoutBuf += chunk.toString()
+      let detectedPort: number | null = null
+      if (useRust) {
+        const m = stdoutBuf.match(/listening on https?:\/\/.+:(\d+)/)
+        if (m) detectedPort = Number(m[1])
+      } else if (stdoutBuf.includes('[Server]') && stdoutBuf.includes('server is running')) {
+        const m = stdoutBuf.match(/\[Server\] https?:\/\/localhost:(\d+)\//)
+        if (m) detectedPort = Number(m[1])
       }
-    })
+      if (detectedPort && Number.isFinite(detectedPort) && detectedPort > 0) {
+        if (settled) return
+        settled = true
+        clearTimeout(timeout)
+        child.stdout?.off('data', onStdout)
+        child.off('error', onError)
+        child.off('exit', onEarlyExit)
+        resolve(detectedPort)
+      }
+    }
 
-    child.on('error', (err) => { clearTimeout(timeout); reject(err) })
-    child.on('exit', (code) => {
-      clearTimeout(timeout)
-      reject(new Error(`Server exited early with code ${code}.\nstderr: ${stderrBuf}`))
-    })
+    const onError = (err: Error) => {
+      spawnFailed = true
+      void finishErr(err)
+    }
+
+    const onEarlyExit = (code: number | null) => {
+      void finishErr(new Error(`Server exited early with code ${code}.\nstdout: ${stdoutBuf}\nstderr: ${stderrBuf}`))
+    }
+
+    child.stdout?.on('data', onStdout)
+    child.on('error', onError)
+    child.on('exit', onEarlyExit)
   })
-
-  // Track exit state via event listener (set up once, before any cleanup call)
-  let exited = child.exitCode !== null
-  child.on('exit', () => { exited = true })
 
   const cleanup = async () => {
     if (!exited) {
       child.kill('SIGTERM')
-      await new Promise<void>(resolve => {
-        const timeout = setTimeout(() => {
-          if (!exited) child.kill('SIGKILL')
-          resolve()
-        }, 3000)
-        child.on('exit', () => { clearTimeout(timeout); resolve() })
-      })
+      await waitForExit(3000)
+      if (!exited) {
+        try { child.kill('SIGKILL') } catch {}
+        await waitForExit(1000)
+      }
     }
     await rm(tempDir, { recursive: true, force: true })
   }

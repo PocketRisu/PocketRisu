@@ -36,6 +36,7 @@
     // its credentials/endpoint respond. Reset whenever the edited preset changes.
     let testMessage = $state(language.modelPresetTestDefault);
     let testing = $state(false);
+    let testVersion = 0;
     let testResult = $state<ModelPresetTestResult | null>(null);
     // Top-level page tabs (hidden while editing a preset): 0=presets, 1=keys,
     // 2=settings — $ModelPresetListTabIndex, a store so settings search can
@@ -155,19 +156,23 @@
     // Clear any prior test result when the edited preset changes.
     $effect(() => {
         editingId;
+        testVersion++;
+        testing = false;
         testResult = null;
     });
 
     async function runTest() {
         if (!editingPreset || testing || testMessage.trim().length === 0) return;
+        const version = ++testVersion;
         testing = true;
         testResult = null;
         try {
-            testResult = await testModelPreset(editingPreset, testMessage);
+            const result = await testModelPreset(editingPreset, testMessage);
+            if (version === testVersion) testResult = result;
         } catch (err) {
-            testResult = { ok: false, message: err instanceof Error ? err.message : String(err), latencyMs: 0 };
+            if (version === testVersion) testResult = { ok: false, message: err instanceof Error ? err.message : String(err), latencyMs: 0 };
         } finally {
-            testing = false;
+            if (version === testVersion) testing = false;
         }
     }
 </script>

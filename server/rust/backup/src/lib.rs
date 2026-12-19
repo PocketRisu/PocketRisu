@@ -713,11 +713,12 @@ pub fn roundtrip_file(
     output: &Path,
     limits: Limits,
 ) -> Result<BackupSummary, BackupError> {
+    let raw_bytes = output.as_os_str().as_encoded_bytes();
     if output.file_name().is_none()
-        || output
-            .as_os_str()
-            .to_str()
-            .is_some_and(|s| s.ends_with('/') || s.ends_with('\\'))
+        || raw_bytes.ends_with(b"/")
+        || raw_bytes.ends_with(b"\\")
+        || raw_bytes.ends_with(b"/.")
+        || raw_bytes.ends_with(b"\\.")
     {
         return Err(BackupError::InvalidDestination);
     }

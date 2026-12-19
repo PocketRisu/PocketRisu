@@ -151,21 +151,31 @@ export function applyAdditionalParameters<T extends Record<string, any>>(
 export async function collectStreamingText(stream: ReadableStream<{ [key: string]: string }>): Promise<string> {
     const reader = stream.getReader()
     let lastChunk = ''
+    let done = false
 
-    while (true) {
-        const { done, value } = await reader.read()
-        if (value) {
-            const firstKey = Object.keys(value)[0]
-            if (firstKey) {
-                lastChunk = value[firstKey] ?? lastChunk
+    try {
+        while (true) {
+            const readResult = await reader.read()
+            done = readResult.done
+            const value = readResult.value
+            if (value) {
+                const firstKey = Object.keys(value)[0]
+                if (firstKey) {
+                    lastChunk = value[firstKey] ?? lastChunk
+                }
+            }
+            if (done) {
+                break
             }
         }
-        if (done) {
-            break
-        }
-    }
 
-    return lastChunk
+        return lastChunk
+    } finally {
+        if (!done) {
+            await reader.cancel().catch(() => {})
+        }
+        reader.releaseLock()
+    }
 }
 
 export function applyParameters(

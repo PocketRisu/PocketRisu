@@ -1,5 +1,5 @@
 import { getCurrentCharacter } from "../../storage/database.svelte";
-import { NodeStorage } from "../../storage/nodeStorage";
+import { forageStorage } from "../../globalApi.svelte";
 
 const INLAY_META_PREFIX = 'inlay_meta/'
 
@@ -11,20 +11,18 @@ export type InlayAssetMeta = {
 }
 
 class NodeInlayMetaStorage {
-    private nodeStorage = new NodeStorage()
-
     private serverKey(id: string): string {
         return `${INLAY_META_PREFIX}${id}`
     }
 
     async setItem(id: string, meta: InlayAssetMeta): Promise<void> {
         const bytes = new TextEncoder().encode(JSON.stringify(meta))
-        await this.nodeStorage.setItem(this.serverKey(id), bytes)
+        await forageStorage.setItem(this.serverKey(id), bytes)
     }
 
     async getItem(id: string): Promise<InlayAssetMeta | null> {
         try {
-            const buf = await this.nodeStorage.getItem(this.serverKey(id))
+            const buf = await forageStorage.getItem(this.serverKey(id))
             if (!buf || buf.length === 0) return null
             const raw = JSON.parse(new TextDecoder().decode(buf))
             const createdAt = typeof raw?.createdAt === 'number' ? raw.createdAt : 0
@@ -41,7 +39,7 @@ class NodeInlayMetaStorage {
         const result: Record<string, InlayAssetMeta> = {}
         if (!Array.isArray(ids) || ids.length === 0) return result
         try {
-            const rows = await this.nodeStorage.getItems(ids.map((id) => this.serverKey(id)))
+            const rows = await forageStorage.getItems(ids.map((id) => this.serverKey(id)))
             for (const row of rows) {
                 try {
                     const id = row.key.replace(INLAY_META_PREFIX, '')
@@ -63,14 +61,14 @@ class NodeInlayMetaStorage {
 
     async removeItem(id: string): Promise<void> {
         try {
-            await this.nodeStorage.removeItem(this.serverKey(id))
+            await forageStorage.removeItem(this.serverKey(id))
         } catch {
             // ignore
         }
     }
 
     async entries(): Promise<[string, InlayAssetMeta][]> {
-        const allKeys = await this.nodeStorage.keys(INLAY_META_PREFIX)
+        const allKeys = await forageStorage.keys(INLAY_META_PREFIX)
         const ids = allKeys.map((k) => k.replace(INLAY_META_PREFIX, ''))
         const metas = await this.getItems(ids)
         return Object.entries(metas)

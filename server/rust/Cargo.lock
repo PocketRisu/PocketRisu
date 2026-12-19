@@ -1154,6 +1154,8 @@ dependencies = [
  "futures-util",
  "hmac",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "if-addrs",
  "image",
  "indexmap",
@@ -1164,15 +1166,19 @@ dependencies = [
  "reqwest",
  "ring",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tokio-util",
+ "tower",
  "tower-http",
  "url",
  "uuid",
+ "webp-lossy",
  "zip",
 ]
 
@@ -2141,6 +2147,15 @@ checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "webp-lossy"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bfc9c13e93ed7f8a3ee9295fd2b5e95c7ad6f5ae820d192054faa2802ba59a0e"
+dependencies = [
+ "image-webp",
 ]
 
 [[package]]

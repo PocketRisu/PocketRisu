@@ -3,15 +3,15 @@
     import ShBadge from 'src/lib/UI/GUI/ShBadge.svelte'
     import ShAlert from 'src/lib/UI/GUI/ShAlert.svelte'
     import ShAccordion from 'src/lib/UI/GUI/ShAccordion.svelte'
-    import ShDialog from 'src/lib/UI/GUI/ShDialog.svelte'
-    import ShInput from 'src/lib/UI/GUI/ShInput.svelte'
     import ShLoadingDialog from 'src/lib/UI/GUI/ShLoadingDialog.svelte'
     import ShSwitch from 'src/lib/UI/GUI/ShSwitch.svelte'
+    import ShDialog from 'src/lib/UI/GUI/ShDialog.svelte'
+    import ShInput from 'src/lib/UI/GUI/ShInput.svelte'
     import { Tooltip } from 'bits-ui'
     import {
         RefreshCwIcon,
         HardDriveIcon,
-        FolderIcon,
+        FolderOpenIcon,
         UsersIcon,
         SparklesIcon,
         TriangleAlertIcon,
@@ -169,13 +169,29 @@
         return new Date(ms).toLocaleDateString(getCurrentLocale())
     }
 
+    // ── Fetch ────────────────────────────────────────────────────────────────
+    async function loadStats() {
+        loading = true
+        loadError = null
+        try {
+            const res = await forageStorage.authenticatedFetch('/api/db/stats')
+            if (!res.ok) throw new Error(`HTTP ${res.status}`)
+            stats = await res.json()
+        } catch (err) {
+            loadError = err instanceof Error ? err.message : String(err)
+        } finally {
+            loading = false
+        }
+    }
+
     async function loadInlayPath() {
         try {
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/inlays/path', { headers: { 'risu-auth': auth } })
+            const res = await forageStorage.authenticatedFetch('/api/inlays/path')
             if (!res.ok) return
             inlayPathInfo = await res.json()
-        } catch { /* non-fatal */ }
+        } catch {
+            // Non-fatal: dashboard still loads stats if endpoint unavailable
+        }
     }
 
     function openInlayPathDialog() {
@@ -185,53 +201,36 @@
         inlayPathDialogOpen = true
     }
 
-    async function submitInlayPathChange(reset = false) {
-        const trimmed = inlayPathDraft.trim()
-        if (!reset && !trimmed) {
-            inlayPathError = language.inlayPathInputLabel
+    async function saveInlayPath(targetPath: string) {
+        if (inlayPathBusy) return
+        const trimmed = targetPath.trim()
+        if (!trimmed) {
+            inlayPathError = `${language.inlayPathFailed}: Path required`
             return
         }
         inlayPathBusy = true
         inlayPathError = null
         try {
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/inlays/path', {
+            const res = await forageStorage.authenticatedFetch('/api/inlays/path', {
                 method: 'PUT',
-                headers: { 'risu-auth': auth, 'content-type': 'application/json' },
-                body: JSON.stringify(reset
-                    ? { reset: true, migrate: inlayPathMigrate }
-                    : { path: trimmed, migrate: inlayPathMigrate }),
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ path: trimmed, migrate: inlayPathMigrate }),
             })
-            const json = await res.json().catch(() => ({}))
+            const data = await res.json().catch(() => ({}))
             if (!res.ok) {
-                inlayPathError = json?.error || `HTTP ${res.status}`
+                inlayPathError = `${language.inlayPathFailed}: ${data?.error || `HTTP ${res.status}`}`
                 return
             }
-            inlayPathInfo = json
             inlayPathDialogOpen = false
-            const moved = typeof json?.migratedCount === 'number' ? json.migratedCount : 0
-            notifySuccess(moved > 0 ? language.inlayPathSuccessMigrated(moved) : language.inlayPathSuccess)
-            await loadStats()
+            const movedCount = typeof data?.migrated === 'number'
+                ? data.migrated
+                : (typeof data?.migratedCount === 'number' ? data.migratedCount : 0)
+            notifySuccess(movedCount > 0 ? language.inlayPathSuccessMigrated(movedCount) : language.inlayPathSuccess)
+            await Promise.all([loadInlayPath(), loadStats()])
         } catch (err) {
-            inlayPathError = err instanceof Error ? err.message : String(err)
+            inlayPathError = `${language.inlayPathFailed}: ${err instanceof Error ? err.message : String(err)}`
         } finally {
             inlayPathBusy = false
-        }
-    }
-
-    // ── Fetch ────────────────────────────────────────────────────────────────
-    async function loadStats() {
-        loading = true
-        loadError = null
-        try {
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/db/stats', { headers: { 'risu-auth': auth } })
-            if (!res.ok) throw new Error(`HTTP ${res.status}`)
-            stats = await res.json()
-        } catch (err) {
-            loadError = err instanceof Error ? err.message : String(err)
-        } finally {
-            loading = false
         }
     }
 
@@ -244,10 +243,8 @@
         optimizeMessage = language.storageOrphanPurging
         optimizeOpen = true
         try {
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/db/archive/purge-orphans', {
+            const res = await forageStorage.authenticatedFetch('/api/db/archive/purge-orphans', {
                 method: 'POST',
-                headers: { 'risu-auth': auth },
             })
             const json = await res.json().catch(() => ({}))
             if (!res.ok) {
@@ -272,10 +269,8 @@
         optimizeMessage = language.storageOrphanPurging
         optimizeOpen = true
         try {
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/db/assets/purge-orphans', {
+            const res = await forageStorage.authenticatedFetch('/api/db/assets/purge-orphans', {
                 method: 'POST',
-                headers: { 'risu-auth': auth },
             })
             const json = await res.json().catch(() => ({}))
             if (!res.ok) {
@@ -299,8 +294,7 @@
         charError = null
         const t0 = Date.now()
         try {
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/db/stats/characters', { headers: { 'risu-auth': auth } })
+            const res = await forageStorage.authenticatedFetch('/api/db/stats/characters')
             if (!res.ok) throw new Error(`HTTP ${res.status}`)
             characters = await res.json()
             charElapsed = Date.now() - t0
@@ -317,8 +311,7 @@
         modError = null
         const t0 = Date.now()
         try {
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/db/stats/modules', { headers: { 'risu-auth': auth } })
+            const res = await forageStorage.authenticatedFetch('/api/db/stats/modules')
             if (!res.ok) throw new Error(`HTTP ${res.status}`)
             modules = await res.json()
             modElapsed = Date.now() - t0
@@ -335,10 +328,8 @@
         if (!ok) return
         walCleanupOpen = true
         try {
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/db/wal-checkpoint', {
+            const res = await forageStorage.authenticatedFetch('/api/db/wal-checkpoint', {
                 method: 'POST',
-                headers: { 'risu-auth': auth },
             })
             const json = await res.json().catch(() => ({}))
             if (!res.ok) {
@@ -365,10 +356,8 @@
         optimizeMessage = language.storageOptimizing
         optimizeOpen = true
         try {
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/db/optimize', {
+            const res = await forageStorage.authenticatedFetch('/api/db/optimize', {
                 method: 'POST',
-                headers: { 'risu-auth': auth },
             })
             const json = await res.json().catch(() => ({}))
             if (!res.ok) {
@@ -410,7 +399,8 @@
         //  - inlayTotal:   what we display in the chart, includes fs payload
         //    that lives in save/inlays/ post-migration.
         const inlayKvTotal = get('inlay/') + get('inlay_thumb/') + get('inlay_meta/') + get('inlay_info/')
-        const inlayFsBytes = stats.inlayFsBytes ?? 0
+        const inlayOnSameDisk = stats.inlayDisk?.sameAsSaveDir !== false
+        const inlayFsBytes = inlayOnSameDisk ? (stats.inlayFsBytes ?? 0) : 0
         const inlayTotal = inlayKvTotal + inlayFsBytes
         // The DB blob is chunked: its bytes (and those of every snapshot, which
         // share chunks) live in the `chunks` table, not in kv. kv holds only a
@@ -537,7 +527,10 @@
         alertMd(`### ${label}\n\n${fmtBytes(size)}\n\n${desc}`)
     }
 
-    $effect(() => { loadStats(); loadInlayPath() })
+    $effect(() => {
+        loadStats()
+        loadInlayPath()
+    })
 </script>
 
 <p class="text-textcolor2 text-sm mb-4">{language.storageDashboardDesc}</p>
@@ -733,22 +726,25 @@
             <span class="text-textcolor2 text-xs hidden sm:inline">{language.storageInternalOnlyHint}</span>
         </div>
 
-        <!-- Inlay storage path control (Issue #126) -->
         {#if inlayPathInfo}
-            <div class="flex items-center gap-2 mt-3 p-2 border border-darkborderc/50 rounded-md bg-bgcolor/50 flex-wrap">
-                <FolderIcon size={14} class="text-textcolor2 shrink-0" />
-                <span class="text-textcolor2 text-xs shrink-0">{language.inlayPathLabel}:</span>
-                <span class="text-textcolor text-xs font-mono truncate flex-1 min-w-0">
-                    {inlayPathInfo.path}
-                </span>
-                {#if inlayPathInfo.isDefault}
-                    <span class="text-textcolor2 text-xs shrink-0 opacity-60">({language.inlayPathDefault})</span>
-                {:else if stats?.inlayDisk && stats.inlayDisk.sameAsSaveDir === false && stats.inlayDisk.free != null}
-                    <span class="text-textcolor2 text-xs shrink-0 tabular-nums opacity-80">
-                        ({fmtBytes(stats.inlayDisk.free)} / {fmtBytes(stats.inlayDisk.total)})
-                    </span>
-                {/if}
-                <ShButton variant="outline" size="xs" onclick={openInlayPathDialog}>
+            <div class="flex items-center justify-between gap-3 mt-3 pt-3 border-t border-darkborderc/50 flex-wrap">
+                <div class="min-w-0 flex-1">
+                    <div class="flex items-center gap-1.5 text-xs text-textcolor2 mb-0.5 flex-wrap">
+                        <FolderOpenIcon size={13} />
+                        <span>{language.inlayPathLabel}</span>
+                        {#if inlayPathInfo.isDefault}
+                            <ShBadge variant="secondary">{language.inlayPathDefault}</ShBadge>
+                        {:else if stats.inlayDisk && stats.inlayDisk.sameAsSaveDir === false}
+                            <span class="tabular-nums">
+                                ({fmtBytes(stats.inlayFsBytes ?? 0)} / {fmtBytes(stats.inlayDisk.free)} free)
+                            </span>
+                        {/if}
+                    </div>
+                    <div class="text-sm text-textcolor font-mono truncate" title={inlayPathInfo.path}>
+                        {inlayPathInfo.path}
+                    </div>
+                </div>
+                <ShButton variant="outline" size="sm" onclick={openInlayPathDialog}>
                     {language.inlayPathChange}
                 </ShButton>
             </div>
@@ -1139,42 +1135,70 @@
 <ShLoadingDialog open={optimizeOpen} message={optimizeMessage} tier="top" />
 <ShLoadingDialog open={walCleanupOpen} message={language.storageWalCleanuping} tier="top" />
 
-<!-- Inlay path-change dialog (Issue #126) ────────────────────────────────── -->
-<ShDialog bind:open={inlayPathDialogOpen} size="lg">
+<ShDialog
+    bind:open={inlayPathDialogOpen}
+    closable={!inlayPathBusy}
+    closeOnOutsideClick={!inlayPathBusy}
+    closeOnEscape={!inlayPathBusy}
+    size="default"
+>
     {#snippet title()}{language.inlayPathDialog}{/snippet}
-    <p class="text-textcolor2 text-sm leading-relaxed mb-3">{language.inlayPathDialogDesc}</p>
-    <label class="flex flex-col gap-1 mb-3">
-        <span class="text-textcolor2 text-sm">{language.inlayPathInputLabel}</span>
-        <ShInput bind:value={inlayPathDraft} placeholder="/absolute/path/to/inlays" disabled={inlayPathBusy} />
-    </label>
-    <div class="flex items-center justify-between gap-3 p-2.5 border border-darkborderc/50 rounded-md bg-bgcolor/50">
-        <div class="min-w-0">
-            <div class="text-textcolor text-sm">{language.inlayPathMigrateToggle}</div>
-            <div class="text-textcolor2 text-xs leading-relaxed">{language.inlayPathMigrateToggleDesc}</div>
+    {#snippet description()}{language.inlayPathDialogDesc}{/snippet}
+    <div class="flex flex-col gap-3">
+        <div class="flex flex-col gap-1.5">
+            <label class="text-sm text-textcolor" for="inlay-path-input">{language.inlayPathInputLabel}</label>
+            <ShInput
+                id="inlay-path-input"
+                bind:value={inlayPathDraft}
+                disabled={inlayPathBusy}
+                placeholder={inlayPathInfo?.default ?? ''}
+                className="font-mono text-sm"
+            />
         </div>
-        <ShSwitch bind:checked={inlayPathMigrate} disabled={inlayPathBusy} />
+        <label class="flex items-start gap-2.5 cursor-pointer select-none">
+            <ShSwitch bind:checked={inlayPathMigrate} disabled={inlayPathBusy} />
+            <span class="flex flex-col min-w-0">
+                <span class="text-sm text-textcolor">{language.inlayPathMigrateToggle}</span>
+                <span class="text-xs text-textcolor2 leading-relaxed">{language.inlayPathMigrateToggleDesc}</span>
+            </span>
+        </label>
+        {#if inlayPathError}
+            <ShAlert variant="destructive">
+                {#snippet icon()}<TriangleAlertIcon />{/snippet}
+                {inlayPathError}
+            </ShAlert>
+        {/if}
     </div>
-    {#if inlayPathError}
-        <ShAlert variant="destructive" className="mt-3">
-            {#snippet icon()}<TriangleAlertIcon />{/snippet}
-            {inlayPathError}
-        </ShAlert>
-    {/if}
     {#snippet footer()}
-        <div class="flex items-center justify-between gap-2 w-full">
-            {#if inlayPathInfo && !inlayPathInfo.isDefault}
-                <ShButton variant="outline" onclick={() => submitInlayPathChange(true)} disabled={inlayPathBusy}>
-                    {language.inlayPathReset}
-                </ShButton>
-            {:else}
-                <span></span>
-            {/if}
-            <div class="flex justify-end gap-2">
-                <ShButton variant="outline" onclick={() => (inlayPathDialogOpen = false)} disabled={inlayPathBusy}>
+        <div class="flex items-center justify-between gap-2 w-full flex-wrap">
+            <div>
+                {#if inlayPathInfo && !inlayPathInfo.isDefault}
+                    <ShButton
+                        variant="ghost"
+                        size="sm"
+                        disabled={inlayPathBusy}
+                        onclick={() => saveInlayPath(inlayPathInfo!.default)}
+                    >
+                        {language.inlayPathReset}
+                    </ShButton>
+                {/if}
+            </div>
+            <div class="flex items-center gap-2">
+                <ShButton
+                    variant="outline"
+                    size="sm"
+                    disabled={inlayPathBusy}
+                    onclick={() => inlayPathDialogOpen = false}
+                >
                     {language.cancel}
                 </ShButton>
-                <ShButton variant="primary" onclick={() => submitInlayPathChange(false)} disabled={inlayPathBusy}>
-                    {language.confirm}
+                <ShButton
+                    variant="default"
+                    size="sm"
+                    disabled={inlayPathBusy || !inlayPathDraft.trim()}
+                    onclick={() => saveInlayPath(inlayPathDraft)}
+                >
+                    {language.apply}
                 </ShButton>
             </div>
         </div>

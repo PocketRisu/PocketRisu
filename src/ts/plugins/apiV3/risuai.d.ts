@@ -104,6 +104,8 @@
  * `data` is a base64 data-URI string (e.g. `"data:image/png;base64,iVBORw0..."`).
  */
 interface InlayAssetForPlugin {
+    /** Creation timestamp in milliseconds since the Unix epoch */
+    created?: number;
     /** Base64 data-URI string (`data:<mime>;base64,...`) */
     data: string;
     /** File extension without leading dot (e.g. `"png"`, `"webp"`, `"mp3"`) */
@@ -1979,17 +1981,11 @@ interface RisuaiPluginAPI {
 
     /**
      * Registers a body interceptor that can read and replace HTTP request bodies on LLM requests.
-     * Sensitive fields like API keys are excluded from the body passed to the callback.
-     * Requires 'replacer' permission.
-     *
-    /**
-     * Registers a body interceptor to modify LLM request bodies before sending.
-     *
-     * JSON request bodies are passed as a parsed JavaScript object across all
-     * transport paths (`globalFetch`, `fetchNative`, and model-preset requests).
-     * Model-preset requests use `preset_<adapterKind>` tags such as
-     * `preset_openai-compatible`, `preset_anthropic-messages`, and
-     * `preset_google-gemini`.
+     * JSON request bodies are passed as a parsed JavaScript object across all transport paths
+     * (`globalFetch`, `fetchNative`, and model-preset requests). Model-preset requests use
+     * `preset_<adapterKind>` tags such as `preset_openai-compatible`, `preset_anthropic-messages`,
+     * and `preset_google-gemini`. Sensitive fields like API keys are excluded from the body passed
+     * to the callback. Requires 'replacer' permission.
      *
      * @param callback - Function that receives the parsed request body object and request type, and returns the modified body
      * @returns Object with an `id` for later unregistration, or null if permission was denied

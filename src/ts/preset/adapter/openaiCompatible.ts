@@ -109,8 +109,17 @@ export async function* streamChatRequest(
     }
 
     try {
+        // After [DONE] keep draining to EOF without yielding: the job-backed
+        // body only reports completion (and claims the job) once it reads the
+        // trailing end frame; returning early left the job unclaimed and
+        // recovered (duplicated) on the next focus.
+        let streamDone = false
         for await (const event of parseSseStream(response.body)) {
-            if (event.data === '[DONE]') return
+            if (streamDone) continue
+            if (event.data === '[DONE]') {
+                streamDone = true
+                continue
+            }
             if (event.data.length === 0) continue
             let raw: unknown
             try {

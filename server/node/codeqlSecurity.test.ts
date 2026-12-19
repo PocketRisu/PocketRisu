@@ -230,6 +230,11 @@ describe('CodeQL security regressions (Node backend)', () => {
       expect(utils.isPathInsideDir(root, sibling)).toBe(false)
       expect(utils.isPathInsideDir(root, root, { allowEqual: false })).toBe(false)
       expect(utils.isPathInsideDir(root, root, { allowEqual: true })).toBe(true)
+      expect(utils.resolveRealAncestorWithinRoot(root, sibling)).toBeNull()
+      expect(utils.resolveRealAncestorWithinRoot(root, outside)).toBeNull()
+      expect(utils.resolveRealAncestorWithinRoot(root, path.join(root, 'missing', 'file.txt'))).toBe(
+        path.join(fsSync.realpathSync(root), 'missing', 'file.txt'),
+      )
       expect(() => utils.resolvePathInsideDir(root, '..', 'outside.txt')).toThrow()
       expect(() => utils.resolvePathInsideDir(root, 'bad\0file')).toThrow()
 
@@ -243,6 +248,9 @@ describe('CodeQL security regressions (Node backend)', () => {
         if (err?.code !== 'EPERM' && err?.code !== 'EACCES') throw err
       }
       if (symlinkCreated) {
+        expect(utils.resolveRealAncestorWithinRoot(root, path.join(linkPath, 'secret.txt'))).toBe(
+          path.join(fsSync.realpathSync(outside), 'secret.txt'),
+        )
         expect(utils.isPathInsideDir(root, path.join(linkPath, 'secret.txt'))).toBe(false)
         expect(() => utils.resolvePathInsideDir(root, 'escape-link', 'secret.txt')).toThrow()
       }

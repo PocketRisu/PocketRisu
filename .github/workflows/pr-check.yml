@@ -7,6 +7,8 @@ on:
     branches: [ "main" ]
   workflow_dispatch:
 
+permissions: {}
+
 concurrency:
   group: pr-check-${{ github.ref }}
   cancel-in-progress: true
@@ -44,10 +46,63 @@ jobs:
       - name: install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Verify version alignment across package.json and Tauri manifests
+        run: |
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const tauri = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8")).version;
+            const cargo = (fs.readFileSync("src-tauri/Cargo.toml", "utf8").match(/^version\s*=\s*"([^"]+)"/m) || [])[1] || "";
+            if (pkg !== tauri || pkg !== cargo) {
+              console.error(`Version mismatch: package.json=${pkg}, tauri.conf.json=${tauri}, Cargo.toml=${cargo}`);
+              process.exit(1);
+            }
+          '
+
       - name: Verify server-deps sync
         run: |
           node scripts/portable/gen-server-deps.cjs . /tmp/server-deps-check
           diff -u --strip-trailing-cr /tmp/server-deps-check/package.json scripts/portable/server-deps/package.json
+          LOCK_CHECK_DIR="${RUNNER_TEMP:-/tmp}/server-deps-lock-check"
+          rm -rf "$LOCK_CHECK_DIR"
+          mkdir -p "$LOCK_CHECK_DIR"
+          cp scripts/portable/server-deps/package.json scripts/portable/server-deps/pnpm-lock.yaml "$LOCK_CHECK_DIR/"
+          pnpm --dir "$LOCK_CHECK_DIR" install --prod --frozen-lockfile --lockfile-only
+          rm -rf "$LOCK_CHECK_DIR"
+
+      - name: Run help-key audit
+        run: pnpm check:help
+
+      - name: Validate CI workflows, Docker ignore, and scripts
+        run: |
+          for f in \
+            scripts/termux/build-rust.sh \
+            scripts/termux/build.sh \
+            scripts/termux/start-android.sh \
+            scripts/termux/start-android-rust.sh \
+            update.sh \
+            install.sh \
+            scripts/docker/rust-entrypoint.sh; do
+            bash -n "$f"
+          done
+          for f in \
+            scripts/updater.cjs \
+            scripts/portable/gen-server-deps.cjs \
+            scripts/portable/png2ico.cjs \
+            scripts/check-help-keys.mjs \
+            scripts/verify-asset-manifest-migration.cjs; do
+            node --check "$f"
+          done
+          ruby -ryaml -e 'Dir[".github/workflows/*.yml"].sort.each { |f| YAML.safe_load(File.read(f), aliases: true) }'
+          test -f Dockerfile.rust.dockerignore
+          if grep -Eq '^[[:space:]]*server/rust/?[[:space:]]*$' Dockerfile.rust.dockerignore; then
+            echo "Dockerfile.rust.dockerignore must not ignore server/rust" >&2
+            exit 1
+          fi
+          if ! grep -Eq '^COPY[[:space:]]+patches([[:space:]]|$)' Dockerfile.rust; then
+            echo "Dockerfile.rust must copy patches before pnpm install" >&2
+            exit 1
+          fi
 
       - name: Run svelte-check
         run: pnpm check
@@ -133,4 +188,39 @@ jobs:
           cargo test --locked --manifest-path src-tauri/Cargo.toml
 
       - name: Clippy Tauri desktop crate
-        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+        run: |
+          cargo clippy --locked --no-default-features --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+  rust-windows:
+    name: Windows / Rust Server
+    runs-on: windows-latest
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: setup rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust server dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            server/rust -> target
+            src-tauri -> target
+
+      - name: Test Rust server workspace
+        run: cargo test --locked --manifest-path server/rust/Cargo.toml --workspace
+
+      - name: Clippy Rust server workspace
+        run: cargo clippy --locked --manifest-path server/rust/Cargo.toml --workspace --all-targets -- -D warnings
+
+      - name: Test Tauri crate (Windows headless)
+        run: cargo test --locked --no-default-features --manifest-path src-tauri/Cargo.toml
+
+      - name: Clippy Tauri crate (Windows headless)
+        run: cargo clippy --locked --no-default-features --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings

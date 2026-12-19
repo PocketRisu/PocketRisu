@@ -103,6 +103,7 @@ export const BotSubmenuIndex = writable(0)
 export const PromptPresetSubmenuIndex = writable(0)
 /** One-shot: open the prompt preset page directly in its editor (settings search deep link). */
 export const PromptPresetEditorOpen = writable(false)
+export const MemorySubmenuIndex = writable(0)
 export const OtherBotsSubmenuIndex = writable(1)
 export const InlayGallerySubmenuIndex = writable(0)
 // List-view tab of the Model Preset page (Presets / API keys / Options).
@@ -139,16 +140,18 @@ export const selIdState = $state({
 
 
 CustomCSSStore.subscribe((css) => {
-    console.log(css)
+    if(typeof document === 'undefined'){
+        return
+    }
     const q = document.querySelector('#customcss')
     if(q){
-        q.innerHTML = css
+        q.textContent = css
     }
     else{
         const s = document.createElement('style')
         s.id = 'customcss'
-        s.innerHTML = css
-        document.body.appendChild(s)
+        s.textContent = css
+        document.body?.appendChild(s)
     }
 })
 
@@ -249,6 +252,7 @@ export type MenuDef = {
     iconType:'html'|'img'|'none',
     callback: any,
     id: string,
+    pluginName?: string,
 }
 
 export type ChatPanelDef = {
@@ -265,6 +269,7 @@ export const additionalChatMenu = $state([] as MenuDef[])
 export const chatPanelStore = $state([] as ChatPanelDef[])
 export const bodyIntercepterStore = $state([] as {
     id: string,
+    pluginName?: string,
     callback: (body: any, type: string) => Promise<any>
 }[])
 export const popupStore = $state({

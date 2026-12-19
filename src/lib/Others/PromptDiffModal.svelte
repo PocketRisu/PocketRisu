@@ -1,4 +1,6 @@
 <script lang="ts">
+    import { Dialog } from "bits-ui"
+    import { language } from "src/lang"
     import { XIcon } from "@lucide/svelte"
     import { getDatabase, type PromptDiffPrefs } from "../../ts/storage/database.svelte"
     import type { PromptItem, PromptItemPlain, PromptItemChatML, PromptItemTyped, PromptItemAuthorNote, PromptItemChat } from "src/ts/process/prompt.ts";
@@ -358,12 +360,11 @@
             item.type === 'chat'
         
         const db = getDatabase()
-        const formated = safeStructuredClone(db.botPresets[id].promptTemplate)
+        // Legacy presets may have no template. Read only the fields used by the comparison.
+        const template = db.botPresets[id].promptTemplate ?? []
         const cards: PromptCard[] = []
 
-        for(let i=0;i<formated.length;i++){
-            const item = formated[i]
-
+        for (const item of template) {
             switch (true) {
                 case isPromptItemPlain(item):{
                     cards.push({
@@ -1581,7 +1582,9 @@
 {/snippet}
 
 
-<div class="absolute inset-0 z-50 bg-black bg-black/60 flex justify-center items-center p-4">
+<Dialog.Root open={true} onOpenChange={open => { if (!open) handleClose() }}>
+<Dialog.Content class="absolute inset-0 z-50 bg-black bg-black/60 flex justify-center items-center p-4" interactOutsideBehavior="ignore">
+  <Dialog.Title class="sr-only">{language.showPromptComparison}</Dialog.Title>
   <div class="bg-darkbg rounded-md w-full max-w-4xl max-h-full overflow-hidden flex flex-col">
     
     <div class="flex items-center justify-between px-4 py-3 border-b border-darkborderc">
@@ -1597,7 +1600,7 @@
         {/if}
       </div>
 
-      <button class="text-textcolor2 hover:text-primary" onclick={(e) => {handleClose()}}>
+      <button aria-label={language.close} class="text-textcolor2 hover:text-primary" onclick={handleClose}>
         <XIcon size={20}/>
       </button>
     </div>
@@ -1839,4 +1842,5 @@
     </div>
 
   </div>
-</div>
+</Dialog.Content>
+</Dialog.Root>

@@ -90,19 +90,7 @@
             oncontextmenu={(e) => {
                 if(DBState.db.longPressToPopupEditor){
                     e.preventDefault()
-                    popUpEditorStore.value = value
-                    popUpEditorStore.mode = 'default'
-                    popUpEditorStore.language = popupLanguage
-                    popUpEditorStore.open = true
-
-                    //lazy wait
-                    const checkInterval = setInterval(() => {
-                        if(!popUpEditorStore.open){
-                            value = popUpEditorStore.value
-                            onInput()
-                            clearInterval(checkInterval)
-                        }
-                    }, 100)
+                    openPopupEditor()
                 }
             }}
 ></textarea>
@@ -136,18 +124,7 @@
         oncontextmenu={(e) => {
             if(DBState.db.longPressToPopupEditor){
                 e.preventDefault()
-                popUpEditorStore.value = value
-                popUpEditorStore.mode = 'default'
-                popUpEditorStore.language = popupLanguage
-                popUpEditorStore.open = true
-
-                const checkInterval = setInterval(() => {
-                    if(!popUpEditorStore.open){
-                        value = popUpEditorStore.value
-                        onInput()
-                        clearInterval(checkInterval)
-                    }
-                }, 100)
+                openPopupEditor()
             }
         }}
         role="textbox"
@@ -249,6 +226,7 @@
     let highlightDom: HTMLDivElement = $state()
     let optiValue = $state(value)
     let hlTimer: ReturnType<typeof setTimeout> | null = null
+    let popupCheckInterval: ReturnType<typeof setInterval> | null = null
     let autoCompleteDom: HTMLDivElement = $state()
     let autocompleteContents:string[] = $state([])
     let inputDom: HTMLDivElement = $state()
@@ -346,11 +324,18 @@
         popUpEditorStore.language = popupLanguage
         popUpEditorStore.open = true
 
-        const checkInterval = setInterval(() => {
+        if (popupCheckInterval) {
+            clearInterval(popupCheckInterval)
+            popupCheckInterval = null
+        }
+        popupCheckInterval = setInterval(() => {
             if(!popUpEditorStore.open){
                 value = popUpEditorStore.value
                 onInput()
-                clearInterval(checkInterval)
+                if (popupCheckInterval) {
+                    clearInterval(popupCheckInterval)
+                    popupCheckInterval = null
+                }
             }
         }, 100)
     }
@@ -393,6 +378,10 @@
     onDestroy(() => {
         if (hlTimer) clearTimeout(hlTimer)
         if (copiedTimer) clearTimeout(copiedTimer)
+        if (popupCheckInterval) {
+            clearInterval(popupCheckInterval)
+            popupCheckInterval = null
+        }
         removeHighlight(highlightId)
     })
 

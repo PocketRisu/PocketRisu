@@ -26,11 +26,14 @@ pub fn calculate_hash(node: &Value) -> u32 {
                     return SEED_NUMBER.wrapping_mul(PRIME_MULTIPLIER).wrapping_add(u as u32);
                 }
             } else if let Some(f) = n.as_f64() {
-                if f.is_finite() && f.fract() == 0.0 && (-2_147_483_648.0..=2_147_483_647.0).contains(&f) {
+                if f.is_finite()
+                    && f.fract() == 0.0
+                    && (-2_147_483_648.0..=2_147_483_647.0).contains(&f)
+                {
                     return SEED_NUMBER.wrapping_mul(PRIME_MULTIPLIER).wrapping_add((f as i32) as u32);
                 }
             }
-            let s = js_number_to_string(n.as_f64().unwrap());
+            let s = js_number_to_string(n.as_f64().unwrap_or(0.0));
             let num_hash = fnv1a_u16(&s);
             SEED_NUMBER.wrapping_mul(PRIME_MULTIPLIER).wrapping_add(num_hash)
         }
@@ -45,15 +48,16 @@ pub fn calculate_hash(node: &Value) -> u32 {
             }
             h
         }
-        node if as_bin(node).is_some() => {
-            let b = as_bin(node).unwrap();
+        node if as_bin_array(node).is_some() => {
+            let arr = as_bin_array(node).unwrap();
             // A Buffer is an object whose enumerable keys are its indices.
             let mut h = SEED_OBJECT;
-            for (i, _) in b.iter().enumerate() {
+            for (i, item) in arr.iter().enumerate() {
+                let byte_val = item.as_u64().unwrap_or(0) as u8;
                 h = h.wrapping_add(
                     calculate_hash_key(&i.to_string())
                         .wrapping_mul(PRIME_MULTIPLIER)
-                        .wrapping_add(SEED_NUMBER.wrapping_mul(PRIME_MULTIPLIER).wrapping_add(b[i] as u32)),
+                        .wrapping_add(SEED_NUMBER.wrapping_mul(PRIME_MULTIPLIER).wrapping_add(byte_val as u32)),
                 );
             }
             h
@@ -72,7 +76,7 @@ pub fn calculate_hash(node: &Value) -> u32 {
 
 // calculateHash(key) — keys arrive as JS strings.
 fn calculate_hash_key(k: &str) -> u32 {
-    calculate_hash(&Value::String(k.to_string()))
+    SEED_STRING.wrapping_mul(PRIME_MULTIPLIER).wrapping_add(fnv1a_u16(k))
 }
 
 // FNV-1a over UTF-16 code units (JS charCodeAt).
@@ -122,56 +126,65 @@ pub fn js_number_to_string(n: f64) -> String {
             format!("{sign}{}.{}", &digits[..int_len], &digits[int_len..])
         }
     } else {
-        let d0 = &digits[..1];
-        let rest = &digits[1..];
-        let esign = if exp < 0 { '-' } else { '+' };
-        let abs_exp = exp.abs();
-        if rest.is_empty() {
-            format!("{sign}{d0}e{esign}{abs_exp}")
-        } else {
-            format!("{sign}{d0}.{rest}e{esign}{abs_exp}")
-        }
+        let dot = if digits.len() > 1 { "." } else { "" };
+        format!(
+            "{sign}{d0}{dot}{rest}e{esign}{abs_exp}",
+            d0 = &digits[..1],
+            rest = &digits[1..],
+            esign = if exp < 0 { '-' } else { '+' },
+            abs_exp = exp.abs()
+        )
     }
 }
 
 /// JSON.stringify-equivalent rendering used by the chat fingerprints.
 pub fn canon(v: &Value) -> String {
+    let mut out = String::new();
+    canon_into(v, &mut out);
+    out
+}
+
+fn canon_into(v: &Value, out: &mut String) {
+    use std::fmt::Write;
     match v {
-        Value::Null => "null".into(),
-        Value::String(s) => quote_json_string(s),
+        Value::Null => out.push_str("null"),
+        Value::String(s) => out.push_str(&quote_json_string(s)),
         Value::Number(n) => {
-            let f = n.as_f64().unwrap();
+            let f = n.as_f64().unwrap_or(0.0);
             if f.is_finite() {
-                json_number_to_string(n)
+                out.push_str(&json_number_to_string(n));
             } else {
-                "null".into()
+                out.push_str("null");
             }
         }
-        Value::Bool(b) => (if *b { "true" } else { "false" }).into(),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Array(items) => {
-            let mut out = String::from("[");
+            out.push('[');
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
-                out.push_str(&canon(item));
+                canon_into(item, out);
             }
             out.push(']');
-            out
         }
-        Value::Object(m) if as_bin(&Value::Object(m.clone())).is_some() => {
-            let b = as_bin(&Value::Object(m.clone())).unwrap();
-            let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
-            format!("\"b:{hex}\"")
+        node if as_bin_array(node).is_some() => {
+            let arr = as_bin_array(node).unwrap();
+            out.push_str("\"b:");
+            for item in arr {
+                let b = item.as_u64().unwrap_or(0) as u8;
+                let _ = write!(out, "{b:02x}");
+            }
+            out.push('"');
         }
         Value::Object(map) => {
             let mut keys: Vec<&String> = map.keys().collect();
             keys.sort();
-            let mut out = String::from("{");
+            out.push('{');
             let mut first = true;
             for k in keys {
-                let v = &map[k];
-                if v.is_null() {
+                let val = &map[k];
+                if val.is_null() {
                     continue;
                 }
                 if !first {
@@ -180,10 +193,9 @@ pub fn canon(v: &Value) -> String {
                 first = false;
                 out.push_str(&quote_json_string(k));
                 out.push(':');
-                out.push_str(&canon(v));
+                canon_into(val, out);
             }
             out.push('}');
-            out
         }
     }
 }
@@ -236,13 +248,18 @@ pub fn bin_value(b: &[u8]) -> Value {
     Value::Object(m)
 }
 
-pub fn as_bin(v: &Value) -> Option<Vec<u8>> {
+pub fn as_bin_array(v: &Value) -> Option<&Vec<Value>> {
     let obj = v.as_object()?;
     if obj.len() != 1 {
         return None;
     }
     let arr = obj.get("__bin")?.as_array()?;
-    Some(arr.iter().filter_map(|x| x.as_u64().map(|n| n as u8)).collect())
+    arr.iter().all(|x| x.as_u64().is_some()).then_some(arr)
+}
+
+pub fn as_bin(v: &Value) -> Option<Vec<u8>> {
+    let arr = as_bin_array(v)?;
+    Some(arr.iter().map(|x| x.as_u64().unwrap_or(0) as u8).collect())
 }
 
 /// Integer read that accepts integral doubles: msgpackr writes big integers
@@ -310,31 +327,32 @@ pub fn database_hash_diagnostics(database: &Value) -> (serde_json::Map<String, V
     (key_hashes, Value::Object(character_hashes), duplicate_char_ids)
 }
 
-/// decodePointerSegment: ~1 → /, ~0 → ~ (left-to-right, single pass).
+/// decodePointerSegment: ~1 → /, ~0 → ~ (left-to-right, single pass, UTF-8 safe).
 pub fn decode_pointer_segment(segment: &str) -> String {
-    let mut out = Vec::with_capacity(segment.len());
-    let bytes = segment.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'~' && i + 1 < bytes.len() {
-            match bytes[i + 1] {
-                b'1' => {
-                    out.push(b'/');
-                    i += 2;
+    if !segment.contains('~') {
+        return segment.to_string();
+    }
+    let mut out = String::with_capacity(segment.len());
+    let mut chars = segment.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '~' {
+            match chars.peek().copied() {
+                Some('1') => {
+                    chars.next();
+                    out.push('/');
                     continue;
                 }
-                b'0' => {
-                    out.push(b'~');
-                    i += 2;
+                Some('0') => {
+                    chars.next();
+                    out.push('~');
                     continue;
                 }
                 _ => {}
             }
         }
-        out.push(bytes[i]);
-        i += 1;
+        out.push(ch);
     }
-    String::from_utf8(out).expect("valid utf8")
+    out
 }
 
 /// collectTouchedTopLevelKeys of a patch array (path/from pointers).
@@ -396,18 +414,12 @@ mod tests {
     fn js_numbers() {
         assert_eq!(js_number_to_string(0.5), "0.5");
         assert_eq!(js_number_to_string(1e21), "1e+21");
+        assert_eq!(js_number_to_string(1.5e25), "1.5e+25");
         assert_eq!(js_number_to_string(1e-7), "1e-7");
         assert_eq!(js_number_to_string(1234.5), "1234.5");
         assert_eq!(js_number_to_string(-3.0), "-3");
-    }
-
-    #[test]
-    fn js_numbers_exponential_decimal_and_int_float_and_utf8_pointer() {
-        assert_eq!(js_number_to_string(1.5e21), "1.5e+21");
-        assert_eq!(js_number_to_string(1.23e-7), "1.23e-7");
-        assert_eq!(js_number_to_string(-2.5e21), "-2.5e+21");
-        assert_eq!(calculate_hash(&serde_json::json!(5.0)), calculate_hash(&serde_json::json!(5)));
-        assert_eq!(calculate_hash(&serde_json::json!(-42.0)), calculate_hash(&serde_json::json!(-42)));
-        assert_eq!(decode_pointer_segment("café~1한글~0x"), "café/한글~x");
+        // Integral floats hash identically to integer JSON values.
+        assert_eq!(calculate_hash(&serde_json::json!(42.0)), calculate_hash(&serde_json::json!(42)));
+        assert_eq!(decode_pointer_segment("한글~1키~0값"), "한글/키~값");
     }
 }

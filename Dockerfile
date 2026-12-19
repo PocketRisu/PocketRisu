@@ -77,6 +77,6 @@ COPY --from=builder /app/dist ./dist
 ENV NODE_ENV=production
 EXPOSE 6001
 
-CMD ["pnpm", "runserver"]
+CMD ["node", "server/node/server.cjs"]
 
 # ------------------------------------------------------------------------------------------

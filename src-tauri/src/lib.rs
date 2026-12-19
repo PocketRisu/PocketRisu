@@ -103,84 +103,98 @@ fn navigate_main_window(app: &tauri::AppHandle, target_url: String) {
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
-    let target_json = serde_json::to_string(&target_url).unwrap_or_else(|_| "\"/\"".to_string());
-    // Perform navigation synchronously in JS right after setting the bypass flag to avoid racing
-    // WebView2's beforeunload prompt with a separate native navigate() call.
-    let script = format!(
-        "globalThis.__POCKETRISU_DESKTOP_NAVIGATING__ = true; window.location.assign({target_json});"
-    );
-    if window.eval(&script).is_err() {
-        if let Ok(url) = Url::parse(&target_url) {
-            let _ = window.navigate(url);
+    let on_loopback_origin = window
+        .url()
+        .ok()
+        .is_some_and(|cur| cur.scheme() == "http" && matches!(cur.host_str(), Some("127.0.0.1") | Some("localhost")));
+    if on_loopback_origin {
+        let target_json = serde_json::to_string(&target_url).unwrap_or_else(|_| "\"/\"".to_string());
+        // Perform navigation synchronously in JS right after setting the bypass flag to avoid racing
+        // WebView2's beforeunload prompt with a separate native navigate() call.
+        let script = format!(
+            "globalThis.__POCKETRISU_DESKTOP_NAVIGATING__ = true; window.location.assign({target_json});"
+        );
+        if window.eval(&script).is_ok() {
+            return;
         }
     }
+    if let Ok(url) = Url::parse(&target_url) {
+        let _ = window.navigate(url);
+    }
+}
+
+fn is_loopback_same_port(candidate: &url::Url, allowed: &url::Url) -> bool {
+    candidate.scheme() == "http"
+        && allowed.scheme() == "http"
+        && candidate.username().is_empty()
+        && candidate.password().is_none()
+        && allowed.username().is_empty()
+        && allowed.password().is_none()
+        && candidate.port_or_known_default() == allowed.port_or_known_default()
+        && matches!(candidate.host_str(), Some("127.0.0.1") | Some("localhost"))
+        && matches!(allowed.host_str(), Some("127.0.0.1") | Some("localhost"))
+}
+
+pub fn is_allowed_webview_navigation(url: &str, active_origin: &str, control_origin: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    if parsed.scheme() == "about" {
+        return matches!(parsed.path(), "blank" | "srcdoc")
+            && parsed.query().is_none()
+            && parsed.fragment().is_none();
+    }
+    if parsed.scheme() == "blob" {
+        return url::Url::parse(active_origin).ok().is_some_and(|active| {
+            url::Url::parse(parsed.path())
+                .ok()
+                .is_some_and(|inner| is_loopback_same_port(&inner, &active))
+        });
+    }
+    if let Ok(active) = url::Url::parse(active_origin) {
+        if is_loopback_same_port(&parsed, &active) {
+            return true;
+        }
+    }
+    if let Ok(control) = url::Url::parse(control_origin) {
+        if is_loopback_same_port(&parsed, &control) && parsed.path() == "/__desktop/setup" {
+            return true;
+        }
+    }
+    false
+}
+
+/// Desktop downloads: the active bridge origin, a `blob:` URL that origin
+/// minted, or a self-contained `data:` URL. Anything else (another site, a
+/// different loopback port) is refused instead of saved silently.
+pub fn is_allowed_download_url(url: &str, active_origin: &str) -> bool {
+    let Ok(active) = url::Url::parse(active_origin) else {
+        return false;
+    };
+    if url.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
+        return true;
+    }
+    let inner = match url.get(..5) {
+        Some(p) if p.eq_ignore_ascii_case("blob:") => &url[5..],
+        _ => url,
+    };
+    url::Url::parse(inner).is_ok_and(|parsed| is_loopback_same_port(&parsed, &active))
 }
 
 const MAX_EXTERNAL_URL_LEN: usize = 4096;
 const MAX_DOWNLOAD_FILENAME_BYTES: usize = 180;
 const MAX_PRESERVED_EXT_BYTES: usize = 32;
 
-fn allowed_bridge_port(origin_str: &str) -> Option<u16> {
-    let parsed = url::Url::parse(origin_str).ok()?;
-    if parsed.scheme() != "http" || !parsed.username().is_empty() || parsed.password().is_some() {
-        return None;
-    }
-    match parsed.host_str() {
-        Some(h) if h.eq_ignore_ascii_case("127.0.0.1") || h.eq_ignore_ascii_case("localhost") => {
-            parsed.port_or_known_default()
-        }
-        _ => None,
-    }
-}
-
-fn is_loopback_bridge_url(parsed: &url::Url, allowed_ports: &[u16]) -> bool {
-    if parsed.scheme() != "http" || !parsed.username().is_empty() || parsed.password().is_some() {
-        return false;
-    }
-    let host_ok = parsed
-        .host_str()
-        .is_some_and(|h| h.eq_ignore_ascii_case("127.0.0.1") || h.eq_ignore_ascii_case("localhost"));
-    if !host_ok {
-        return false;
-    }
-    parsed
-        .port_or_known_default()
-        .is_some_and(|port| allowed_ports.contains(&port))
-}
-
-pub fn is_allowed_webview_navigation(
-    url: &url::Url,
-    control_origin: &str,
-    active_origin: &str,
-) -> bool {
-    if url.scheme() == "about" {
-        return matches!(url.path(), "blank" | "srcdoc") && url.query().is_none();
-    }
-    let mut allowed_ports = Vec::with_capacity(2);
-    if let Some(p) = allowed_bridge_port(control_origin) {
-        allowed_ports.push(p);
-    }
-    if let Some(p) = allowed_bridge_port(active_origin) {
-        if !allowed_ports.contains(&p) {
-            allowed_ports.push(p);
-        }
-    }
-    if allowed_ports.is_empty() {
-        return false;
-    }
-    if url.scheme() == "blob" {
-        return url::Url::parse(url.path())
-            .ok()
-            .is_some_and(|inner| is_loopback_bridge_url(&inner, &allowed_ports));
-    }
-    is_loopback_bridge_url(url, &allowed_ports)
-}
-
 pub fn is_allowed_external_url(raw: &str) -> bool {
     if raw.is_empty() || raw.len() > MAX_EXTERNAL_URL_LEN {
         return false;
     }
     if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    if raw.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("http:///"))
+        || raw.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("https:///"))
+    {
         return false;
     }
     if raw
@@ -222,11 +236,19 @@ fn open_external_url(url: &Url) {
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(raw).spawn();
+        if let Ok(mut child) = std::process::Command::new("open").arg(raw).spawn() {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = std::process::Command::new("xdg-open").arg(raw).spawn();
+        if let Ok(mut child) = std::process::Command::new("xdg-open").arg(raw).spawn() {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
     }
     #[cfg(target_os = "windows")]
     {
@@ -304,7 +326,7 @@ pub(crate) fn sanitize_download_filename(desired_name: &str) -> String {
         return "download.bin".to_string();
     }
     let bounded = bound_download_filename(trimmed, MAX_DOWNLOAD_FILENAME_BYTES);
-    let stem = bounded.split('.').next().unwrap_or(&bounded);
+    let stem = bounded.split('.').next().unwrap_or(&bounded).trim_end();
     if is_windows_reserved_stem(stem) {
         let reserved_bounded =
             bound_download_filename(&bounded, MAX_DOWNLOAD_FILENAME_BYTES.saturating_sub(1));
@@ -355,6 +377,33 @@ pub fn unique_download_path(dir: &Path, desired_name: &str) -> PathBuf {
 }
 
 #[cfg(feature = "desktop-shell")]
+async fn start_startup_error_server(error_message: String) -> std::io::Result<String> {
+    use axum::http::{header, HeaderValue};
+    use axum::response::{Html, IntoResponse};
+    use axum::Router;
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let port = listener.local_addr()?.port();
+    let escaped_err = crate::setup_page::escape_html(&error_message);
+    let html = format!(
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"UTF-8\" /><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\" /><title>PocketRisu — Startup Error</title><style>body{{margin:0;min-height:100vh;background:#111318;color:#eef1f7;font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,sans-serif;display:flex;align-items:center;justify-content:center;padding:24px;}}main{{max-width:620px;background:#1a1d24;border:1px solid rgba(248,113,113,.45);border-radius:14px;padding:28px;}}h1{{margin:0 0 12px;font-size:1.3rem;color:#f87171;}}pre{{white-space:pre-wrap;word-break:break-word;background:#12151c;border:1px solid #303645;border-radius:8px;padding:12px;font-size:.86rem;line-height:1.45;}}p{{color:#9aa3b5;line-height:1.5;}}</style></head><body><main><h1>PocketRisu failed to start</h1><pre>{escaped_err}</pre><p>Resolve any occupied origin port or custom CA certificate issue and relaunch PocketRisu.</p></main></body></html>"
+    );
+    let app = Router::new().fallback(move || {
+        let page = html.clone();
+        async move {
+            let mut res = Html(page).into_response();
+            res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            res.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+            res
+        }
+    });
+    tauri::async_runtime::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok(format!("http://127.0.0.1:{port}"))
+}
+
+#[cfg(feature = "desktop-shell")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default().setup(|app| {
@@ -377,30 +426,37 @@ pub fn run() {
         };
 
         let app_version = app.package_info().version.to_string();
-        let bridge_handle = tauri::async_runtime::block_on(start_bridge(BridgeOptions {
+        let bridge_res = tauri::async_runtime::block_on(start_bridge(BridgeOptions {
             fixed_port: resolve_fixed_bridge_port(),
             config_dir,
             env_backend_url,
             asset_source,
             app_version,
             addr_file: resolve_addr_file(),
-        }))
-        .map_err(std::io::Error::other)?;
+        }));
 
-        let base_url = bridge_handle.active_base_url();
-        let initial_control_origin = bridge_handle.control_base_url();
-        let initial_active_origin = base_url.clone();
-        let control_origin_json = serde_json::to_string(&initial_control_origin)?;
-        let desktop_token_json = serde_json::to_string(&bridge_handle.desktop_token)?;
-        let setup_bootstrap = format!(
-            "if (window.top === window && location.origin === {control_origin_json} && location.pathname === '/__desktop/setup') {{ Object.defineProperty(globalThis, '__POCKETRISU_SETUP_TOKEN__', {{ value: {desktop_token_json}, writable: false, configurable: false }}); }}"
-        );
-        let initial_url = Url::parse(&format!("{base_url}/"))
+        let (initial_url_str, setup_bootstrap, error_origin_only) = match bridge_res {
+            Ok(bridge_handle) => {
+                let base_url = bridge_handle.active_base_url();
+                let control_origin_json = serde_json::to_string(&bridge_handle.control_base_url())?;
+                let desktop_token_json = serde_json::to_string(&bridge_handle.desktop_token)?;
+                let setup_bootstrap = format!(
+                    "if (window.top === window && location.origin === {control_origin_json} && location.pathname === '/__desktop/setup') {{ Object.defineProperty(globalThis, '__POCKETRISU_SETUP_TOKEN__', {{ value: {desktop_token_json}, writable: false, configurable: false }}); }}"
+                );
+                app.manage(DesktopBridgeState {
+                    handle: Mutex::new(bridge_handle),
+                });
+                (format!("{base_url}/"), Some(setup_bootstrap), None)
+            }
+            Err(startup_err) => {
+                eprintln!("[PocketRisu Desktop] Startup error: {startup_err}");
+                let err_origin = tauri::async_runtime::block_on(start_startup_error_server(startup_err))?;
+                (format!("{err_origin}/"), None, Some(err_origin))
+            }
+        };
+
+        let initial_url = Url::parse(&initial_url_str)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
-
-        app.manage(DesktopBridgeState {
-            handle: Mutex::new(bridge_handle),
-        });
 
         #[cfg(desktop)]
         {
@@ -408,29 +464,31 @@ pub fn run() {
             app.set_menu(menu)?;
         }
 
-        let nav_app_handle = app.handle().clone();
-        #[allow(unused_mut)]
+        let app_handle_nav = app.handle().clone();
         let mut window_builder =
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(initial_url))
-                .initialization_script(&setup_bootstrap)
-                .on_navigation(move |url| {
-                    let (control_origin, active_origin) = nav_app_handle
-                        .try_state::<DesktopBridgeState>()
-                        .and_then(|state| {
-                            state
-                                .handle
-                                .lock()
-                                .ok()
-                                .map(|guard| (guard.control_base_url(), guard.active_base_url()))
-                        })
-                        .unwrap_or_else(|| {
-                            (
-                                initial_control_origin.clone(),
-                                initial_active_origin.clone(),
-                            )
-                        });
-                    is_allowed_webview_navigation(url, &control_origin, &active_origin)
-                });
+            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(initial_url)).on_navigation(move |url| {
+                let target = url.as_str();
+                if let Some(ref err_origin) = error_origin_only {
+                    return is_allowed_webview_navigation(target, err_origin, "");
+                }
+                if let Some(state) = app_handle_nav.try_state::<DesktopBridgeState>() {
+                    if let Ok(guard) = state.handle.lock() {
+                        if is_allowed_webview_navigation(
+                            target,
+                            &guard.active_base_url(),
+                            &guard.control_base_url(),
+                        ) {
+                            return true;
+                        }
+                    }
+                }
+                #[cfg(desktop)]
+                open_external_url(url);
+                false
+            });
+        if let Some(ref script) = setup_bootstrap {
+            window_builder = window_builder.initialization_script(script);
+        }
 
         #[cfg(desktop)]
         {
@@ -444,7 +502,20 @@ pub fn run() {
                     NewWindowResponse::Deny
                 })
                 .on_download(|webview, event| {
-                    if let DownloadEvent::Requested { destination, .. } = event {
+                    if let DownloadEvent::Requested { url, destination } = event {
+                        // Only the active bridge origin (or a blob: URL it
+                        // minted) may write into Downloads; a link or redirect
+                        // to any other site must not save silently.
+                        let active = webview
+                            .app_handle()
+                            .try_state::<DesktopBridgeState>()
+                            .and_then(|state| state.handle.lock().ok().map(|g| g.active_base_url()));
+                        let allowed = active
+                            .as_deref()
+                            .is_some_and(|base| is_allowed_download_url(url.as_str(), base));
+                        if !allowed {
+                            return false;
+                        }
                         let target_dir = webview
                             .app_handle()
                             .path()
@@ -456,9 +527,8 @@ pub fn run() {
                                     .filter(|p| !p.as_os_str().is_empty())
                                     .map(Path::to_path_buf)
                             })
-                            .unwrap_or_else(|| {
-                                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-                            });
+                            .or_else(|| webview.app_handle().path().home_dir().ok())
+                            .unwrap_or_else(std::env::temp_dir);
                         let abs_dir = if target_dir.is_absolute() {
                             target_dir
                         } else {
@@ -543,6 +613,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn download_urls_are_limited_to_the_active_bridge_origin() {
+        let active = "http://127.0.0.1:23000";
+        assert!(is_allowed_download_url("http://127.0.0.1:23000/api/backup/export", active));
+        assert!(is_allowed_download_url("blob:http://127.0.0.1:23000/4f0c", active));
+        assert!(is_allowed_download_url("data:text/plain,hi", active));
+        assert!(!is_allowed_download_url("https://evil.example/payload.exe", active));
+        assert!(!is_allowed_download_url("http://127.0.0.1:23001/x", active));
+        assert!(!is_allowed_download_url("blob:https://evil.example/1", active));
+    }
+
+    #[test]
     fn sanitizes_download_filenames_and_deduplicates_collisions() {
         let dir = tempfile::tempdir().unwrap();
 
@@ -580,6 +661,8 @@ mod tests {
             second.file_name().unwrap().to_str().unwrap(),
             "backup (1).bin"
         );
+
+        assert_eq!(sanitize_download_filename("CON .txt"), "_CON .txt");
 
         let long_ascii = format!("{}.risubackup", "a".repeat(250));
         let bounded_ascii = sanitize_download_filename(&long_ascii);
@@ -619,6 +702,9 @@ mod tests {
         assert!(!is_allowed_external_url("file:///etc/passwd"));
         assert!(!is_allowed_external_url("custom://open"));
         assert!(!is_allowed_external_url("https://example.com/\r\nbad"));
+        assert!(!is_allowed_external_url("mailto:user@example.com?subject=hi there"));
+        assert!(!is_allowed_external_url("mailto:\"bad\"@example.com"));
+        assert!(!is_allowed_external_url("http:///no-host"));
         assert!(!is_allowed_external_url("https://user:pass@example.com/"));
         assert!(!is_allowed_external_url("https://example.com/a b"));
         assert!(!is_allowed_external_url("https://example.com/a\\b"));
@@ -628,6 +714,21 @@ mod tests {
         assert!(!is_allowed_external_url("mailto://evil.example"));
         let too_long = format!("https://example.com/{}", "a".repeat(MAX_EXTERNAL_URL_LEN));
         assert!(!is_allowed_external_url(&too_long));
+    }
+
+    #[test]
+    fn enforces_webview_navigation_allowlist() {
+        let active = "http://127.0.0.1:18500";
+        let control = "http://127.0.0.1:49200";
+        assert!(is_allowed_webview_navigation("about:blank", active, control));
+        assert!(is_allowed_webview_navigation("about:srcdoc", active, control));
+        assert!(is_allowed_webview_navigation("http://127.0.0.1:18500/", active, control));
+        assert!(is_allowed_webview_navigation("http://localhost:18500/?force_app=1", active, control));
+        assert!(is_allowed_webview_navigation("http://127.0.0.1:49200/__desktop/setup", active, control));
+        assert!(!is_allowed_webview_navigation("http://127.0.0.1:49200/__desktop/api/status", active, control));
+        assert!(!is_allowed_webview_navigation("http://127.0.0.1:18501/", active, control));
+        assert!(!is_allowed_webview_navigation("https://evil.example/", active, control));
+        assert!(!is_allowed_webview_navigation("file:///etc/passwd", active, control));
     }
 
     #[test]
@@ -645,9 +746,8 @@ mod tests {
             "about:srcdoc",
             "blob:http://127.0.0.1:31001/550e8400-e29b-41d4-a716-446655440000",
         ] {
-            let parsed = url::Url::parse(allowed).unwrap();
             assert!(
-                is_allowed_webview_navigation(&parsed, ctrl, active),
+                is_allowed_webview_navigation(allowed, active, ctrl),
                 "expected navigation to be allowed: {allowed}"
             );
         }
@@ -668,16 +768,13 @@ mod tests {
             "about:blank?bad=1",
             "about:config",
         ] {
-            let parsed = url::Url::parse(denied).unwrap();
             assert!(
-                !is_allowed_webview_navigation(&parsed, ctrl, active),
+                !is_allowed_webview_navigation(denied, active, ctrl),
                 "expected navigation to be denied: {denied}"
             );
         }
 
-        let switched_url = url::Url::parse("http://127.0.0.1:31002/").unwrap();
-        assert!(is_allowed_webview_navigation(&switched_url, ctrl, switched));
-        let old_url = url::Url::parse("http://127.0.0.1:31001/").unwrap();
-        assert!(!is_allowed_webview_navigation(&old_url, ctrl, switched));
+        assert!(is_allowed_webview_navigation("http://127.0.0.1:31002/", switched, ctrl));
+        assert!(!is_allowed_webview_navigation("http://127.0.0.1:31001/", switched, ctrl));
     }
 }

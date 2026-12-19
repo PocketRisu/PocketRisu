@@ -6,7 +6,7 @@ pub use crate::db::{Db, SharedDb};
 use crate::manifests::ManifestStore;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
@@ -20,6 +20,7 @@ pub struct SessionEntry {
 
 pub struct SessionStore {
     inner: std::sync::Mutex<Inner>,
+    persist_lock: std::sync::Mutex<()>,
     path: PathBuf,
 }
 
@@ -28,22 +29,47 @@ struct Inner {
     dirty: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistWarning {
+    pub timestamp: u64,
+    pub message: String,
+    pub attempted_size: Option<usize>,
+    pub source: &'static str,
+}
+
+static NEXT_SESSION_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static GLOBAL_DB_GEN: AtomicU64 = AtomicU64::new(1);
+
+const MAX_PERSISTED_SESSIONS: usize = 256;
+
 impl SessionStore {
     pub fn open(path: PathBuf) -> Arc<Self> {
+        let now = now_ms();
         let sessions = std::fs::read_to_string(&path)
             .ok()
             .and_then(|s| serde_json::from_str::<Vec<(String, u64)>>(&s).ok())
             .map(|list| {
+                let mut valid: Vec<SessionEntry> = list
+                    .into_iter()
+                    .filter(|(t, exp)| !t.is_empty() && *exp > now)
+                    .map(|(token, expires_at)| SessionEntry { token, expires_at })
+                    .collect();
+                if valid.len() > MAX_PERSISTED_SESSIONS {
+                    let drop_count = valid.len() - MAX_PERSISTED_SESSIONS;
+                    valid.drain(0..drop_count);
+                }
                 Inner {
-                    sessions: list
-                        .into_iter()
-                        .map(|(token, expires_at)| SessionEntry { token, expires_at })
-                        .collect(),
+                    sessions: valid,
                     dirty: false,
                 }
             })
             .unwrap_or_else(|| Inner { sessions: Vec::new(), dirty: false });
-        Arc::new(Self { inner: std::sync::Mutex::new(sessions), path })
+        Arc::new(Self {
+            inner: std::sync::Mutex::new(sessions),
+            persist_lock: std::sync::Mutex::new(()),
+            path,
+        })
     }
 
     pub fn entries(&self) -> Vec<SessionEntry> {
@@ -102,17 +128,68 @@ impl SessionStore {
         removed
     }
 
-    pub fn persist(&self) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !inner.dirty {
-            return;
+    pub fn upsert_session(&self, token: String, expires_at: u64, now_ms_val: u64, max_sessions: usize) {
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.sessions.retain(|s| s.expires_at > now_ms_val && s.token != token);
+            while inner.sessions.len() >= max_sessions.max(1) {
+                inner.sessions.remove(0);
+            }
+            inner.sessions.push(SessionEntry { token, expires_at });
+            inner.dirty = true;
         }
-        inner.dirty = false;
-        let json = serde_json::to_string(
-            &inner.sessions.iter().map(|s| (s.token.clone(), s.expires_at)).collect::<Vec<_>>(),
-        )
-        .unwrap_or_else(|_| "[]".into());
-        let _ = std::fs::write(&self.path, json);
+        self.persist();
+    }
+
+    pub fn persist(&self) {
+        let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let payload = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !inner.dirty {
+                return;
+            }
+            inner.dirty = false;
+            serde_json::to_string(
+                &inner.sessions.iter().map(|s| (s.token.clone(), s.expires_at)).collect::<Vec<_>>(),
+            )
+            .unwrap_or_else(|_| "[]".into())
+        };
+        // A transient I/O error must leave `dirty` set so the next persist
+        // retries (clearing before the write keeps concurrent upserts safe).
+        if !Self::write_sessions_atomic(&self.path, payload.as_bytes()) {
+            self.inner.lock().unwrap_or_else(|e| e.into_inner()).dirty = true;
+        }
+    }
+
+    fn write_sessions_atomic(path: &std::path::Path, bytes: &[u8]) -> bool {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let seq = NEXT_SESSION_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(
+            "{}.{}.{}.tmp",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("__sessions"),
+            std::process::id(),
+            seq
+        ));
+        let write_ok = (|| -> std::io::Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            std::io::Write::write_all(&mut f, bytes)?;
+            std::fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if write_ok.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+        true
     }
 
     pub fn path(&self) -> &PathBuf {
@@ -120,12 +197,16 @@ impl SessionStore {
     }
 }
 
-pub const SESSION_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
+pub const SESSION_LIFETIME_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
-/// Fixed-window rate limiter.
+/// Fixed-window rate limiter with bounded bucket storage.
 pub struct RateLimiter {
-    buckets: Mutex<HashMap<String, (u32, u64)>>,
+    /// `key -> (count, window_start_ms, expires_at_ms)`
+    buckets: Mutex<HashMap<String, (u32, u64, u64)>>,
 }
+
+const RATE_LIMITER_PRUNE_THRESHOLD: usize = 1024;
+const RATE_LIMITER_HARD_CAP: usize = 16384;
 
 impl RateLimiter {
     pub fn new() -> Self {
@@ -134,11 +215,32 @@ impl RateLimiter {
 
     pub fn hit(&self, key: &str, limit: u32, window_ms: u64) -> (bool, u64) {
         let now = now_ms();
-        let mut buckets = self.buckets.lock().unwrap();
-        let (count, window_start) = buckets.entry(key.to_string()).or_insert((0, now));
+        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if !buckets.contains_key(key) && buckets.len() >= RATE_LIMITER_PRUNE_THRESHOLD {
+            buckets.retain(|_, (_, _, expires_at)| *expires_at > now);
+            if buckets.len() >= RATE_LIMITER_HARD_CAP {
+                // Evict the oldest quarter in O(N) amortized when flooded by distinct peer IPs.
+                let mut entries: Vec<(u64, String)> = buckets
+                    .iter()
+                    .map(|(k, (_, _, exp))| (*exp, k.clone()))
+                    .collect();
+                let evict = entries.len().clamp(1, RATE_LIMITER_HARD_CAP / 4);
+                if evict < entries.len() {
+                    entries.select_nth_unstable_by_key(evict, |(exp, _)| *exp);
+                }
+                for (_, oldest_key) in entries.into_iter().take(evict) {
+                    buckets.remove(&oldest_key);
+                }
+            }
+        }
+        let (count, window_start, expires_at) =
+            buckets.entry(key.to_string()).or_insert((0, now, now.saturating_add(window_ms)));
         if now >= *window_start + window_ms {
             *window_start = now;
+            *expires_at = now.saturating_add(window_ms);
             *count = 0;
+        } else {
+            *expires_at = (*window_start).saturating_add(window_ms);
         }
         *count += 1;
         let allowed = *count <= limit;
@@ -147,12 +249,12 @@ impl RateLimiter {
     }
 
     pub fn reset(&self, key: &str) {
-        self.buckets.lock().unwrap().remove(key);
+        self.buckets.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
     }
 
     pub fn refund(&self, key: &str) {
-        let mut buckets = self.buckets.lock().unwrap();
-        if let Some((count, _)) = buckets.get_mut(key) {
+        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((count, _, _)) = buckets.get_mut(key) {
             if *count > 0 {
                 *count -= 1;
             }
@@ -169,14 +271,17 @@ impl Default for RateLimiter {
 pub struct DbCache {
     pub loaded: bool,
     pub hash: u32,
-    pub db: Option<Value>,
+    pub db: Option<Arc<Value>>,
     pub updated_at: i64,
     pub etag: String,
     pub chunked: bool,
     pub persist_queued: bool,
-    pub persisting: Option<tokio::task::JoinHandle<()>>,
+    pub persisting: Option<tokio::task::AbortHandle>,
+    pub persist_timer_gen: u64,
     pub flushing: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub write_seq: u64,
+    pub persisted_seq: u64,
+    pub last_persist_failure: Option<PersistWarning>,
     /// Patch-cache identity: bumped whenever `db` is swapped for another
     /// document (patch-hash-cache.cjs keys its state on the root object).
     pub gen: u64,
@@ -186,8 +291,12 @@ pub struct DbCache {
 impl DbCache {
     /// Swap the document and retire the patch cache's per-key state.
     pub fn set_db(&mut self, db: Value) {
+        self.set_db_arc(Arc::new(db));
+    }
+
+    pub fn set_db_arc(&mut self, db: Arc<Value>) {
         self.db = Some(db);
-        self.gen = self.gen.wrapping_add(1);
+        self.gen = GLOBAL_DB_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn new() -> Self {
@@ -200,9 +309,12 @@ impl DbCache {
             chunked: false,
             persist_queued: false,
             persisting: None,
+            persist_timer_gen: 0,
             flushing: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             write_seq: 0,
-            gen: 0,
+            persisted_seq: 0,
+            last_persist_failure: None,
+            gen: GLOBAL_DB_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             reported_unlisted: Default::default(),
         }
     }
@@ -225,7 +337,7 @@ pub struct PendingSend {
 pub struct ModelJobHandle {
     pub status: AtomicU8,
     pub size: AtomicU64,
-    pub abort: Mutex<Option<tokio::task::AbortHandle>>,
+    pub abort: tokio_util::sync::CancellationToken,
     pub updated_at: AtomicU64,
     pub notify: Arc<Notify>,
 }
@@ -248,16 +360,16 @@ pub struct AppState {
     pub backups_dir: PathBuf,
     pub default_inlay_dir: PathBuf,
     pub inlay_dir_config: std::sync::RwLock<PathBuf>,
-    pub inlay_path_change_in_progress: AtomicBool,
     pub client_password: Mutex<Option<String>>,
+    /// One-time enrollment code printed at boot while no password exists
+    /// (server.cjs setupCode / setupCodeExpiresAt).
+    pub setup_code: Mutex<Option<(String, u64)>>,
     pub jwt_secret: Mutex<String>,
     pub instance_id: Mutex<String>,
     pub sessions: Arc<SessionStore>,
     pub rate_limiters: RateLimiter,
     pub chat_store: ChatStore,
     pub manifests: ManifestStore,
-    pub inlay_migrated: AtomicBool,
-    pub inlay_remote_migrated: AtomicBool,
     pub db_cache: DbCacheState,
     pub db_etag_counter: AtomicUsize,
     pub pending_sends: TokioMutex<HashMap<String, PendingSend>>,
@@ -271,8 +383,8 @@ pub struct AppState {
     pub client: reqwest::Client,
     pub tunnel_child: TokioMutex<Option<tokio::process::Child>>,
     pub tunnel_url: TokioMutex<Option<String>>,
-    pub self_update: TokioMutex<Option<SelfUpdateState>>,
-    pub patch_lock: TokioMutex<()>,
+    pub patch_lock: Arc<TokioMutex<()>>,
+    pub persist_serialize: Mutex<()>,
     pub snapshot_last_ms: AtomicU64,
     pub port: std::sync::atomic::AtomicU16,
     pub session_lock: Arc<crate::session_lock::SessionLock>,
@@ -281,25 +393,36 @@ pub struct AppState {
     pub db_etag: std::sync::Mutex<Option<String>>,
     pub import_in_progress: AtomicBool,
     pub inlay_compress: AtomicBool,
+    pub server_backup_in_progress: AtomicBool,
+    pub inlay_path_change_in_progress: AtomicBool,
     pub supporters_cache: TokioMutex<(u64, Option<Value>)>,
     pub proxy_http: reqwest::Client,
     pub log_store: Arc<crate::logs::LogStore>,
     pub request_log_store: crate::request_logs::RequestLogs,
     pub tunnel_status: AtomicU8,
     pub tunnel_error: TokioMutex<Option<String>>,
+    pub tunnel_lock: TokioMutex<()>,
+    pub tunnel_gen: AtomicU64,
+    /// Duration of the last successful debounced database write (server.cjs
+    /// lastDbPersistMs), reported in /api/patch timings. -1 = never persisted.
+    pub last_db_persist_ms: AtomicI64,
+    /// True when the listener serves HTTPS (tls.rs acceptor); the cloudflared
+    /// tunnel must then use --no-tls-verify and an https:// URL (server.cjs activeHttpsMode).
+    pub is_https: AtomicBool,
+    /// Actual bound IP recorded after listener bind (used by `lan_urls`).
+    pub bound_host: Mutex<Option<std::net::IpAddr>>,
+    /// Cached trusted local-network origins keyed by `(db_cache.gen, self_port)`.
+    pub local_origins_cache: Mutex<Option<LocalOriginsCacheEntry>>,
+    /// Cached Sionyw hub OAuth access token `(token, expires_at_ms)`.
+    pub sionyw_token_cache: TokioMutex<Option<(String, u64)>>,
+    /// Bounds concurrent cold-cache WebP thumbnail decodes/encodes.
+    pub inlay_thumb_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
-pub struct SelfUpdateState {
-    pub stage: AtomicU8,
-    pub progress: AtomicU64,
-    pub total: AtomicU64,
-    pub message: Mutex<String>,
-    pub restart: Mutex<bool>,
-    pub started_at: u64,
-}
+pub type LocalOriginsCacheEntry = (u64, u16, Arc<std::collections::HashSet<String>>);
 
 pub struct ModelJobStore {
-    pub db: SharedDb,
+    pub db: Mutex<rusqlite::Connection>,
     pub map: Mutex<HashMap<String, Arc<ModelJobHandle>>>,
     pub journal_dir: PathBuf,
     pub cleanup: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -307,7 +430,12 @@ pub struct ModelJobStore {
 
 pub struct ProxyJobStore {
     pub jobs: TokioMutex<Vec<Arc<ProxyJob>>>,
-    pub clients: TokioMutex<HashMap<String, Vec<mpsc::UnboundedSender<String>>>>,
+}
+
+pub struct ProxyJobInner {
+    pub clients: Vec<mpsc::Sender<String>>,
+    pub events: Vec<String>,
+    pub bytes: u64,
 }
 
 pub struct ProxyJob {
@@ -315,108 +443,184 @@ pub struct ProxyJob {
     pub target: String,
     pub kind: String,
     pub created_at: u64,
+    pub updated_at: AtomicU64,
+    pub cleanup_at: AtomicU64,
+    pub timeout_ms: u64,
+    pub heartbeat_sec: u64,
     pub state: AtomicU8,
     pub bytes: AtomicU64,
     pub notify: Arc<Notify>,
-    pub abort: TokioMutex<Option<tokio::task::AbortHandle>>,
-    pub events: TokioMutex<Vec<String>>,
+    pub abort: tokio_util::sync::CancellationToken,
+    pub inner: TokioMutex<ProxyJobInner>,
     pub done: Arc<Notify>,
+}
+
+fn open_model_jobs_conn(save_dir: &std::path::Path) -> Mutex<rusqlite::Connection> {
+    let _ = std::fs::create_dir_all(save_dir);
+    let path = save_dir.join("model-jobs.db");
+    let conn = match rusqlite::Connection::open(&path) {
+        Ok(conn) => conn,
+        Err(err) => {
+            // Jobs would silently vanish on restart; say so loudly.
+            eprintln!("[model-jobs] failed to open {}: {err}; falling back to an in-memory database", path.display());
+            rusqlite::Connection::open_in_memory().expect("in-memory sqlite")
+        }
+    };
+    let _ = conn.execute_batch(
+        "PRAGMA auto_vacuum = INCREMENTAL; \
+         PRAGMA journal_mode = WAL; \
+         PRAGMA synchronous = NORMAL; \
+         PRAGMA busy_timeout = 5000; \
+         PRAGMA journal_size_limit = 67108864;",
+    );
+    crate::db::ensure_private_sqlite_files(&path);
+    Mutex::new(conn)
 }
 
 impl AppState {
     pub fn new(db: SharedDb, save_dir: PathBuf, dist_dir: Option<PathBuf>) -> Arc<Self> {
         // server.cjs: default backups dir is <cwd>/backups, overridable by the
         // kv config key written by /api/backup/server/path.
-        let backups_dir = db
+        let default_backups_dir = std::env::current_dir().unwrap_or_else(|_| save_dir.clone()).join("backups");
+        let cwd = std::env::current_dir().unwrap_or_else(|_| save_dir.clone());
+        let backup_roots_env = std::env::var("POCKETRISU_ALLOWED_BACKUP_ROOTS").ok();
+        let configured_backup_path = db
             .kv_get("config/server-backup-path")
             .map(|v| String::from_utf8_lossy(&v).trim().to_string())
             .filter(|v| !v.is_empty())
+            // server.cjs readBackupsDirConfig: a tampered or stale value must
+            // not redirect backups outside allowed roots or into app-managed dirs.
+            .and_then(|v| {
+                crate::path_guard::validate_backup_dir_path(
+                    &v,
+                    &cwd,
+                    backup_roots_env.as_deref(),
+                    Some(&save_dir),
+                )
+                .ok()
+                .map(|(p, _)| p.to_string_lossy().into_owned())
+            });
+        let active_backups_dir = configured_backup_path
+            .as_deref()
             .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| save_dir.clone()).join("backups"));
-        let cwd = std::env::current_dir().unwrap_or_else(|_| save_dir.clone());
-        let default_inlay_dir = save_dir.join(crate::inlay::INLAY_DIR_NAME);
+            .unwrap_or_else(|| default_backups_dir.clone());
+        let default_inlay_dir = crate::inlay::default_inlay_dir(&save_dir);
         let inlay_roots_env = std::env::var("POCKETRISU_ALLOWED_INLAY_ROOTS").ok();
-        let mut inlay_dir = db
+        let configured_inlay_path = db
             .kv_get("config/inlay-dir-path")
             .map(|v| String::from_utf8_lossy(&v).trim().to_string())
             .filter(|v| !v.is_empty())
-            .and_then(|text| {
-                let raw = std::path::Path::new(&text);
-                if !raw.is_absolute() || text.chars().any(|c| c.is_control()) {
-                    return None;
-                }
-                // Validate against allowlist; fall back to default on error
-                crate::path_guard::validate_inlay_dir_path(
-                    &text,
+            .and_then(|v| {
+                let validated = crate::path_guard::validate_inlay_dir_path(
+                    &v,
                     &cwd,
                     &default_inlay_dir,
                     inlay_roots_env.as_deref(),
                     &save_dir,
-                ).ok()
-            })
-            .map(|(p, _)| p)
-            .unwrap_or_else(|| default_inlay_dir.clone());
-        // Reject symlinks at startup
-        if let Ok(meta) = std::fs::symlink_metadata(&inlay_dir) {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                inlay_dir = default_inlay_dir.clone();
+                )
+                .ok()
+                .map(|(p, _)| p);
+                let ok_path = validated.filter(|p| {
+                    !crate::path_guard::paths_overlap(p, &active_backups_dir)
+                        && !crate::path_guard::same_real_path(p, &default_inlay_dir)
+                        && !std::fs::symlink_metadata(p)
+                            .map(|m| m.file_type().is_symlink() || !m.is_dir())
+                            .unwrap_or(false)
+                });
+                if ok_path.is_none() {
+                    eprintln!("[inlays] Ignoring invalid configured inlay directory '{v}'; using default {}", default_inlay_dir.display());
+                }
+                ok_path
+            });
+        let active_inlay_dir = match configured_inlay_path {
+            Some(path) => {
+                if let Err(err) = std::fs::create_dir_all(&path) {
+                    eprintln!("[inlays] Failed to create configured inlay directory '{}': {err}; falling back to default {}", path.display(), default_inlay_dir.display());
+                    default_inlay_dir.clone()
+                } else {
+                    let _ = std::fs::write(save_dir.join("__inlay_path"), path.to_string_lossy().as_bytes());
+                    path
+                }
             }
-        }
-        if std::fs::create_dir_all(&inlay_dir).is_err() {
-            inlay_dir = default_inlay_dir.clone();
-            let _ = std::fs::create_dir_all(&inlay_dir);
-        }
-        if crate::path_guard::paths_equal(&inlay_dir, &default_inlay_dir) {
-            let _ = std::fs::remove_file(save_dir.join("__inlay_path"));
-        } else {
-            let _ = std::fs::write(save_dir.join("__inlay_path"), inlay_dir.to_string_lossy().as_ref());
-        }
+            None => {
+                if db.kv_get("config/inlay-dir-path").is_none() {
+                    let _ = std::fs::remove_file(save_dir.join("__inlay_path"));
+                }
+                default_inlay_dir.clone()
+            }
+        };
         let logs_dir = save_dir.join("logs");
-        let _ = std::fs::create_dir_all(&backups_dir);
+        let _ = std::fs::create_dir_all(&active_backups_dir);
         let _ = std::fs::create_dir_all(&logs_dir);
+        crate::db::ensure_private_dir(&logs_dir);
         let model_dir = save_dir.join("model-jobs");
         let _ = std::fs::create_dir_all(&model_dir);
+        crate::db::ensure_private_dir(&model_dir);
+        // server.cjs 1706-1708: with no client password, mint a one-time setup
+        // code (32 random bytes hex) valid for 15 minutes and announce it.
+        let client_password = db
+            .kv_get("clientPassword")
+            .and_then(|v| String::from_utf8(v).ok())
+            .or_else(|| std::fs::read_to_string(save_dir.join("__password")).ok());
+        let setup_code = Mutex::new(if client_password.is_none() {
+            let code = random_hex(32);
+            eprintln!("[Setup] Initial setup code (valid for 15 minutes): {code}");
+            Some((code, now_ms() + 15 * 60 * 1000))
+        } else {
+            None
+        });
+        // server.cjs 1716-1735: jwt secret and instance id live in save_dir
+        // files first (0o600), with the legacy KV keys as fallback/persist.
+        let jwt_secret = read_secret_file(&save_dir, "__jwt_secret")
+            .or_else(|| {
+                db.kv_get("jwtSecret")
+                    .and_then(|v| String::from_utf8(v).ok())
+                    .filter(|v| !v.trim().is_empty())
+                    .map(|v| v.trim().to_string())
+            })
+            .unwrap_or_else(|| {
+                let secret = random_hex(64);
+                let _ = write_private_file_new(&save_dir.join("__jwt_secret"), secret.as_bytes());
+                secret
+            });
+        let instance_id = read_secret_file(&save_dir, "__instance_id")
+            .or_else(|| {
+                db.kv_get("instanceId")
+                    .and_then(|v| String::from_utf8(v).ok())
+                    .filter(|v| !v.trim().is_empty())
+                    .map(|v| v.trim().to_string())
+            })
+            .unwrap_or_else(|| {
+                let id = uuid::Uuid::new_v4().to_string();
+                let _ = std::fs::write(save_dir.join("__instance_id"), &id);
+                id
+            });
         let state = Arc::new(AppState {
             db: db.clone(),
             save_dir: save_dir.clone(),
             dist_dir,
-            backups_dir: backups_dir.clone(),
+            backups_dir: default_backups_dir.clone(),
             default_inlay_dir,
-            inlay_dir_config: std::sync::RwLock::new(inlay_dir),
-            inlay_path_change_in_progress: AtomicBool::new(false),
-            client_password: Mutex::new(
-                db.kv_get("clientPassword")
-                    .and_then(|v| String::from_utf8(v).ok())
-                    .or_else(|| std::fs::read_to_string(save_dir.join("__password")).ok()),
-            ),
-            jwt_secret: Mutex::new(
-                db.kv_get("jwtSecret")
-                    .and_then(|v| String::from_utf8(v).ok())
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string().replace('-', "")),
-            ),
-            instance_id: Mutex::new(
-                db.kv_get("instanceId")
-                    .and_then(|v| String::from_utf8(v).ok())
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-            ),
+            inlay_dir_config: std::sync::RwLock::new(active_inlay_dir),
+            client_password: Mutex::new(client_password),
+            setup_code,
+            jwt_secret: Mutex::new(jwt_secret),
+            instance_id: Mutex::new(instance_id),
             sessions: SessionStore::open(save_dir.join("__sessions")),
             rate_limiters: RateLimiter::new(),
             chat_store: ChatStore::new(),
             manifests: ManifestStore::new(db.clone()),
-            inlay_migrated: AtomicBool::new(false),
-            inlay_remote_migrated: AtomicBool::new(false),
             db_cache: std::sync::Mutex::new(DbCache::new()),
             db_etag_counter: AtomicUsize::new(0),
             pending_sends: TokioMutex::new(HashMap::new()),
             model_jobs: ModelJobStore {
-                db: db.clone(),
+                db: open_model_jobs_conn(&save_dir),
                 map: Mutex::new(HashMap::new()),
                 journal_dir: model_dir,
                 cleanup: Mutex::new(None),
             },
             proxy_jobs: ProxyJobStore {
                 jobs: TokioMutex::new(Vec::new()),
-                clients: TokioMutex::new(HashMap::new()),
             },
             account_import: RisuAccountImport::new(&save_dir),
             request_logs: RequestLogStore {
@@ -435,20 +639,24 @@ impl AppState {
             started_at_ms: now_ms(),
             client: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .timeout(std::time::Duration::from_secs(60))
                 .build()
                 .expect("failed to build reqwest client"),
             tunnel_child: TokioMutex::new(None),
             tunnel_url: TokioMutex::new(None),
-            self_update: TokioMutex::new(None),
-            patch_lock: TokioMutex::new(()),
+            patch_lock: Arc::new(TokioMutex::new(())),
+            persist_serialize: Mutex::new(()),
             snapshot_last_ms: AtomicU64::new(0),
             port: std::sync::atomic::AtomicU16::new(0),
             session_lock: crate::session_lock::SessionLock::new(db.clone()),
-            backups_dir_config: TokioMutex::new(None),
+            backups_dir_config: TokioMutex::new(configured_backup_path),
             patch_cache: TokioMutex::new(crate::patch::PatchCache::new()),
             db_etag: std::sync::Mutex::new(None),
             import_in_progress: AtomicBool::new(false),
             inlay_compress: AtomicBool::new(false),
+            server_backup_in_progress: AtomicBool::new(false),
+            inlay_path_change_in_progress: AtomicBool::new(false),
             supporters_cache: TokioMutex::new((0, None)),
             proxy_http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -466,6 +674,14 @@ impl AppState {
             }),
             tunnel_status: AtomicU8::new(0),
             tunnel_error: TokioMutex::new(None),
+            tunnel_lock: TokioMutex::new(()),
+            tunnel_gen: AtomicU64::new(0),
+            last_db_persist_ms: AtomicI64::new(-1),
+            is_https: AtomicBool::new(false),
+            bound_host: Mutex::new(None),
+            local_origins_cache: Mutex::new(None),
+            sionyw_token_cache: TokioMutex::new(None),
+            inlay_thumb_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         });
         // Ensure persistent identifiers.
         if db.kv_get("jwtSecret").is_none() {
@@ -476,30 +692,56 @@ impl AppState {
             let id = state.instance_id.lock().unwrap().clone();
             let _ = db.kv_set("instanceId", id.as_bytes());
         }
-        let _ = backups_dir;
+        let _ = default_backups_dir;
         let _ = logs_dir;
         crate::model_jobs::init(&state);
         state.account_import.set_state(state.clone());
         state
     }
 
-    pub fn inlay_dir(&self) -> PathBuf {
-        self.inlay_dir_config
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
     pub fn next_etag(&self) -> String {
         format!("v{}-{}", self.db_etag_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst), now_ms())
+    }
+
+    pub fn inlay_dir(&self) -> PathBuf {
+        self.inlay_dir_config.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
+        .unwrap_or_default()
         .as_millis() as u64
+}
+
+/// Lowercase hex of `bytes` random bytes (crypto.randomBytes(n).toString('hex')).
+pub fn random_hex(bytes: usize) -> String {
+    use rand::RngCore;
+    let mut buf = vec![0u8; bytes];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Read a secret file (trimmed); None when missing or blank.
+fn read_secret_file(save_dir: &std::path::Path, name: &str) -> Option<String> {
+    std::fs::read_to_string(save_dir.join(name))
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Create a file exclusively with 0o600 on Unix (writeFileSync flag 'wx').
+pub fn write_private_file_new(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    std::io::Write::write_all(&mut file, bytes)
 }
 
 pub fn elapsed_ms(since: Instant) -> u64 {
@@ -523,19 +765,24 @@ pub fn write_log(
     message: &str,
 ) {
     let now = now_ms();
-    let day = day_key_ms(now);
-    let key = format!("logs/{day}/{level:02}-{now}");
-    let text = message.trim_matches('\n').to_string() + "\n";
-    let bytes = text.as_bytes().to_vec();
-    let _ = state.db.kv_set(&key, &bytes);
-    let mut lines = state.logs.lines.lock().unwrap();
-    lines.push_back((now, format!("{:02}", level), message.to_string()));
+    // Persist to logs.db (never risuai.db KV — that polluted every save).
+    let level_name = match level {
+        4 => "error",
+        3 => "warning",
+        _ => "info",
+    };
+    let trimmed = message.trim_matches('\n');
+    state.log_store.add_server_log(level_name, trimmed);
+    let masked = crate::logs::mask_sensitive(message);
+    let mut lines = state.logs.lines.lock().unwrap_or_else(|e| e.into_inner());
+    lines.push_back((now, format!("{:02}", level), masked.clone()));
     while lines.len() > 4000 {
         lines.pop_front();
     }
+    drop(lines);
     state.logs.notify.notify_one();
-    if state.log_level.load(std::sync::atomic::Ordering::SeqCst) >= level {
-        println!("[{} {}] {message}", format_level(level), message.lines().next().unwrap_or(""));
+    if level >= state.log_level.load(std::sync::atomic::Ordering::SeqCst) {
+        println!("[{} {}] {masked}", format_level(level), masked.lines().next().unwrap_or(""));
     }
 }
 

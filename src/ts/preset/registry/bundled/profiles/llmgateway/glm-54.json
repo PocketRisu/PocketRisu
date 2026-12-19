@@ -1,0 +1,91 @@
+{
+  "id": "llmgateway:glm-54",
+  "version": 1,
+  "updatedAt": 1797075345920,
+  "displayName": "GLM 5.4",
+  "displayNameI18n": {
+    "ko": "GLM 5.4"
+  },
+  "providerBaseId": "llmgateway",
+  "description": "GLM 5.4 via LLM Gateway (glm-5.4).",
+  "descriptionI18n": {
+    "ko": "GLM 5.4 (LLM Gateway, glm-5.4)."
+  },
+  "tags": [
+    "llmgateway",
+    "glm"
+  ],
+  "sortOrder": 609,
+  "modelId": "glm-5.4",
+  "endpoint": {
+    "kind": "static",
+    "url": "https://api.llmgateway.io/v1/chat/completions"
+  },
+  "auth": {
+    "kind": "bearer",
+    "fields": [
+      "apiKey"
+    ]
+  },
+  "defaults": {},
+  "schema": [
+    {
+      "key": "reasoning_effort",
+      "type": "string",
+      "label": "Reasoning Effort",
+      "mapsTo": {
+        "target": "body",
+        "path": "reasoning_effort"
+      },
+      "enum": [
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        },
+        {
+          "value": "max",
+          "label": "Max"
+        }
+      ]
+    }
+  ],
+  "uiSchema": {
+    "groups": [],
+    "fields": [
+      {
+        "key": "reasoning_effort",
+        "widget": "combobox",
+        "visibility": "basic",
+        "group": "generation",
+        "order": 8
+      }
+    ]
+  },
+  "capabilities": [
+    "streaming",
+    "reasoning",
+    "vision",
+    "tools",
+    "json"
+  ],
+  "sourceUrls": [
+    "https://docs.llmgateway.io/",
+    "https://api.llmgateway.io/v1/models",
+    "https://github.com/theopenco/llmgateway",
+    "https://docs.llmgateway.io/features/reasoning"
+  ],
+  "limits": {
+    "known": true,
+    "contextWindowTokens": 1048576,
+    "maxOutputTokens": 131072,
+    "sourceUrls": [
+      "https://api.llmgateway.io/v1/models"
+    ]
+  },
+  "recommendedTokenizer": "tik",
+  "profileStatus": "current"
+}

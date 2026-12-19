@@ -1,4 +1,5 @@
 import { get, writable } from "svelte/store";
+import DOMPurify from "dompurify";
 import { saveImage, setDatabase, type character, type Chat, defaultSdDataFunc, type loreBook, getDatabase, getCharacterByIndex, setCharacterByIndex, getCurrentChat, loadTogglesFromChat, normalizeChat, newChatModelDefaults } from "./storage/database.svelte";
 import { ensureChatHydrated } from "./storage/chatStorage";
 import { alertAddCharacter, alertConfirm, alertError, alertSelect, alertStore, alertWait, notifySuccess, notifyInfo } from "./alert";
@@ -189,6 +190,10 @@ export async function exportChat(page:number){
                 v = await translateHTML(v, false, '', -1)
             }
 
+            v = DOMPurify.sanitize(v, {
+                FORBID_TAGS: ['style', 'script', 'iframe', 'object', 'embed']
+            })
+
             if(anonymous){
                 //case insensitive match, replace all
                 const excapedName = char.name.replace(/[-\/\\^$*+\?\.()|[\]{}]/g, '\\$&')
@@ -216,14 +221,21 @@ export async function exportChat(page:number){
         }
         else if(mode === '2'){
 
+            const escapeExportHtml = (value: string) => value
+                .replaceAll('&', '&amp;')
+                .replaceAll('<', '&lt;')
+                .replaceAll('>', '&gt;')
+                .replaceAll('"', '&quot;')
+                .replaceAll("'", '&#39;')
+
             let chatContentHTML = ''
 
             let i = 0
             for(const v of chat.message){
                 alertWait(`Translating... ${i++}/${chat.message.length}`)
-                const name = v.saying ? findCharacterbyId(v.saying).name : v.role === 'char' ? char.name : anonymous ? '×××' : getUserName()
+                const name = v.saying ? (findCharacterbyId(v.saying)?.name ?? 'Unknown') : v.role === 'char' ? char.name : anonymous ? '×××' : getUserName()
                 chatContentHTML += `<div class="chat">
-                    <h2>${name}</h2>
+                    <h2>${escapeExportHtml(String(name ?? 'Unknown'))}</h2>
                     <div>${await htmlChatParse(v.data)}</div>
                 </div>`
             }
@@ -232,7 +244,7 @@ export async function exportChat(page:number){
                 <!DOCTYPE html>
                 <html>
                     <head>
-                        <title>${char.name} Chat</title>
+                        <title>${escapeExportHtml(String(char.name ?? 'Chat'))} Chat</title>
                         <style>
                             body{
                                 font-family: Arial, sans-serif;
@@ -371,9 +383,11 @@ export async function importChat(){
 
             let isFirst = true
             for(const line of lines){
-                
+                if(!line.trim()){
+                    continue
+                }
                 const presedLine = JSON.parse(line)
-                if(presedLine.name && presedLine.is_user, presedLine.mes){
+                if(presedLine.name && typeof presedLine.is_user === 'boolean' && presedLine.mes){
                     if(!isFirst){
                         newChat.message.push({
                             role: presedLine.is_user ? "user" : 'char',
@@ -390,7 +404,7 @@ export async function importChat(){
                 return
             }
 
-            if(db.characters[selectedID].chatFolders
+            if((db.characters[selectedID].chatFolders ?? [])
                 .filter(folder => folder.id === newChat.folderId).length === 0) {
                 newChat.folderId = null
             }
@@ -760,7 +774,7 @@ export async function addCharacter(arg:{
 } = {}){
     MobileGUIStack.set(100)
     const reseter = arg.reseter ?? (() => {})
-    const r = await alertAddCharacter()
+    const { choice: r, files } = await alertAddCharacter()
     if(r === 'importFromRealm'){
         deselectCharacter()
         OpenRealmStore.set(true)
@@ -773,22 +787,23 @@ export async function addCharacter(arg:{
         return
     }
     reseter();
+    const before = getDatabase().characters.length
     switch(r){
         case 'createfromScratch':
             createNewCharacter()
             break
         case 'importCharacter':
-            await importCharacter()
+            await importCharacter(files)
             break
         case 'importPackage':
-            await importCharacterPackage()
+            await importCharacterPackage(files?.[0])
             break
         default:
             MobileGUIStack.set(1)
             return
     }
     let db = getDatabase()
-    if(db.characters[db.characters.length-1]){
+    if(db.characters.length > before){
         changeChar(db.characters.length-1)
     }
     MobileGUIStack.set(1)

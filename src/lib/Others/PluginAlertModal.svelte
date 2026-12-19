@@ -37,8 +37,7 @@
                 {/each}
             </ul>
             
-            <details class="mb-4 text-gray-200">
-                
+            <div class="mb-4 text-gray-200">
                 <details class="mb-4 text-gray-200">
                     <summary class="cursor-pointer text-gray-200 mb-2">
                         Dev Info
@@ -59,7 +58,7 @@
                 >
                     {language.continueAnyway}
                 </button>
-            </details>
+            </div>
             
             <button 
                 class="w-full bg-gray-700 hover:bg-gray-600 text-gray-100 font-semibold py-2 px-4 rounded-sm transition-colors"

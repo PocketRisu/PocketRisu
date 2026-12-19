@@ -76,6 +76,41 @@ const compareVersions = (v1: string, v2: string): 0|1|-1 => {
 }
 
 const updateCache = new Map<string, { version: string, updateURL: string } | undefined>();
+const MAX_PLUGIN_UPDATE_REDIRECTS = 3;
+
+function assertValidPluginUpdateUrl(rawUrl: string): URL {
+    const currentLocationHref = typeof location !== 'undefined' ? location.href : undefined;
+    const parsed = assertPluginUrlAllowed(rawUrl, currentLocationHref);
+    if (parsed.protocol !== 'https:') {
+        throw new Error('plugin update URL must start with https');
+    }
+    return parsed;
+}
+
+async function fetchPluginUpdateUrl(url: string, init?: RequestInit): Promise<Response> {
+    let currentUrl = assertValidPluginUpdateUrl(url).toString();
+    for (let redirectCount = 0; redirectCount <= MAX_PLUGIN_UPDATE_REDIRECTS; redirectCount++) {
+        const response = await fetch(currentUrl, {
+            ...(init ?? {}),
+            credentials: 'omit',
+            redirect: 'manual',
+        });
+        if (response.type === 'opaqueredirect') {
+            throw new Error('Plugin update redirect target is opaque or blocked');
+        }
+        if (response.status >= 300 && response.status < 400) {
+            const locationHeader = response.headers?.get('location');
+            if (!locationHeader) {
+                throw new Error('Plugin update redirect missing Location header');
+            }
+            const resolved = new URL(locationHeader, currentUrl).toString();
+            currentUrl = assertValidPluginUpdateUrl(resolved).toString();
+            continue;
+        }
+        return response;
+    }
+    throw new Error('Too many plugin update redirects');
+}
 
 export const checkPluginUpdate = async (plugin: RisuPlugin) => {
     try {
@@ -90,12 +125,12 @@ export const checkPluginUpdate = async (plugin: RisuPlugin) => {
             }
         }
 
-        const response = (await fetch(plugin.updateURL, {
+        const response = await fetchPluginUpdateUrl(plugin.updateURL, {
             method: 'GET',
             headers: {
                 'Range': 'bytes=0-512'
             }
-        }))
+        })
 
         if(response.status >= 200 && response.status < 300){
             const text = await response.text()
@@ -125,7 +160,7 @@ export async function updatePlugin(plugin: RisuPlugin) {
         if(!plugin.updateURL){
             return false
         }
-        const response = await fetch(plugin.updateURL)
+        const response = await fetchPluginUpdateUrl(plugin.updateURL)
         if(response.status >= 200 && response.status < 300){
             const jsFile = await response.text()
             await importPlugin(jsFile, {
@@ -146,6 +181,197 @@ export async function updatePlugin(plugin: RisuPlugin) {
 function sameArgType(a: unknown, b: unknown): boolean {
     if (Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((v, i) => v === b[i])
     return a === b
+}
+
+type ParsedPluginMetadata = {
+    name: string
+    displayName: string | undefined
+    arg: { [key: string]: 'int' | 'string' | string[] }
+    realArg: { [key: string]: number | string }
+    argMeta: { [key: string]: { [key: string]: string } }
+    customLink: ProviderPluginCustomLink[]
+    updateURL: string
+    versionOfPlugin: string
+    apiVersion: string
+    ipcList: string[]
+}
+
+function parsePluginMetadata(
+    jsFile: string,
+    showError: (msg: string) => void
+): ParsedPluginMetadata | null {
+    const splitedJs = jsFile.split('\n')
+    let name = ''
+    let displayName: string = undefined
+    let arg: { [key: string]: 'int' | 'string' | string[] } = {}
+    let realArg: { [key: string]: number | string } = {}
+    let argMeta: { [key: string]: {[key:string]:string} } = {}
+    let customLink: ProviderPluginCustomLink[] = []
+    let updateURL: string = ''
+    let versionOfPlugin: string = '' //This is the version of the plugin itself, not the API version
+    let apiVersion = '2.0'
+    let ipcList: string[] = []
+    for (const line of splitedJs) {
+        if (line.startsWith('//@name')) {
+            const provied = line.slice(7)
+            if (provied === '') {
+                showError('plugin name must be longer than 0, did you put it correctly?')
+                return null
+            }
+            name = provied.trim()
+        }
+        if(line.startsWith('//@api')){
+            const proviedVersions = line.slice(6).trim().split(' ')
+            const supportedVersions = ['2.0','2.1','3.0']
+            for(const ver of proviedVersions){
+                if(supportedVersions.includes(ver)){
+                    apiVersion = ver
+                    break
+                }
+                else{
+                    console.warn(`Plugin API version "${ver}" is not supported.`)
+                }
+            }
+        }
+        if (line.startsWith('//@display-name')) {
+            const provied = line.slice('//@display-name'.length + 1)
+            if (provied === '') {
+                showError('plugin display name must be longer than 0, did you put it correctly?')
+                return null
+            }
+            displayName = provied.trim()
+        }
+
+        if (line.startsWith('//@link')) {
+            const link = line.split(" ")[1]
+            if (!link || link === '') {
+                showError('plugin link is empty, did you put it correctly?')
+                return null
+            }
+            if (!link.startsWith('https')) {
+                showError('plugin link must start with https, did you check it?')
+                return null
+            }
+            const hoverText = line.split(' ').slice(2).join(' ').trim()
+            if (hoverText === '') {
+                // OK, no hover text. It's fine.
+                customLink.push({
+                    link: link,
+                    hoverText: undefined
+                });
+            }
+            else
+                customLink.push({
+                    link: link,
+                    hoverText: hoverText || undefined
+                });
+        }
+        if (line.startsWith('//@risu-arg') || line.startsWith('//@arg')) {
+            const provied = line.trim().split(' ')
+            if (provied.length < 3) {
+                showError('plugin argument is incorrect, did you put space in argument name?')
+                return null
+            }
+            const provKey = provied[1]
+
+            if (provied[2] !== 'int' && provied[2] !== 'string') {
+                showError(`plugin argument type is "${provied[2]}", which is an unknown type.`)
+                return null
+            }
+            if (provied[2] === 'int') {
+                arg[provKey] = 'int'
+                realArg[provKey] = 0
+            }
+            else if (provied[2] === 'string') {
+                arg[provKey] = 'string'
+                realArg[provKey] = ''
+            }
+
+            if(provied.length > 3){
+                const meta: {[key:string]:string} = {}
+                //Compatibility layer for unofficial meta
+                let metaStr = provied.slice(3).join(' ').replace(
+                    /{{(.+?)(::?(.+?))?}}/g,
+                    (a,g1:string,g2,g3:string) => {
+                        console.log(g1,g3)
+                        meta[g1] = g3 || '1'
+                        return ''
+                    }
+                ).trim()
+
+                if(metaStr){
+                    meta['description'] = metaStr
+                }
+
+                argMeta[provKey] = meta
+            }
+        }
+
+        if(line.startsWith('//@update-url')){
+            updateURL = line.split(' ')[1]?.trim() ?? ''
+
+            try {
+                assertValidPluginUpdateUrl(updateURL)
+            } catch (error) {
+                const msg = error instanceof Error && error.message.includes('https')
+                    ? 'plugin update URL must start with https, did you put it correctly?'
+                    : 'plugin update URL is not a valid URL, did you put it correctly?'
+                showError(msg)
+                return null
+            }
+        }
+
+        if(line.startsWith('//@version')){
+            versionOfPlugin = line.split(' ').slice(1).join(' ').trim()
+
+            const versionLocation = jsFile.indexOf('//@version')
+            const numberOfBytesBefore = new TextEncoder().encode(jsFile.slice(0, versionLocation) + line).length
+            if(numberOfBytesBefore > 500){
+                showError('plugin version declaration must be within the first 512 Bytes of the file for proper parsing. move //@version line to the top of the file.')
+                return null
+            }
+        }
+
+        if(line.startsWith('//@allowed-ipc')){
+            const provied = line.trim().split(' ')
+            if(provied.length < 2){
+                showError('plugin allowed IPC declaration is incorrect, did you put space after //@allowed-ipc?')
+                return null
+            }
+
+            const allowedIPCList = provied.slice(1)
+
+            ipcList.push(...allowedIPCList)
+        }
+    }
+
+    if (name.length === 0) {
+        showError('plugin name not found, did you put it correctly?')
+        return null
+    }
+
+    if(updateURL && versionOfPlugin.length === 0){
+        showError('plugin version not found, did you put it correctly? It is required when update URL is provided.')
+        return null
+    }
+
+    if(versionOfPlugin && compareVersions(versionOfPlugin, '0.0.1') === -1){
+        showError('plugin version must be at least 0.0.1')
+        return null
+    }
+
+    return {
+        name,
+        displayName,
+        arg,
+        realArg,
+        argMeta,
+        customLink,
+        updateURL,
+        versionOfPlugin,
+        apiVersion,
+        ipcList,
+    }
 }
 
 export async function importPlugin(code:string|null = null, argu:{
@@ -177,181 +403,39 @@ export async function importPlugin(code:string|null = null, argu:{
         }
 
         const splitedJs = jsFile.split('\n')
-        let name = ''
+        let preName = ''
         for (const line of splitedJs) {
             if (line.startsWith('//@name')) {
-                name = line.slice(7).trim()
+                preName = line.slice(7).trim()
                 break
             }
         }
 
         const showError = (msg: string) => {
             if(argu.isHotReload){
-                console.error(`Hot-reload plugin "${name}" error: ${msg}`)
+                console.error(`Hot-reload plugin "${preName}" error: ${msg}`)
             }
             else{
                 alertError(msg)
             }
         }
 
-        let displayName: string = undefined
-        let arg: { [key: string]: 'int' | 'string' | string[] } = {}
-        let realArg: { [key: string]: number | string } = {}
-        let argMeta: { [key: string]: {[key:string]:string} } = {}
-        let customLink: ProviderPluginCustomLink[] = []
-        let updateURL: string = ''
-        let versionOfPlugin: string = '' //This is the version of the plugin itself, not the API version
-        let apiVersion = '2.0'
-        let ipcList: string[] = []
-        for (const line of splitedJs) {
-            if (line.startsWith('//@name')) {
-                const provied = line.slice(7)
-                if (provied === '') {
-                    showError('plugin name must be longer than 0, did you put it correctly?')
-                    return
-                }
-                name = provied.trim()
-            }
-            if(line.startsWith('//@api')){
-                const proviedVersions = line.slice(6).trim().split(' ')
-                const supportedVersions = ['2.0','2.1','3.0']
-                for(const ver of proviedVersions){
-                    if(supportedVersions.includes(ver)){
-                        apiVersion = ver
-                        break
-                    }
-                    else{
-                        console.warn(`Plugin API version "${ver}" is not supported.`)
-                    }
-                }
-            }
-            if (line.startsWith('//@display-name')) {
-                const provied = line.slice('//@display-name'.length + 1)
-                if (provied === '') {
-                    showError('plugin display name must be longer than 0, did you put it correctly?')
-                    return
-                }
-                displayName = provied.trim()
-            }
-
-            if (line.startsWith('//@link')) {
-                const link = line.split(" ")[1]
-                if (!link || link === '') {
-                    showError('plugin link is empty, did you put it correctly?')
-                    return
-                }
-                if (!link.startsWith('https')) {
-                    showError('plugin link must start with https, did you check it?')
-                    return
-                }
-                const hoverText = line.split(' ').slice(2).join(' ').trim()
-                if (hoverText === '') {
-                    // OK, no hover text. It's fine.
-                    customLink.push({
-                        link: link,
-                        hoverText: undefined
-                    });
-                }
-                else
-                    customLink.push({
-                        link: link,
-                        hoverText: hoverText || undefined
-                    });
-            }
-            if (line.startsWith('//@risu-arg') || line.startsWith('//@arg')) {
-                const provied = line.trim().split(' ')
-                if (provied.length < 3) {
-                    showError('plugin argument is incorrect, did you put space in argument name?')
-                    return
-                }
-                const provKey = provied[1]
-
-                if (provied[2] !== 'int' && provied[2] !== 'string') {
-                    showError(`plugin argument type is "${provied[2]}", which is an unknown type.`)
-                    return
-                }
-                if (provied[2] === 'int') {
-                    arg[provKey] = 'int'
-                    realArg[provKey] = 0
-                }
-                else if (provied[2] === 'string') {
-                    arg[provKey] = 'string'
-                    realArg[provKey] = ''
-                }
-
-                if(provied.length > 3){
-                    const meta: {[key:string]:string} = {}
-                    //Compatibility layer for unofficial meta
-                    let metaStr = provied.slice(3).join(' ').replace(
-                        /{{(.+?)(::?(.+?))?}}/g,
-                        (a,g1:string,g2,g3:string) => {
-                            console.log(g1,g3)
-                            meta[g1] = g3 || '1'
-                            return ''
-                        }
-                    ).trim()
-
-                    if(metaStr){
-                        meta['description'] = metaStr
-                    }
-
-                    argMeta[provKey] = meta
-                }
-            }
-
-            if(line.startsWith('//@update-url')){
-                updateURL = line.split(' ')[1]
-
-                try {
-                    const url = new URL(updateURL)
-                    if(url.protocol !== 'https:'){
-                        showError('plugin update URL must start with https, did you put it correctly?')
-                        return
-                    }
-                } catch (error) {
-                    showError('plugin update URL is not a valid URL, did you put it correctly?')
-                    return
-                }
-            }
-
-            if(line.startsWith('//@version')){
-                versionOfPlugin = line.split(' ').slice(1).join(' ').trim()
-
-                const versionLocation = jsFile.indexOf('//@version')
-                const numberOfBytesBefore = new TextEncoder().encode(jsFile.slice(0, versionLocation) + line).length
-                if(numberOfBytesBefore > 500){
-                    showError('plugin version declaration must be within the first 512 Bytes of the file for proper parsing. move //@version line to the top of the file.')
-                    return
-                }
-            }
-
-            if(line.startsWith('//@allowed-ipc')){
-                const provied = line.trim().split(' ')
-                if(provied.length < 2){
-                    showError('plugin allowed IPC declaration is incorrect, did you put space after //@allowed-ipc?')
-                    return
-                }
-
-                const allowedIPCList = provied.slice(1)
-
-                ipcList.push(...allowedIPCList)
-            }
-        }
-
-        if (name.length === 0) {
-            showError('plugin name not found, did you put it correctly?')
+        const parsedMeta = parsePluginMetadata(jsFile, showError)
+        if (!parsedMeta) {
             return
         }
-
-        if(updateURL && versionOfPlugin.length === 0){
-            showError('plugin version not found, did you put it correctly? It is required when update URL is provided.')
-            return
-        }
-
-        if(versionOfPlugin && compareVersions(versionOfPlugin, '0.0.1') === -1){
-            showError('plugin version must be at least 0.0.1')
-            return
-        }
+        const {
+            name,
+            displayName,
+            arg,
+            realArg,
+            argMeta,
+            customLink,
+            updateURL,
+            versionOfPlugin,
+            apiVersion,
+            ipcList,
+        } = parsedMeta
 
         
         if(isTypescript){
@@ -956,11 +1040,15 @@ export async function loadV2Plugin(plugins: RisuPlugin[]) {
         }
 
         pluginV2.providers.clear()
+        pluginV2.providerOptions.clear()
         pluginV2.editdisplay.clear()
         pluginV2.editoutput.clear()
         pluginV2.editprocess.clear()
         pluginV2.editinput.clear()
+        pluginV2.replacerbeforeRequest.clear()
+        pluginV2.replacerafterRequest.clear()
         pluginV2.chatOutput.clear()
+        pluginV2.unload.clear()
     }
 
     pluginV2.loaded = true
@@ -1082,21 +1170,47 @@ export async function handlePluginInstallViaPlugin(plugins: RisuPlugin[]){
 
     const trimmedPlugins: RisuPlugin[] = []
     for(const plugin of plugins){
-        if(!DBState.db.plugins.find((p: RisuPlugin) => p.name === plugin.name && p.script === plugin.script)){
-
-            if(plugin.version !== '3.0'){
-                console.warn(`Plugin "${plugin.name}" has version "${plugin.version}", which is not supported for installation via plugin. Only API version 3.0 plugins can be installed via plugin. Skipping installation of this plugin.`)
-                continue
-            }
-            const replacing = DBState.db.plugins.some((p: RisuPlugin) => p.name === plugin.name)
+        if(!plugin || typeof plugin.script !== 'string'){
+            console.warn('Skipping invalid plugin payload without script.')
+            continue
+        }
+        const parsedMeta = parsePluginMetadata(plugin.script, (msg) => {
+            console.warn(`Rejected plugin install via plugin: ${msg}`)
+        })
+        if(!parsedMeta){
+            continue
+        }
+        if(parsedMeta.apiVersion !== '3.0'){
+            console.warn(`Plugin "${parsedMeta.name}" has version "${parsedMeta.apiVersion}", which is not supported for installation via plugin. Only API version 3.0 plugins can be installed via plugin. Skipping installation of this plugin.`)
+            continue
+        }
+        if(plugin.name && plugin.name !== parsedMeta.name){
+            console.warn(`Plugin name "${plugin.name}" does not match script metadata "${parsedMeta.name}". Skipping installation of this plugin.`)
+            continue
+        }
+        if(!DBState.db.plugins.find((p: RisuPlugin) => p.name === parsedMeta.name && p.script === plugin.script)){
+            const replacing = DBState.db.plugins.some((p: RisuPlugin) => p.name === parsedMeta.name)
             const message = replacing ? language.confirmReplacePluginViaPlugin : language.confirmInstallPluginViaPlugin
-            const confirmation = await alertConfirm(message.replace('{plugin}', plugin.name))
+            const confirmation = await alertConfirm(message.replace('{plugin}', parsedMeta.name))
             if(confirmation){
-                trimmedPlugins.push(plugin)
+                const cleanPlugin: RisuPlugin = {
+                    name: parsedMeta.name,
+                    script: plugin.script,
+                    realArg: parsedMeta.realArg,
+                    arguments: parsedMeta.arg,
+                    displayName: parsedMeta.displayName,
+                    version: '3.0',
+                    customLink: parsedMeta.customLink,
+                    argMeta: parsedMeta.argMeta,
+                    versionOfPlugin: parsedMeta.versionOfPlugin,
+                    updateURL: parsedMeta.updateURL,
+                    enabled: true,
+                }
+                trimmedPlugins.push(cleanPlugin)
             }
         }
         else{
-            console.warn(`Plugin "${plugin.name}" already exists, skipping installation via plugin.`)
+            console.warn(`Plugin "${parsedMeta.name}" already exists, skipping installation via plugin.`)
         }
     }
 

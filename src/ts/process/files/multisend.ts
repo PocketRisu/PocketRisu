@@ -7,6 +7,7 @@ import { resolveSendTarget } from '../sendContext';
 import { downloadFile } from 'src/ts/globalApi.svelte';
 import { HypaProcesser } from '../memory/hypamemory';
 import { BufferToText as BufferToText, selectMultipleFile } from 'src/ts/util';
+import { notifyError } from 'src/ts/alert';
 import { postInlayAsset } from './inlays';
 
 type sendFileArg = {
@@ -291,14 +292,13 @@ export async function postChatFile(query:string|{
             case 'webm':
             case 'mpeg':
             case 'avi':{
-                const postData = await postInlayAsset(file)
-                if(!postData){
-                    continue
+                try {
+                    const postData = await postInlayAsset(file)
+                    if (postData) results.push({ data: postData, type: 'asset' })
+                } catch (error) {
+                    // A single unreadable file must not drop other attachments.
+                    notifyError(error, { description: file.name, source: 'attachment' })
                 }
-                results.push({
-                    data: postData,
-                    type: 'asset'
-                })
                 break
             }
             case 'txt':{

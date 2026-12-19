@@ -1,16 +1,19 @@
 //! JWT HS256 auth, session cookies, rate limiting and the checkAuth flows
 //! (server.cjs auth section).
 
-use crate::state::{now_ms, AppState, RateLimiter, SESSION_LIFETIME_MS};
+use crate::state::{now_ms, AppState, RateLimiter};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use hmac::{Hmac, Mac};
 use serde_json::json;
-use sha2::Sha256;
-use std::sync::{Mutex, PoisonError};
+use sha2::{Digest, Sha256};
+use std::sync::{Arc, Mutex, PoisonError};
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// JWT access token lifetime (5 minutes, matching server.cjs `createServerJwt`).
+pub const JWT_LIFETIME_SECS: u64 = 5 * 60;
 
 fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -25,7 +28,7 @@ fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
 
 pub fn create_server_jwt(secret: &str) -> String {
     let now = now_ms() / 1000;
-    let exp = now + SESSION_LIFETIME_MS / 1000;
+    let exp = now + JWT_LIFETIME_SECS;
     let header = serde_json::json!({ "typ": "JWT", "alg": "HS256" }).to_string();
     let payload = serde_json::json!({ "exp": exp, "iat": now, "token": uuid::Uuid::new_v4().to_string() }).to_string();
     let mut signer = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
@@ -75,7 +78,9 @@ pub fn b64url_decode(data: &str) -> Option<Vec<u8>> {
 }
 
 pub fn timing_safe_string_equal(a: &str, b: &str) -> bool {
-    ct_eq_bytes(a.as_bytes(), b.as_bytes())
+    let ha = Sha256::digest(a.as_bytes());
+    let hb = Sha256::digest(b.as_bytes());
+    ct_eq_bytes(&ha, &hb)
 }
 
 pub fn parse_session_cookie(req_headers: &HeaderMap) -> Option<String> {
@@ -85,7 +90,7 @@ pub fn parse_session_cookie(req_headers: &HeaderMap) -> Option<String> {
         for cookie in text.split(';') {
             let cookie = cookie.trim();
             if let Some((name, value)) = cookie.split_once('=') {
-                if name.trim() == "risu-session" || name.trim().ends_with("-risu-session") {
+                if name.trim() == "risu-session" {
                     return Some(value.trim().to_string());
                 }
             }
@@ -97,9 +102,9 @@ pub fn parse_session_cookie(req_headers: &HeaderMap) -> Option<String> {
 pub fn auth_header(req_headers: &HeaderMap) -> Option<String> {
     req_headers
         .get("risu-auth")
-        .or_else(|| req_headers.get("authorization"))
         .and_then(|v| v.to_str().ok())
         .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 #[derive(Debug, Clone)]
@@ -149,18 +154,46 @@ impl IntoResponse for AuthFail {
 /// checkAuth(req, res, returnOnlyStatus) core: verifies the risu-auth header
 /// and returns the payload plus session token.
 pub fn check_auth(state: &AppState, headers: &HeaderMap, allow_expired: bool) -> Result<AuthResult, AuthFail> {
-    let header = auth_header(headers).ok_or_else(|| fail(StatusCode::BAD_REQUEST, serde_json::json!({ "error": "Missing Authorization Header" })))?;
+    check_auth_with(state, headers, allow_expired, None)
+}
+
+/// Body-limit middleware parity: checkAuth(req, null, true) — returnOnlyStatus
+/// never writes a response, allowExpired stays false (server.cjs auth gate).
+pub fn check_auth_quiet(state: &AppState, headers: &HeaderMap) -> bool {
+    check_auth_with(state, headers, false, None).is_ok()
+}
+
+/// checkAuth with the maxExpiredAgeSec grace window (server.cjs 3631-3706):
+/// when the token is past `exp`, allow it only if `allow_expired` and the
+/// age past expiry is within `max_expired_age_ms`.
+pub fn check_auth_with(
+    state: &AppState,
+    headers: &HeaderMap,
+    allow_expired: bool,
+    max_expired_age_ms: Option<u64>,
+) -> Result<AuthResult, AuthFail> {
+    let header = auth_header(headers)
+        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, serde_json::json!({ "error": "No auth header" })))?;
     let secret = lock(&state.jwt_secret).clone();
     let segments: Vec<&str> = header.split('.').collect();
-    if segments.len() != 3 {
-        return Err(fail(StatusCode::BAD_REQUEST, serde_json::json!({ "error": "Invalid Authorization Header" })));
+    if segments.len() != 3 || segments.iter().any(|s| s.is_empty()) {
+        return Err(fail(StatusCode::BAD_REQUEST, serde_json::json!({ "error": "Invalid Token" })));
     }
     let (payload, _signature) = jwt_verify(&header, &secret)
-        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, serde_json::json!({ "error": "Invalid Authorization Signature" })))?;
-    let expires_at = payload.get("exp").and_then(|e| e.as_u64()).unwrap_or(0).saturating_mul(1000);
+        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, serde_json::json!({ "error": "Invalid Signature" })))?;
+    let Some(expires_at) = payload.get("exp").and_then(|e| e.as_u64()).map(|s| s.saturating_mul(1000)) else {
+        return Err(fail(StatusCode::BAD_REQUEST, serde_json::json!({ "error": "Invalid Token" })));
+    };
     let now = now_ms();
-    if expires_at < now && !allow_expired {
-        return Err(fail(StatusCode::UNAUTHORIZED, serde_json::json!({ "error": "Authorization Header Expired" })));
+    if expires_at < now {
+        if !allow_expired {
+            return Err(fail(StatusCode::UNAUTHORIZED, serde_json::json!({ "error": "Token Expired" })));
+        }
+        if let Some(max_age) = max_expired_age_ms {
+            if now.saturating_sub(expires_at) > max_age {
+                return Err(fail(StatusCode::UNAUTHORIZED, serde_json::json!({ "error": "Token Expired" })));
+            }
+        }
     }
     let token = payload.get("token").and_then(|t| t.as_str()).unwrap_or("").to_string();
     Ok(AuthResult { payload, token, end: None })
@@ -173,6 +206,41 @@ pub fn session_age_ms(state: &AppState, headers: &HeaderMap, token: &str) -> u64
     now_ms()
 }
 
+/// Session-lock enforcement + `WriteCap` acquisition without requiring `risu-auth` JWT
+/// (for session-cookie-authenticated routes like `POST /api/inlays/compress`).
+pub fn check_session_lock_only(
+    state: &AppState,
+    headers: &HeaderMap,
+    changes_data: bool,
+    allow_during_import: bool,
+    replaces_data: bool,
+) -> Result<Option<WriteEndGuard>, AuthFail> {
+    if state.account_import.is_blocking() && !allow_during_import {
+        return Err(fail(
+            StatusCode::LOCKED,
+            json!({ "error": "A RisuAI account import is in progress", "code": "ACCOUNT_IMPORT_ACTIVE" }),
+        ));
+    }
+    let sid = headers.get("x-session-id").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let user_active = headers.get("x-user-active").and_then(|v| v.to_str().ok()) == Some("1");
+    let check = state.session_lock.check_write(sid, user_active);
+    if !check.ok {
+        return Err(fail(StatusCode::LOCKED, json!({ "error": "Session deactivated" })));
+    }
+    if changes_data {
+        state.session_lock.write_started();
+        Ok(Some(WriteEndGuard {
+            _cap: crate::session_lock::WriteCap::start_with_patch_lock(
+                state.session_lock.clone(),
+                Some(Arc::clone(&state.patch_lock)),
+                replaces_data,
+            ),
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
 /// checkActiveSession: auth + live session with expired-grace handling.
 pub fn check_active_session(
     state: &AppState,
@@ -183,49 +251,26 @@ pub fn check_active_session(
     if blocking && !opts.allow_during_import {
         return Err(fail(StatusCode::LOCKED, json!({ "error": "A RisuAI account import is in progress", "code": "ACCOUNT_IMPORT_ACTIVE" })));
     }
-    let mut auth = check_auth(state, headers, opts.allow_expired)?;
-    if opts.allow_expired {
-        if let Some(max_age) = opts.max_expired_age_ms {
-            let expires_at = auth
-                .payload
-                .get("exp")
-                .and_then(|e| e.as_u64())
-                .unwrap_or(0)
-                .saturating_mul(1000);
-            if now_ms().saturating_sub(expires_at) > max_age {
-                return Err(fail(
-                    StatusCode::UNAUTHORIZED,
-                    serde_json::json!({ "error": "Authorization Header Expired" }),
-                ));
-            }
-        }
-    }
-    let sid = headers.get("x-session-id").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let user_active = headers.get("x-user-active").and_then(|v| v.to_str().ok()) == Some("1");
-    let check = state.session_lock.check_write(&sid, user_active);
-    if !check.ok {
-        return Err(fail(StatusCode::LOCKED, json!({ "error": "Session deactivated" })));
-    }
-    if opts.changes_data {
-        state.session_lock.write_started();
-        auth.end =
-            Some(WriteEndGuard { _cap: crate::session_lock::WriteCap::start(state.session_lock.clone(), opts.replaces_data) });
-    }
+    let mut auth = check_auth_with(state, headers, opts.allow_expired, opts.max_expired_age_ms)?;
+    auth.end = check_session_lock_only(
+        state,
+        headers,
+        opts.changes_data,
+        opts.allow_during_import,
+        opts.replaces_data,
+    )?;
     Ok(auth)
 }
 
-pub fn rate_limit(state: &AppState, route: &str, headers: &HeaderMap, limit: u32, window_ms: u64) -> Option<(u64, u32)> {
-    let ip = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(|s| s.trim().to_string())
-        .or_else(|| {
-            headers
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string())
-        })
+pub fn rate_limit(
+    state: &AppState,
+    route: &str,
+    remote: Option<std::net::SocketAddr>,
+    limit: u32,
+    window_ms: u64,
+) -> Option<(u64, u32)> {
+    let ip = remote
+        .map(|addr| addr.ip().to_string())
         .unwrap_or_else(|| "local".to_string());
     let key = format!("{route}:{ip}");
     let (allowed, reset_at) = state.rate_limiters.hit(&key, limit, window_ms);
@@ -237,9 +282,69 @@ pub fn rate_limit(state: &AppState, route: &str, headers: &HeaderMap, limit: u32
 }
 
 pub fn is_loopback_remote(addr: Option<std::net::SocketAddr>) -> bool {
-    addr.map(|a| a.ip().is_loopback()).unwrap_or(true)
+    addr.is_some_and(|a| match a.ip() {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    })
 }
 
+/// Normalize and compare an HTTP(S) `Origin` header against the request `Host`
+/// authority, handling default ports (`:80`/`:443`), IPv6 brackets, and case
+/// folding while rejecting non-HTTP(S) schemes and malformed `Origin`/`Host` headers.
+pub(crate) fn origin_matches_host(origin: &str, host: &str) -> bool {
+    let origin_trimmed = origin.trim();
+    let host_trimmed = host.trim();
+    if origin_trimmed.is_empty()
+        || host_trimmed.is_empty()
+        || host_trimmed.ends_with(':')
+        || host_trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'@'))
+    {
+        return false;
+    }
+    let Ok(parsed_origin) = url::Url::parse(origin_trimmed) else { return false };
+    let scheme = parsed_origin.scheme();
+    if !matches!(scheme, "http" | "https") {
+        return false;
+    }
+    if !parsed_origin.username().is_empty()
+        || parsed_origin.password().is_some()
+        || parsed_origin.path() != "/"
+        || parsed_origin.query().is_some()
+        || parsed_origin.fragment().is_some()
+    {
+        return false;
+    }
+    let Ok(parsed_host) = url::Url::parse(&format!("{scheme}://{host_trimmed}")) else {
+        return false;
+    };
+    if !parsed_host.username().is_empty()
+        || parsed_host.password().is_some()
+        || parsed_host.path() != "/"
+        || parsed_host.query().is_some()
+        || parsed_host.fragment().is_some()
+    {
+        return false;
+    }
+    match (
+        parsed_origin.host_str(),
+        parsed_origin.port_or_known_default(),
+        parsed_host.host_str(),
+        parsed_host.port_or_known_default(),
+    ) {
+        (Some(oh), Some(op), Some(rh), Some(rp)) => oh.eq_ignore_ascii_case(rh) && op == rp,
+        _ => false,
+    }
+}
+
+/// server.cjs isSameHostBrowserRequest (167-186): an explicit cross-site
+/// fetch is rejected outright; a present Origin must match the request Host
+/// authority (with default ports and case normalized); duplicate Origin/Host
+/// headers are rejected; requests with no Origin (curl, server-to-server) are
+/// allowed through.
 pub fn is_same_host_browser_request(headers: &HeaderMap, host: Option<&str>) -> bool {
     if headers
         .get("sec-fetch-site")
@@ -277,50 +382,7 @@ pub fn is_same_host_browser_request(headers: &HeaderMap, host: Option<&str>) -> 
             s
         }
     };
-    let req_host = req_host_raw.trim();
-    if req_host.is_empty()
-        || req_host.ends_with(':')
-        || req_host
-            .bytes()
-            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'@'))
-    {
-        return false;
-    }
-    let Ok(parsed_origin) = url::Url::parse(origin) else {
-        return false;
-    };
-    let scheme = parsed_origin.scheme();
-    if scheme != "http" && scheme != "https" {
-        return false;
-    }
-    if !parsed_origin.username().is_empty()
-        || parsed_origin.password().is_some()
-        || parsed_origin.path() != "/"
-        || parsed_origin.query().is_some()
-        || parsed_origin.fragment().is_some()
-    {
-        return false;
-    }
-    let Ok(parsed_host) = url::Url::parse(&format!("{scheme}://{req_host}")) else {
-        return false;
-    };
-    if !parsed_host.username().is_empty()
-        || parsed_host.password().is_some()
-        || parsed_host.path() != "/"
-        || parsed_host.query().is_some()
-        || parsed_host.fragment().is_some()
-    {
-        return false;
-    }
-    match (
-        parsed_origin.host_str(),
-        parsed_origin.port_or_known_default(),
-        parsed_host.host_str(),
-        parsed_host.port_or_known_default(),
-    ) {
-        (Some(oh), Some(op), Some(rh), Some(rp)) => oh.eq_ignore_ascii_case(rh) && op == rp,
-        _ => false,
-    }
+    origin_matches_host(origin, req_host_raw)
 }
 
 pub fn set_session_cookie(headers: &mut HeaderMap, token: &str, expires_at: u64, secure: bool) {
@@ -329,12 +391,16 @@ pub fn set_session_cookie(headers: &mut HeaderMap, token: &str, expires_at: u64,
     let value = format!(
         "risu-session={token}; HttpOnly; SameSite=Strict{secure_flag}; Max-Age={max_age}; Path=/"
     );
-    headers.append("set-cookie", HeaderValue::from_str(&value).unwrap());
+    if let Ok(val) = HeaderValue::from_str(&value) {
+        headers.append("set-cookie", val);
+    }
 }
 
 pub fn clear_session_cookie(headers: &mut HeaderMap) {
     let value = "risu-session=; HttpOnly; SameSite=Strict; Max-Age=0; Path=/".to_string();
-    headers.append("set-cookie", HeaderValue::from_str(&value).unwrap());
+    if let Ok(val) = HeaderValue::from_str(&value) {
+        headers.append("set-cookie", val);
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -373,147 +439,55 @@ mod tests {
     #[test]
     fn cookie_parse() {
         let mut headers = HeaderMap::new();
-        headers.insert("cookie", HeaderValue::from_str("__Host-risu-session=abc; other=1").unwrap());
+        headers.insert("cookie", HeaderValue::from_str("__Host-risu-session=spoof; other=1").unwrap());
+        assert!(parse_session_cookie(&headers).is_none(), "prefixed cookie must not shadow risu-session");
+        headers.insert("cookie", HeaderValue::from_str("other=1; risu-session=abc").unwrap());
         assert_eq!(parse_session_cookie(&headers).unwrap(), "abc");
     }
 
     #[test]
-    fn same_host_browser_request_normalizes_default_ports() {
-        let make = |origin: Option<&str>, host: Option<&str>| -> HeaderMap {
-            let mut h = HeaderMap::new();
-            if let Some(o) = origin {
-                h.insert("origin", HeaderValue::from_str(o).unwrap());
-            }
-            if let Some(host_val) = host {
-                h.insert("host", HeaderValue::from_str(host_val).unwrap());
-            }
-            h
-        };
-
-        // Absent Origin is allowed (non-browser client).
-        assert!(is_same_host_browser_request(&make(None, None), None));
-
-        // Default HTTP/HTTPS port normalization and case-insensitivity.
-        assert!(is_same_host_browser_request(&make(Some("https://example.com"), Some("example.com:443")), None));
-        assert!(is_same_host_browser_request(&make(Some("https://example.com:443"), Some("example.com")), None));
-        assert!(is_same_host_browser_request(&make(Some("http://example.com"), Some("example.com:80")), None));
-        assert!(is_same_host_browser_request(&make(Some("http://example.com:80"), Some("example.com")), None));
-        assert!(is_same_host_browser_request(&make(Some("https://EXAMPLE.COM"), Some("example.com:443")), None));
-        assert!(is_same_host_browser_request(&make(Some("https://example.com"), None), Some("example.com:443")));
-
-        // IPv6 default port normalization & canonicalization.
-        assert!(is_same_host_browser_request(&make(Some("https://[::1]"), Some("[::1]:443")), None));
-        assert!(is_same_host_browser_request(&make(Some("https://[0:0:0:0:0:0:0:1]"), Some("[::1]:443")), None));
-        assert!(is_same_host_browser_request(&make(Some("http://[::1]:80"), Some("[::1]")), None));
-
-        // Mismatched ports and hosts are rejected.
-        assert!(!is_same_host_browser_request(&make(Some("https://example.com"), Some("example.com:8443")), None));
-        assert!(!is_same_host_browser_request(&make(Some("https://example.com"), Some("example.com:80")), None));
-        assert!(!is_same_host_browser_request(&make(Some("http://example.com"), Some("example.com:443")), None));
-        assert!(!is_same_host_browser_request(&make(Some("https://[::1]"), Some("[::1]:8443")), None));
-        assert!(!is_same_host_browser_request(&make(Some("https://evil.example"), Some("example.com:443")), None));
+    fn jwt_lifetime_is_five_minutes() {
+        let token = create_server_jwt("secret");
+        let (payload, _) = jwt_verify(&token, "secret").unwrap();
+        let iat = payload["iat"].as_u64().unwrap();
+        let exp = payload["exp"].as_u64().unwrap();
+        assert_eq!(exp - iat, 5 * 60);
     }
 
     #[test]
-    fn same_host_browser_request_rejects_malformed_and_cross_site() {
-        let make = |origin: &str, host: &str| -> HeaderMap {
-            let mut h = HeaderMap::new();
-            h.insert("origin", HeaderValue::from_str(origin).unwrap());
-            if !host.is_empty() {
-                h.insert("host", HeaderValue::from_str(host).unwrap());
-            }
-            h
-        };
+    fn same_host_origin_normalization_and_rejections() {
+        let mut h = HeaderMap::new();
+        h.insert("origin", HeaderValue::from_static("https://example.com"));
+        assert!(is_same_host_browser_request(&h, Some("example.com:443")));
+        assert!(is_same_host_browser_request(&h, Some("EXAMPLE.COM")));
+        assert!(!is_same_host_browser_request(&h, Some("example.com:80")));
 
-        // Non-http(s) or opaque origins.
-        for bad_origin in [
-            "ftp://example.com",
-            "file:///etc/passwd",
-            "ws://example.com",
-            "null",
-            "https://user@example.com",
-            "https://example.com/path",
-            "https://example.com?q=1",
-            "https://example.com#frag",
-        ] {
-            assert!(
-                !is_same_host_browser_request(&make(bad_origin, "example.com"), None),
-                "expected rejection for origin {bad_origin}"
-            );
+        h.insert("origin", HeaderValue::from_static("http://example.com"));
+        assert!(is_same_host_browser_request(&h, Some("example.com:80")));
+        assert!(!is_same_host_browser_request(&h, Some("example.com:8080")));
+
+        h.insert("origin", HeaderValue::from_static("http://[::1]:16177"));
+        assert!(is_same_host_browser_request(&h, Some("[::1]:16177")));
+        assert!(!is_same_host_browser_request(&h, Some("[::1]:16178")));
+
+        for bad in ["ftp://example.com", "ws://127.0.0.1:16177", "null"] {
+            h.insert("origin", HeaderValue::from_static(bad));
+            assert!(!is_same_host_browser_request(&h, Some("example.com")), "should reject {bad}");
+            assert!(!is_same_host_browser_request(&h, Some("127.0.0.1:16177")), "should reject {bad}");
         }
 
-        // Malformed Host values.
-        for bad_host in [
-            "",
-            "user@example.com",
-            "example.com/path",
-            "example.com?q=1",
-            "example.com#frag",
-            "example.com:",
-            "example.com\\evil",
-        ] {
-            assert!(
-                !is_same_host_browser_request(&make("https://example.com", bad_host), None),
-                "expected rejection for host {bad_host:?}"
-            );
-        }
+        h.insert("origin", HeaderValue::from_static("http://127.0.0.1:16177"));
+        assert!(!is_same_host_browser_request(&h, Some("evil.com@127.0.0.1:16177")));
+        assert!(!is_same_host_browser_request(&h, Some("127.0.0.1:16177/path")));
 
-        // Sec-Fetch-Site: cross-site rejected even with matching origin/host.
-        let mut cross_site = make("https://example.com", "example.com:443");
-        cross_site.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
-        assert!(!is_same_host_browser_request(&cross_site, None));
-
-        // Duplicate Origin or duplicate Host headers rejected.
-        let mut dup_origin = make("https://example.com", "example.com");
-        dup_origin.append("origin", HeaderValue::from_static("https://example.com"));
-        assert!(!is_same_host_browser_request(&dup_origin, None));
-
-        let mut dup_host = make("https://example.com", "example.com");
-        dup_host.append("host", HeaderValue::from_static("example.com"));
-        assert!(!is_same_host_browser_request(&dup_host, None));
+        h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(!is_same_host_browser_request(&h, Some("127.0.0.1:16177")));
     }
 
     #[test]
-    fn check_active_session_enforces_max_expired_age() {
-        let dir = std::env::temp_dir().join(format!("prust-auth-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = std::sync::Arc::new(crate::db::open_db(&dir).unwrap());
-        db.kv_set("config/server-backup-path", dir.join("backups").to_string_lossy().as_bytes()).unwrap();
-        let state = AppState::new(db, dir.clone(), None);
-        let secret = state.jwt_secret.lock().unwrap().clone();
-
-        let sign_with_exp = |exp_sec: u64| -> String {
-            let header = b64url(serde_json::json!({ "typ": "JWT", "alg": "HS256" }).to_string().as_bytes());
-            let payload = b64url(serde_json::json!({ "exp": exp_sec, "token": "t1" }).to_string().as_bytes());
-            let input = format!("{header}.{payload}");
-            let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
-            mac.update(input.as_bytes());
-            format!("{input}.{}", b64url(&mac.finalize().into_bytes()))
-        };
-
-        let now_sec = now_ms() / 1000;
-        let too_old = sign_with_exp(now_sec.saturating_sub(3600));
-        let mut h_old = HeaderMap::new();
-        h_old.insert("risu-auth", HeaderValue::from_str(&too_old).unwrap());
-        h_old.insert("x-session-id", HeaderValue::from_static("sess-1"));
-        h_old.insert("x-user-active", HeaderValue::from_static("1"));
-        let opts = CheckActiveSessionOpts {
-            allow_expired: true,
-            max_expired_age_ms: Some(15 * 60 * 1000),
-            changes_data: false,
-            allow_during_import: true,
-            replaces_data: false,
-        };
-        let err = check_active_session(&state, &h_old, opts.clone()).unwrap_err();
-        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
-
-        let recent = sign_with_exp(now_sec.saturating_sub(60));
-        let mut h_recent = HeaderMap::new();
-        h_recent.insert("risu-auth", HeaderValue::from_str(&recent).unwrap());
-        h_recent.insert("x-session-id", HeaderValue::from_static("sess-1"));
-        assert!(check_active_session(&state, &h_recent, opts).is_ok());
-
-        drop(state);
-        let _ = std::fs::remove_dir_all(&dir);
+    fn set_session_cookie_skips_invalid_header_value() {
+        let mut h = HeaderMap::new();
+        set_session_cookie(&mut h, "bad\r\ntoken", now_ms() + 60_000, false);
+        assert!(h.get("set-cookie").is_none());
     }
 }

@@ -4,11 +4,13 @@ import type { InlayAsset } from '../inlays'
 import {
     createInlayFromData,
     getInlayAsset,
+    getInlayAssetForPlugin,
     getInlayAssetBlob,
     getCharacterChatIndex,
     listInlayAssets,
     listInlayExplorerItems,
     postInlayAsset,
+    reencodeImage,
     removeInlayAsset,
     scanLocalInlayReferences,
     setInlayAsset,
@@ -138,6 +140,17 @@ beforeEach(() => {
     inlayMetaMap.clear()
     getDatabaseMock.mockReturnValue({ characters: [] })
     __resetInlayStorageForTest()
+})
+
+test('plugin reads expose the original time without inventing dates for older inlays', async () => {
+    const asset: InlayAsset = { data: '{}', ext: 'json', type: 'signature', name: 'signature' }
+    await setInlayAsset('stamp', asset)
+    const created = inlayMetaMap.get('stamp').createdAt
+    expect(created).toBeGreaterThan(0)
+    expect(await getInlayAssetForPlugin('stamp')).toMatchObject({ ...asset, created })
+    inlayMetaMap.delete('stamp')
+    expect(await getInlayAssetForPlugin('stamp')).not.toHaveProperty('created')
+    expect(await getInlayAssetForPlugin('missing')).toBeNull()
 })
 
 describe('setInlayAsset', () => {
@@ -642,6 +655,25 @@ describe('createInlayFromData', () => {
         vi.unstubAllGlobals()
         URL.createObjectURL = origCreateObjectURL
         URL.revokeObjectURL = origRevokeObjectURL
+    })
+
+    test('a broken attachment rejects and releases its URL instead of waiting forever', async () => {
+        vi.mocked(URL.createObjectURL).mockReturnValue('blob:bad-image')
+        await expect(postInlayAsset({ name: 'broken.png', data: new Uint8Array([1]) })).rejects.toThrow(/Failed to decode/)
+        expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:bad-image')
+        expect(nodeStorageMap.size).toBe(0)
+    }, 1000)
+
+    test('an attachment keeps its filename and releases its URL after encoding', async () => {
+        const id = await postInlayAsset({ name: 'photo.webp', data: new Uint8Array([1]) })
+        expect(await getInlayAssetBlob(id!)).toMatchObject({ name: 'photo.webp', type: 'image' })
+        expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:fake-url')
+    })
+
+    test('failed export image conversion also releases the blob', async () => {
+        vi.stubGlobal('Image', class { async decode() { throw new Error('bad bytes') } })
+        await expect(reencodeImage(new Uint8Array([1]))).rejects.toThrow('bad bytes')
+        expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:fake-url')
     })
 
     test('creates an image inlay from a data URI string', async () => {

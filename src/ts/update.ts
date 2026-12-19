@@ -13,7 +13,7 @@ export interface UpdateInfo {
     publishedAt: string
     popupMessage?: string
     disabled?: boolean
-    deploymentType?: 'portable' | 'git' | 'docker'
+    deploymentType?: 'portable' | 'git' | 'docker' | 'termux' | 'unknown'
     canSelfUpdate?: boolean
     manualOnly?: boolean
 }
@@ -97,24 +97,41 @@ export async function executeSelfUpdate(): Promise<void> {
         const reader = res.body!.getReader()
         const decoder = new TextDecoder()
         let buf = ''
+        let done = false
 
-        while (true) {
-            const { done, value } = await reader.read()
-            if (done) break
-            buf += decoder.decode(value, { stream: true })
-            const lines = buf.split('\n')
-            buf = lines.pop()! // keep incomplete line in buffer
-            for (const line of lines) {
-                if (!line) continue
-                try {
-                    const progress: SelfUpdateProgress = JSON.parse(line)
-                    set(progress)
-                    if (progress.step === 'error') throw new Error(progress.message)
-                } catch (e) {
-                    if (e instanceof SyntaxError) continue
-                    throw e
+        const processLine = (line: string) => {
+            if (!line.trim()) return
+            try {
+                const progress: SelfUpdateProgress = JSON.parse(line)
+                set(progress)
+                if (progress.step === 'error') throw new Error(progress.message)
+            } catch (e) {
+                if (e instanceof SyntaxError) return
+                throw e
+            }
+        }
+
+        try {
+            while (true) {
+                const readResult = await reader.read()
+                done = readResult.done
+                if (done) break
+                buf += decoder.decode(readResult.value, { stream: true })
+                const lines = buf.split('\n')
+                buf = lines.pop()! // keep incomplete line in buffer
+                for (const line of lines) {
+                    processLine(line)
                 }
             }
+            buf += decoder.decode()
+            if (buf.trim()) {
+                processLine(buf)
+            }
+        } finally {
+            if (!done) {
+                await reader.cancel().catch(() => {})
+            }
+            reader.releaseLock()
         }
 
         // Server is restarting — poll until the new version is actually running

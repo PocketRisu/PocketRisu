@@ -12,7 +12,7 @@ import { requestChatData } from "../process/request/request"
 import { doingChat, type OpenAIChat } from "../process/index.svelte"
 import { isCharacterGenerating } from "../process/generationState"
 import { resolveSendTarget, type ActiveSendContext } from "../process/sendContext"
-import { applyMarkdownToNode, risuChatParser, type simpleCharacterArgument } from "../parser/parser.svelte"
+import { applyMarkdownToNode, risuChatParser, trimMarkdown, type simpleCharacterArgument } from "../parser/parser.svelte"
 import { selectedCharID } from "../stores.svelte"
 import { clearPersistentPrefix, listPersistentKeys, makeHashedStorageKey, readPersistentJson, writePersistentJson } from "../storage/persistentKv"
 import { getModuleRegexScripts } from "../process/modules"
@@ -392,6 +392,7 @@ export async function translateHTML(html: string, reverse:boolean, charArg:simpl
                     await translate(currentChunk.chunks[i]
                 , reverse))
             }
+            return
         }
         
         for(let i = 0; i < split.length; i++){
@@ -446,8 +447,8 @@ export async function translateHTML(html: string, reverse:boolean, charArg:simpl
             const newNode = dom.createElement(
                 node.nodeType === Node.TEXT_NODE ? "span" : node.nodeName
             );
-            newNode.innerHTML = processedTranslated;
-            node.parentNode.replaceChild(newNode, node);
+            newNode.innerHTML = trimMarkdown(processedTranslated);
+            node.parentNode?.replaceChild(newNode, node);
             applyMarkdownToNode(newNode);
         }
     }
@@ -500,7 +501,7 @@ export async function translateHTML(html: string, reverse:boolean, charArg:simpl
                         }
                     } else {
                         // Single sentence
-                        node.innerHTML = sentences[0];
+                        node.textContent = sentences[0];
                         await translateNodeText(node, true);
                     }
                     return;
@@ -642,7 +643,8 @@ async function translateLLM(text:string, arg:{
         return text
     }
     const result = rq.result.replace(/<style-data style-index="(\d+)" ?\/?>/g, (match, p1) => {
-        return styleDecodes[parseInt(p1)] ?? ''
+        const hex = styleDecodes[parseInt(p1)]
+        return hex !== undefined ? `<risu-style>${hex}</risu-style>` : ''
     }).replace(/<\/style-data>/g, '')
     if(isUsableTranslation(result)){
         llmEmptyReplies.delete(cacheKey)

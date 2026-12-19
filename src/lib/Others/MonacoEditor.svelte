@@ -52,7 +52,17 @@
     }: Props = $props();
 
     let container: HTMLDivElement;
-    let editor: monaco.editor.IStandaloneCodeEditor;
+    let editor: monaco.editor.IStandaloneCodeEditor | undefined;
+    let disposed = false;
+
+    function disposeEditor() {
+        if (disposed || !editor) return;
+        disposed = true;
+        const model = editor.getModel();
+        editor.dispose();
+        model?.dispose();
+        editor = undefined;
+    }
 
     onMount(() => {
         editor = monaco.editor.create(container, {
@@ -79,18 +89,19 @@
         });
 
         editor.onDidChangeModelContent(() => {
+            if (!editor) return;
             const newValue = editor.getValue();
             value = newValue;
             onchange?.(newValue);
         });
 
         return () => {
-            editor?.dispose();
+            disposeEditor();
         };
     });
 
     onDestroy(() => {
-        editor?.dispose();
+        disposeEditor();
     });
 
     $effect(() => {

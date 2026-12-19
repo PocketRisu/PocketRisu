@@ -153,23 +153,33 @@
             let duration = 0
             {
                 const video = document.createElement('video')
-                video.src = URL.createObjectURL(file)
+                const videoUrl = URL.createObjectURL(file)
+                video.src = videoUrl
                 video.preload = 'metadata'
                 video.muted = true
-                await video.play()
-                const d = video.duration
-                if(isNaN(d)){
-                    notifyError('This video does not have a duration')
-                    return
+                try {
+                    await video.play()
+                    const d = video.duration
+                    if(isNaN(d)){
+                        notifyError('This video does not have a duration')
+                        return
+                    }
+                    duration = d
+                } finally {
+                    video.pause()
+                    video.remove()
+                    URL.revokeObjectURL(videoUrl)
                 }
-                video.pause()
-                video.remove()
-                duration = d
             }
 
             outputText = 'Converting video to audio...\n\n'
             const audioContext = new AudioContext()
-            const audioBuffer = await audioContext.decodeAudioData(await file.arrayBuffer())
+            let audioBuffer: AudioBuffer
+            try {
+                audioBuffer = await audioContext.decodeAudioData(await file.arrayBuffer())
+            } finally {
+                await audioContext.close().catch(() => {})
+            }
 
             const [left, right] =  [audioBuffer.getChannelData(0), audioBuffer.getChannelData(1)]
 
@@ -236,7 +246,12 @@
                 );
 
                 const audioContext = new AudioContext()
-                const audioBuffer = await audioContext.decodeAudioData(await requestFile.arrayBuffer())
+                let audioBuffer: AudioBuffer
+                try {
+                    audioBuffer = await audioContext.decodeAudioData(await requestFile.arrayBuffer())
+                } finally {
+                    await audioContext.close().catch(() => {})
+                }
                 const combined = new Float32Array(audioBuffer.getChannelData(0).length)
                 for(let j = 0; j < audioBuffer.getChannelData(0).length; j++){
                     for(let i = 0; i < audioBuffer.numberOfChannels; i++){

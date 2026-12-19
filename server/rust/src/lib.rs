@@ -23,4 +23,5 @@ pub mod routes;
 pub use routes::{Config, DEFAULT_PORT};
 pub mod session_lock;
 pub mod state;
+pub mod tls;
 pub mod upstream_plugin_storage;

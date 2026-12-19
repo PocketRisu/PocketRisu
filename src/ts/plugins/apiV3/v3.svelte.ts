@@ -17,7 +17,7 @@ import { fetchLogUrlForPlugin } from "./fetchLogUrl";
 import { changeColorScheme, updateColorScheme, updateTextThemeAndCSS, type ColorScheme } from "src/ts/gui/colorscheme";
 import { get } from "svelte/store";
 import { registerMCPModule, unregisterMCPModule } from "src/ts/process/mcp/pluginmcp";
-import { getInlayAsset } from "src/ts/process/files/inlays";
+import { getInlayAssetForPlugin } from "src/ts/process/files/inlays";
 import { getLLMCache, searchLLMCache } from "src/ts/translator/translator";
 import { hasher, risuChatParser, type CbsConditions } from "src/ts/parser/parser.svelte";
 import { LLMFlags, LLMFormat, LLMProvider, LLMTokenizer, type LLMModel } from "src/ts/model/types";
@@ -70,6 +70,64 @@ export { randomUnbiasedInt };
         - Note that Class or Callbacks inside arrays or objects are not supported
 */
 
+const PLUGIN_HTML_SANITIZE_CONFIG = {
+    FORBID_TAGS: ['style', 'iframe', 'object', 'embed', 'form', 'base', 'meta', 'link'],
+};
+
+function isValidCssColor(value: unknown): value is string {
+    if (typeof value !== 'string') return false;
+    const trimmed = value.trim();
+    if (!trimmed || /[;{}@\\"'<>]|url\s*\(|expression\s*\(/i.test(trimmed)) {
+        return false;
+    }
+    if (/^#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(trimmed)) {
+        return true;
+    }
+    if (/^rgba?\(\s*(?:[\d.]+%?\s*,\s*){2}[\d.]+%?(?:\s*,\s*[\d.]+%?)?\s*\)$/i.test(trimmed)) {
+        return true;
+    }
+    if (/^rgba?\(\s*[\d.]+%?\s+[\d.]+%?\s+[\d.]+%?(?:\s*\/\s*[\d.]+%?)?\s*\)$/i.test(trimmed)) {
+        return true;
+    }
+    if (/^hsla?\(\s*[\d.]+(?:deg|rad|grad|turn)?\s*,\s*[\d.]+%\s*,\s*[\d.]+%(?:\s*,\s*[\d.]+%?)?\s*\)$/i.test(trimmed)) {
+        return true;
+    }
+    if (/^hsla?\(\s*[\d.]+(?:deg|rad|grad|turn)?\s+[\d.]+%\s+[\d.]+%(?:\s*\/\s*[\d.]+%?)?\s*\)$/i.test(trimmed)) {
+        return true;
+    }
+    return /^[a-zA-Z]{3,24}$/.test(trimmed);
+}
+
+function sanitizeChatPanelClassName(raw: unknown): string | undefined {
+    if (typeof raw !== 'string') return undefined;
+    const tokens = raw.trim().split(/\s+/).filter(Boolean);
+    const safeTokens = tokens.filter((token) => {
+        if (!/^-?[a-zA-Z0-9_][a-zA-Z0-9_.:/-]*$/.test(token)) {
+            return false;
+        }
+        const base = (token.split(':').pop() ?? '').replace(/^-+/, '').toLowerCase();
+        if (
+            base === 'fixed' ||
+            base === 'absolute' ||
+            base === 'sticky' ||
+            base === 'w-screen' ||
+            base === 'h-screen' ||
+            base === 'size-screen' ||
+            base.startsWith('min-w-screen') ||
+            base.startsWith('min-h-screen') ||
+            base.startsWith('max-w-screen') ||
+            base.startsWith('max-h-screen') ||
+            /^(?:w|h|min-w|min-h|max-w|max-h|size)-(?:dvw|lvw|svw|dvh|lvh|svh)$/.test(base) ||
+            /^(?:inset(?:-[xy])?|top|right|bottom|left|start|end)-(?:\d|(?:px|auto|full)(?:$|\/))/.test(base) ||
+            /^z-(?:\d+|auto)$/.test(base)
+        ) {
+            return false;
+        }
+        return true;
+    });
+    return safeTokens.length > 0 ? safeTokens.join(' ') : undefined;
+}
+
 const pluginChannel = new Map<string, Function>();
 type TrackedEventListener = {
     pluginName: string
@@ -80,7 +138,7 @@ type TrackedEventListener = {
 };
 const pluginEventListeners: TrackedEventListener[] = [];
 
-class SafeElement {
+export class SafeElement {
     #element: HTMLElement;
     #eventTarget: EventTarget;  // Differs from #element for SafeDocument
     protected readonly pluginName: string;
@@ -256,11 +314,11 @@ class SafeElement {
         return this.#element.getBoundingClientRect();
     }
     public setInnerHTML(value: string) {
-        const san = DOMPurify.sanitize(value);
+        const san = DOMPurify.sanitize(value, PLUGIN_HTML_SANITIZE_CONFIG);
         this.#element.innerHTML = san;
     }
     public setOuterHTML(value: string) {
-        const san = DOMPurify.sanitize(value);
+        const san = DOMPurify.sanitize(value, PLUGIN_HTML_SANITIZE_CONFIG);
         this.#element.outerHTML = san;
     }
     public scrollIntoView(options?: boolean | ScrollIntoViewOptions) {
@@ -538,12 +596,22 @@ class SafeMutationObserver {
 }
 
 const pluginUnloadCallbacks: Map<string, Function[]> = new Map();
+const pluginKeyedUnloadCallbacks: Map<string, Map<string, Function>> = new Map();
 
 const addPluginUnloadCallback = (pluginName: string, callback: Function) => {
     if(!pluginUnloadCallbacks.has(pluginName)){
         pluginUnloadCallbacks.set(pluginName, []);
     }
     pluginUnloadCallbacks.get(pluginName)?.push(callback);
+}
+
+const setPluginUnloadCallback = (pluginName: string, key: string, callback: Function) => {
+    let map = pluginKeyedUnloadCallbacks.get(pluginName);
+    if(!map){
+        map = new Map();
+        pluginKeyedUnloadCallbacks.set(pluginName, map);
+    }
+    map.set(key, callback);
 }
 
 const makeMenuUnloadCallback = (menuId:string, menuStore: MenuDef[]) =>{
@@ -572,17 +640,29 @@ const removePluginChatPanels = (pluginName: string) => {
 
 const unloadV3Plugin = async (pluginName: string) => {
     const callbacks = pluginUnloadCallbacks.get(pluginName);
+    const keyedCallbacks = pluginKeyedUnloadCallbacks.get(pluginName);
     const instance = v3PluginInstances.find(p => p.name === pluginName);
     if(instance){
+        if(instance.iframe){
+            fullscreenPluginFrames.delete(instance.iframe);
+        }
         const index = v3PluginInstances.findIndex(p => p.name === pluginName);
         if(index !== -1){
             v3PluginInstances.splice(index, 1);
         }
     }
+    const allCallbacks: Function[] = [];
     if(callbacks){
-        pluginUnloadCallbacks.delete(pluginName); 
-        let promises: Promise<void>[] = [];
-        for(const callback of callbacks){
+        pluginUnloadCallbacks.delete(pluginName);
+        allCallbacks.push(...callbacks);
+    }
+    if(keyedCallbacks){
+        pluginKeyedUnloadCallbacks.delete(pluginName);
+        allCallbacks.push(...keyedCallbacks.values());
+    }
+    if(allCallbacks.length > 0){
+        const promises: Promise<void>[] = [];
+        for(const callback of allCallbacks){
             const result = callback();
             if(result instanceof Promise){
                 promises.push(result);
@@ -678,7 +758,7 @@ const authorizationHeaders = [
     'proxy-authorization',
 ]
 
-const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
+export const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
 
     const oldApis = getV2PluginAPIs();
     const getPluginScriptHash = createPluginScriptHashGetter(plugin.script, hasher)
@@ -864,7 +944,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             if(!conf){
                 return null;
             }
-            return await getInlayAsset(id);
+            return await getInlayAssetForPlugin(id);
         },
         saveAsset: oldApis.saveAsset,
         //Same functionality, but new implementation
@@ -907,18 +987,31 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             changeColorScheme(name)
         },
         setColorScheme: (scheme: ColorScheme) => {
-            const requiredKeys = ['bgcolor','darkbg','borderc','selected','draculared','textcolor','textcolor2','darkBorderc','darkbutton','type'] as const
-            for (const key of requiredKeys) {
-                if (typeof (scheme as any)[key] !== 'string') {
-                    throw new Error(`Invalid color scheme: missing or invalid '${key}'`)
+            if (!scheme || typeof scheme !== 'object') {
+                throw new Error('Invalid color scheme: expected object');
+            }
+            const colorKeys = ['bgcolor','darkbg','borderc','selected','draculared','textcolor','textcolor2','darkBorderc','darkbutton'] as const
+            const sanitizedScheme: Record<string, string> = {}
+            for (const key of colorKeys) {
+                const val = (scheme as any)[key];
+                if (!isValidCssColor(val)) {
+                    throw new Error(`Invalid color scheme: invalid CSS color for '${key}'`)
                 }
+                sanitizedScheme[key] = val.trim();
+            }
+            if ((scheme as any).primary !== undefined) {
+                if (!isValidCssColor((scheme as any).primary)) {
+                    throw new Error(`Invalid color scheme: invalid CSS color for 'primary'`)
+                }
+                sanitizedScheme.primary = (scheme as any).primary.trim();
             }
             if (scheme.type !== 'light' && scheme.type !== 'dark') {
                 throw new Error('Invalid color scheme type: must be "light" or "dark"')
             }
+            sanitizedScheme.type = scheme.type;
             const db = DBState.db
             db.colorSchemeName = 'custom'
-            db.colorScheme = scheme
+            db.colorScheme = sanitizedScheme as unknown as ColorScheme
             updateColorScheme()
         },
         getColorScheme: () => {
@@ -946,15 +1039,21 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             FontColorQuote1: string,
             FontColorQuote2: string
         }) => {
+            if (!theme || typeof theme !== 'object') {
+                throw new Error('Invalid text theme: expected object');
+            }
             const requiredKeys = ['FontColorStandard','FontColorBold','FontColorItalic','FontColorItalicBold','FontColorQuote1','FontColorQuote2'] as const
+            const sanitizedTheme = {} as Record<typeof requiredKeys[number], string>
             for (const key of requiredKeys) {
-                if (typeof (theme as any)[key] !== 'string') {
-                    throw new Error(`Invalid text theme: missing or invalid '${key}'`)
+                const val = (theme as any)[key];
+                if (!isValidCssColor(val)) {
+                    throw new Error(`Invalid text theme: invalid CSS color for '${key}'`)
                 }
+                sanitizedTheme[key] = val.trim();
             }
             const db = DBState.db
             db.textTheme = 'custom'
-            db.customTextTheme = theme
+            db.customTextTheme = sanitizedTheme
             updateTextThemeAndCSS()
         },
         getTextTheme: () => {
@@ -967,22 +1066,53 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
 
         //Deprecated APIs from v2.1
         //Use getArgument / setArgument instead if possible
-        getArg: oldApis.getArg,
-        setArg: oldApis.setArg,
+        getArg: (arg: string) => {
+            const sep = arg.indexOf('::');
+            const targetName = sep === -1 ? plugin.name : arg.slice(0, sep);
+            const realArg = sep === -1 ? arg : arg.slice(sep + 2);
+            if(targetName !== plugin.name || !realArg){
+                return undefined;
+            }
+            const db = getDatabase();
+            for (const p of db.plugins) {
+                if (p.name === plugin.name) {
+                    return p.realArg?.[realArg];
+                }
+            }
+        },
+        setArg: (arg: string, value: string | number) => {
+            const sep = arg.indexOf('::');
+            const targetName = sep === -1 ? plugin.name : arg.slice(0, sep);
+            const realArg = sep === -1 ? arg : arg.slice(sep + 2);
+            if(targetName !== plugin.name || !realArg){
+                return;
+            }
+            const db = getDatabase();
+            for (const p of db.plugins) {
+                if (p.name === plugin.name) {
+                    if (!p.realArg) p.realArg = {};
+                    p.realArg[realArg] = value;
+                }
+            }
+        },
 
         //New APIs for v3
         getArgument: async (key:string) => {
             const db = getDatabase()
-            for (const p of db.plugins) {
+            for (const p of db.plugins ?? []) {
                 if (p.name === plugin.name) {
-                    return p.realArg[key];
+                    return p.realArg?.[key];
                 }
             }
         },
         setArgument: async (key:string, value:string) => {
+            if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+                return;
+            }
             const db = getDatabase();
-            for (const p of db.plugins) {
+            for (const p of db.plugins ?? []) {
                 if (p.name === plugin.name) {
+                    p.realArg ??= {};
                     p.realArg[key] = value;
                 }
             }
@@ -1191,20 +1321,27 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
                 name,
                 icon,
                 iconType,
-                callback
+                callback,
+                pluginName: plugin.name,
             }
             const existingIndex = additionalSettingsMenu.findIndex(item => item.id === menuId)
             if(existingIndex !== -1){
+                const existing = additionalSettingsMenu[existingIndex];
+                if(existing.pluginName && existing.pluginName !== plugin.name){
+                    throw new Error(`UI part '${menuId}' is owned by another plugin.`);
+                }
                 additionalSettingsMenu[existingIndex] = menuDef
-                addPluginUnloadCallback(
+                setPluginUnloadCallback(
                     plugin.name,
+                    `setting:${menuId}`,
                     makeMenuUnloadCallback(menuId, additionalSettingsMenu)
                 )
                 return {id: menuId}
             }
             additionalSettingsMenu.push(menuDef)
-            addPluginUnloadCallback(
+            setPluginUnloadCallback(
                 plugin.name,
+                `setting:${menuId}`,
                 makeMenuUnloadCallback(menuId, additionalSettingsMenu)
             )
             return {id: menuId};
@@ -1218,6 +1355,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             const id = v4();
             bodyIntercepterStore.push({
                 id,
+                pluginName: plugin.name,
                 callback
             })
             addPluginUnloadCallback(plugin.name, () => {
@@ -1232,6 +1370,10 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
         unregisterBodyIntercepter: (id: string) => {
             const index = bodyIntercepterStore.findIndex(item => item.id === id);
             if(index !== -1){
+                const existing = bodyIntercepterStore[index];
+                if(existing.pluginName && existing.pluginName !== plugin.name){
+                    throw new Error(`Body intercepter '${id}' is owned by another plugin.`);
+                }
                 bodyIntercepterStore.splice(index, 1);
             }
         },
@@ -1263,16 +1405,22 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
                 icon,
                 iconType,
                 callback,
-                id
+                id,
+                pluginName: plugin.name,
             }
 
             const buttonStores = [additionalFloatingActionButtons, additionalHamburgerMenu, additionalChatMenu]
             for(const store of buttonStores){
                 const existingIndex = store.findIndex(item => item.id === id)
                 if(existingIndex !== -1){
+                    const existing = store[existingIndex];
+                    if(existing.pluginName && existing.pluginName !== plugin.name){
+                        throw new Error(`UI part '${id}' is owned by another plugin.`);
+                    }
                     store[existingIndex] = menuDef
-                    addPluginUnloadCallback(
+                    setPluginUnloadCallback(
                         plugin.name,
+                        `button:${id}`,
                         makeMenuUnloadCallback(id, store)
                     )
                     return {id}
@@ -1282,24 +1430,27 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             switch(location){
                 case 'action':{
                     additionalFloatingActionButtons.push(menuDef)
-                    addPluginUnloadCallback(
+                    setPluginUnloadCallback(
                         plugin.name,
+                        `button:${menuDef.id}`,
                         makeMenuUnloadCallback(menuDef.id, additionalFloatingActionButtons)
                     )
                     break
                 }
                 case 'hamburger':{
                     additionalHamburgerMenu.push(menuDef)
-                    addPluginUnloadCallback(
+                    setPluginUnloadCallback(
                         plugin.name,
+                        `button:${menuDef.id}`,
                         makeMenuUnloadCallback(menuDef.id, additionalHamburgerMenu)
                     )
                     break
                 }
                 case 'chat':{
                     additionalChatMenu.push(menuDef)
-                    addPluginUnloadCallback(
+                    setPluginUnloadCallback(
                         plugin.name,
+                        `button:${menuDef.id}`,
                         makeMenuUnloadCallback(menuDef.id, additionalChatMenu)
                     )
                     break
@@ -1317,7 +1468,13 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
                 className?: string,
             } = {}
         ) => {
+            options = options ?? {};
             const id = options.id || `${plugin.name}:default`;
+
+            const existingIndex = chatPanelStore.findIndex(item => item.id === id);
+            if(existingIndex !== -1 && chatPanelStore[existingIndex].pluginName && chatPanelStore[existingIndex].pluginName !== plugin.name){
+                throw new Error(`Chat panel '${id}' is owned by another plugin.`);
+            }
 
             if(content === null || content === ''){
                 removeChatPanel(id);
@@ -1331,28 +1488,32 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             const panel = {
                 id,
                 pluginName: plugin.name,
-                html: DOMPurify.sanitize(content),
-                className: typeof options.className === 'string'
-                    ? DOMPurify.sanitize(options.className, {ALLOWED_TAGS: [], ALLOWED_ATTR: []})
-                    : undefined,
+                html: DOMPurify.sanitize(content, PLUGIN_HTML_SANITIZE_CONFIG),
+                className: sanitizeChatPanelClassName(options.className),
             }
 
-            const existingIndex = chatPanelStore.findIndex(item => item.id === id);
             if(existingIndex !== -1){
                 chatPanelStore[existingIndex] = panel;
             }
             else{
                 chatPanelStore.push(panel);
             }
-            addPluginUnloadCallback(plugin.name, () => removePluginChatPanels(plugin.name));
+            setPluginUnloadCallback(plugin.name, `panel:${plugin.name}`, () => removePluginChatPanels(plugin.name));
             return {id};
         },
-        registerMCP: registerMCPModule,
-        unregisterMCP: unregisterMCPModule,
+        registerMCP: async (arg: any, getToolList: any, callTool: any) => {
+            await registerMCPModule(arg, getToolList, callTool, plugin.name);
+            setPluginUnloadCallback(plugin.name, `mcp:${arg.identifier}`, () => unregisterMCPModule(arg.identifier, plugin.name));
+        },
+        unregisterMCP: (identifier: string) => unregisterMCPModule(identifier, plugin.name),
         unregisterUIPart: (id: string) => {
             const removeFromMenuStore = (menuStore: MenuDef[]) => {
                 const index = menuStore.findIndex(item => item.id === id);
                 if(index !== -1){
+                    const existing = menuStore[index];
+                    if(existing.pluginName && existing.pluginName !== plugin.name){
+                        throw new Error(`UI part '${id}' is owned by another plugin.`);
+                    }
                     menuStore.splice(index, 1);
                 }
             }
@@ -1361,7 +1522,14 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             removeFromMenuStore(additionalFloatingActionButtons);
             removeFromMenuStore(additionalHamburgerMenu);
             removeFromMenuStore(additionalChatMenu);
-            removeChatPanel(id);
+            const panelIdx = chatPanelStore.findIndex(item => item.id === id);
+            if(panelIdx !== -1){
+                const existing = chatPanelStore[panelIdx];
+                if(existing.pluginName && existing.pluginName !== plugin.name){
+                    throw new Error(`Chat panel '${id}' is owned by another plugin.`);
+                }
+                removeChatPanel(id);
+            }
         },
         log: (message:string) => {
             console.log(`[RisuAI Plugin: ${plugin.name}] ${message}`);
@@ -1517,6 +1685,13 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             staticModel?: string
             allowPlugins?: boolean
         }) => {
+            const conf = await getPermission('sendChat');
+            if (!conf) {
+                return {
+                    type: 'fail',
+                    result: 'Permission denied'
+                };
+            }
             return requestChatDataMain({
                 formated: options.messages,
                 bias: {},
@@ -1579,9 +1754,10 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             });
         },
         addPluginChannelListener: (channelName: string, callback: Function) => {
-            pluginChannel.set(plugin.name + channelName, callback);
-            addPluginUnloadCallback(plugin.name, () => {
-                pluginChannel.delete(plugin.name + channelName);
+            const channelKey = `${JSON.stringify(plugin.name)}:${channelName}`;
+            pluginChannel.set(channelKey, callback);
+            setPluginUnloadCallback(plugin.name, `channel:${channelKey}`, () => {
+                pluginChannel.delete(channelKey);
             })
         },
         postPluginChannelMessage: (pluginName: string, channelName: string, message: any) => {
@@ -1605,7 +1781,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             }
 
 
-            const callback = pluginChannel.get(pluginName + channelName);
+            const callback = pluginChannel.get(`${JSON.stringify(pluginName)}:${channelName}`);
             if(callback){
                 callback(message, {
                     sender: currentPluginName,
@@ -1624,6 +1800,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
 type V3PluginInstance = {
     name: string;
     host: SandboxHost;
+    iframe?: HTMLIFrameElement;
 }
 
 const v3PluginInstances: V3PluginInstance[] = [];
@@ -1664,7 +1841,8 @@ export async function executePluginV3(plugin:RisuPlugin){
     const host = new SandboxHost(makeRisuaiAPIV3(iframe, plugin));
     v3PluginInstances.push({
         name: plugin.name,
-        host
+        host,
+        iframe,
     });
     host.run(iframe, plugin.script);
     console.log(`[RisuAI Plugin: ${plugin.name}] Loaded API V3 plugin.`);

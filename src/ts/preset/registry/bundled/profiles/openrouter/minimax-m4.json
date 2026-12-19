@@ -1,0 +1,147 @@
+{
+  "id": "openrouter:minimax-m4",
+  "version": 1,
+  "updatedAt": 1797075345920,
+  "displayName": "MiniMax M4",
+  "displayNameI18n": {
+    "ko": "MiniMax M4"
+  },
+  "providerBaseId": "openrouter",
+  "description": "MiniMax M4 via OpenRouter (minimax/minimax-m4).",
+  "descriptionI18n": {
+    "ko": "MiniMax M4 (OpenRouter, minimax/minimax-m4)."
+  },
+  "tags": [
+    "openrouter",
+    "minimax"
+  ],
+  "sortOrder": 560,
+  "modelId": "minimax/minimax-m4",
+  "endpoint": {
+    "kind": "static",
+    "url": "https://openrouter.ai/api/v1/chat/completions"
+  },
+  "auth": {
+    "kind": "bearer",
+    "fields": [
+      "apiKey"
+    ]
+  },
+  "defaults": {},
+  "schema": [
+    {
+      "key": "reasoning_effort",
+      "type": "string",
+      "label": "Reasoning Effort",
+      "enum": [
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "medium",
+          "label": "Medium"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        },
+        {
+          "value": "xhigh",
+          "label": "Extra High"
+        },
+        {
+          "value": "max",
+          "label": "Max"
+        }
+      ],
+      "mapsTo": {
+        "target": "body",
+        "path": "reasoning.effort"
+      }
+    }
+  ],
+  "uiSchema": {
+    "groups": [],
+    "fields": [
+      {
+        "key": "top_k",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 4
+      },
+      {
+        "key": "min_p",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 5
+      },
+      {
+        "key": "top_a",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 6
+      },
+      {
+        "key": "frequency_penalty",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 7
+      },
+      {
+        "key": "presence_penalty",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 8
+      },
+      {
+        "key": "repetition_penalty",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 9
+      },
+      {
+        "key": "stop",
+        "widget": "string-array",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 10
+      },
+      {
+        "key": "seed",
+        "widget": "number-input",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 11
+      }
+    ]
+  },
+  "capabilities": [
+    "streaming",
+    "reasoning",
+    "vision",
+    "tools",
+    "json"
+  ],
+  "sourceUrls": [
+    "https://openrouter.ai/api/v1/models",
+    "https://openrouter.ai/docs",
+    "https://openrouter.ai/minimax/minimax-m4"
+  ],
+  "limits": {
+    "known": true,
+    "contextWindowTokens": 1000000,
+    "maxOutputTokens": 524288,
+    "sourceUrls": [
+      "https://openrouter.ai/api/v1/models"
+    ]
+  },
+  "recommendedTokenizer": "tik",
+  "profileStatus": "current"
+}

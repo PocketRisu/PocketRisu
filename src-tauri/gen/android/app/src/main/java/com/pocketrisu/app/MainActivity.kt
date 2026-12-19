@@ -33,7 +33,7 @@ import java.util.UUID
 import java.util.concurrent.Executors
 
 class MainActivity : TauriActivity() {
-  private val downloadExecutor = Executors.newSingleThreadExecutor()
+  private val downloadExecutor = Executors.newFixedThreadPool(2)
   private val pendingDownloads = mutableListOf<() -> Unit>()
   private val localNetworkPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
     if (!granted) {
@@ -104,14 +104,23 @@ class MainActivity : TauriActivity() {
     hardenWebViewSettings(webView.settings)
     webView.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
       val pageUrl = webView.url ?: activeWebView?.url
-      if (!isAllowedDownloadUrl(url, pageUrl)) {
+      // Only the active loopback bridge origin may download: the cookie jar is
+      // per host (127.0.0.1), so any other port would receive every backend's
+      // session cookies.
+      if (!isBridgeOrigin(url, pageUrl)) {
         Toast.makeText(applicationContext, "Blocked untrusted download URL", Toast.LENGTH_SHORT).show()
         return@setDownloadListener
       }
       val cookie = CookieManager.getInstance().getCookie(url)
       val download = {
-        downloadExecutor.execute {
-          saveHttpDownload(url, userAgent, contentDisposition, mimetype, cookie)
+        try {
+          if (!downloadExecutor.isShutdown) {
+            downloadExecutor.execute {
+              saveHttpDownload(url, userAgent, contentDisposition, mimetype, cookie)
+            }
+          }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+          // Activity is being destroyed; drop the download.
         }
         Unit
       }
@@ -325,6 +334,13 @@ internal fun isAllowedDownloadUrl(downloadUrl: String?, activePageUrl: String?):
     effectivePort(dl) == effectivePort(active)
 }
 
+internal fun isBridgeOrigin(target: String?, pageUrl: String?): Boolean {
+  val parsed = parseHttpUrl(target) ?: return false
+  return parsed.protocol.equals("http", ignoreCase = true) &&
+    isLoopbackHost(parsed.host) &&
+    isAllowedDownloadUrl(target, pageUrl)
+}
+
 internal fun resolveSafeRedirectUrl(originUrl: URL, currentUrl: URL, location: String?): URL {
   if (location.isNullOrBlank() || location.any { it.code < 0x20 || it.code == 0x7f }) {
     throw IllegalStateException("Redirect missing valid Location")
@@ -372,7 +388,10 @@ internal fun openFollowingSafeRedirects(
       instanceFollowRedirects = false
       connectTimeout = 15_000
       readTimeout = 300_000
-      setRequestProperty("X-PocketRisu-Consume", "1")
+      // Only the staged-download route consumes its token on fetch.
+      if (currentUrl.path.startsWith("/__client/download/")) {
+        setRequestProperty("X-PocketRisu-Consume", "1")
+      }
       if (!cookie.isNullOrEmpty() && isSameOrigin(originUrl, currentUrl)) {
         setRequestProperty("Cookie", cookie)
       }
@@ -437,12 +456,12 @@ internal fun truncateUtf8Bytes(value: String, maxBytes: Int): String {
 internal fun sanitizeDownloadName(raw: String): String {
   val leaf = raw.substringAfterLast('/').substringAfterLast('\\')
   val cleaned = leaf.map { ch ->
-    if (ch.code < 0x20 || ch.code == 0x7f || ch in charArrayOf('<', '>', ':', '"', '/', '\\', '|', '?', '*')) {
+    if (ch.code < 0x20 || ch.code == 0x7f || ch.isISOControl() || ch in charArrayOf('<', '>', ':', '"', '/', '\\', '|', '?', '*')) {
       '_'
     } else {
       ch
     }
-  }.joinToString("").trim().trimEnd('.', ' ')
+  }.joinToString("").trim().trimEnd('.', ' ').trim()
   if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") {
     return "download.bin"
   }

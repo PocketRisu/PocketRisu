@@ -2,6 +2,7 @@
     import { language } from "src/lang";
     import ShButton from "src/lib/UI/GUI/ShButton.svelte";
     import { alertConfirm, alertNormal } from "src/ts/alert";
+    import { forageStorage } from "src/ts/globalApi.svelte";
 
     let compressing = $state(false);
     let progress = $state('');
@@ -12,6 +13,21 @@
         return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
     }
 
+    async function handleSseLine(line: string) {
+        if (!line.startsWith('data: ')) return;
+        const data = JSON.parse(line.slice(6));
+
+        if (data.type === 'progress') {
+            progress = `${data.current} / ${data.total} (${formatBytes(data.totalSaved)} ${language.saved})`;
+        } else if (data.type === 'done') {
+            await alertNormal(
+                `${language.inlayCompressDone}: ${data.compressed}${language.inlayCompressCount}, ${formatBytes(data.totalSaved)} ${language.saved}`
+            );
+        } else if (data.type === 'error') {
+            await alertNormal(`Error: ${data.message}`);
+        }
+    }
+
     async function compressAll() {
         const confirmed = await alertConfirm(language.inlayCompressConfirm);
         if (!confirmed) return;
@@ -20,11 +36,16 @@
         progress = '';
 
         try {
-            const res = await fetch('/api/inlays/compress', {
+            const res = await forageStorage.authenticatedFetch('/api/inlays/compress', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ quality: 85 }),
             });
+
+            if (!res.ok) {
+                const err = await res.json().catch(() => ({}));
+                throw new Error(err?.error || `HTTP ${res.status}`);
+            }
 
             const reader = res.body?.getReader();
             if (!reader) throw new Error('No response body');
@@ -41,19 +62,13 @@
                 buffer = lines.pop() || '';
 
                 for (const line of lines) {
-                    if (!line.startsWith('data: ')) continue;
-                    const data = JSON.parse(line.slice(6));
-
-                    if (data.type === 'progress') {
-                        progress = `${data.current} / ${data.total} (${formatBytes(data.totalSaved)} ${language.saved})`;
-                    } else if (data.type === 'done') {
-                        await alertNormal(
-                            `${language.inlayCompressDone}: ${data.compressed}${language.inlayCompressCount}, ${formatBytes(data.totalSaved)} ${language.saved}`
-                        );
-                    } else if (data.type === 'error') {
-                        await alertNormal(`Error: ${data.message}`);
-                    }
+                    await handleSseLine(line);
                 }
+            }
+
+            buffer += decoder.decode();
+            for (const line of buffer.split('\n')) {
+                await handleSseLine(line);
             }
         } catch (e) {
             await alertNormal(`Error: ${e?.message || e}`);

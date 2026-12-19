@@ -40,6 +40,10 @@ Get the file for your OS from the [Releases page](https://github.com/PocketRisu/
 | macOS (Apple Silicon)   | `PocketRisu-vX.X.X-macos-arm64.tar.gz`    |
 | Linux (x64)             | `PocketRisu-vX.X.X-linux-x64.tar.gz`      |
 | Linux (ARM)             | `PocketRisu-vX.X.X-linux-arm64.tar.gz`    |
+| Android / Termux (ARM64, Rust) | `pocketrisu-server-vX.X.X-android-arm64.tar.gz` |
+| Android / Termux (ARM64, Node) | `PocketRisu-vX.X.X-android-arm64.tar.gz` |
+
+See the [Termux guide](./termux.md) for Android ARM64 setup and manual update instructions (automatic updater scripts are disabled on Android/Termux).
 
 ### Run
 
@@ -135,6 +139,8 @@ docker compose pull && docker compose up -d
 ### Data Location
 
 All data (chats, characters, etc.) is stored in the Docker volume `risuai-save`. Data is preserved across updates.
+
+To hide public usage statistics and stop fetching them, set the server environment variable `RISU_PUBLIC_STATS_CHECK=false` and restart. Update checks are controlled separately by `RISU_UPDATE_CHECK`.
 
 
 ---

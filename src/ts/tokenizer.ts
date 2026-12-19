@@ -1,3 +1,5 @@
+import type { ModelPreset, RegistryTokenizer } from "./preset/types";
+import { resolveWireModelId } from "./preset/adapter/wireInvariants";
 import type { Tiktoken } from "@dqbd/tiktoken";
 import type { Tokenizer } from "@mlc-ai/web-tokenizers";
 import { type character, type Chat, getCurrentCharacter, getDatabase } from "./storage/database.svelte";
@@ -365,6 +367,39 @@ export class ChatTokenizer {
     private chatAdditionalTokens:number
     private useName:'name'|'noName'
     private modelId?:string
+    private presetTokenizer?: RegistryTokenizer
+    private presetVision?: boolean
+
+    static forPreset(preset: ModelPreset, additionalTokens?: number, vision = false) {
+        const profile = preset.profileSnapshot
+        let modelId: string
+        // Leave invalid preset diagnostics to the request adapter.
+        try { modelId = resolveWireModelId(preset) }
+        catch { modelId = profile.modelId || '' }
+        const gpt = modelId.startsWith('gpt')
+        const counter = new ChatTokenizer(additionalTokens ?? (gpt ? 5 : 3), gpt ? 'noName' : 'name')
+        // The editor stores Auto as an empty string. Skip unknown legacy values too.
+        const choices = [preset.tokenizerOverride, profile.recommendedTokenizer, getDatabase().customTokenizer]
+        counter.presetTokenizer = choices.find((value): value is RegistryTokenizer =>
+            tokenizerList.some(([key]) => key === value))
+            ?? (profile.adapterKind === 'google-gemini' ? 'gemma'
+                : profile.adapterKind === 'anthropic-messages' ? 'claude' : 'tik')
+        counter.presetVision = vision
+        return counter
+    }
+
+    private async countText(text: string) {
+        const tokenizer = this.presetTokenizer
+        if (!tokenizer) return (await encode(text, this.modelId)).length
+        const key = getDatabase().useTokenizerCaching ? 'preset:' + tokenizer + ':' + text : null
+        const cached = key && encodeCache.get(key)
+        if (cached) return cached.length
+        // Match the custom model path. encodeWithTokenizer('tik') is a separate
+        // public API whose existing cl100k behavior must stay stable.
+        const tokens = tokenizer === 'tik' ? await tikJS(text, 'o200k_base') : await encodeWithTokenizer(text, tokenizer)
+        if (key) encodeCache.set(key, tokens)
+        return tokens.length
+    }
 
     // `modelId`: the classic model the counted prompt is sent to; defaults to
     // the global db.aiModel inside encode.
@@ -376,9 +411,9 @@ export class ChatTokenizer {
     async tokenizeChat(data:OpenAIChat, args:{
         countThoughts?:boolean,
     } = {}) {
-        let encoded = (await encode(data.content, this.modelId)).length + this.chatAdditionalTokens
+        let encoded = (await this.countText(data.content)) + this.chatAdditionalTokens
         if(data.name && this.useName ==='name'){
-            encoded += (await encode(data.name, this.modelId)).length + 1
+            encoded += (await this.countText(data.name)) + 1
         }
         if(data.multimodals && data.multimodals.length > 0){
             for(const multimodal of data.multimodals){
@@ -387,7 +422,7 @@ export class ChatTokenizer {
         }
         if(data.thoughts && data.thoughts.length > 0 && args.countThoughts){
             for(const thought of data.thoughts){
-                encoded += (await encode(thought, this.modelId)).length + 1
+                encoded += (await this.countText(thought)) + 1
             }
         }
         return encoded
@@ -402,7 +437,7 @@ export class ChatTokenizer {
 
     tokenizeMultiModal(data:MultiModal){
         const db = getDatabase()
-        if(!supportsInlayImage()){
+        if(!(this.presetVision ?? supportsInlayImage())){
             return this.chatAdditionalTokens
         }
         if(db.gptVisionQuality === 'low'){

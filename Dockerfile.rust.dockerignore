@@ -1,0 +1,15 @@
+node_modules
+save
+backups
+.update-tmp
+.git
+.github
+.claude
+dist
+**/target
+src-tauri
+server/rust/save
+server/rust/backups
+server/hono
+*.log
+test/fixtures

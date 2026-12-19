@@ -6,6 +6,12 @@ on:
     tags:
       - 'v*'
 
+permissions: {}
+
+concurrency:
+  group: docker-build
+  cancel-in-progress: false
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
@@ -104,39 +110,51 @@ jobs:
         id: version
         shell: bash
         run: |
-          if [[ "${{ github.ref }}" =~ ^refs/tags/v(.+)$ ]]; then
+          if [[ "${GITHUB_REF:-}" =~ ^refs/tags/v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
             VERSION="${BASH_REMATCH[1]}"
-            MINOR="${VERSION%.*}"
-            echo "version=$VERSION" >> $GITHUB_OUTPUT
-            echo "minor=$MINOR" >> $GITHUB_OUTPUT
-            echo "is_tag=true" >> $GITHUB_OUTPUT
+            PRERELEASE="${BASH_REMATCH[2]}"
+            MINOR=""
+            if [[ "$VERSION" =~ ^([0-9]+\.[0-9]+)\.[0-9]+ ]]; then
+              MINOR="${BASH_REMATCH[1]}"
+            fi
+            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+            echo "minor=$MINOR" >> "$GITHUB_OUTPUT"
+            echo "is_tag=true" >> "$GITHUB_OUTPUT"
+            echo "is_prerelease=$([[ -n "$PRERELEASE" ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
           else
-            echo "version=${GITHUB_SHA::7}" >> $GITHUB_OUTPUT
-            echo "is_tag=false" >> $GITHUB_OUTPUT
+            echo "version=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+            echo "minor=" >> "$GITHUB_OUTPUT"
+            echo "is_tag=false" >> "$GITHUB_OUTPUT"
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Create manifest list and push
         working-directory: /tmp/digests
         shell: bash
+        env:
+          IMAGE_NAME_LOWER: ${{ steps.lower.outputs.image_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+          MINOR: ${{ steps.version.outputs.minor }}
+          IS_TAG: ${{ steps.version.outputs.is_tag }}
+          IS_PRERELEASE: ${{ steps.version.outputs.is_prerelease }}
         run: |
-          IMAGE="${{ env.REGISTRY }}/${{ steps.lower.outputs.image_name }}"
-          TAGS=""
-          if [[ "${{ steps.version.outputs.is_tag }}" == "true" ]]; then
-            TAGS="-t ${IMAGE}:latest"
-            TAGS="$TAGS -t ${IMAGE}:v${{ steps.version.outputs.version }}"
-            TAGS="$TAGS -t ${IMAGE}:v${{ steps.version.outputs.minor }}"
+          IMAGE="${REGISTRY}/${IMAGE_NAME_LOWER}"
+          tags=()
+          if [[ "$IS_TAG" == "true" ]]; then
+            tags+=(-t "${IMAGE}:v${VERSION}")
+            if [[ "$IS_PRERELEASE" != "true" ]]; then
+              tags+=(-t "${IMAGE}:latest" -t "${IMAGE}:v${MINOR}")
+            fi
           else
-            TAGS="-t ${IMAGE}:${{ steps.version.outputs.version }}"
+            tags+=(-t "${IMAGE}:${VERSION}")
           fi
-          docker buildx imagetools create $TAGS \
+          docker buildx imagetools create "${tags[@]}" \
             $(printf "${IMAGE}@sha256:%s " *)
 
       # Dual publish to legacy GHCR path for v1.5.x Docker users
-      # (ghcr.io/mrbart3885/risuai-nodeonly). PAT belongs to mrbart3885 account.
-      # Required: if the PAT is missing/rotated, this step fails loudly so we don't
-      # silently leave existing Docker users on a stale image. Verify GHCR_LEGACY_PAT
-      # is set before tagging a release.
+      # (ghcr.io/mrbart3885/risuai-nodeonly). Only runs on the upstream repo.
       - name: Log in to legacy GHCR
+        if: github.repository == 'PocketRisu/PocketRisu'
         uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
@@ -144,34 +162,178 @@ jobs:
           password: ${{ secrets.GHCR_LEGACY_PAT }}
 
       - name: Create legacy manifest list and push
+        if: github.repository == 'PocketRisu/PocketRisu'
         working-directory: /tmp/digests
         shell: bash
+        env:
+          IMAGE_NAME_LOWER: ${{ steps.lower.outputs.image_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+          MINOR: ${{ steps.version.outputs.minor }}
+          IS_TAG: ${{ steps.version.outputs.is_tag }}
+          IS_PRERELEASE: ${{ steps.version.outputs.is_prerelease }}
         run: |
-          NEW="${{ env.REGISTRY }}/${{ steps.lower.outputs.image_name }}"
-          LEGACY="${{ env.REGISTRY }}/mrbart3885/risuai-nodeonly"
-          TAGS=""
-          if [[ "${{ steps.version.outputs.is_tag }}" == "true" ]]; then
-            TAGS="-t ${LEGACY}:latest"
-            TAGS="$TAGS -t ${LEGACY}:v${{ steps.version.outputs.version }}"
-            TAGS="$TAGS -t ${LEGACY}:v${{ steps.version.outputs.minor }}"
+          NEW="${REGISTRY}/${IMAGE_NAME_LOWER}"
+          LEGACY="${REGISTRY}/mrbart3885/risuai-nodeonly"
+          tags=()
+          if [[ "$IS_TAG" == "true" ]]; then
+            tags+=(-t "${LEGACY}:v${VERSION}")
+            if [[ "$IS_PRERELEASE" != "true" ]]; then
+              tags+=(-t "${LEGACY}:latest" -t "${LEGACY}:v${MINOR}")
+            fi
           else
-            TAGS="-t ${LEGACY}:${{ steps.version.outputs.version }}"
+            tags+=(-t "${LEGACY}:${VERSION}")
           fi
-          docker buildx imagetools create $TAGS \
+          docker buildx imagetools create "${tags[@]}" \
             $(printf "${NEW}@sha256:%s " *)
 
+  build-rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Lowercase image name
+        id: lower
+        run: echo "image_name=${IMAGE_NAME,,}" >> $GITHUB_OUTPUT
+
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to the Container registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Platform slug
+        id: slug
+        run: echo "pair=$(echo '${{ matrix.platform }}' | tr '/' '-')" >> $GITHUB_OUTPUT
+
+      - name: Build and push Rust server image by digest
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile.rust
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ steps.lower.outputs.image_name }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=rust-${{ steps.slug.outputs.pair }}
+          cache-to: type=gha,scope=rust-${{ steps.slug.outputs.pair }},mode=max
+
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/rust-digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/rust-digests/${digest#sha256:}"
+
+      - name: Upload Rust digest
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-digest-${{ steps.slug.outputs.pair }}
+          path: /tmp/rust-digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-rust:
+    needs: build-rust
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Lowercase image name
+        id: lower
+        run: echo "image_name=${IMAGE_NAME,,}" >> $GITHUB_OUTPUT
+
+      - name: Download Rust digests
+        uses: actions/download-artifact@v8
+        with:
+          path: /tmp/rust-digests
+          pattern: rust-digest-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to the Container registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract version from tag
+        id: version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF:-}" =~ ^refs/tags/v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            VERSION="${BASH_REMATCH[1]}"
+            PRERELEASE="${BASH_REMATCH[2]}"
+            MINOR=""
+            if [[ "$VERSION" =~ ^([0-9]+\.[0-9]+)\.[0-9]+ ]]; then
+              MINOR="${BASH_REMATCH[1]}"
+            fi
+            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+            echo "minor=$MINOR" >> "$GITHUB_OUTPUT"
+            echo "is_tag=true" >> "$GITHUB_OUTPUT"
+            echo "is_prerelease=$([[ -n "$PRERELEASE" ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+            echo "minor=" >> "$GITHUB_OUTPUT"
+            echo "is_tag=false" >> "$GITHUB_OUTPUT"
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create Rust manifest list and push
+        working-directory: /tmp/rust-digests
+        shell: bash
+        env:
+          IMAGE_NAME_LOWER: ${{ steps.lower.outputs.image_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+          MINOR: ${{ steps.version.outputs.minor }}
+          IS_TAG: ${{ steps.version.outputs.is_tag }}
+          IS_PRERELEASE: ${{ steps.version.outputs.is_prerelease }}
+        run: |
+          IMAGE="${REGISTRY}/${IMAGE_NAME_LOWER}"
+          tags=()
+          if [[ "$IS_TAG" == "true" ]]; then
+            tags+=(-t "${IMAGE}:v${VERSION}-rust")
+            if [[ "$IS_PRERELEASE" != "true" ]]; then
+              tags+=(-t "${IMAGE}:rust" -t "${IMAGE}:v${MINOR}-rust")
+            fi
+          else
+            tags+=(-t "${IMAGE}:${VERSION}-rust")
+          fi
+          docker buildx imagetools create "${tags[@]}" \
+            $(printf "${IMAGE}@sha256:%s " *)
+
   cleanup-old-images:
-    needs: merge
+    needs: [merge, merge-rust]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       packages: write
     steps:
       - name: Delete orphaned untagged versions
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const owner = context.repo.owner;
+            const ownerLower = owner.toLowerCase();
             const pkg = context.repo.repo.toLowerCase();
 
             // Detect owner type — Organization vs User — to use the matching package API.
@@ -203,7 +365,7 @@ jobs:
             try {
               const basicAuth = Buffer.from(`${owner}:${process.env.GITHUB_TOKEN}`).toString('base64');
               const tokenResp = await fetch(
-                `https://ghcr.io/token?scope=repository:${owner}/${pkg}:pull`,
+                `https://ghcr.io/token?scope=repository:${ownerLower}/${pkg}:pull`,
                 { headers: { 'Authorization': `Basic ${basicAuth}` } }
               );
               if (!tokenResp.ok) throw new Error(`token endpoint returned ${tokenResp.status}`);
@@ -225,7 +387,7 @@ jobs:
             for (const v of tagged) {
               try {
                 const resp = await fetch(
-                  `https://ghcr.io/v2/${owner}/${pkg}/manifests/${v.name}`,
+                  `https://ghcr.io/v2/${ownerLower}/${pkg}/manifests/${v.name}`,
                   { headers: { 'Authorization': `Bearer ${token}`, 'Accept': acceptHeader } }
                 );
                 if (!resp.ok) {
@@ -258,8 +420,17 @@ jobs:
             }
 
             // 5. Delete untagged versions NOT referenced by any manifest list
-            const orphaned = untagged.filter(v => !referencedDigests.has(v.name));
-            core.info(`Orphaned: ${orphaned.length}, Referenced: ${untagged.length - orphaned.length}`);
+            // Skip recently created versions (< 2h) so concurrent builds are never touched.
+            const twoHoursMs = 2 * 3600_000;
+            const orphaned = untagged.filter(v => {
+              if (referencedDigests.has(v.name)) return false;
+              const ageMs = Date.now() - Date.parse(v.created_at);
+              if (!Number.isFinite(ageMs) || ageMs < twoHoursMs) return false;
+              return true;
+            });
+            const referencedCount = untagged.filter(v => referencedDigests.has(v.name)).length;
+            const recentCount = untagged.length - referencedCount - orphaned.length;
+            core.info(`Orphaned (>2h): ${orphaned.length}, Referenced: ${referencedCount}, Skipped (<2h): ${recentCount}`);
 
             let deleted = 0;
             for (const v of orphaned) {

@@ -2,12 +2,14 @@ import { asBuffer } from 'src/ts/util';
 import { getChatVar, getChatVarOf, getGlobalChatVar, setChatVar, setChatVarOf } from "../parser/chatVar.svelte";
 import { hasher, type simpleCharacterArgument, risuChatParser } from "../parser/parser.svelte";
 import { LuaEngine, LuaFactory } from "wasmoon";
+import luaWasmUrl from "wasmoon/dist/glue.wasm?url";
 import { getCurrentCharacter, getCurrentChat, getDatabase, type Chat, type character, type Message, type triggerscript } from "../storage/database.svelte";
 import { get } from "svelte/store";
 import { ReloadChatPointer, ReloadGUIPointer } from "../stores.svelte";
 import { alertSelect, alertError, alertInput, alertNormal, alertConfirm } from "../alert";
 import { HypaProcesser } from "./memory/hypamemory";
 import { generateAIImage, type ImageGenerationOptions } from "./stableDiff";
+import { isNAICharacterList } from "./naiCharacterPrompts";
 import { writeInlayImage, getInlayAsset } from "./files/inlays";
 import type { OpenAIChat, MultiModal } from "./index.svelte";
 import { requestChatData, type StreamResponseChunk } from "./request/request";
@@ -525,18 +527,27 @@ export async function runScripted(code:string, arg:{
                 if(orientation !== undefined && orientation !== 'landscape' && orientation !== 'portrait'){
                     return 'Error: Image orientation must be landscape or portrait, received ' + orientation
                 }
-
-                const gen = await generateAIImage(value, char as character, negValue, 'inlay', options)
-                if(!gen){
-                    return 'Error: Image generation failed'
+                if(!isNAICharacterList(options?.characters)){
+                    return 'Error: Image characters must be a list with no gaps or named keys'
                 }
 
-                const imgHTML = new Image()
-                imgHTML.src = gen
+                try {
+                    const gen = await generateAIImage(value, char as character, negValue, 'inlay', options)
+                    if(!gen){
+                        return 'Error: Image generation failed'
+                    }
 
-                const name = typeof options?.name === 'string' && options.name ? options.name : undefined
-                const inlay = await writeInlayImage(imgHTML, { name })
-                return `{{inlay::${inlay}}}`
+                    const imgHTML = new Image()
+                    imgHTML.src = gen
+
+                    const name = typeof options?.name === 'string' && options.name ? options.name : undefined
+                    const inlay = await writeInlayImage(imgHTML, { name })
+                    return `{{inlay::${inlay}}}`
+                } catch (error) {
+                    // Keep failures inside the script instead of aborting the whole run
+                    console.error('Error in generateImage:', error)
+                    return 'Error: Image generation failed'
+                }
             })
 
             declareAPI('getCharacterImageMain', async (id:string) => {
@@ -551,10 +562,16 @@ export async function runScripted(code:string, arg:{
                     const img = await readImage(character.image)
                     const imgObj = new Image()
                     const extention = character.image.split('.').at(-1)
+                    const src = URL.createObjectURL(new Blob([asBuffer(img)], {type: `image/${extention}`}))
 
-                    imgObj.src = URL.createObjectURL(new Blob([asBuffer(img)], {type: `image/${extention}`}))
-
-                    const imgid = await writeInlayImage(imgObj, { name: character.image, ext: extention, id: character.image})
+                    imgObj.src = src
+                    const imgid = await (async () => {
+                        try {
+                            return await writeInlayImage(imgObj, { name: character.image, ext: extention, id: character.image})
+                        } finally {
+                            URL.revokeObjectURL(src)
+                        }
+                    })()
 
                     if (imgid) {
                         return `{{inlayed::${imgid}}}`
@@ -578,10 +595,16 @@ export async function runScripted(code:string, arg:{
                     const img = await readImage(icon)
                     const imgObj = new Image()
                     const extention = icon.split('.').at(-1)
+                    const src = URL.createObjectURL(new Blob([asBuffer(img)], {type: `image/${extention}`}))
 
-                    imgObj.src = URL.createObjectURL(new Blob([asBuffer(img)], {type: `image/${extention}`}))
-
-                    const imgid = await writeInlayImage(imgObj, { name: icon, ext: extention, id: icon})
+                    imgObj.src = src
+                    const imgid = await (async () => {
+                        try {
+                            return await writeInlayImage(imgObj, { name: icon, ext: extention, id: icon})
+                        } finally {
+                            URL.revokeObjectURL(src)
+                        }
+                    })()
 
                     if (imgid) {
                         return `{{inlayed::${imgid}}}`
@@ -1342,7 +1365,8 @@ export async function runScripted(code:string, arg:{
 }
 
 async function makeLuaFactory(){
-    const _luaFactory = new LuaFactory()
+    const nodeRuntime = typeof process === 'object' && !!process.versions?.node
+    const _luaFactory = new LuaFactory(nodeRuntime ? undefined : luaWasmUrl)
     async function mountFile(name:string){
         let code = ''
         for(let i = 0; i < 3; i++){

@@ -67,6 +67,38 @@ describe('bodyInterceptor', () => {
         expect(JSON.parse(out)).toEqual({ model: 'x', top_p: 0.9, extra: true, final: 1 })
     })
 
+    test('ignores falsy, primitive, and invalid-JSON string returns on JSON payloads', async () => {
+        interceptors.push(
+            {
+                id: 'empty-str',
+                callback: (body) => {
+                    body.step1 = true
+                    return ''
+                },
+            },
+            {
+                id: 'false-val',
+                callback: (body) => {
+                    body.step2 = true
+                    return false
+                },
+            },
+            {
+                id: 'zero-val',
+                callback: () => 0,
+            },
+            {
+                id: 'bad-json',
+                callback: () => 'not-json',
+            },
+        )
+
+        const strOut = await applyBodyInterceptorsToString(JSON.stringify({ model: 'm' }), 'openai_streaming')
+        expect(JSON.parse(strOut)).toEqual({ model: 'm', step1: true, step2: true })
+
+        const objOut = await applyBodyInterceptorsToObject({ model: 'm' }, 'openai_basic')
+        expect(objOut).toEqual({ model: 'm', step1: true, step2: true })
+    })
     test('throwing interceptor is invoked only once and does not corrupt the body', async () => {
         const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
         const sideEffect = vi.fn()
@@ -159,7 +191,6 @@ describe('bodyInterceptor', () => {
         expect(cb).not.toHaveBeenCalled()
         expect(JSON.parse(String(inner.mock.calls[0]?.[1]?.body))).toEqual({ serviceAccountJson: 'secret' })
     })
-
     test('absolute same-origin /api/ URL is skipped (never leaks to interceptors)', async () => {
         const cb = vi.fn((body) => ({ ...body, leaked: true }))
         interceptors.push({ id: '1', callback: cb })
@@ -167,28 +198,26 @@ describe('bodyInterceptor', () => {
         const inner = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => new Response('{}'))
         const wrapped = wrapPresetBodyInterceptor(inner as unknown as typeof fetch, 'google-gemini')
 
-        // Simulate globalThis.location.origin
-        const origOrigin = globalThis.location?.origin
+        const origDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'location')
         Object.defineProperty(globalThis, 'location', {
             value: { origin: 'http://localhost:6001' },
             writable: true,
             configurable: true,
         })
 
-        await wrapped('http://localhost:6001/api/model-preset/google-service-account/token', {
-            method: 'POST',
-            body: JSON.stringify({ serviceAccountJson: 'secret' }),
-        })
-
-        expect(cb).not.toHaveBeenCalled()
-
-        // Restore
-        if (origOrigin !== undefined) {
-            Object.defineProperty(globalThis, 'location', {
-                value: { origin: origOrigin },
-                writable: true,
-                configurable: true,
+        try {
+            await wrapped('http://localhost:6001/api/model-preset/google-service-account/token', {
+                method: 'POST',
+                body: JSON.stringify({ serviceAccountJson: 'secret' }),
             })
+
+            expect(cb).not.toHaveBeenCalled()
+        } finally {
+            if (origDescriptor) {
+                Object.defineProperty(globalThis, 'location', origDescriptor)
+            } else {
+                delete (globalThis as Record<string, unknown>).location
+            }
         }
     })
 
@@ -199,26 +228,26 @@ describe('bodyInterceptor', () => {
         const inner = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => new Response('{}'))
         const wrapped = wrapPresetBodyInterceptor(inner as unknown as typeof fetch, 'openai-chat')
 
-        const origOrigin = globalThis.location?.origin
+        const origDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'location')
         Object.defineProperty(globalThis, 'location', {
             value: { origin: 'http://localhost:6001' },
             writable: true,
             configurable: true,
         })
 
-        await wrapped('https://api.openai.com/v1/chat/completions', {
-            method: 'POST',
-            body: JSON.stringify({ model: 'gpt-4o' }),
-        })
-
-        expect(cb).toHaveBeenCalledTimes(1)
-
-        if (origOrigin !== undefined) {
-            Object.defineProperty(globalThis, 'location', {
-                value: { origin: origOrigin },
-                writable: true,
-                configurable: true,
+        try {
+            await wrapped('https://api.openai.com/v1/chat/completions', {
+                method: 'POST',
+                body: JSON.stringify({ model: 'gpt-4o' }),
             })
+
+            expect(cb).toHaveBeenCalledTimes(1)
+        } finally {
+            if (origDescriptor) {
+                Object.defineProperty(globalThis, 'location', origDescriptor)
+            } else {
+                delete (globalThis as Record<string, unknown>).location
+            }
         }
     })
 

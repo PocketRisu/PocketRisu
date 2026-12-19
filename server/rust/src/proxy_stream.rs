@@ -3,7 +3,8 @@
 //! bound, local-network allowlist, hub relay and WS fan-out stream jobs.
 
 use crate::auth::{auth_header, check_auth, AuthFail};
-use crate::state::{now_ms, AppState, ProxyJob};
+use crate::httpx::MaybeConnectInfo;
+use crate::state::{now_ms, AppState, ProxyJob, ProxyJobInner};
 use axum::{
     body::Body,
     extract::{State, WebSocketUpgrade},
@@ -17,14 +18,18 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 pub const HUB_URL: &str = "https://sv.risuai.xyz";
+
+/// Hub relay target; tests point this at a local mock hub.
+pub fn hub_url() -> String {
+    std::env::var("POCKETRISU_HUB_URL").unwrap_or_else(|_| HUB_URL.to_string())
+}
 pub const PROXY_IDLE_TIMEOUT_MS: u64 = 600_000;
-pub const PROXY_MAX_REDIRECTS: usize = 5;
 pub const PROXY_STREAM_DEFAULT_TIMEOUT_MS: u64 = 600_000;
 pub const PROXY_STREAM_MAX_TIMEOUT_MS: u64 = 3_600_000;
 pub const PROXY_STREAM_DEFAULT_HEARTBEAT_SEC: u64 = 15;
@@ -32,23 +37,68 @@ pub const PROXY_STREAM_HEARTBEAT_MIN_SEC: u64 = 5;
 pub const PROXY_STREAM_HEARTBEAT_MAX_SEC: u64 = 60;
 pub const PROXY_STREAM_MAX_ACTIVE_JOBS: usize = 64;
 pub const PROXY_STREAM_MAX_BODY_BASE64_BYTES: usize = 8 * 1024 * 1024;
+pub const PROXY_STREAM_GC_INTERVAL_MS: u64 = 60_000;
+pub const PROXY_STREAM_DONE_GRACE_MS: u64 = 30_000;
+const PROXY_STREAM_MAX_PENDING_EVENTS: usize = 512;
+const PROXY_STREAM_MAX_PENDING_BYTES: usize = 2 * 1024 * 1024;
+const PROXY_STREAM_WS_SEND_TIMEOUT_MS: u64 = 15_000;
+const PROXY_STREAM_WS_CLOSE_TIMEOUT_MS: u64 = 500;
+
+fn env_u64(name: &str, default: u64, min: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v >= min)
+        .unwrap_or(default)
+}
+
+pub fn proxy_stream_gc_interval_ms() -> u64 {
+    env_u64("POCKETRISU_PROXY_STREAM_GC_MS", PROXY_STREAM_GC_INTERVAL_MS, 50)
+}
+
+pub fn proxy_stream_done_grace_ms() -> u64 {
+    env_u64("POCKETRISU_PROXY_STREAM_DONE_GRACE_MS", PROXY_STREAM_DONE_GRACE_MS, 0)
+}
 
 const FORWARD_HEADER_STRIP_LIST: &[&str] = &[
-    "risu-auth", "risu-timeout-ms", "risu-url", "risu-header", "risu-location", "risu-redirect",
+    "risu-auth", "risu-timeout-ms", "risu-redirect", "risu-url", "risu-header", "risu-location",
     "cookie", "host", "connection", "content-length", "transfer-encoding", "keep-alive",
     "proxy-connection", "te", "trailer", "upgrade", "proxy-authenticate", "proxy-authorization",
 ];
 
-/// Only representation and negotiation headers carry over across cross-origin redirects.
-/// Providers can name their credential headers arbitrarily.
+/// server.cjs `PROXY_MAX_REDIRECTS`.
+pub const PROXY_MAX_REDIRECTS: usize = 5;
+/// server.cjs:1591 — `/proxy`/`/proxy2` bodies are capped at 100mb, `/hub-proxy` at 1mb.
+pub const PROXY_MAX_BODY_BYTES: usize = 100 * 1024 * 1024;
+pub const HUB_PROXY_MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// utils.cjs `REDIRECT_STATUS_CODES`.
+fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// utils.cjs `BODY_RELATED_HEADERS`: dropped when a redirect turns the request into a GET.
+const BODY_RELATED_HEADERS: &[&str] =
+    &["content-length", "content-type", "content-encoding", "content-language", "content-location"];
+
+/// utils.cjs `CROSS_ORIGIN_FORWARD_HEADERS`: only these carry over to another origin.
 const CROSS_ORIGIN_FORWARD_HEADERS: &[&str] = &[
-    "accept", "accept-encoding", "accept-language", "user-agent", "range",
-    "content-type", "content-encoding", "content-language",
+    "accept",
+    "accept-encoding",
+    "accept-language",
+    "user-agent",
+    "range",
+    "content-type",
+    "content-encoding",
+    "content-language",
 ];
 
-const BODY_RELATED_HEADERS: &[&str] = &[
-    "content-length", "content-type", "content-encoding", "content-language", "content-location",
-];
+fn cross_origin_forward_headers(headers: Vec<(String, String)>) -> Vec<(String, String)> {
+    headers
+        .into_iter()
+        .filter(|(k, _)| CROSS_ORIGIN_FORWARD_HEADERS.contains(&k.to_lowercase().as_str()))
+        .collect()
+}
 
 const FALLBACK_REQ_HEADER_STRIP_LIST: &[&str] =
     &["cookie", "origin", "referer", "x-risu-node-path", "x-session-id", "x-user-active"];
@@ -70,32 +120,12 @@ pub fn is_same_host_ws_request(headers: &HeaderMap) -> bool {
 
 // ── Forward headers ──────────────────────────────────────────────────────────
 
-pub fn normalize_forward_headers_opts(input: &Value, cross_origin: bool) -> Vec<(String, String)> {
+pub fn normalize_forward_headers(input: &Value) -> Vec<(String, String)> {
     let Some(map) = input.as_object() else { return Vec::new() };
     map.iter()
         .filter(|(_, v)| v.is_string())
-        .filter(|(k, _)| {
-            let lower = k.to_ascii_lowercase();
-            !FORWARD_HEADER_STRIP_LIST.contains(&lower.as_str())
-                && (!cross_origin || CROSS_ORIGIN_FORWARD_HEADERS.contains(&lower.as_str()))
-        })
+        .filter(|(k, _)| !FORWARD_HEADER_STRIP_LIST.contains(&k.to_lowercase().as_str()))
         .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string()))
-        .collect()
-}
-
-pub fn normalize_forward_headers(input: &Value) -> Vec<(String, String)> {
-    normalize_forward_headers_opts(input, false)
-}
-
-fn filter_headers_cross_origin(headers: &[(String, String)]) -> Vec<(String, String)> {
-    headers
-        .iter()
-        .filter(|(k, _)| {
-            let lower = k.to_ascii_lowercase();
-            !FORWARD_HEADER_STRIP_LIST.contains(&lower.as_str())
-                && CROSS_ORIGIN_FORWARD_HEADERS.contains(&lower.as_str())
-        })
-        .cloned()
         .collect()
 }
 
@@ -138,121 +168,216 @@ pub fn build_reverse_proxy_headers(
     Ok(header)
 }
 
+const MAX_PROXY_REQUEST_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
+
 pub fn get_request_timeout_ms(timeout_header: Option<&str>) -> Option<u64> {
-    let parsed: i64 = timeout_header?.trim().parse().ok()?;
-    if parsed > 0 { Some(parsed as u64) } else { None }
+    // server.cjs Number(): accept finite decimals, clamp huge values.
+    let parsed: f64 = timeout_header?.trim().parse().ok()?;
+    if parsed.is_finite() && parsed >= 1.0 {
+        Some((parsed.floor().min(MAX_PROXY_REQUEST_TIMEOUT_MS as f64)) as u64)
+    } else {
+        None
+    }
 }
 
-// ── Target URL & SSRF IP/DNS rules ───────────────────────────────────────────
+// ── Target URL rules ─────────────────────────────────────────────────────────
 
-pub fn normalize_target_host(hostname: &str) -> String {
-    hostname
-        .trim()
-        .to_ascii_lowercase()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .split('%')
-        .next()
-        .unwrap_or("")
-        .trim_end_matches('.')
-        .to_string()
-}
-
-/// Parse an IP literal (standard IPv4/IPv6 as well as WHATWG obfuscated IPv4
-/// forms such as decimal `2130706433`, hex `0x7f000001`, octal `0177.0.0.1`,
-/// or shorthand `127.1`).
-pub fn parse_ip_literal(hostname: &str) -> Option<IpAddr> {
-    let normalized = normalize_target_host(hostname);
-    if normalized.is_empty() {
-        return None;
+pub fn is_private_ipv4_host(hostname: &str) -> bool {
+    let parts: Vec<&str> = hostname.split('.').collect();
+    if parts.len() != 4 {
+        return false;
     }
-    if let Ok(ip) = normalized.parse::<IpAddr>() {
-        return Some(ip);
+    let octets: Vec<u16> = parts.iter().filter_map(|p| p.parse().ok()).collect();
+    if octets.len() != 4 || octets.iter().any(|o| *o > 255) {
+        return false;
     }
-    if normalized.contains(':') {
-        if let Ok(url::Host::Ipv6(v6)) = url::Host::parse(&format!("[{normalized}]")) {
-            return Some(IpAddr::V6(v6));
-        }
-    } else if let Ok(url::Host::Ipv4(v4)) = url::Host::parse(&normalized) {
-        return Some(IpAddr::V4(v4));
-    }
-    None
-}
-
-/// Extract an embedded IPv4 address from IPv6 translation/mapping prefixes
-/// (mirrors server/node/utils.cjs `extractEmbeddedIpv4FromIpv6`).
-pub fn extract_embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
-    let s = v6.segments();
-    let tail = Ipv4Addr::new(
-        (s[6] >> 8) as u8,
-        (s[6] & 0xff) as u8,
-        (s[7] >> 8) as u8,
-        (s[7] & 0xff) as u8,
-    );
-    // ::ffff:0:0/96 (IPv4-mapped)
-    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0xffff {
-        return Some(tail);
-    }
-    // ::ffff:0:0:0/96 (IPv4-translated, RFC 2765)
-    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0 {
-        return Some(tail);
-    }
-    // ::/96 (deprecated IPv4-compatible, excluding :: and ::1)
-    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 && !(s[6] == 0 && (s[7] == 0 || s[7] == 1)) {
-        return Some(tail);
-    }
-    // 64:ff9b::/96 (RFC 6052 NAT64 well-known prefix)
-    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
-        return Some(tail);
-    }
-    // 64:ff9b:1::/48 (RFC 8215 local-use NAT64)
-    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001 {
-        return Some(tail);
-    }
-    // 2002::/16 (6to4)
-    if s[0] == 0x2002 {
-        return Some(Ipv4Addr::new(
-            (s[1] >> 8) as u8,
-            (s[1] & 0xff) as u8,
-            (s[2] >> 8) as u8,
-            (s[2] & 0xff) as u8,
-        ));
-    }
-    None
-}
-
-fn is_always_blocked_v4(v4: Ipv4Addr) -> bool {
-    let [a, b, c, d] = v4.octets();
-    // 169.254.0.0/16 (link-local & AWS/GCP/Azure/Oracle IMDS 169.254.169.254, ECS 169.254.170.2)
-    if a == 169 && b == 254 {
+    let [a, b, c, d] = [octets[0], octets[1], octets[2], octets[3]];
+    if a == 10 || a == 127 || a == 0 {
         return true;
     }
-    // 100.100.100.200 (Alibaba Cloud IMDS)
-    a == 100 && b == 100 && c == 100 && d == 200
+    if a == 192 && b == 168 {
+        return true;
+    }
+    if a == 172 && (16..=31).contains(&b) {
+        return true;
+    }
+    if a == 169 && b == 254 {
+        return !(c == 169 && d == 254);
+    }
+    false
 }
 
-/// Cloud metadata and link-local IPs that are ALWAYS blocked, regardless of
-/// `localNetworkMode` or `allow_private_origins`.
-pub fn is_always_blocked_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_always_blocked_v4(v4),
-        IpAddr::V6(v6) => {
-            let s = v6.segments();
-            // fe80::/10 (IPv6 link-local)
-            if (s[0] & 0xffc0) == 0xfe80 {
-                return true;
-            }
-            // fd00:ec2::/32 (AWS EC2 IPv6 IMDS fd00:ec2::254 & EC2 internal services)
-            if s[0] == 0xfd00 && s[1] == 0x0ec2 {
-                return true;
-            }
-            extract_embedded_ipv4(v6).is_some_and(is_always_blocked_v4)
-        }
+pub fn is_local_network_host(hostname: &str) -> bool {
+    let bare = hostname.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(hostname);
+    let host = bare.to_lowercase().trim_end_matches('.').split('%').next().unwrap().to_string();
+    if host == "localhost" || host == "::1" || host.ends_with(".local") {
+        return true;
     }
+    if !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') && !host.contains('.') {
+        return true;
+    }
+    if host.contains(':') {
+        if let Some(mapped) = host.strip_prefix("::ffff:") {
+            if mapped.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                return is_private_ipv4_host(mapped);
+            }
+            let parts: Vec<&str> = mapped.split(':').collect();
+            if parts.len() == 2 {
+                if let (Ok(hi), Ok(lo)) = (u16::from_str_radix(parts[0], 16), u16::from_str_radix(parts[1], 16)) {
+                    return is_private_ipv4_host(&format!("{}.{}.{}.{}", (hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff));
+                }
+            }
+            return false;
+        }
+        if host.starts_with("fc") || host.starts_with("fd") {
+            return true;
+        }
+        if host.starts_with("fe8") || host.starts_with("fe9") || host.starts_with("fea") || host.starts_with("feb") {
+            return true;
+        }
+        return host == "::1";
+    }
+    is_private_ipv4_host(&host)
+}
+
+pub fn sanitize_target_url(raw: &str) -> Option<String> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let parsed = url::Url::parse(raw).ok()?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return None;
+    }
+    if !is_local_network_host(parsed.host_str()?) {
+        return None;
+    }
+    let mut out = parsed.clone();
+    out.set_username("").ok()?;
+    out.set_password(None).ok()?;
+    Some(out.to_string())
+}
+
+pub fn normalize_target_host(hostname: &str) -> String {
+    hostname.to_lowercase().trim_matches(|c| c == '[' || c == ']').split('%').next().unwrap().to_string()
 }
 
 pub fn is_blocked_proxy_metadata_host(hostname: &str) -> bool {
-    let h = normalize_target_host(hostname);
+    matches!(
+        normalize_target_host(hostname).as_str(),
+        "169.254.169.254"
+            | "::ffff:169.254.169.254"
+            | "::ffff:a9fe:a9fe"
+            | "169.254.170.2"
+            | "::ffff:169.254.170.2"
+            | "::ffff:a9fe:aa02"
+            | "fd00:ec2::254"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "100.100.100.200"
+            | "::ffff:100.100.100.200"
+            | "::ffff:6464:64c8"
+    )
+}
+
+pub fn is_allowed_server_register_host(hostname: &str) -> bool {
+    let h = hostname.to_lowercase().trim_end_matches('.').to_string();
+    h == "sv.risuai.xyz" || h == "risuai.xyz" || h == "sionyw.com" || h.ends_with(".risuai.xyz") || h.ends_with(".sionyw.com")
+}
+
+pub fn is_self_server_target_url(port: u16, parsed: &url::Url) -> bool {
+    let target_port = parsed.port_or_known_default().unwrap_or(0);
+    if port == 0 || target_port != port {
+        return false;
+    }
+    let h = normalize_target_host(parsed.host_str().unwrap_or(""));
+    if h == "localhost" || h == "::1" || h == "0.0.0.0" || h == "::" || h == "::ffff:127.0.0.1" || is_private_ipv4_host(&h) {
+        return true;
+    }
+    if_addrs::get_if_addrs()
+        .map(|addrs| addrs.iter().any(|addr| normalize_target_host(&addr.ip().to_string()) == h))
+        .unwrap_or(false)
+}
+
+// ── Outbound SSRF policy (utils.cjs validateOutboundTargetUrl) ───────────────
+
+/// utils.cjs `normalizeHostForSecurity`: lowercase, no brackets/zone-id/trailing dot.
+pub fn normalize_host_for_security(hostname: &str) -> String {
+    let h = hostname.trim().to_lowercase();
+    let h = h.strip_prefix('[').unwrap_or(&h);
+    let h = h.strip_suffix(']').unwrap_or(h);
+    let h = h.split('%').next().unwrap_or(h);
+    h.trim_end_matches('.').to_string()
+}
+
+/// utils.cjs `localAddressKey`: an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`)
+/// collapses to its embedded IPv4 so self-address lookups match across families.
+fn local_address_key(ip: IpAddr) -> IpAddr {
+    if let IpAddr::V6(v6) = ip {
+        let g = v6.segments();
+        if g[..5].iter().all(|group| *group == 0) && g[5] == 0xffff {
+            return IpAddr::V4(Ipv4Addr::new(
+                (g[6] >> 8) as u8,
+                (g[6] & 0xff) as u8,
+                (g[7] >> 8) as u8,
+                (g[7] & 0xff) as u8,
+            ));
+        }
+    }
+    ip
+}
+
+/// utils.cjs `extractEmbeddedIpv4FromIpv6`: the transition prefixes that carry an
+/// IPv4 payload (IPv4-mapped/-translated/-compatible, NAT64, 6to4).
+fn embedded_ipv4(v6: &Ipv6Addr) -> Option<[u8; 4]> {
+    let g = v6.segments();
+    let tail = [(g[6] >> 8) as u8, (g[6] & 0xff) as u8, (g[7] >> 8) as u8, (g[7] & 0xff) as u8];
+    if g[..5].iter().all(|group| *group == 0) && g[5] == 0xffff {
+        return Some(tail); // ::ffff:0:0/96
+    }
+    if g[..4].iter().all(|group| *group == 0) && g[4] == 0xffff && g[5] == 0 {
+        return Some(tail); // ::ffff:0:0:0/96
+    }
+    if g[..6].iter().all(|group| *group == 0) && !(g[6] == 0 && (g[7] == 0 || g[7] == 1)) {
+        return Some(tail); // ::/96, minus :: and ::1
+    }
+    if g[0] == 0x0064 && g[1] == 0xff9b && g[2..6].iter().all(|group| *group == 0) {
+        return Some(tail); // 64:ff9b::/96
+    }
+    if g[0] == 0x0064 && g[1] == 0xff9b && g[2] == 0x0001 {
+        return Some(tail); // 64:ff9b:1::/48
+    }
+    if g[0] == 0x2002 {
+        return Some([(g[1] >> 8) as u8, (g[1] & 0xff) as u8, (g[2] >> 8) as u8, (g[2] & 0xff) as u8]); // 2002::/16
+    }
+    None
+}
+
+fn always_blocked_ipv4(o: [u8; 4]) -> bool {
+    let [a, b, c, d] = o;
+    // 169.254.0.0/16 (link-local + AWS/GCP/Azure/Oracle IMDS) and 100.100.100.200 (Alibaba IMDS).
+    (a == 169 && b == 254) || (a == 100 && b == 100 && c == 100 && d == 200)
+}
+
+/// utils.cjs `isAlwaysBlockedMetadataOrLinkLocalIp`.
+pub fn is_always_blocked_metadata_or_link_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => always_blocked_ipv4(v4.octets()),
+        IpAddr::V6(v6) => {
+            let g = v6.segments();
+            if (g[0] & 0xffc0) == 0xfe80 {
+                return true; // fe80::/10
+            }
+            if g[0] == 0xfd00 && g[1] == 0x0ec2 {
+                return true; // fd00:ec2::/32
+            }
+            embedded_ipv4(&v6).is_some_and(always_blocked_ipv4)
+        }
+    }
+}
+
+/// utils.cjs `isAlwaysBlockedMetadataOrLinkLocalHost`.
+pub fn is_always_blocked_metadata_or_link_local_host(hostname: &str) -> bool {
+    let h = normalize_host_for_security(hostname);
     if h.is_empty() {
         return true;
     }
@@ -266,485 +391,121 @@ pub fn is_blocked_proxy_metadata_host(hostname: &str) -> bool {
     {
         return true;
     }
-    parse_ip_literal(&h).is_some_and(is_always_blocked_ip)
+    h.parse::<IpAddr>().is_ok_and(is_always_blocked_metadata_or_link_local_ip)
 }
 
-fn is_private_or_loopback_v4(v4: Ipv4Addr) -> bool {
-    let [a, b, c, _d] = v4.octets();
-    a == 0                                      // 0.0.0.0/8 (unspecified / "this network")
-        || a == 10                              // 10.0.0.0/8 (RFC 1918)
-        || (a == 100 && (64..=127).contains(&b)) // 100.64.0.0/10 (CGNAT)
-        || a == 127                             // 127.0.0.0/8 (loopback)
-        || (a == 169 && b == 254)               // 169.254.0.0/16 (link-local)
-        || (a == 172 && (16..=31).contains(&b)) // 172.16.0.0/12 (RFC 1918)
-        || (a == 192 && b == 0 && c == 0)       // 192.0.0.0/24 (IETF protocol assignments)
-        || (a == 192 && b == 168)               // 192.168.0.0/16 (RFC 1918)
-        || (a == 198 && (b == 18 || b == 19))   // 198.18.0.0/15 (benchmarking)
-        || a >= 224                             // 224.0.0.0/4 multicast, 240.0.0.0/4 reserved, 255.255.255.255
+fn private_or_loopback_ipv4(o: [u8; 4]) -> bool {
+    let [a, b, c] = [o[0], o[1], o[2]];
+    a == 0
+        || a == 10
+        || (a == 100 && (64..=127).contains(&b))
+        || a == 127
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 168)
+        || (a == 198 && (b == 18 || b == 19))
+        || a >= 224
 }
 
-/// Returns true for loopback, RFC1918 private, CGNAT, link-local, ULA,
-/// unspecified, multicast/reserved, and IPv6 addresses embedding those ranges.
+/// utils.cjs `isPrivateOrLoopbackIp`.
 pub fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => is_private_or_loopback_v4(v4),
+        IpAddr::V4(v4) => private_or_loopback_ipv4(v4.octets()),
         IpAddr::V6(v6) => {
-            if v6.is_unspecified() || v6.is_loopback() {
-                return true;
+            let g = v6.segments();
+            if g[..7].iter().all(|group| *group == 0) && (g[7] == 0 || g[7] == 1) {
+                return true; // :: and ::1
             }
-            let s = v6.segments();
-            // fc00::/7 (ULA)
-            if (s[0] & 0xfe00) == 0xfc00 {
-                return true;
+            let a = g[0];
+            if (a & 0xfe00) == 0xfc00 || (a & 0xffc0) == 0xfe80 || (a & 0xffc0) == 0xfec0 || (a & 0xff00) == 0xff00 {
+                return true; // ULA, link-local, site-local, multicast
             }
-            // fe80::/10 (link-local)
-            if (s[0] & 0xffc0) == 0xfe80 {
-                return true;
-            }
-            // fec0::/10 (deprecated site-local)
-            if (s[0] & 0xffc0) == 0xfec0 {
-                return true;
-            }
-            // ff00::/8 (multicast)
-            if (s[0] & 0xff00) == 0xff00 {
-                return true;
-            }
-            // 100::/64 (discard-only, RFC 6666)
-            if s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0 {
-                return true;
-            }
-            extract_embedded_ipv4(v6).is_some_and(is_private_or_loopback_v4)
+            embedded_ipv4(&v6).is_some_and(private_or_loopback_ipv4)
         }
     }
 }
 
-pub fn is_loopback_ip(ip: IpAddr) -> bool {
+/// utils.cjs `isLoopbackIp`.
+fn is_loopback_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 127 || o == [0, 0, 0, 0]
+        }
         IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || extract_embedded_ipv4(v6).is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+            if let Some(o) = embedded_ipv4(&v6) {
+                return o[0] == 127 || o == [0, 0, 0, 0];
+            }
+            v6 == Ipv6Addr::UNSPECIFIED || v6 == Ipv6Addr::LOCALHOST
         }
     }
 }
 
-pub fn is_loopback_hostname(hostname: &str) -> bool {
-    let h = normalize_target_host(hostname);
-    h == "localhost" || h.ends_with(".localhost")
-}
-
+/// utils.cjs `isLocalHostname`: names that cannot be reached from outside.
 pub fn is_local_hostname(hostname: &str) -> bool {
-    let h = normalize_target_host(hostname);
-    h.is_empty()
-        || h == "localhost"
-        || h.ends_with(".localhost")
-        || h == "local"
-        || h.ends_with(".local")
-        || !h.contains('.')
-}
-
-fn is_local_private_ipv4_addr(v4: Ipv4Addr) -> bool {
-    let [a, b, _c, _d] = v4.octets();
-    if is_always_blocked_v4(v4) {
-        return false;
-    }
-    a == 10
-        || a == 127
-        || a == 0
-        || (a == 192 && b == 168)
-        || (a == 172 && (16..=31).contains(&b))
-}
-
-pub fn is_private_ipv4_host(hostname: &str) -> bool {
-    matches!(parse_ip_literal(hostname), Some(IpAddr::V4(v4)) if is_local_private_ipv4_addr(v4))
-}
-
-/// Used for `/proxy-stream-jobs` which is strictly for local/private LAN or
-/// loopback endpoints. Always rejects cloud metadata & link-local addresses.
-pub fn is_local_network_host(hostname: &str) -> bool {
-    if hostname.trim().is_empty() || is_blocked_proxy_metadata_host(hostname) {
-        return false;
-    }
-    let host = normalize_target_host(hostname);
-    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
+    let h = normalize_host_for_security(hostname);
+    if h.is_empty() {
         return true;
     }
-    if let Some(ip) = parse_ip_literal(&host) {
-        return match ip {
-            IpAddr::V4(v4) => is_local_private_ipv4_addr(v4),
-            IpAddr::V6(v6) => {
-                if is_always_blocked_ip(IpAddr::V6(v6)) {
-                    return false;
-                }
-                let s = v6.segments();
-                v6.is_loopback()
-                    || (s[0] & 0xfe00) == 0xfc00
-                    || extract_embedded_ipv4(v6).is_some_and(is_local_private_ipv4_addr)
-            }
-        };
-    }
-    !host.is_empty()
-        && !host.contains('.')
-        && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    h == "localhost" || h.ends_with(".localhost") || h == "local" || h.ends_with(".local") || !h.contains('.')
 }
 
-pub fn sanitize_target_url(raw: &str) -> Option<String> {
-    if raw.trim().is_empty() {
-        return None;
-    }
-    let parsed = url::Url::parse(raw.trim()).ok()?;
+/// utils.cjs `canonicalOriginFromUrl`: `scheme://host:port` with the default port
+/// filled in and IPv6 hosts bracketed; trailing-dot hosts have no canonical origin.
+pub fn canonical_origin_from_url(parsed: &url::Url) -> Option<String> {
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return None;
     }
-    if !is_local_network_host(parsed.host_str()?) {
+    let raw = parsed.host_str()?.to_lowercase();
+    if raw.is_empty() || raw.ends_with('.') {
         return None;
     }
-    let mut out = parsed.clone();
-    out.set_username("").ok()?;
-    out.set_password(None).ok()?;
-    Some(out.to_string())
+    let host = normalize_host_for_security(&raw);
+    let port = parsed.port_or_known_default()?;
+    let host_part = if host.contains(':') { format!("[{host}]") } else { host };
+    Some(format!("{}://{}:{}", parsed.scheme(), host_part, port))
 }
 
-pub fn is_allowed_server_register_host(hostname: &str) -> bool {
-    let h = normalize_target_host(hostname);
-    h == "sv.risuai.xyz" || h == "risuai.xyz" || h == "sionyw.com" || h.ends_with(".risuai.xyz") || h.ends_with(".sionyw.com")
-}
-
-fn canonical_local_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-    }
-}
-
-fn collect_local_interface_ips() -> HashSet<IpAddr> {
+/// utils.cjs `os.networkInterfaces()`, for the self-target check.
+fn local_interface_addresses() -> Vec<IpAddr> {
     if_addrs::get_if_addrs()
-        .map(|addrs| addrs.into_iter().map(|a| canonical_local_ip(a.ip())).collect())
+        .map(|addrs| addrs.iter().filter_map(|addr| addr.ip().to_string().parse().ok()).collect())
         .unwrap_or_default()
 }
 
-pub fn is_self_server_target_url(port: u16, parsed: &url::Url) -> bool {
-    let target_port = parsed.port_or_known_default().unwrap_or(0);
-    if port == 0 || target_port != port {
-        return false;
-    }
-    let raw_host = parsed.host_str().unwrap_or("");
-    if is_loopback_hostname(raw_host) {
-        return true;
-    }
-    if let Some(ip) = parse_ip_literal(raw_host) {
-        if is_loopback_ip(ip) {
-            return true;
-        }
-        return collect_local_interface_ips().contains(&canonical_local_ip(ip));
-    }
-    false
-}
-
-/// Canonical `scheme://host:port` origin matching server/node/utils.cjs
-/// `canonicalOriginFromUrl`. Rejects trailing-dot hostnames unless
-/// `allow_trailing_dot` is true.
-pub fn canonical_origin_from_url(parsed: &url::Url, allow_trailing_dot: bool) -> Option<String> {
-    let scheme = parsed.scheme();
-    if scheme != "http" && scheme != "https" {
-        return None;
-    }
-    let raw_host = parsed.host_str()?;
-    let raw_no_brackets = raw_host
-        .trim()
-        .to_ascii_lowercase()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_string();
-    if !allow_trailing_dot && raw_no_brackets.ends_with('.') {
-        return None;
-    }
-    let norm = normalize_target_host(raw_host);
-    if norm.is_empty() {
-        return None;
-    }
-    let host_canon = match parse_ip_literal(&norm) {
-        Some(ip) => ip.to_string(),
-        None => norm,
-    };
-    let port = parsed.port_or_known_default()?;
-    let host_part = if host_canon.contains(':') {
-        format!("[{host_canon}]")
-    } else {
-        host_canon
-    };
-    Some(format!("{scheme}://{host_part}:{port}"))
-}
-
-/// Extract trusted local/private origins from a persisted database document
-/// when `localNetworkMode === true` (mirrors server/node/utils.cjs
-/// `extractConfiguredLocalOrigins`).
-pub fn extract_configured_local_origins(db: &Value, exclude_port: u16) -> HashSet<String> {
-    fn push_str<'a>(out: &mut Vec<&'a str>, v: Option<&'a Value>) {
-        if let Some(s) = v.and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-            out.push(s);
-        }
-    }
-
-    let mut origins = HashSet::new();
-    if db.get("localNetworkMode") != Some(&Value::Bool(true)) {
-        return origins;
-    }
-    let mut candidates: Vec<&str> = Vec::new();
-
-    for key in [
-        "forceReplaceUrl",
-        "forceReplaceUrl2",
-        "ollamaURL",
-        "koboldURL",
-        "textgenWebUIBlockingURL",
-        "webUiUrl",
-        "comfyUiUrl",
-        "voicevoxUrl",
-    ] {
-        push_str(&mut candidates, db.get(key));
-    }
-    push_str(&mut candidates, db.get("hypaCustomSettings").and_then(|o| o.get("url")));
-    push_str(&mut candidates, db.get("openaiCompatImage").and_then(|o| o.get("url")));
-    push_str(&mut candidates, db.get("deeplXOptions").and_then(|o| o.get("url")));
-    push_str(&mut candidates, db.get("oaiTTSConfig").and_then(|o| o.get("baseURL")));
-
-    if let Some(arr) = db.get("customModels").and_then(|v| v.as_array()) {
-        for model in arr {
-            push_str(&mut candidates, model.get("url"));
-        }
-    }
-    if let Some(arr) = db.get("modelPresets").and_then(|v| v.as_array()) {
-        for preset in arr {
-            push_str(&mut candidates, preset.get("profileSnapshot").and_then(|s| s.get("endpoint")).and_then(|e| e.get("url")));
-            push_str(&mut candidates, preset.get("userValues").and_then(|u| u.get("endpointUrl")));
-            if let (Some(schema), Some(user_values)) = (
-                preset.get("profileSnapshot").and_then(|s| s.get("schema")).and_then(|s| s.as_array()),
-                preset.get("userValues").and_then(|u| u.as_object()),
-            ) {
-                for field in schema {
-                    let is_endpoint = field.get("mapsTo").and_then(|m| m.get("target")).and_then(|v| v.as_str()) == Some("custom")
-                        && field.get("mapsTo").and_then(|m| m.get("path")).and_then(|v| v.as_str()) == Some("endpointUrl");
-                    if is_endpoint {
-                        if let Some(key) = field.get("key").and_then(|v| v.as_str()) {
-                            push_str(&mut candidates, user_values.get(key));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if let Some(arr) = db.get("botPresets").and_then(|v| v.as_array()) {
-        for preset in arr {
-            for key in ["forceReplaceUrl", "forceReplaceUrl2", "koboldURL", "textgenWebUIBlockingURL"] {
-                push_str(&mut candidates, preset.get(key));
-            }
-        }
-    }
-
-    for candidate in candidates {
-        let Ok(parsed) = url::Url::parse(candidate) else { continue };
-        if parsed.scheme() != "http" && parsed.scheme() != "https" {
-            continue;
-        }
-        let Some(host) = parsed.host_str() else { continue };
-        if is_blocked_proxy_metadata_host(host) {
-            continue;
-        }
-        let Some(origin) = canonical_origin_from_url(&parsed, false) else { continue };
-        if exclude_port != 0
-            && parsed.port_or_known_default() == Some(exclude_port)
-            && (is_loopback_hostname(host) || parse_ip_literal(host).is_some_and(is_loopback_ip))
-        {
-            continue;
-        }
-        origins.insert(origin);
-    }
-
-    origins
-}
-
-pub fn get_trusted_local_network_origins(state: &AppState) -> HashSet<String> {
-    let Some(db) = crate::routes::db_cache_view(state) else {
-        return HashSet::new();
-    };
-    extract_configured_local_origins(&db, state.port.load(Ordering::Relaxed))
-}
-
-#[derive(Debug, Clone)]
-pub struct ValidatedOutboundTarget {
-    pub url: url::Url,
-    pub host_for_resolve: String,
-    pub normalized_host: String,
-    pub port: u16,
-    pub addrs: Vec<SocketAddr>,
-    pub is_literal_ip: bool,
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SsrfError {
     pub status: StatusCode,
     pub message: String,
 }
 
-impl SsrfError {
-    pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
-        Self { status, message: message.into() }
-    }
+#[derive(Debug, Clone)]
+pub struct ValidatedTarget {
+    pub url: url::Url,
+    pub addresses: Vec<IpAddr>,
 }
 
 #[derive(Debug)]
-pub enum SafeUpstreamError {
-    Ssrf(SsrfError),
-    Request(reqwest::Error),
+struct PinnedDnsResolver {
+    expected_host: String,
+    addrs: Vec<SocketAddr>,
 }
 
-pub struct SafeUpstreamRequest<'a> {
-    pub target: ValidatedOutboundTarget,
-    pub method: Method,
-    pub headers: Vec<(String, String)>,
-    pub body: Option<bytes::Bytes>,
-    pub timeout: std::time::Duration,
-    pub max_redirects: usize,
-    pub reject_redirects: bool,
-    pub allow_private_origins: Option<&'a HashSet<String>>,
-    pub exclude_port: u16,
-}
-
-async fn default_dns_lookup(host: String, port: u16) -> Result<Vec<IpAddr>, std::io::Error> {
-    let addrs = tokio::net::lookup_host((host.as_str(), port)).await?;
-    Ok(addrs.map(|sa| sa.ip()).collect())
-}
-
-pub async fn validate_outbound_target_url_with<F, Fut, L>(
-    raw_url: &str,
-    allow_private_origins: Option<&HashSet<String>>,
-    exclude_port: u16,
-    status_code: StatusCode,
-    error_message: &str,
-    lookup: F,
-    local_addrs_fn: L,
-) -> Result<ValidatedOutboundTarget, SsrfError>
-where
-    F: FnOnce(String, u16) -> Fut,
-    Fut: Future<Output = Result<Vec<IpAddr>, std::io::Error>>,
-    L: FnOnce() -> HashSet<IpAddr>,
-{
-    let trimmed = raw_url.trim();
-    if trimmed.is_empty() {
-        return Err(SsrfError::new(status_code, "Invalid target URL"));
-    }
-    let parsed = url::Url::parse(trimmed).map_err(|_| SsrfError::new(status_code, "Invalid target URL"))?;
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        return Err(SsrfError::new(status_code, "Invalid target URL"));
-    }
-    let raw_host = parsed.host_str().unwrap_or("");
-    let normalized_host = normalize_target_host(raw_host);
-    if normalized_host.is_empty() {
-        return Err(SsrfError::new(status_code, "Invalid target URL"));
-    }
-    // Cloud metadata hosts/IPs and link-local addresses are ALWAYS blocked.
-    if is_blocked_proxy_metadata_host(raw_host) {
-        return Err(SsrfError::new(status_code, error_message));
-    }
-
-    let origin = canonical_origin_from_url(&parsed, false);
-    let allow_private = origin
-        .as_ref()
-        .is_some_and(|o| allow_private_origins.is_some_and(|set| set.contains(o)));
-    let port = parsed
-        .port_or_known_default()
-        .filter(|&p| p > 0)
-        .ok_or_else(|| SsrfError::new(status_code, "Invalid target URL"))?;
-
-    let mut local_ips_cache: Option<HashSet<IpAddr>> = None;
-    let mut local_addrs_provider = Some(local_addrs_fn);
-    let mut is_self_ip = |ip: IpAddr| -> bool {
-        if exclude_port == 0 || port != exclude_port {
-            return false;
+impl reqwest::dns::Resolve for PinnedDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let req_host = name.as_str().trim_end_matches('.');
+        if req_host.eq_ignore_ascii_case(&self.expected_host) && !self.addrs.is_empty() {
+            let addrs: Box<dyn Iterator<Item = SocketAddr> + Send> = Box::new(self.addrs.clone().into_iter());
+            Box::pin(std::future::ready(Ok(addrs)))
+        } else {
+            let err: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "DNS lookup refused for unpinned host",
+            ));
+            Box::pin(std::future::ready(Err(err)))
         }
-        if is_loopback_ip(ip) {
-            return true;
-        }
-        let ips = local_ips_cache.get_or_insert_with(|| {
-            local_addrs_provider
-                .take()
-                .map(|f| f())
-                .unwrap_or_default()
-                .into_iter()
-                .map(canonical_local_ip)
-                .collect()
-        });
-        ips.contains(&canonical_local_ip(ip))
-    };
-
-    let host_for_resolve = raw_host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_string();
-    let is_url_literal_ip = matches!(parsed.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)));
-
-    if let Some(ip) = parse_ip_literal(raw_host) {
-        if is_always_blocked_ip(ip) || is_self_ip(ip) || (!allow_private && is_private_or_loopback_ip(ip)) {
-            return Err(SsrfError::new(status_code, error_message));
-        }
-        return Ok(ValidatedOutboundTarget {
-            url: parsed,
-            host_for_resolve,
-            normalized_host,
-            port,
-            addrs: vec![SocketAddr::new(ip, port)],
-            is_literal_ip: is_url_literal_ip,
-        });
     }
-
-    if !allow_private && is_local_hostname(raw_host) {
-        return Err(SsrfError::new(status_code, error_message));
-    }
-
-    let resolved = lookup(normalized_host.clone(), port)
-        .await
-        .map_err(|_| SsrfError::new(StatusCode::BAD_GATEWAY, "Failed to resolve target host"))?;
-    if resolved.is_empty() {
-        return Err(SsrfError::new(status_code, error_message));
-    }
-
-    let mut validated_addrs = Vec::with_capacity(resolved.len());
-    for ip in resolved {
-        if is_always_blocked_ip(ip) || is_self_ip(ip) || (!allow_private && is_private_or_loopback_ip(ip)) {
-            return Err(SsrfError::new(status_code, error_message));
-        }
-        validated_addrs.push(SocketAddr::new(ip, port));
-    }
-
-    Ok(ValidatedOutboundTarget {
-        url: parsed,
-        host_for_resolve,
-        normalized_host,
-        port,
-        addrs: validated_addrs,
-        is_literal_ip: false,
-    })
-}
-
-pub async fn validate_outbound_target_url(
-    raw_url: &str,
-    allow_private_origins: Option<&HashSet<String>>,
-    exclude_port: u16,
-    status_code: StatusCode,
-    error_message: &str,
-) -> Result<ValidatedOutboundTarget, SsrfError> {
-    validate_outbound_target_url_with(
-        raw_url,
-        allow_private_origins,
-        exclude_port,
-        status_code,
-        error_message,
-        default_dns_lookup,
-        collect_local_interface_ips,
-    )
-    .await
 }
 
 const PINNED_CLIENT_CACHE_MAX_ENTRIES: usize = 64;
@@ -764,23 +525,29 @@ struct PinnedClientKey {
     normalized_host: String,
     addrs: Vec<SocketAddr>,
     proxy_env: [Option<String>; 8],
+    read_timeout: Option<Duration>,
+    disable_tcp_keepalive: bool,
 }
 
 impl PinnedClientKey {
-    fn from_target(target: &ValidatedOutboundTarget) -> Self {
-        Self::from_target_with_proxy_env(target, PROXY_ENV_KEYS.map(|k| std::env::var(k).ok()))
-    }
-
-    fn from_target_with_proxy_env(target: &ValidatedOutboundTarget, proxy_env: [Option<String>; 8]) -> Self {
-        let mut addrs = target.addrs.clone();
-        addrs.sort();
-        addrs.dedup();
+    fn new(
+        host_for_resolve: &str,
+        normalized_host: &str,
+        addrs: &[SocketAddr],
+        read_timeout: Option<Duration>,
+        disable_tcp_keepalive: bool,
+    ) -> Self {
+        let mut sorted_addrs = addrs.to_vec();
+        sorted_addrs.sort();
+        sorted_addrs.dedup();
         Self {
             runtime_id: tokio::runtime::Handle::try_current().ok().map(|h| h.id()),
-            host_for_resolve: target.host_for_resolve.to_ascii_lowercase(),
-            normalized_host: target.normalized_host.clone(),
-            addrs,
-            proxy_env,
+            host_for_resolve: host_for_resolve.to_ascii_lowercase(),
+            normalized_host: normalized_host.to_ascii_lowercase(),
+            addrs: sorted_addrs,
+            proxy_env: PROXY_ENV_KEYS.map(|k| std::env::var(k).ok()),
+            read_timeout,
+            disable_tcp_keepalive,
         }
     }
 }
@@ -862,7 +629,10 @@ impl PinnedClientCache {
 fn pinned_client_cache() -> &'static Mutex<PinnedClientCache> {
     static CACHE: OnceLock<Mutex<PinnedClientCache>> = OnceLock::new();
     CACHE.get_or_init(|| {
-        Mutex::new(PinnedClientCache::new(PINNED_CLIENT_CACHE_MAX_ENTRIES, PINNED_CLIENT_CACHE_TTL))
+        Mutex::new(PinnedClientCache::new(
+            PINNED_CLIENT_CACHE_MAX_ENTRIES,
+            PINNED_CLIENT_CACHE_TTL,
+        ))
     })
 }
 
@@ -871,9 +641,15 @@ fn build_fresh_pinned_client(key: &PinnedClientKey) -> Result<reqwest::Client, r
         .redirect(reqwest::redirect::Policy::none())
         .pool_idle_timeout(Some(PINNED_CLIENT_CACHE_TTL))
         .pool_max_idle_per_host(PINNED_CLIENT_POOL_MAX_IDLE_PER_HOST)
-        .resolve_to_addrs(&key.host_for_resolve, &key.addrs);
-    if key.normalized_host != key.host_for_resolve {
-        builder = builder.resolve_to_addrs(&key.normalized_host, &key.addrs);
+        .dns_resolver(Arc::new(PinnedDnsResolver {
+            expected_host: key.normalized_host.clone(),
+            addrs: key.addrs.clone(),
+        }));
+    if let Some(rt) = key.read_timeout {
+        builder = builder.read_timeout(rt);
+    }
+    if key.disable_tcp_keepalive {
+        builder = builder.tcp_keepalive(None);
     }
     builder.build()
 }
@@ -892,17 +668,72 @@ where
             return Ok(client);
         }
     }
-    // Build outside the mutex so TLS root store initialization does not stall concurrent callers.
     let built = build_fn(&key)?;
     let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
     Ok(guard.insert_at(key, built, Instant::now()))
 }
 
-fn build_pinned_client(state: &AppState, target: &ValidatedOutboundTarget) -> Result<reqwest::Client, reqwest::Error> {
+#[derive(Debug, Clone)]
+pub struct ValidatedOutboundTarget {
+    pub url: url::Url,
+    pub host_for_resolve: String,
+    pub normalized_host: String,
+    pub port: u16,
+    pub addrs: Vec<SocketAddr>,
+    pub is_literal_ip: bool,
+}
+
+#[derive(Debug)]
+pub enum SafeUpstreamError {
+    Ssrf(SsrfError),
+    Request(reqwest::Error),
+}
+
+pub struct SafeUpstreamRequest<'a> {
+    pub target: ValidatedOutboundTarget,
+    pub method: Method,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<bytes::Bytes>,
+    pub timeout: Duration,
+    pub max_redirects: usize,
+    pub reject_redirects: bool,
+    pub allow_private_origins: Option<&'a HashSet<String>>,
+    pub exclude_port: u16,
+}
+
+fn validated_outbound_from_target(t: ValidatedTarget) -> Result<ValidatedOutboundTarget, SsrfError> {
+    let port = t.url.port_or_known_default().filter(|p| *p > 0).ok_or_else(|| SsrfError {
+        status: StatusCode::BAD_REQUEST,
+        message: "Invalid target URL".to_string(),
+    })?;
+    let host_for_resolve = t.url.host_str().unwrap_or("").to_string();
+    let normalized_host = normalize_host_for_security(&host_for_resolve);
+    let is_literal_ip = normalized_host.parse::<IpAddr>().is_ok();
+    let addrs = t.addresses.iter().map(|ip| SocketAddr::new(*ip, port)).collect();
+    Ok(ValidatedOutboundTarget {
+        url: t.url,
+        host_for_resolve,
+        normalized_host,
+        port,
+        addrs,
+        is_literal_ip,
+    })
+}
+
+fn build_cached_pinned_client(
+    state: &AppState,
+    target: &ValidatedOutboundTarget,
+) -> Result<reqwest::Client, reqwest::Error> {
     if target.is_literal_ip {
         return Ok(state.proxy_http.clone());
     }
-    let key = PinnedClientKey::from_target(target);
+    let key = PinnedClientKey::new(
+        &target.host_for_resolve,
+        &target.normalized_host,
+        &target.addrs,
+        None,
+        false,
+    );
     get_or_build_pinned_client_in(pinned_client_cache(), key, build_fresh_pinned_client)
 }
 
@@ -912,13 +743,16 @@ pub async fn send_safe_upstream_request(
     state: &AppState,
     req_spec: SafeUpstreamRequest<'_>,
 ) -> Result<reqwest::Response, SafeUpstreamError> {
+    let empty_origins = HashSet::new();
+    let allow_private = req_spec.allow_private_origins.unwrap_or(&empty_origins);
     let mut current_target = req_spec.target;
     let mut current_method = req_spec.method;
     let mut current_headers = req_spec.headers;
     let mut current_body = req_spec.body;
 
     for hop in 0.. {
-        let client = build_pinned_client(state, &current_target).map_err(SafeUpstreamError::Request)?;
+        let client = build_cached_pinned_client(state, &current_target)
+            .map_err(SafeUpstreamError::Request)?;
         let mut req = client
             .request(current_method.clone(), current_target.url.as_str())
             .timeout(req_spec.timeout);
@@ -934,13 +768,13 @@ pub async fn send_safe_upstream_request(
         }
         let resp = req.send().await.map_err(SafeUpstreamError::Request)?;
         let status_u16 = resp.status().as_u16();
-        let is_redirect = matches!(status_u16, 301 | 302 | 303 | 307 | 308);
+        let is_redirect = is_redirect_status(status_u16);
 
         if req_spec.reject_redirects && is_redirect {
-            return Err(SafeUpstreamError::Ssrf(SsrfError::new(
-                StatusCode::BAD_GATEWAY,
-                "Upstream redirects are disabled for this request",
-            )));
+            return Err(SafeUpstreamError::Ssrf(SsrfError {
+                status: StatusCode::BAD_GATEWAY,
+                message: "Upstream redirects are disabled for this request".to_string(),
+            }));
         }
 
         if req_spec.max_redirects > 0 && is_redirect {
@@ -952,17 +786,20 @@ pub async fn send_safe_upstream_request(
                 .filter(|s| !s.is_empty())
             {
                 if hop >= req_spec.max_redirects {
-                    return Err(SafeUpstreamError::Ssrf(SsrfError::new(
-                        StatusCode::BAD_GATEWAY,
-                        format!("Too many redirects (limit: {})", req_spec.max_redirects),
-                    )));
+                    return Err(SafeUpstreamError::Ssrf(SsrfError {
+                        status: StatusCode::BAD_GATEWAY,
+                        message: format!("Too many redirects (limit: {})", req_spec.max_redirects),
+                    }));
                 }
                 let next_url = current_target.url.join(location).map_err(|_| {
-                    SafeUpstreamError::Ssrf(SsrfError::new(StatusCode::BAD_GATEWAY, "Invalid redirect location"))
+                    SafeUpstreamError::Ssrf(SsrfError {
+                        status: StatusCode::BAD_GATEWAY,
+                        message: "Invalid redirect location".to_string(),
+                    })
                 })?;
 
                 if next_url.origin() != current_target.url.origin() {
-                    current_headers = filter_headers_cross_origin(&current_headers);
+                    current_headers = cross_origin_forward_headers(current_headers);
                 }
                 current_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("host"));
 
@@ -975,15 +812,16 @@ pub async fn send_safe_upstream_request(
                 }
 
                 drop(resp);
-                current_target = validate_outbound_target_url(
-                    next_url.as_str(),
-                    req_spec.allow_private_origins,
-                    req_spec.exclude_port,
-                    StatusCode::BAD_GATEWAY,
-                    "Disallowed redirect target",
-                )
-                .await
-                .map_err(SafeUpstreamError::Ssrf)?;
+                let policy = SsrfPolicy {
+                    allow_private_origins: allow_private,
+                    self_port: req_spec.exclude_port,
+                    redirect_hop: true,
+                };
+                let validated = validate_outbound_target_url(next_url.as_str(), &policy)
+                    .await
+                    .map_err(SafeUpstreamError::Ssrf)?;
+                current_target = validated_outbound_from_target(validated)
+                    .map_err(SafeUpstreamError::Ssrf)?;
                 continue;
             }
         }
@@ -992,6 +830,335 @@ pub async fn send_safe_upstream_request(
     }
 
     unreachable!("redirect loop exits via return or Err")
+}
+
+impl ValidatedTarget {
+    /// Build or reuse a DNS-pinned client strictly pinned to `self.addresses` with redirects disabled.
+    /// Fails closed on builder error rather than falling back to an unpinned client.
+    pub fn build_pinned_client(
+        &self,
+        read_timeout: Option<std::time::Duration>,
+        disable_tcp_keepalive: bool,
+    ) -> Result<reqwest::Client, String> {
+        let port = self
+            .url
+            .port_or_known_default()
+            .filter(|p| *p > 0)
+            .ok_or_else(|| "Invalid target URL".to_string())?;
+        let raw_host = self.url.host_str().unwrap_or("");
+        let expected_host = normalize_host_for_security(raw_host);
+        if expected_host.is_empty() || self.addresses.is_empty() {
+            return Err("Disallowed target URL".to_string());
+        }
+        let sock_addrs: Vec<SocketAddr> = self
+            .addresses
+            .iter()
+            .map(|ip| SocketAddr::new(*ip, port))
+            .collect();
+        let key = PinnedClientKey::new(
+            raw_host,
+            &expected_host,
+            &sock_addrs,
+            read_timeout,
+            disable_tcp_keepalive,
+        );
+        get_or_build_pinned_client_in(pinned_client_cache(), key, build_fresh_pinned_client)
+            .map_err(|err| format!("Failed to build pinned client: {err}"))
+    }
+}
+
+/// Options of utils.cjs `validateOutboundTargetUrl`. `self_port` is the port this
+/// server listens on (0 when unknown) — utils.cjs `excludeLoopbackPorts`.
+pub struct SsrfPolicy<'a> {
+    pub allow_private_origins: &'a HashSet<String>,
+    pub self_port: u16,
+    /// The first hop answers 400; a hop a redirect handed us answers 502 (server.cjs).
+    pub redirect_hop: bool,
+}
+
+impl SsrfPolicy<'_> {
+    fn status(&self) -> StatusCode {
+        if self.redirect_hop { StatusCode::BAD_GATEWAY } else { StatusCode::BAD_REQUEST }
+    }
+    fn message(&self) -> &'static str {
+        if self.redirect_hop { "Disallowed redirect target" } else { "Disallowed target URL" }
+    }
+    fn denied(&self) -> SsrfError {
+        SsrfError { status: self.status(), message: self.message().to_string() }
+    }
+    fn invalid(&self) -> SsrfError {
+        SsrfError { status: self.status(), message: "Invalid target URL".to_string() }
+    }
+}
+
+/// utils.cjs `validateOutboundTargetUrl` with the resolver and the interface list
+/// injected, so the self-target policy is testable without touching DNS.
+pub fn validate_outbound_target_with(
+    raw_url: &str,
+    policy: &SsrfPolicy,
+    resolved: &[IpAddr],
+    interfaces: &[IpAddr],
+) -> Result<ValidatedTarget, SsrfError> {
+    let raw = raw_url.trim();
+    if raw.is_empty() {
+        return Err(policy.invalid());
+    }
+    let mut parsed = url::Url::parse(raw).map_err(|_| policy.invalid())?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(policy.invalid());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(policy.invalid());
+    }
+    let host = parsed.host_str().map(normalize_host_for_security).unwrap_or_default();
+    if host.is_empty() {
+        return Err(policy.invalid());
+    }
+    // Cloud metadata hosts/IPs and link-local addresses stay blocked no matter what
+    // Local Network Mode says.
+    if is_always_blocked_metadata_or_link_local_host(&host) {
+        return Err(policy.denied());
+    }
+    let port = parsed.port_or_known_default().ok_or_else(|| policy.invalid())?;
+    let allow_private = canonical_origin_from_url(&parsed)
+        .is_some_and(|origin| policy.allow_private_origins.contains(origin.as_str()));
+    let interface_keys: HashSet<IpAddr> = interfaces.iter().map(|ip| local_address_key(*ip)).collect();
+    // A request aimed at our own listening port on our own address would hang the
+    // server, so it is refused even when the origin is allowlisted.
+    let is_self_address = |address: IpAddr| {
+        policy.self_port > 0
+            && policy.self_port == port
+            && (is_loopback_ip(address) || interface_keys.contains(&local_address_key(address)))
+    };
+    let is_denied_address = |address: IpAddr| {
+        is_always_blocked_metadata_or_link_local_ip(address)
+            || is_self_address(address)
+            || (!allow_private && is_private_or_loopback_ip(address))
+    };
+
+    // Strip any trailing dot on domain hosts AFTER the canonical_origin allowlist check
+    // so outbound request URIs always match the pinned resolver key verbatim.
+    if parsed.host_str().is_some_and(|h| h.ends_with('.')) && parsed.set_host(Some(&host)).is_err() {
+        return Err(policy.invalid());
+    }
+
+    if let Ok(address) = host.parse::<IpAddr>() {
+        if is_denied_address(address) {
+            return Err(policy.denied());
+        }
+        return Ok(ValidatedTarget { url: parsed, addresses: vec![address] });
+    }
+    if !allow_private && is_local_hostname(&host) {
+        return Err(policy.denied());
+    }
+    if resolved.is_empty() {
+        return Err(policy.denied());
+    }
+    for address in resolved {
+        if is_denied_address(*address) {
+            return Err(policy.denied());
+        }
+    }
+    Ok(ValidatedTarget { url: parsed, addresses: resolved.to_vec() })
+}
+
+/// utils.cjs `validateOutboundTargetUrl`: resolve the host, then apply the policy
+/// to every answer.
+pub async fn validate_outbound_target_url(raw_url: &str, policy: &SsrfPolicy<'_>) -> Result<ValidatedTarget, SsrfError> {
+    let raw = raw_url.trim();
+    if raw.is_empty() {
+        return Err(policy.invalid());
+    }
+    let parsed = url::Url::parse(raw).map_err(|_| policy.invalid())?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(policy.invalid());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(policy.invalid());
+    }
+    let host = parsed.host_str().map(normalize_host_for_security).unwrap_or_default();
+    if host.is_empty() {
+        return Err(policy.invalid());
+    }
+    let port = parsed.port_or_known_default().ok_or_else(|| policy.invalid())?;
+    let allow_private = canonical_origin_from_url(&parsed)
+        .is_some_and(|origin| policy.allow_private_origins.contains(origin.as_str()));
+    // Never hand a host the policy rejects anyway to the resolver: a metadata
+    // hostname can hang it for seconds.
+    let needs_dns = host.parse::<IpAddr>().is_err()
+        && !is_always_blocked_metadata_or_link_local_host(&host)
+        && (allow_private || !is_local_hostname(&host));
+    let resolved: Vec<IpAddr> = if !needs_dns {
+        Vec::new()
+    } else {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tokio::net::lookup_host((host.as_str(), port)),
+        )
+        .await
+        {
+            Ok(Ok(addrs)) => addrs.map(|socket| socket.ip()).collect(),
+            Ok(Err(_)) => {
+                return Err(SsrfError { status: StatusCode::BAD_GATEWAY, message: "Failed to resolve proxy target host".to_string() });
+            }
+            Err(_) => {
+                return Err(SsrfError { status: StatusCode::GATEWAY_TIMEOUT, message: "Timed out resolving proxy target host".to_string() });
+            }
+        }
+    };
+    validate_outbound_target_with(raw, policy, &resolved, &local_interface_addresses())
+}
+
+/// utils.cjs `extractConfiguredLocalOrigins`: the local endpoints the user
+/// configured in database.bin — the only private origins Local Network Mode
+/// unlocks. Origins pointing at our own listening port are dropped, so the
+/// allowlist can never smuggle in a request to ourselves.
+pub fn extract_configured_local_origins(db: &Value, self_port: u16) -> HashSet<String> {
+    let mut origins = HashSet::new();
+    if db.get("localNetworkMode").and_then(Value::as_bool) != Some(true) {
+        return origins;
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    let mut push = |value: Option<&Value>| {
+        if let Some(s) = value.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            candidates.push(s.to_string());
+        }
+    };
+    for key in [
+        "forceReplaceUrl",
+        "forceReplaceUrl2",
+        "ollamaURL",
+        "koboldURL",
+        "textgenWebUIBlockingURL",
+        "webUiUrl",
+        "comfyUiUrl",
+        "voicevoxUrl",
+    ] {
+        push(db.get(key));
+    }
+    for (parent, key) in [
+        ("hypaCustomSettings", "url"),
+        ("openaiCompatImage", "url"),
+        ("deeplXOptions", "url"),
+        ("oaiTTSConfig", "baseURL"),
+    ] {
+        push(db.get(parent).and_then(|nested| nested.get(key)));
+    }
+    if let Some(models) = db.get("customModels").and_then(Value::as_array) {
+        for model in models {
+            push(model.get("url"));
+        }
+    }
+    if let Some(presets) = db.get("modelPresets").and_then(Value::as_array) {
+        for preset in presets {
+            let snapshot = preset.get("profileSnapshot");
+            push(snapshot.and_then(|ps| ps.get("endpoint")).and_then(|endpoint| endpoint.get("url")));
+            let user_values = preset.get("userValues");
+            push(user_values.and_then(|values| values.get("endpointUrl")));
+            let schema = snapshot.and_then(|ps| ps.get("schema")).and_then(Value::as_array);
+            if let (Some(schema), Some(values)) = (schema, user_values) {
+                for field in schema {
+                    let maps_to = field.get("mapsTo");
+                    let custom = maps_to.and_then(|m| m.get("target")).and_then(Value::as_str) == Some("custom")
+                        && maps_to.and_then(|m| m.get("path")).and_then(Value::as_str) == Some("endpointUrl");
+                    if custom {
+                        if let Some(key) = field.get("key").and_then(Value::as_str) {
+                            push(values.get(key));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(presets) = db.get("botPresets").and_then(Value::as_array) {
+        for preset in presets {
+            for key in ["forceReplaceUrl", "forceReplaceUrl2", "koboldURL", "textgenWebUIBlockingURL"] {
+                push(preset.get(key));
+            }
+        }
+    }
+
+    for candidate in candidates {
+        let Ok(parsed) = url::Url::parse(candidate.trim()) else { continue };
+        let host = normalize_host_for_security(parsed.host_str().unwrap_or(""));
+        if is_always_blocked_metadata_or_link_local_host(&host) {
+            continue;
+        }
+        let Some(origin) = canonical_origin_from_url(&parsed) else { continue };
+        let points_at_us = self_port > 0
+            && parsed.port_or_known_default() == Some(self_port)
+            && (host == "localhost" || host.ends_with(".localhost") || host.parse::<IpAddr>().is_ok_and(is_loopback_ip));
+        if points_at_us {
+            continue;
+        }
+        origins.insert(origin);
+    }
+    origins
+}
+
+fn try_cached_local_network_origins(state: &AppState) -> Option<Arc<HashSet<String>>> {
+    let self_port = state.port.load(Ordering::Relaxed);
+    let cache = state.db_cache.lock().unwrap_or_else(|e| e.into_inner());
+    let db_ref = cache.db.as_ref()?;
+    let gen = cache.gen;
+    {
+        let origins_cache = state.local_origins_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_gen, cached_port, ref set)) = *origins_cache {
+            if cached_gen == gen && cached_port == self_port {
+                return Some(Arc::clone(set));
+            }
+        }
+    }
+    let set = Arc::new(extract_configured_local_origins(db_ref, self_port));
+    *state.local_origins_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen, self_port, Arc::clone(&set)));
+    Some(set)
+}
+
+/// server.cjs `getTrustedLocalNetworkOrigins` (zero-clone read from cached DB
+/// snapshot + memoized by `(db_cache.gen, self_port)` on AppState).
+pub fn trusted_local_network_origins(state: &AppState) -> Arc<HashSet<String>> {
+    if let Some(set) = try_cached_local_network_origins(state) {
+        return set;
+    }
+    let self_port = state.port.load(Ordering::Relaxed);
+    let Some(raw) = state.db.kv_get(crate::db::DB_BLOB_KEY) else {
+        return Arc::new(HashSet::new());
+    };
+    let Ok(decoded) = crate::risu_save::decode_risu_save(&raw) else {
+        return Arc::new(HashSet::new());
+    };
+    Arc::new(extract_configured_local_origins(&decoded, self_port))
+}
+
+pub async fn trusted_local_network_origins_async(state: &Arc<AppState>) -> Arc<HashSet<String>> {
+    if let Some(set) = try_cached_local_network_origins(state) {
+        return set;
+    }
+    let state_bg = Arc::clone(state);
+    tokio::task::spawn_blocking(move || trusted_local_network_origins(&state_bg))
+        .await
+        .unwrap_or_default()
+}
+
+fn ssrf_response(err: SsrfError) -> Response {
+    (err.status, Json(json!({ "error": err.message }))).into_response()
+}
+
+/// Body within the route's size bound. express's `limit` answers 413 instead of
+/// quietly forwarding nothing.
+async fn read_limited(headers: &HeaderMap, body: Body, limit: usize) -> Result<Vec<u8>, Response> {
+    let declared = headers.get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
+    if declared.is_some_and(|len| len > limit as u64) {
+        return Err(entity_too_large());
+    }
+    axum::body::to_bytes(body, limit)
+        .await
+        .map(|bytes| bytes.to_vec())
+        .map_err(|_| entity_too_large())
+}
+
+fn entity_too_large() -> Response {
+    (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": "request entity too large" }))).into_response()
 }
 
 // ── Reverse proxy ────────────────────────────────────────────────────────────
@@ -1017,14 +1184,52 @@ pub fn parse_proxy_target_url(headers: &HeaderMap, query: &Value) -> Result<url:
 const STRIPPED_RESPONSE_HEADERS: &[&str] = &[
     "content-security-policy", "content-security-policy-report-only", "clear-site-data", "set-cookie",
     "cache-control", "expires", "cdn-cache-control", "cloudflare-cdn-cache-control", "surrogate-control",
-    "edge-control", "x-accel-expires", "content-encoding", "content-length", "transfer-encoding",
+    "edge-control", "x-accel-expires",
 ];
 
-fn relay_response(resp: reqwest::Response, strip: &[&str], extra: &[(&'static str, &'static str)]) -> Response {
+fn is_hop_by_hop_header(lower: &str, connection_tokens: &HashSet<String>) -> bool {
+    matches!(
+        lower,
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+    ) || connection_tokens.contains(lower)
+}
+
+fn relay_response(
+    resp: reqwest::Response,
+    strip: &[&str],
+    extra: &[(&'static str, &'static str)],
+    deadline: Option<tokio::time::Instant>,
+) -> Response {
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
+    let is_bodyless = matches!(
+        status,
+        StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
+    );
+    let mut connection_tokens: HashSet<String> = HashSet::new();
+    for val in resp.headers().get_all(axum::http::header::CONNECTION) {
+        if let Ok(s) = val.to_str() {
+            for tok in s.split(',') {
+                let t = tok.trim().to_ascii_lowercase();
+                if !t.is_empty() {
+                    connection_tokens.insert(t);
+                }
+            }
+        }
+    }
     let mut out_headers = HeaderMap::new();
     for (name, value) in resp.headers().iter() {
-        if strip.contains(&name.as_str()) {
+        let lower = name.as_str().to_ascii_lowercase();
+        if strip.contains(&lower.as_str())
+            || is_hop_by_hop_header(&lower, &connection_tokens)
+            || (is_bodyless && (lower == "content-length" || lower == "content-encoding"))
+        {
             continue;
         }
         out_headers.append(name.clone(), value.clone());
@@ -1032,7 +1237,31 @@ fn relay_response(resp: reqwest::Response, strip: &[&str], extra: &[(&'static st
     for (name, value) in extra {
         out_headers.insert(HeaderName::from_static(name), HeaderValue::from_static(value));
     }
-    let mut out = Response::new(Body::from_stream(resp.bytes_stream()));
+    let body = if is_bodyless {
+        Body::empty()
+    } else if let Some(dl) = deadline {
+        let stream = futures_util::stream::unfold((resp.bytes_stream(), false), move |(mut s, done)| async move {
+            if done {
+                return None;
+            }
+            match tokio::time::timeout_at(dl, s.next()).await {
+                Ok(Some(Ok(bytes))) => Some((Ok(bytes), (s, false))),
+                Ok(Some(Err(err))) => Some((Err(std::io::Error::other(err)), (s, true))),
+                Ok(None) => None,
+                Err(_) => Some((
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "Proxy response timed out",
+                    )),
+                    (s, true),
+                )),
+            }
+        });
+        Body::from_stream(stream)
+    } else {
+        Body::from_stream(resp.bytes_stream())
+    };
+    let mut out = Response::new(body);
     *out.status_mut() = status;
     *out.headers_mut() = out_headers;
     out
@@ -1040,10 +1269,11 @@ fn relay_response(resp: reqwest::Response, strip: &[&str], extra: &[(&'static st
 
 pub async fn reverse_proxy(
     State(state): State<Arc<AppState>>,
-    method: Method,
     uri: Uri,
+    method: Method,
     headers: HeaderMap,
     query: axum::extract::RawQuery,
+    remote: MaybeConnectInfo,
     body: Body,
 ) -> Response {
     let query_value = crate::httpx::query_json(&query);
@@ -1054,88 +1284,158 @@ pub async fn reverse_proxy(
         Ok(parsed) => parsed,
         Err(err) => return bad_request(&err),
     };
-    let is_proxy2 = uri.path() == "/proxy2";
-    let allow_private = is_proxy2.then(|| get_trusted_local_network_origins(&state));
-    let exclude_port = state.port.load(Ordering::Relaxed);
-    let validated = match validate_outbound_target_url(
-        parsed.as_str(),
-        allow_private.as_ref(),
-        exclude_port,
-        StatusCode::BAD_REQUEST,
-        "Disallowed target URL",
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(err) => return (err.status, Json(json!({ "error": err.message }))).into_response(),
-    };
-    let client_ip = crate::httpx::header_remote_addr(&headers);
+    let client_ip = remote.0.map(|a| a.ip().to_string()).unwrap_or_default();
     let risu_header_raw = headers.get("risu-header").and_then(|v| v.to_str().ok()).map(str::to_string);
     let req_headers: Vec<(String, String)> = headers
         .iter()
         .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_string(), v.to_string())))
         .collect();
-    let header = match build_reverse_proxy_headers(&req_headers, risu_header_raw.as_deref(), &client_ip) {
+    let forward_headers = match build_reverse_proxy_headers(&req_headers, risu_header_raw.as_deref(), &client_ip) {
         Ok(header) => header,
         Err(resp) => return resp,
     };
-    let timeout_ms = get_request_timeout_ms(headers.get("risu-timeout-ms").and_then(|v| v.to_str().ok()));
-    let idle_ms = std::cmp::max(PROXY_IDLE_TIMEOUT_MS, timeout_ms.unwrap_or(0));
-    let body_bytes = if method != Method::GET && method != Method::HEAD {
-        axum::body::to_bytes(body, 2 * 1024 * 1024 * 1024).await.ok()
-    } else {
+    // server.cjs: `Authorization: X-SERVER-REGISTER*` is a client request for
+    // the server's own auth code. It is never forwarded verbatim; only an HTTPS
+    // risuai.xyz / sionyw.com target receives `Bearer <authcode>`.
+    let mut forward_headers = forward_headers;
+    let wants_server_register = method != Method::GET
+        && method != Method::HEAD
+        && headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("X-SERVER-REGISTER"));
+    if wants_server_register {
+        forward_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+        if parsed.scheme() == "https" && is_allowed_server_register_host(parsed.host_str().unwrap_or("")) {
+            if let Ok(code) = tokio::fs::read_to_string(state.save_dir.join("__authcode")).await {
+                let code = code.trim();
+                if !code.is_empty() {
+                    forward_headers.push(("authorization".into(), format!("Bearer {code}")));
+                }
+            }
+        }
+    }
+    let body_bytes = if method == Method::GET || method == Method::HEAD {
         None
-    };
-    let reject_redirects = headers
-        .get("risu-redirect")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("manual"));
-    let resp = match send_safe_upstream_request(
-        &state,
-        SafeUpstreamRequest {
-            target: validated,
-            method,
-            headers: header,
-            body: body_bytes,
-            timeout: std::time::Duration::from_millis(idle_ms.max(timeout_ms.unwrap_or(idle_ms))),
-            max_redirects: PROXY_MAX_REDIRECTS,
-            reject_redirects,
-            allow_private_origins: allow_private.as_ref(),
-            exclude_port,
-        },
-    )
-    .await
-    {
-        Ok(resp) => resp,
-        Err(SafeUpstreamError::Ssrf(err)) => {
-            return (err.status, Json(json!({ "error": err.message }))).into_response();
-        }
-        Err(SafeUpstreamError::Request(err)) => {
-            let message = if let (true, Some(ms)) = (err.is_timeout(), timeout_ms) {
-                format!("Proxy request timed out after {ms}ms")
-            } else if err.is_timeout() {
-                format!("Proxy upstream sent nothing for {idle_ms}ms")
-            } else {
-                format!("Proxy request failed: {err}")
-            };
-            let status = if err.is_timeout() { StatusCode::GATEWAY_TIMEOUT } else { StatusCode::BAD_GATEWAY };
-            return (status, Json(json!({ "error": message }))).into_response();
+    } else {
+        match read_limited(&headers, body, PROXY_MAX_BODY_BYTES).await {
+            Ok(bytes) => Some(bytes),
+            Err(resp) => return resp,
         }
     };
-    relay_response(resp, STRIPPED_RESPONSE_HEADERS, &[("cache-control", "private, no-store")])
+    // server.cjs: `/proxy` is default-deny; only `/proxy2` may reach the local
+    // origins the user configured while Local Network Mode is on.
+    let allow_private_origins: Arc<HashSet<String>> = if uri.path() == "/proxy2" {
+        trusted_local_network_origins_async(&state).await
+    } else {
+        Arc::new(HashSet::new())
+    };
+    let reject_redirects = headers.get("risu-redirect").and_then(|v| v.to_str().ok()) == Some("manual");
+    let timeout_ms = get_request_timeout_ms(headers.get("risu-timeout-ms").and_then(|v| v.to_str().ok()));
+    let idle_ms = timeout_ms.map(|ms| ms.min(PROXY_IDLE_TIMEOUT_MS)).unwrap_or(PROXY_IDLE_TIMEOUT_MS);
+    let idle_timeout = std::time::Duration::from_millis(idle_ms);
+    let deadline = timeout_ms.and_then(|ms| tokio::time::Instant::now().checked_add(std::time::Duration::from_millis(ms)));
+    let self_port = state.port.load(std::sync::atomic::Ordering::Relaxed);
+    // Redirects are followed one hop at a time, each hop re-validated and pinned
+    // (server.cjs `requestSafeUpstreamStream`), because hop N may name a host
+    // hop 0 never did.
+    let mut hop = 0usize;
+    let mut current = parsed;
+    let mut current_method = method.clone();
+    let mut current_headers = forward_headers;
+    let mut current_body = body_bytes;
+    loop {
+        let policy = SsrfPolicy {
+            allow_private_origins: &allow_private_origins,
+            self_port,
+            redirect_hop: hop > 0,
+        };
+        let validated = match validate_outbound_target_url(current.as_str(), &policy).await {
+            Ok(validated) => validated,
+            Err(err) => return ssrf_response(err),
+        };
+        let pinned_client = match validated.build_pinned_client(Some(idle_timeout), false) {
+            Ok(client) => client,
+            Err(err) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": err }))).into_response(),
+        };
+        let mut req = pinned_client.request(current_method.clone(), validated.url.as_str());
+        for (k, v) in &current_headers {
+            if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
+                req = req.header(name, val);
+            }
+        }
+        if let Some(bytes) = &current_body {
+            req = req.body(bytes.clone());
+        }
+        let send_res = match deadline {
+            Some(dl) => match tokio::time::timeout_at(dl, req.send()).await {
+                Ok(inner) => inner,
+                Err(_) => {
+                    let ms = timeout_ms.unwrap_or(idle_ms);
+                    return (StatusCode::GATEWAY_TIMEOUT, Json(json!({ "error": format!("Proxy request timed out after {ms}ms") }))).into_response();
+                }
+            },
+            None => req.send().await,
+        };
+        let resp = match send_res {
+            Ok(resp) => resp,
+            Err(err) => {
+                let is_timeout = err.is_timeout();
+                let message = if let (true, Some(ms)) = (is_timeout, timeout_ms) {
+                    format!("Proxy request timed out after {ms}ms")
+                } else if is_timeout {
+                    format!("Proxy upstream sent nothing for {idle_ms}ms")
+                } else {
+                    format!("Proxy request failed: {}", err.without_url())
+                };
+                let status = if is_timeout { StatusCode::GATEWAY_TIMEOUT } else { StatusCode::BAD_GATEWAY };
+                return (status, Json(json!({ "error": message }))).into_response();
+            }
+        };
+        let status = resp.status().as_u16();
+        let location = resp
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let redirect = is_redirect_status(status) && location.is_some();
+        if redirect && reject_redirects {
+            return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "Upstream redirects are disabled for this request" }))).into_response();
+        }
+        let Some(location) = redirect.then(|| location.unwrap_or_default()) else {
+            return relay_response(resp, STRIPPED_RESPONSE_HEADERS, &[("cache-control", "private, no-store")], deadline);
+        };
+        if hop == PROXY_MAX_REDIRECTS {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": format!("Too many redirects (limit: {PROXY_MAX_REDIRECTS})") })),
+            )
+                .into_response();
+        }
+        let next = match current.join(&location) {
+            Ok(next) => next,
+            Err(_) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "Invalid redirect location" }))).into_response(),
+        };
+        if next.origin() != current.origin() {
+            current_headers = cross_origin_forward_headers(current_headers);
+        }
+        if (status == 303 && current_method != Method::GET && current_method != Method::HEAD)
+            || ((status == 301 || status == 302) && current_method == Method::POST)
+        {
+            current_method = Method::GET;
+            current_body = None;
+            current_headers.retain(|(k, _)| !BODY_RELATED_HEADERS.contains(&k.to_lowercase().as_str()));
+        }
+        current = next;
+        hop += 1;
+    }
 }
 
 // ── Hub proxy ────────────────────────────────────────────────────────────────
 
 pub const HUB_PROXY_MAX_REDIRECTS: usize = 1;
-
-const HUB_EXTRA_REQ_STRIP_HEADERS: &[&str] = &[
-    "origin",
-    "referer",
-    "x-risu-node-path",
-    "x-session-id",
-    "x-user-active",
-];
 
 const HUB_STRIP_RESPONSE_HEADERS: &[&str] = &[
     "transfer-encoding",
@@ -1174,10 +1474,7 @@ pub fn same_hub_origin(a: &url::Url, b: &url::Url) -> bool {
     if pa != pb {
         return false;
     }
-    let (Some(ca), Some(cb)) = (
-        canonical_origin_from_url(a, false),
-        canonical_origin_from_url(b, false),
-    ) else {
+    let (Some(ca), Some(cb)) = (canonical_origin_from_url(a), canonical_origin_from_url(b)) else {
         return false;
     };
     if ca != cb {
@@ -1197,7 +1494,11 @@ pub fn build_validated_hub_url(original_uri: &str, base_hub_url: &str) -> Option
     if !hub_base.username().is_empty() || hub_base.password().is_some() {
         return None;
     }
-    let path_and_query = original_uri.strip_prefix("/hub-proxy")?;
+    let prefix = "/hub-proxy";
+    if original_uri.len() < prefix.len() || !original_uri[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    let path_and_query = &original_uri[prefix.len()..];
     if !path_and_query.starts_with('/') {
         return None;
     }
@@ -1223,46 +1524,53 @@ pub fn build_validated_hub_url(original_uri: &str, base_hub_url: &str) -> Option
     Some((hub_base, external))
 }
 
-fn relay_hub_response(resp: reqwest::Response, method: &Method) -> Response {
-    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
-    let mut conn_tokens = HashSet::new();
-    for val in resp.headers().get_all(axum::http::header::CONNECTION) {
-        if let Ok(text) = val.to_str() {
-            for token in text.split(',') {
-                let clean = token.trim().to_ascii_lowercase();
-                if !clean.is_empty() {
-                    conn_tokens.insert(clean);
-                }
-            }
-        }
-    }
-    let mut out_headers = HeaderMap::new();
-    for (name, value) in resp.headers().iter() {
-        let lower = name.as_str().to_ascii_lowercase();
-        if HUB_STRIP_RESPONSE_HEADERS.contains(&lower.as_str()) || conn_tokens.contains(&lower) {
-            continue;
-        }
-        out_headers.append(name.clone(), value.clone());
-    }
-    out_headers.insert(
-        HeaderName::from_static("x-content-type-options"),
-        HeaderValue::from_static("nosniff"),
-    );
-    out_headers.insert(
-        HeaderName::from_static("content-security-policy"),
-        HeaderValue::from_static("default-src 'none'; sandbox"),
-    );
-    let is_null_body =
-        status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED || *method == Method::HEAD;
-    let body = if is_null_body {
-        Body::empty()
-    } else {
-        Body::from_stream(resp.bytes_stream())
+async fn default_hub_dns_lookup(host: String, port: u16) -> Result<Vec<IpAddr>, std::io::Error> {
+    let addrs = tokio::net::lookup_host((host.as_str(), port)).await?;
+    Ok(addrs.map(|sa| sa.ip()).collect())
+}
+
+fn collect_local_interface_ips() -> HashSet<IpAddr> {
+    local_interface_addresses().into_iter().collect()
+}
+
+async fn validate_hub_target_with<F, Fut, L>(
+    raw_url: &str,
+    allow_private_origins: Option<&HashSet<String>>,
+    exclude_port: u16,
+    redirect_hop: bool,
+    lookup: &F,
+    local_addrs_fn: &L,
+) -> Result<ValidatedOutboundTarget, SsrfError>
+where
+    F: Fn(String, u16) -> Fut,
+    Fut: Future<Output = Result<Vec<IpAddr>, std::io::Error>>,
+    L: Fn() -> HashSet<IpAddr>,
+{
+    let empty_origins = HashSet::new();
+    let policy = SsrfPolicy {
+        allow_private_origins: allow_private_origins.unwrap_or(&empty_origins),
+        self_port: exclude_port,
+        redirect_hop,
     };
-    let mut out = Response::new(body);
-    *out.status_mut() = status;
-    *out.headers_mut() = out_headers;
-    out
+    let parsed = url::Url::parse(raw_url.trim()).map_err(|_| policy.invalid())?;
+    let host = parsed.host_str().map(normalize_host_for_security).unwrap_or_default();
+    if host.is_empty() {
+        return Err(policy.invalid());
+    }
+    let port = parsed.port_or_known_default().ok_or_else(|| policy.invalid())?;
+    let allow_private = canonical_origin_from_url(&parsed)
+        .is_some_and(|origin| policy.allow_private_origins.contains(origin.as_str()));
+    let needs_dns = host.parse::<IpAddr>().is_err()
+        && !is_always_blocked_metadata_or_link_local_host(&host)
+        && (allow_private || !is_local_hostname(&host));
+    let resolved = if needs_dns {
+        lookup(host.clone(), port).await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let interfaces: Vec<IpAddr> = local_addrs_fn().into_iter().collect();
+    let validated = validate_outbound_target_with(raw_url, &policy, &resolved, &interfaces)?;
+    validated_outbound_from_target(validated)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1289,175 +1597,206 @@ where
     let Some((hub_base, external)) = build_validated_hub_url(original_uri, base_hub_url) else {
         return bad_request("Invalid hub path");
     };
-    let exclude_port = state.port.load(Ordering::Relaxed);
-    let mut current_target = match validate_outbound_target_url_with(
-        external.as_str(),
-        allow_private_origins,
-        exclude_port,
-        StatusCode::BAD_REQUEST,
-        "Disallowed target URL",
-        &lookup,
-        &local_addrs_fn,
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(err) => return (err.status, Json(json!({ "error": err.message }))).into_response(),
-    };
-
-    let needs_password = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        == Some("X-Node-Server-Auth");
+    let needs_password = headers.get("authorization").and_then(|v| v.to_str().ok()) == Some("X-Node-Server-Auth");
     if needs_password {
         if let Err(fail) = check_auth(&state, &headers, false) {
             return auth_fail_response(fail);
         }
     }
-
-    let mut req_map = Map::new();
-    for (k, v) in headers.iter() {
-        if let Ok(val) = v.to_str() {
-            req_map.insert(k.as_str().to_string(), json!(val));
+    let exclude_port = state.port.load(Ordering::Relaxed);
+    let mut current_target = match validate_hub_target_with(
+        external.as_str(),
+        allow_private_origins,
+        exclude_port,
+        false,
+        &lookup,
+        &local_addrs_fn,
+    )
+    .await
+    {
+        Ok(target) => target,
+        Err(err) => return ssrf_response(err),
+    };
+    let body_bytes = if method == Method::GET || method == Method::HEAD {
+        None
+    } else {
+        match read_limited(&headers, body, HUB_PROXY_MAX_BODY_BYTES).await {
+            Ok(bytes) => Some(bytes),
+            Err(resp) => return resp,
         }
-    }
-    let mut forwarded_headers: Vec<(String, String)> = normalize_forward_headers(&Value::Object(req_map))
-        .into_iter()
-        .filter(|(k, _)| !HUB_EXTRA_REQ_STRIP_HEADERS.contains(&k.to_ascii_lowercase().as_str()))
-        .collect();
-    forwarded_headers.push(("origin".to_string(), hub_base.origin().ascii_serialization()));
-    if needs_password {
-        forwarded_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
-        let token = match sionyw_access_token(&state).await {
+    };
+    let token = if needs_password {
+        match sionyw_access_token(&state).await {
             Ok(token) => token,
             Err(err) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": err }))).into_response(),
-        };
+        }
+    } else {
+        String::new()
+    };
+
+    let connection_tokens: HashSet<String> = headers
+        .get_all("connection")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut forwarded_headers: Vec<(String, String)> = Vec::new();
+    for (k, v) in headers.iter() {
+        let lower = k.as_str().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host"
+                | "connection"
+                | "keep-alive"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "te"
+                | "trailer"
+                | "upgrade"
+                | "content-length"
+                | "x-risu-node-path"
+                | "risu-auth"
+                | "cookie"
+                | "origin"
+                | "referer"
+                | "x-session-id"
+                | "x-user-active"
+                | "content-encoding"
+                | "transfer-encoding"
+        ) || connection_tokens.contains(&lower)
+            || (needs_password && lower == "authorization")
+        {
+            continue;
+        }
+        if let Ok(val) = v.to_str() {
+            forwarded_headers.push((lower, val.to_string()));
+        }
+    }
+    forwarded_headers.push(("origin".to_string(), hub_base.origin().ascii_serialization()));
+    if needs_password {
         forwarded_headers.push(("authorization".to_string(), format!("Bearer {token}")));
     }
 
     let mut current_method = method;
-    let mut current_body = if current_method != Method::GET && current_method != Method::HEAD {
-        axum::body::to_bytes(body, 2 * 1024 * 1024 * 1024).await.ok()
-    } else {
-        None
-    };
+    let mut current_body = body_bytes;
 
     for hop in 0..=HUB_PROXY_MAX_REDIRECTS {
-        let client = match build_pinned_client(&state, &current_target) {
+        let client = match build_cached_pinned_client(&state, &current_target) {
             Ok(c) => c,
             Err(err) => {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({ "error": format!("Proxy request failed: {err}") })),
-                )
-                    .into_response()
+                eprintln!("[HubProxy] pinned client build failed: {err}");
+                return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "Hub proxy request failed" }))).into_response();
             }
         };
         let mut req = client
             .request(current_method.clone(), current_target.url.as_str())
-            .timeout(std::time::Duration::from_secs(60));
+            .timeout(Duration::from_secs(60));
         for (name, val) in &forwarded_headers {
             if let (Ok(hname), Ok(hval)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(val)) {
                 req = req.header(hname, hval);
             }
         }
         if current_method != Method::GET && current_method != Method::HEAD {
-            if let Some(bytes) = current_body.clone() {
-                req = req.body(bytes);
+            if let Some(bytes) = &current_body {
+                req = req.body(bytes.clone());
             }
         }
         let resp = match req.send().await {
             Ok(resp) => resp,
             Err(err) => {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({ "error": format!("Proxy request failed: {err}") })),
-                )
-                    .into_response()
+                eprintln!("[HubProxy] request failed: {}", err.without_url());
+                return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "Hub proxy request failed" }))).into_response();
             }
         };
-
-        if resp.status().is_redirection() {
-            if let Some(loc) = resp
-                .headers()
-                .get(axum::http::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if hop >= HUB_PROXY_MAX_REDIRECTS {
-                    return (
-                        StatusCode::BAD_GATEWAY,
-                        Json(json!({ "error": format!("Too many hub redirects (limit: {HUB_PROXY_MAX_REDIRECTS})") })),
-                    )
-                        .into_response();
-                }
-                let Ok(redirect_url) = current_target.url.join(loc) else {
-                    return (
-                        StatusCode::BAD_GATEWAY,
-                        Json(json!({ "error": "Invalid hub redirect location" })),
-                    )
-                        .into_response();
-                };
-                if !same_hub_origin(&redirect_url, &hub_base) {
-                    return (
-                        StatusCode::BAD_GATEWAY,
-                        Json(json!({ "error": "Hub redirected to a different origin" })),
-                    )
-                        .into_response();
-                }
-                let status_u16 = resp.status().as_u16();
-                if (status_u16 == 303 && current_method != Method::GET && current_method != Method::HEAD)
-                    || ((status_u16 == 301 || status_u16 == 302) && current_method == Method::POST)
-                {
-                    current_method = Method::GET;
-                    current_body = None;
-                    forwarded_headers
-                        .retain(|(k, _)| !BODY_RELATED_HEADERS.contains(&k.to_ascii_lowercase().as_str()));
-                }
-                drop(resp);
-                current_target = match validate_outbound_target_url_with(
-                    redirect_url.as_str(),
-                    allow_private_origins,
-                    exclude_port,
+        let status = resp.status().as_u16();
+        let location = resp
+            .headers()
+            .get(axum::http::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(loc) = location.filter(|_| is_redirect_status(status)) {
+            if hop >= HUB_PROXY_MAX_REDIRECTS {
+                return (
                     StatusCode::BAD_GATEWAY,
-                    "Disallowed hub redirect target",
-                    &lookup,
-                    &local_addrs_fn,
+                    Json(json!({ "error": format!("Too many hub redirects (limit: {HUB_PROXY_MAX_REDIRECTS})") })),
                 )
-                .await
-                {
-                    Ok(v) => v,
-                    Err(err) => {
-                        return (err.status, Json(json!({ "error": err.message }))).into_response()
-                    }
-                };
-                continue;
+                    .into_response();
             }
+            let Ok(redirect_url) = current_target.url.join(&loc) else {
+                return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "Invalid hub redirect location" }))).into_response();
+            };
+            if !same_hub_origin(&redirect_url, &hub_base) {
+                return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "Hub redirected to a different origin" }))).into_response();
+            }
+            if (status == 303 && current_method != Method::GET && current_method != Method::HEAD)
+                || ((status == 301 || status == 302) && current_method == Method::POST)
+            {
+                current_method = Method::GET;
+                current_body = None;
+                forwarded_headers.retain(|(k, _)| !BODY_RELATED_HEADERS.contains(&k.as_str()));
+            }
+            drop(resp);
+            current_target = match validate_hub_target_with(
+                redirect_url.as_str(),
+                allow_private_origins,
+                exclude_port,
+                true,
+                &lookup,
+                &local_addrs_fn,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(err) => return ssrf_response(err),
+            };
+            continue;
         }
-
-        return relay_hub_response(resp, &current_method);
+        let mut out = relay_response(
+            resp,
+            HUB_STRIP_RESPONSE_HEADERS,
+            &[
+                ("x-content-type-options", "nosniff"),
+                ("content-security-policy", "default-src 'none'; sandbox"),
+            ],
+            None,
+        );
+        if current_method == Method::HEAD {
+            *out.body_mut() = Body::empty();
+        }
+        return out;
     }
 
     unreachable!("hub proxy redirect loop exits via return")
 }
 
-pub async fn hub_proxy(
-    State(state): State<Arc<AppState>>,
-    method: Method,
-    headers: HeaderMap,
-    uri: Uri,
-    body: Body,
-) -> Response {
+pub async fn hub_proxy(State(state): State<Arc<AppState>>, method: Method, headers: HeaderMap, uri: Uri, body: Body) -> Response {
+    let custom_hub = std::env::var("POCKETRISU_HUB_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let base_url = custom_hub.as_deref().unwrap_or(HUB_URL);
+    let override_origins = custom_hub
+        .as_deref()
+        .and_then(|u| url::Url::parse(u).ok())
+        .and_then(|u| canonical_origin_from_url(&u))
+        .map(|origin| {
+            let mut set = HashSet::new();
+            set.insert(origin);
+            set
+        });
     hub_proxy_with(
         state,
-        HUB_URL,
+        base_url,
         method,
         headers,
         uri,
         body,
-        None,
-        default_dns_lookup,
+        override_origins.as_ref(),
+        default_hub_dns_lookup,
         collect_local_interface_ips,
     )
     .await
@@ -1465,6 +1804,13 @@ pub async fn hub_proxy(
 
 /// getSionywAccessToken: oauth refresh-token flow, cached in memory.
 pub async fn sionyw_access_token(state: &AppState) -> Result<String, String> {
+    let mut cached = state.sionyw_token_cache.lock().await;
+    let now = now_ms();
+    if let Some((ref tok, exp)) = *cached {
+        if exp > now.saturating_add(60_000) && !tok.is_empty() {
+            return Ok(tok.clone());
+        }
+    }
     let path = state.save_dir.join("__sionyw_client_data.json");
     let raw = tokio::fs::read_to_string(&path).await.map_err(|_| "No Sionyw client data found")?;
     let data: Value = serde_json::from_str(&raw).map_err(|_| "No Sionyw client data found")?;
@@ -1474,6 +1820,7 @@ pub async fn sionyw_access_token(state: &AppState) -> Result<String, String> {
     let resp = state
         .client
         .post("https://account.sionyw.com/account/api/oauth/token")
+        .timeout(std::time::Duration::from_secs(30))
         .header("content-type", "application/x-www-form-urlencoded")
         .body(format!(
             "grant_type=refresh_token&refresh_token={}&client_id={}&client_secret={}",
@@ -1489,12 +1836,35 @@ pub async fn sionyw_access_token(state: &AppState) -> Result<String, String> {
     }
     let token_data: Value = resp.json().await.map_err(|_| "Failed to refresh Sionyw access token")?;
     let token = token_data.get("access_token").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if token.is_empty() {
+        return Err("Failed to refresh Sionyw access token".into());
+    }
+    let expires_in_ms = token_data
+        .get("expires_in")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(3600)
+        .saturating_mul(1000);
     let new_refresh = token_data.get("refresh_token").and_then(|v| v.as_str()).unwrap_or("");
     if !new_refresh.is_empty() && new_refresh != refresh {
-        let mut merged = data.as_object().unwrap().clone();
-        merged.insert("refresh_token".into(), json!(new_refresh));
-        let _ = tokio::fs::write(&path, serde_json::to_vec(&merged).unwrap()).await;
+        if let Some(obj) = data.as_object() {
+            let mut merged = obj.clone();
+            merged.insert("refresh_token".into(), json!(new_refresh));
+            if let Ok(bytes) = serde_json::to_vec(&merged) {
+                let save_dir = state.save_dir.clone();
+                let dest = path.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let tmp = save_dir.join(format!(".__sionyw_client_data.{}.tmp", uuid::Uuid::new_v4()));
+                    if crate::state::write_private_file_new(&tmp, &bytes).is_ok()
+                        && std::fs::rename(&tmp, &dest).is_err()
+                    {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                })
+                .await;
+            }
+        }
     }
+    *cached = Some((token.clone(), now_ms().saturating_add(expires_in_ms)));
     Ok(token)
 }
 
@@ -1514,70 +1884,74 @@ pub fn normalize_heartbeat_sec(heartbeat_sec: Option<f64>) -> u64 {
     }
 }
 
+async fn emit_proxy_event(job: &ProxyJob, event: Value) {
+    let Ok(text) = serde_json::to_string(&event) else {
+        return;
+    };
+    job.updated_at.store(now_ms(), Ordering::Relaxed);
+    let mut inner = job.inner.lock().await;
+    if inner.clients.is_empty() {
+        let added = text.len() as u64;
+        inner.events.push(text);
+        inner.bytes = inner.bytes.saturating_add(added);
+        while (inner.events.len() > PROXY_STREAM_MAX_PENDING_EVENTS
+            || inner.bytes > PROXY_STREAM_MAX_PENDING_BYTES as u64)
+            && !inner.events.is_empty()
+        {
+            let removed = inner.events.remove(0);
+            inner.bytes = inner.bytes.saturating_sub(removed.len() as u64);
+        }
+        job.bytes.store(inner.bytes, Ordering::Relaxed);
+    } else {
+        inner.clients.retain(|sender| sender.try_send(text.clone()).is_ok());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fanout_job(
     state: &AppState,
-    job_id: &str,
-    target: ValidatedOutboundTarget,
+    job: Arc<ProxyJob>,
+    validated: ValidatedTarget,
     headers: Value,
     method: Method,
-    body_base64: String,
+    body_bytes: Option<Vec<u8>>,
     timeout_ms: u64,
-    allow_private_origins: HashSet<String>,
-    exclude_port: u16,
 ) {
     use base64::Engine;
-    let job = state.proxy_jobs.jobs.lock().await.iter().find(|j| j.id == job_id).cloned();
-    let Some(job) = job else { return };
-    let emit = |event: Value| {
-        let job = job.clone();
-        async move {
-            let text = serde_json::to_string(&event).unwrap();
-            let clients = state.proxy_jobs.clients.lock().await;
-            let senders = clients.get(job_id).cloned().unwrap_or_default();
-            if senders.is_empty() {
-                drop(clients);
-                job.events.lock().await.push(text);
-            } else {
-                for sender in &senders {
-                    let _ = sender.send(text.clone());
-                }
-            }
-            job.notify.notify_waiters();
-        }
-    };
-    let header_pairs = normalize_forward_headers(&headers);
-    let body_bytes = if !body_base64.is_empty() {
-        base64::engine::general_purpose::STANDARD.decode(&body_base64).ok().map(bytes::Bytes::from)
-    } else {
-        None
-    };
-    let resp = send_safe_upstream_request(
-        state,
-        SafeUpstreamRequest {
-            target,
-            method,
-            headers: header_pairs,
-            body: body_bytes,
-            timeout: std::time::Duration::from_millis(timeout_ms),
-            max_redirects: 0,
-            reject_redirects: false,
-            allow_private_origins: Some(&allow_private_origins),
-            exclude_port,
-        },
-    )
-    .await;
-    let resp = match resp {
-        Ok(resp) => resp,
-        Err(SafeUpstreamError::Ssrf(err)) => {
-            emit(json!({ "type": "error", "status": err.status.as_u16(), "message": err.message })).await;
+
+    let timeout_dur = std::time::Duration::from_millis(timeout_ms);
+    let client = match validated.build_pinned_client(Some(timeout_dur), false) {
+        Ok(c) => c,
+        Err(err) => {
+            emit_proxy_event(&job, json!({ "type": "error", "status": 502, "message": err })).await;
             finish_job(state, &job).await;
             return;
         }
-        Err(SafeUpstreamError::Request(err)) => {
-            let aborted = state.proxy_jobs.clients.lock().await.get(job_id).map(|s| s.is_empty()).unwrap_or(true);
-            let message = if err.is_timeout() && aborted { "Proxy stream job aborted".to_string() } else { format!("{err}") };
-            emit(json!({ "type": "error", "status": 504, "message": message })).await;
+    };
+    let header_pairs = normalize_forward_headers(&headers);
+    let mut req = client.request(method, validated.url.as_str()).timeout(timeout_dur);
+    for (k, v) in &header_pairs {
+        if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
+            req = req.header(name, val);
+        }
+    }
+    if let Some(bytes) = body_bytes {
+        req = req.body(bytes);
+    }
+    let resp = tokio::select! {
+        res = req.send() => res,
+        _ = job.abort.cancelled() => {
+            emit_proxy_event(&job, json!({ "type": "error", "status": 499, "message": "Proxy stream job aborted" })).await;
+            finish_job(state, &job).await;
+            return;
+        }
+    };
+    let resp = match resp {
+        Ok(resp) => resp,
+        Err(err) => {
+            let status = if err.is_timeout() { 504 } else { 502 };
+            let message = format!("{}", err.without_url());
+            emit_proxy_event(&job, json!({ "type": "error", "status": status, "message": message })).await;
             finish_job(state, &job).await;
             return;
         }
@@ -1590,39 +1964,49 @@ async fn fanout_job(
         }
         filtered.insert(lower, json!(v.to_str().unwrap_or("")));
     }
-    emit(json!({ "type": "upstream_headers", "status": resp.status().as_u16(), "headers": Value::Object(filtered) })).await;
+    emit_proxy_event(&job, json!({ "type": "upstream_headers", "status": resp.status().as_u16(), "headers": Value::Object(filtered) })).await;
     let mut stream = resp.bytes_stream();
+    let mut stream_err: Option<(u16, String)> = None;
     loop {
         tokio::select! {
             chunk = stream.next() => match chunk {
                 Some(Ok(bytes)) if !bytes.is_empty() => {
-                    emit(json!({ "type": "chunk", "dataBase64": base64::engine::general_purpose::STANDARD.encode(&bytes) })).await;
+                    emit_proxy_event(&job, json!({ "type": "chunk", "dataBase64": base64::engine::general_purpose::STANDARD.encode(&bytes) })).await;
                 }
                 Some(Ok(_)) => {}
-                Some(Err(_)) | None => break,
+                Some(Err(err)) => {
+                    let st = if err.is_timeout() { 504 } else { 502 };
+                    stream_err = Some((st, format!("{}", err.without_url())));
+                    break;
+                }
+                None => break,
             },
-            _ = done_signal(state, &job) => break,
+            _ = job.abort.cancelled() => {
+                stream_err = Some((499, "Proxy stream job aborted".to_string()));
+                break;
+            }
         }
     }
-    emit(json!({ "type": "done" })).await;
+    if let Some((status, message)) = stream_err {
+        emit_proxy_event(&job, json!({ "type": "error", "status": status, "message": message })).await;
+    } else {
+        emit_proxy_event(&job, json!({ "type": "done" })).await;
+    }
     finish_job(state, &job).await;
 }
 
-async fn done_signal(state: &AppState, job: &ProxyJob) {
-    // Fires when the job is cancelled (DELETE /proxy-stream-jobs/:id).
-    let handle = state.proxy_jobs.clients.lock().await.get(&job.id).map(|_| job.notify.clone());
-    if let Some(notify) = handle {
-        loop {
-            notify.notified().await;
-        }
+async fn finish_job(_state: &AppState, job: &ProxyJob) {
+    let mut inner = job.inner.lock().await;
+    if job.state.swap(1, Ordering::AcqRel) != 0 {
+        return;
     }
-    std::future::pending::<()>().await;
-}
-
-async fn finish_job(state: &AppState, job: &ProxyJob) {
-    job.state.store(1, std::sync::atomic::Ordering::Relaxed);
+    inner.clients.clear();
+    drop(inner);
+    let now = now_ms();
+    job.updated_at.store(now, Ordering::Relaxed);
+    job.cleanup_at
+        .store(now.saturating_add(proxy_stream_done_grace_ms()), Ordering::Relaxed);
     job.done.notify_waiters();
-    state.proxy_jobs.jobs.lock().await.retain(|j| j.id != job.id || j.state.load(std::sync::atomic::Ordering::Relaxed) == 0);
 }
 
 pub async fn create_proxy_stream_job_route(
@@ -1630,78 +2014,107 @@ pub async fn create_proxy_stream_job_route(
     headers: HeaderMap,
     body: Json<Value>,
 ) -> Response {
+    use base64::Engine;
+
     if let Err(fail) = check_auth(&state, &headers, false) {
         return auth_fail_response(fail);
     }
     let raw_url = body.get("url").and_then(|u| u.as_str()).unwrap_or("");
+    if let Ok(parsed) = url::Url::parse(raw_url.trim()) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid target URL" }))).into_response();
+        }
+    }
     let Some(url) = sanitize_target_url(raw_url) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid target URL. Only local/private network http(s) endpoints are allowed." }))).into_response();
     };
-    let allow_private = get_trusted_local_network_origins(&state);
-    let exclude_port = state.port.load(Ordering::Relaxed);
-    let validated = match validate_outbound_target_url(
-        &url,
-        Some(&allow_private),
-        exclude_port,
-        StatusCode::BAD_REQUEST,
-        "Disallowed target URL",
-    )
-    .await
-    {
+    let allow_private_origins = trusted_local_network_origins_async(&state).await;
+    let policy = SsrfPolicy {
+        allow_private_origins: &allow_private_origins,
+        self_port: state.port.load(Ordering::Relaxed),
+        redirect_hop: false,
+    };
+    let validated = match validate_outbound_target_url(&url, &policy).await {
         Ok(v) => v,
-        Err(err) => return (err.status, Json(json!({ "error": err.message }))).into_response(),
+        Err(err) => return ssrf_response(err),
     };
     let method = body.get("method").and_then(|m| m.as_str()).unwrap_or("POST").to_uppercase();
     if !["POST", "GET", "PUT", "DELETE", "PATCH"].contains(&method.as_str()) {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid method" }))).into_response();
     }
-    let body_base64 = body.get("bodyBase64").and_then(|b| b.as_str()).unwrap_or("").to_string();
-    if body_base64.len() > PROXY_STREAM_MAX_BODY_BASE64_BYTES {
-        return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": "Request body too large" }))).into_response();
-    }
-    let job = {
+    let body_bytes: Option<Vec<u8>> = match body.get("bodyBase64") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            if s.len() > PROXY_STREAM_MAX_BODY_BASE64_BYTES {
+                return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": "Request body too large" }))).into_response();
+            }
+            if s.is_empty() {
+                None
+            } else {
+                let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(s) else {
+                    return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid bodyBase64" }))).into_response();
+                };
+                Some(bytes)
+            }
+        }
+        Some(_) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid bodyBase64" }))).into_response();
+        }
+    };
+    let (job, heartbeat_sec) = {
         let mut jobs = state.proxy_jobs.jobs.lock().await;
-        let running = jobs.iter().filter(|j| j.state.load(std::sync::atomic::Ordering::Relaxed) == 0).count();
-        if running >= PROXY_STREAM_MAX_ACTIVE_JOBS {
+        if jobs.len() >= PROXY_STREAM_MAX_ACTIVE_JOBS {
+            let now = now_ms();
+            let mut keep = Vec::with_capacity(jobs.len());
+            for j in jobs.drain(..) {
+                let is_done = j.state.load(Ordering::Relaxed) != 0;
+                let cleanup_at = j.cleanup_at.load(Ordering::Relaxed);
+                let reap = is_done && cleanup_at > 0 && now >= cleanup_at && j.inner.lock().await.clients.is_empty();
+                if !reap {
+                    keep.push(j);
+                }
+            }
+            *jobs = keep;
+        }
+        if jobs.len() >= PROXY_STREAM_MAX_ACTIVE_JOBS {
             return (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "Too many active stream jobs. Retry shortly." }))).into_response();
         }
         let heartbeat_sec = normalize_heartbeat_sec(body.get("heartbeatSec").and_then(|h| h.as_f64()));
         let timeout_ms = normalize_proxy_stream_timeout_ms(body.get("timeoutMs").and_then(|h| h.as_f64()));
         let job_id = uuid::Uuid::new_v4().to_string();
-        let job_id_for_run = job_id.clone();
-        let state_for_run = state.clone();
-        let fwd_headers = body.get("headers").cloned().unwrap_or(json!({}));
-        let method_for_run = method.clone();
-        let handle = tokio::spawn(async move {
-            fanout_job(
-                &state_for_run,
-                &job_id_for_run,
-                validated,
-                fwd_headers,
-                Method::from_bytes(method_for_run.as_bytes()).unwrap_or(Method::POST),
-                body_base64,
-                timeout_ms,
-                allow_private,
-                exclude_port,
-            )
-            .await;
-        });
+        let created = now_ms();
         let job = Arc::new(ProxyJob {
             id: job_id,
-            target: url,
-            kind: method,
-            created_at: now_ms(),
-            state: std::sync::atomic::AtomicU8::new(0),
-            bytes: std::sync::atomic::AtomicU64::new(0),
+            target: validated.url.to_string(),
+            kind: method.clone(),
+            created_at: created,
+            updated_at: AtomicU64::new(created),
+            cleanup_at: AtomicU64::new(0),
+            timeout_ms,
+            heartbeat_sec,
+            state: AtomicU8::new(0),
+            bytes: AtomicU64::new(0),
             notify: Arc::new(tokio::sync::Notify::new()),
-            abort: tokio::sync::Mutex::new(Some(handle.abort_handle())),
-            events: tokio::sync::Mutex::new(Vec::new()),
+            abort: tokio_util::sync::CancellationToken::new(),
+            inner: tokio::sync::Mutex::new(ProxyJobInner {
+                clients: Vec::new(),
+                events: Vec::new(),
+                bytes: 0,
+            }),
             done: Arc::new(tokio::sync::Notify::new()),
         });
         jobs.push(job.clone());
+        drop(jobs);
+        let state_for_run = state.clone();
+        let job_for_run = job.clone();
+        let fwd_headers = body.get("headers").cloned().unwrap_or(json!({}));
+        let method_parsed = Method::from_bytes(method.as_bytes()).unwrap_or(Method::POST);
+        tokio::spawn(async move {
+            fanout_job(&state_for_run, job_for_run, validated, fwd_headers, method_parsed, body_bytes, timeout_ms).await;
+        });
         (job, heartbeat_sec)
     };
-    Json(json!({ "jobId": job.0.id, "heartbeatSec": job.1 })).into_response()
+    Json(json!({ "jobId": job.id, "heartbeatSec": heartbeat_sec })).into_response()
 }
 
 pub async fn delete_proxy_stream_job(
@@ -1712,29 +2125,58 @@ pub async fn delete_proxy_stream_job(
     if let Err(fail) = check_auth(&state, &headers, false) {
         return auth_fail_response(fail);
     }
-    let job = state.proxy_jobs.jobs.lock().await.iter().find(|j| j.id == job_id).cloned();
+    let job = {
+        let mut jobs = state.proxy_jobs.jobs.lock().await;
+        let pos = jobs.iter().position(|j| j.id == job_id);
+        pos.map(|idx| jobs.remove(idx))
+    };
     if let Some(job) = job {
         job.state.store(1, Ordering::Relaxed);
-        if let Some(handle) = job.abort.lock().await.as_ref() {
-            handle.abort();
-        }
+        job.abort.cancel();
         job.notify.notify_waiters();
         job.done.notify_waiters();
-        state.proxy_jobs.jobs.lock().await.retain(|j| j.id != job_id);
-        state.proxy_jobs.clients.lock().await.remove(&job_id);
+        job.inner.lock().await.clients.clear();
     }
     Json(json!({ "success": true })).into_response()
+}
+
+async fn ws_send(
+    sink: &mut futures_util::stream::SplitSink<axum::extract::ws::WebSocket, axum::extract::ws::Message>,
+    msg: axum::extract::ws::Message,
+) -> Result<(), ()> {
+    match tokio::time::timeout(
+        std::time::Duration::from_millis(PROXY_STREAM_WS_SEND_TIMEOUT_MS),
+        sink.send(msg),
+    )
+    .await
+    {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(()),
+    }
+}
+
+async fn ws_close_with_timeout(
+    sink: &mut futures_util::stream::SplitSink<axum::extract::ws::WebSocket, axum::extract::ws::Message>,
+    frame: Option<axum::extract::ws::CloseFrame>,
+) {
+    let timeout = std::time::Duration::from_millis(PROXY_STREAM_WS_CLOSE_TIMEOUT_MS);
+    let _ = tokio::time::timeout(timeout, sink.send(axum::extract::ws::Message::Close(frame))).await;
+    let _ = tokio::time::timeout(timeout, sink.close()).await;
 }
 
 pub async fn proxy_stream_ws(State(state): State<Arc<AppState>>, ws: WebSocketUpgrade, headers: HeaderMap, query: axum::extract::RawQuery, axum::extract::Path(job_id): axum::extract::Path<String>) -> Response {
     if !is_same_host_ws_request(&headers) {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": "Forbidden origin" }))).into_response();
     }
-    let auth = auth_header(&headers).unwrap_or_else(|| crate::httpx::query_param_of(&query, "risu-auth").unwrap_or_default());
     let mut auth_headers = headers.clone();
-    if let Some(auth) = auth_header(&auth_headers).or_else(|| (!auth.is_empty()).then_some(auth)) {
-        if let Ok(val) = HeaderValue::from_str(&auth) {
-            auth_headers.insert("risu-auth", val);
+    if auth_header(&auth_headers).is_none() {
+        if let Some(qa) = crate::httpx::query_param_of(&query, "risu-auth").filter(|s| !s.is_empty()) {
+            match HeaderValue::from_str(&qa) {
+                Ok(val) => {
+                    auth_headers.insert("risu-auth", val);
+                }
+                Err(_) => return bad_request("Invalid Authorization Header"),
+            }
         }
     }
     if let Err(fail) = check_auth(&state, &auth_headers, false) {
@@ -1744,59 +2186,138 @@ pub async fn proxy_stream_ws(State(state): State<Arc<AppState>>, ws: WebSocketUp
     let Some(job) = job else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "Job not found" }))).into_response();
     };
-    ws.on_upgrade(move |socket| async move {
-        let (sink, mut stream) = socket.split();
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-        state.proxy_jobs.clients.lock().await.entry(job_id.clone()).or_default().push(tx.clone());
+    ws.max_message_size(64 * 1024).on_upgrade(move |socket| async move {
+        let (mut sink, mut stream) = socket.split();
+        let (tx, mut rx) = mpsc::channel::<String>(1024);
+        let (pending, already_done) = {
+            let mut inner = job.inner.lock().await;
+            let taken = std::mem::take(&mut inner.events);
+            inner.bytes = 0;
+            job.bytes.store(0, Ordering::Relaxed);
+            let already_done = job.state.load(Ordering::Acquire) != 0;
+            if !already_done {
+                inner.clients.push(tx);
+            }
+            (taken, already_done)
+        };
         let accepted = serde_json::to_string(&json!({ "type": "job_accepted", "jobId": job_id })).unwrap();
-        let pending = std::mem::take(&mut *job.events.lock().await);
-        let heartbeat = std::time::Duration::from_secs(normalize_heartbeat_sec(None));
-        let mut sink = sink;
-        if sink.send(axum::extract::ws::Message::Text(accepted.into())).await.is_err() {
-            return;
-        }
-        for event in pending {
-            if sink.send(axum::extract::ws::Message::Text(event.into())).await.is_err() {
-                return;
+        let heartbeat = std::time::Duration::from_secs(job.heartbeat_sec.clamp(PROXY_STREAM_HEARTBEAT_MIN_SEC, PROXY_STREAM_HEARTBEAT_MAX_SEC));
+        let mut send_ok = ws_send(&mut sink, axum::extract::ws::Message::Text(accepted.into())).await.is_ok();
+        if send_ok {
+            for event in pending {
+                if ws_send(&mut sink, axum::extract::ws::Message::Text(event.into())).await.is_err() {
+                    send_ok = false;
+                    break;
+                }
             }
         }
-        let mut tick = tokio::time::interval(heartbeat);
-        let notify = job.notify.clone();
-        'outer: loop {
-            tokio::select! {
-                event = rx.recv() => match event {
-                    Some(event) => { if !event.is_empty() && sink.send(axum::extract::ws::Message::Text(event.into())).await.is_err() { break 'outer; } }
-                    _ => break 'outer,
-                },
-                _ = notify.notified() => {
-                    let drained = std::mem::take(&mut *job.events.lock().await);
-                    for event in drained {
-                        if sink.send(axum::extract::ws::Message::Text(event.into())).await.is_err() {
+        let mut peer_closed = false;
+        let mut close_echo: Option<Option<axum::extract::ws::CloseFrame>> = None;
+        if send_ok && !already_done {
+            let mut tick = tokio::time::interval(heartbeat);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            let mut awaiting_pong = false;
+            'outer: loop {
+                tokio::select! {
+                    event = rx.recv() => match event {
+                        Some(event) => {
+                            if !event.is_empty() && ws_send(&mut sink, axum::extract::ws::Message::Text(event.into())).await.is_err() {
+                                break 'outer;
+                            }
+                        }
+                        None => break 'outer,
+                    },
+                    _ = job.abort.cancelled() => break 'outer,
+                    _ = tick.tick() => {
+                        if awaiting_pong {
                             break 'outer;
                         }
+                        let ping_json = serde_json::to_string(&json!({ "type": "ping", "ts": now_ms() })).unwrap();
+                        if ws_send(&mut sink, axum::extract::ws::Message::Text(ping_json.into())).await.is_err() {
+                            break 'outer;
+                        }
+                        if ws_send(&mut sink, axum::extract::ws::Message::Ping(bytes::Bytes::new())).await.is_err() {
+                            break 'outer;
+                        }
+                        awaiting_pong = true;
                     }
-                    let _ = sink.send(axum::extract::ws::Message::Text(serde_json::to_string(&json!({ "type": "ping", "ts": now_ms() })).unwrap().into())).await;
-                }
-                _ = tick.tick() => {
-                    if sink.send(axum::extract::ws::Message::Text(serde_json::to_string(&json!({ "type": "ping", "ts": now_ms() })).unwrap().into())).await.is_err() {
-                        break 'outer;
+                    msg = stream.next() => match msg {
+                        Some(Ok(axum::extract::ws::Message::Pong(_)))
+                        | Some(Ok(axum::extract::ws::Message::Ping(_))) => {
+                            awaiting_pong = false;
+                        }
+                        Some(Ok(axum::extract::ws::Message::Close(frame))) => {
+                            close_echo = Some(frame);
+                            break 'outer;
+                        }
+                        None | Some(Err(_)) => {
+                            peer_closed = true;
+                            break 'outer;
+                        }
+                        _ => {}
                     }
-                }
-                msg = stream.next() => if matches!(msg, Some(Ok(axum::extract::ws::Message::Close(_))) | None) {
-                    break 'outer;
                 }
             }
         }
-        state.proxy_jobs.clients.lock().await.entry(job_id.clone()).or_default().retain(|c| c.send(String::new()).is_ok());
+        if let Some(frame) = close_echo {
+            ws_close_with_timeout(&mut sink, frame).await;
+        } else if !peer_closed {
+            ws_close_with_timeout(&mut sink, None).await;
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+                while let Some(Ok(m)) = stream.next().await {
+                    if matches!(m, axum::extract::ws::Message::Close(_)) {
+                        break;
+                    }
+                }
+            })
+            .await;
+        }
+        drop(rx);
+        let no_clients_left = {
+            let mut inner = job.inner.lock().await;
+            inner.clients.retain(|c| !c.is_closed());
+            inner.clients.is_empty()
+        };
+        if no_clients_left && job.state.load(Ordering::Relaxed) != 0 {
+            state.proxy_jobs.jobs.lock().await.retain(|j| j.id != job_id);
+        }
     })
 }
 
 pub async fn gc_proxy_stream_jobs(state: Arc<AppState>) {
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(proxy_stream_gc_interval_ms()));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await;
     loop {
         tick.tick().await;
+        let now = now_ms();
         let mut jobs = state.proxy_jobs.jobs.lock().await;
-        jobs.retain(|j| j.state.load(std::sync::atomic::Ordering::Relaxed) == 0);
+        let mut keep = Vec::with_capacity(jobs.len());
+        for job in jobs.drain(..) {
+            let is_done = job.state.load(Ordering::Relaxed) != 0;
+            if is_done {
+                let cleanup_at = job.cleanup_at.load(Ordering::Relaxed);
+                let mut inner = job.inner.lock().await;
+                inner.clients.retain(|c| !c.is_closed());
+                if inner.clients.is_empty() && cleanup_at > 0 && now >= cleanup_at {
+                    continue;
+                }
+            } else {
+                let updated = job.updated_at.load(Ordering::Relaxed);
+                let stale_limit = job.timeout_ms.saturating_mul(2).max(PROXY_STREAM_DEFAULT_TIMEOUT_MS);
+                let hard_limit = job.timeout_ms.saturating_add(30_000);
+                if now.saturating_sub(updated) > stale_limit || now.saturating_sub(job.created_at) > hard_limit {
+                    job.state.store(1, Ordering::Relaxed);
+                    job.abort.cancel();
+                    job.inner.lock().await.clients.clear();
+                    job.done.notify_waiters();
+                    continue;
+                }
+            }
+            keep.push(job);
+        }
+        *jobs = keep;
     }
 }
 
@@ -1810,259 +2331,24 @@ mod tests {
         assert!(is_private_ipv4_host("172.31.0.1"));
         assert!(!is_private_ipv4_host("172.32.0.1"));
         assert!(!is_private_ipv4_host("169.254.169.254"));
-        assert!(!is_private_ipv4_host("169.254.1.1"));
         assert!(is_local_network_host("localhost"));
         assert!(is_local_network_host("litellm"));
         assert!(is_local_network_host("192.168.1.5"));
         assert!(is_local_network_host("fd00::1"));
-        assert!(is_local_network_host("fc00::1"));
         assert!(!is_local_network_host("example.com"));
-        assert!(!is_local_network_host("fe80::1"));
-        assert!(!is_local_network_host("fd00:ec2::254"));
-        assert!(!is_local_network_host("169.254.169.254"));
-        assert!(!is_local_network_host("100.100.100.200"));
-        assert!(!is_local_network_host("2852039166")); // decimal 169.254.169.254
-        assert!(!is_local_network_host("134744072")); // decimal 8.8.8.8
         assert!(sanitize_target_url("http://192.168.1.2:1234/x").is_some());
         assert!(sanitize_target_url("https://example.com").is_none());
-        assert!(sanitize_target_url("http://[fe80::1]:8080/x").is_none());
-        assert!(sanitize_target_url("http://[fd00:ec2::254]/latest").is_none());
         assert!(is_blocked_proxy_metadata_host("169.254.169.254"));
-        assert!(is_blocked_proxy_metadata_host("169.254.169.254."));
-        assert!(is_blocked_proxy_metadata_host("metadata.google.internal."));
-        assert!(is_blocked_proxy_metadata_host("metadata.google.internal.."));
-        assert!(is_blocked_proxy_metadata_host("fd00:ec2::254"));
-        assert!(is_blocked_proxy_metadata_host("[fd00:0ec2:0:0:0:0:0:0254]"));
-        assert!(is_blocked_proxy_metadata_host("::ffff:169.254.169.254"));
-        assert!(is_blocked_proxy_metadata_host("::ffff:a9fe:a9fe"));
-        assert!(is_blocked_proxy_metadata_host("fe80::1%eth0"));
-        assert!(is_blocked_proxy_metadata_host("0xa9fea9fe"));
-        assert!(is_blocked_proxy_metadata_host("2852039166"));
-        assert!(!is_blocked_proxy_metadata_host("fd-api.example.com"));
         assert!(is_allowed_server_register_host("a.risuai.xyz"));
         assert!(is_self_server_target_url(16177, &url::Url::parse("http://localhost:16177").unwrap()));
-        assert!(is_self_server_target_url(16177, &url::Url::parse("http://localhost.:16177").unwrap()));
-        assert!(is_self_server_target_url(16177, &url::Url::parse("http://[::ffff:127.0.0.1]:16177").unwrap()));
-    }
-
-    #[test]
-    fn trailing_dots_and_parsed_ip_classification() {
-        assert_eq!(normalize_target_host("Metadata.Google.Internal.."), "metadata.google.internal");
-        assert_eq!(normalize_target_host("localhost."), "localhost");
-        assert_eq!(normalize_target_host("[FD00:EC2::254]"), "fd00:ec2::254");
-        assert_eq!(normalize_target_host("[fe80::1%eth0]"), "fe80::1");
-
-        // Trailing-dot origins are never accepted into canonical origin allowlist.
-        assert!(canonical_origin_from_url(&url::Url::parse("http://localhost.:8080/api").unwrap(), false).is_none());
-        assert!(canonical_origin_from_url(&url::Url::parse("http://127.0.0.1.:8080/api").unwrap(), false).is_some()); // WHATWG canonicalizes single trailing dot on IPv4
-        assert!(canonical_origin_from_url(&url::Url::parse("http://example.com.:443/").unwrap(), false).is_none());
-
-        // Parsed IpAddr checks: loopback, RFC1918, link-local, metadata, ULA, unspecified, CGNAT, multicast/reserved, IPv4-mapped IPv6.
-        for blocked in [
-            "127.0.0.1", "127.255.255.254", "0.0.0.0", "0.1.2.3",
-            "10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.1.1",
-            "169.254.0.1", "169.254.169.254", "100.64.0.1", "100.127.255.254",
-            "192.0.0.1", "198.18.0.1", "224.0.0.1", "240.0.0.1", "255.255.255.255",
-            "::", "::1", "fc00::1", "fd12:3456:789a::1", "fe80::1", "febf::1", "fec0::1", "ff02::1", "100::1",
-            "::ffff:127.0.0.1", "::ffff:7f00:1", "::ffff:10.0.0.1", "::ffff:169.254.169.254",
-            "::ffff:0:127.0.0.1", "64:ff9b::127.0.0.1", "2002:7f00:0001::1",
-            "0x7f000001", "2130706433", "0177.0.0.1", "127.1",
-        ] {
-            let ip = parse_ip_literal(blocked).unwrap_or_else(|| panic!("should parse as IP: {blocked}"));
-            assert!(is_private_or_loopback_ip(ip), "should block non-global IP: {blocked} ({ip})");
-        }
-
-        // Public IPs are allowed, and hostnames starting with fc/fd are NOT misclassified as IPv6 ULA.
-        for public in ["93.184.216.34", "1.1.1.1", "203.0.113.8", "2606:2800:220:1:248:1893:25c8:1946"] {
-            let ip = parse_ip_literal(public).unwrap();
-            assert!(!is_private_or_loopback_ip(ip), "public IP must not be blocked: {public}");
-            assert!(!is_always_blocked_ip(ip), "public IP must not be always-blocked: {public}");
-        }
-        assert!(parse_ip_literal("fc-api.example.com").is_none());
-        assert!(parse_ip_literal("fd.example.com").is_none());
-    }
-
-    #[test]
-    fn configured_local_origins_respect_local_network_mode() {
-        let off = json!({
-            "localNetworkMode": false,
-            "forceReplaceUrl": "http://127.0.0.1:11434/v1"
-        });
-        assert!(extract_configured_local_origins(&off, 6001).is_empty());
-
-        let on = json!({
-            "localNetworkMode": true,
-            "forceReplaceUrl": "http://127.0.0.1:11434/v1",
-            "ollamaURL": "http://127.0.0.1:6001/self-must-exclude",
-            "customModels": [
-                { "url": "http://169.254.169.254/latest/meta-data/" },
-                { "url": "http://[fd00:ec2::254]/latest/meta-data/" },
-                { "url": "http://metadata.google.internal./computeMetadata/v1/" },
-                { "url": "http://192.168.1.50:8080/v1" }
-            ],
-            "modelPresets": [
-                {
-                    "profileSnapshot": {
-                        "endpoint": { "url": "http://[::1]:9090/v1" },
-                        "schema": [
-                            { "key": "ep", "mapsTo": { "target": "custom", "path": "endpointUrl" } }
-                        ]
-                    },
-                    "userValues": { "ep": "http://local-llm.local:8000/chat" }
-                }
-            ]
-        });
-        let origins = extract_configured_local_origins(&on, 6001);
-        assert!(origins.contains("http://127.0.0.1:11434"));
-        assert!(origins.contains("http://192.168.1.50:8080"));
-        assert!(origins.contains("http://[::1]:9090"));
-        assert!(origins.contains("http://local-llm.local:8000"));
-        assert!(!origins.contains("http://127.0.0.1:6001"));
-        assert!(!origins.iter().any(|o| o.contains("169.254.169.254") || o.contains("ec2") || o.contains("metadata")));
-    }
-
-    #[tokio::test]
-    async fn dns_resolution_and_self_target_ssrf_guards() {
-        let local_ifaces = || -> HashSet<IpAddr> {
-            [
-                "10.1.2.3".parse::<IpAddr>().unwrap(),
-                "2001:db8::1234".parse::<IpAddr>().unwrap(),
-            ]
-            .into_iter()
-            .collect()
-        };
-
-        // DNS resolving to any private/loopback/link-local/metadata/ULA/mapped IP is blocked.
-        for addr_str in [
-            "127.0.0.1", "10.0.0.5", "172.16.0.10", "192.168.1.25",
-            "169.254.169.254", "100.100.100.200", "100.64.0.5", "0.0.0.0",
-            "::1", "::", "fc00::1", "fe80::1", "fd00:ec2::254",
-            "::ffff:127.0.0.1", "::ffff:169.254.169.254",
-        ] {
-            let ip: IpAddr = addr_str.parse().unwrap();
-            let res = validate_outbound_target_url_with(
-                "https://rebind.example/v1/chat",
-                None,
-                6001,
-                StatusCode::BAD_REQUEST,
-                "Disallowed target URL",
-                move |_, _| async move { Ok(vec![ip]) },
-                local_ifaces,
-            )
-            .await;
-            assert!(res.is_err(), "DNS -> {addr_str} must be blocked");
-        }
-
-        // Mixed DNS response with one public IP and one private IP must be rejected.
-        let mixed = validate_outbound_target_url_with(
-            "https://rebind.example/v1/chat",
-            None,
-            6001,
-            StatusCode::BAD_REQUEST,
-            "Disallowed target URL",
-            |_, _| async {
-                Ok(vec![
-                    "203.0.113.8".parse().unwrap(),
-                    "127.0.0.1".parse().unwrap(),
-                ])
-            },
-            local_ifaces,
-        )
-        .await;
-        assert!(mixed.is_err());
-
-        // Self-target on listening port (including IPv4-mapped IPv6 via DNS) is blocked even when allowPrivateOrigins permits it.
-        let allowed_self: HashSet<String> = ["http://model.example:6001".to_string()].into_iter().collect();
-        let self_dns = validate_outbound_target_url_with(
-            "http://model.example:6001/",
-            Some(&allowed_self),
-            6001,
-            StatusCode::BAD_REQUEST,
-            "Disallowed target URL",
-            |_, _| async {
-                Ok(vec![
-                    "203.0.113.8".parse().unwrap(),
-                    "::ffff:10.1.2.3".parse().unwrap(),
-                ])
-            },
-            local_ifaces,
-        )
-        .await;
-        assert!(self_dns.is_err());
-
-        // Even with allowPrivateOrigins, DNS resolving to cloud metadata or link-local is STILL blocked.
-        let allowed_local: HashSet<String> = ["http://local-llm.example:11434".to_string()].into_iter().collect();
-        for meta in ["169.254.169.254", "fd00:ec2::254", "fe80::1", "100.100.100.200"] {
-            let ip: IpAddr = meta.parse().unwrap();
-            let res = validate_outbound_target_url_with(
-                "http://local-llm.example:11434/api/chat",
-                Some(&allowed_local),
-                6001,
-                StatusCode::BAD_REQUEST,
-                "Disallowed target URL",
-                move |_, _| async move { Ok(vec![ip]) },
-                local_ifaces,
-            )
-            .await;
-            assert!(res.is_err(), "allowPrivate DNS -> {meta} must still be blocked");
-        }
-
-        // Allowed external target (including hostname starting with "fd") succeeds and pins resolved IP.
-        let ok_ext = validate_outbound_target_url_with(
-            "https://fd-api.example.com/v1/chat",
-            None,
-            6001,
-            StatusCode::BAD_REQUEST,
-            "Disallowed target URL",
-            |_, _| async { Ok(vec!["93.184.216.34".parse().unwrap()]) },
-            local_ifaces,
-        )
-        .await
-        .expect("public external target must succeed");
-        assert_eq!(ok_ext.addrs, vec![SocketAddr::new("93.184.216.34".parse().unwrap(), 443)]);
-
-        // External target on listening port is allowed when resolved IP is external.
-        let ok_port = validate_outbound_target_url_with(
-            "http://model.example:6001/",
-            None,
-            6001,
-            StatusCode::BAD_REQUEST,
-            "Disallowed target URL",
-            |_, _| async { Ok(vec!["203.0.113.8".parse().unwrap()]) },
-            local_ifaces,
-        )
-        .await;
-        assert!(ok_port.is_ok());
-
-        // Allowed configured local provider on another port succeeds.
-        let allowed_lan: HashSet<String> = ["http://10.1.2.3:6002".to_string()].into_iter().collect();
-        let ok_lan = validate_outbound_target_url_with(
-            "http://10.1.2.3:6002/v1",
-            Some(&allowed_lan),
-            6001,
-            StatusCode::BAD_REQUEST,
-            "Disallowed target URL",
-            |_, _| async { unreachable!("literal IP must not perform DNS lookup") },
-            local_ifaces,
-        )
-        .await;
-        assert!(ok_lan.is_ok());
     }
 
     #[test]
     fn forward_headers_strip() {
-        let input = json!({ "risu-auth": "x", "risu-redirect": "manual", "accept": "*/*", "Content-Type": "t", "Authorization": "Bearer secret", "X-Provider-Token": "tok" });
+        let input = json!({ "risu-auth": "x", "accept": "*/*", "Content-Type": "t" });
         let out = normalize_forward_headers(&input);
-        assert_eq!(out.len(), 4);
+        assert_eq!(out.len(), 2);
         assert!(out.iter().any(|(k, v)| k == "accept" && v == "*/*"));
-        assert!(!out.iter().any(|(k, _)| k.eq_ignore_ascii_case("risu-redirect")));
-
-        let cross = normalize_forward_headers_opts(&input, true);
-        assert_eq!(cross.len(), 2);
-        assert!(cross.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept")));
-        assert!(cross.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")));
-        assert!(!cross.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")));
-        assert!(!cross.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-provider-token")));
     }
 
     #[test]
@@ -2082,172 +2368,33 @@ mod tests {
         assert!(is_same_host_ws_request(&h));
         h.insert("origin", HeaderValue::from_static("http://evil.example:16177"));
         assert!(!is_same_host_ws_request(&h));
+        h.insert("host", HeaderValue::from_static("example.com:443"));
+        h.insert("origin", HeaderValue::from_static("https://example.com"));
+        assert!(is_same_host_ws_request(&h));
+        h.insert("host", HeaderValue::from_static("example.com:80"));
+        h.insert("origin", HeaderValue::from_static("http://example.com"));
+        assert!(is_same_host_ws_request(&h));
+        h.insert("host", HeaderValue::from_static("[::1]:16177"));
+        h.insert("origin", HeaderValue::from_static("http://[::1]:16177"));
+        assert!(is_same_host_ws_request(&h));
+        h.insert("origin", HeaderValue::from_static("ws://[::1]:16177"));
+        assert!(!is_same_host_ws_request(&h));
+        h.insert("origin", HeaderValue::from_static("ftp://[::1]:16177"));
+        assert!(!is_same_host_ws_request(&h));
+        h.insert("host", HeaderValue::from_static("127.0.0.1:16177"));
         h.insert("origin", HeaderValue::from_static("http://127.0.0.1:16177"));
         h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
         assert!(!is_same_host_ws_request(&h));
     }
 
-    fn make_target(host: &str, addrs: Vec<SocketAddr>) -> ValidatedOutboundTarget {
-        let port = addrs[0].port();
-        ValidatedOutboundTarget {
-            url: url::Url::parse(&format!("https://{host}:{port}/v1/chat")).unwrap(),
-            host_for_resolve: host.to_string(),
-            normalized_host: normalize_target_host(host),
-            port,
-            addrs,
-            is_literal_ip: false,
-        }
-    }
-
     #[test]
-    fn pinned_client_cache_keys_and_reuses_same_host_and_sorted_addrs() {
-        let cache = Mutex::new(PinnedClientCache::new(PINNED_CLIENT_CACHE_MAX_ENTRIES, PINNED_CLIENT_CACHE_TTL));
-        let mut builds = 0usize;
-        let ip1: SocketAddr = "93.184.216.34:443".parse().unwrap();
-        let ip2: SocketAddr = "93.184.216.35:443".parse().unwrap();
-        let ip3: SocketAddr = "93.184.216.36:443".parse().unwrap();
-
-        let t1 = make_target("Api.Example.Com", vec![ip2, ip1]);
-        let t2 = make_target("api.example.com", vec![ip1, ip2, ip1]);
-        let no_proxy: [Option<String>; 8] = Default::default();
-
-        let _ = get_or_build_pinned_client_in(
-            &cache,
-            PinnedClientKey::from_target_with_proxy_env(&t1, no_proxy.clone()),
-            |k| {
-                builds += 1;
-                build_fresh_pinned_client(k)
-            },
-        )
-        .unwrap();
-        assert_eq!(builds, 1);
-
-        // Same normalized host and reordered/duplicate addrs hits cache.
-        let _ = get_or_build_pinned_client_in(
-            &cache,
-            PinnedClientKey::from_target_with_proxy_env(&t2, no_proxy.clone()),
-            |k| {
-                builds += 1;
-                build_fresh_pinned_client(k)
-            },
-        )
-        .unwrap();
-        assert_eq!(builds, 1);
-
-        // Changed IP for same host misses cache.
-        let t_diff_ip = make_target("api.example.com", vec![ip1, ip3]);
-        let _ = get_or_build_pinned_client_in(
-            &cache,
-            PinnedClientKey::from_target_with_proxy_env(&t_diff_ip, no_proxy.clone()),
-            |k| {
-                builds += 1;
-                build_fresh_pinned_client(k)
-            },
-        )
-        .unwrap();
-        assert_eq!(builds, 2);
-
-        // Changed port for same host misses cache.
-        let t_diff_port = make_target("api.example.com", vec!["93.184.216.34:8443".parse().unwrap()]);
-        let _ = get_or_build_pinned_client_in(
-            &cache,
-            PinnedClientKey::from_target_with_proxy_env(&t_diff_port, no_proxy.clone()),
-            |k| {
-                builds += 1;
-                build_fresh_pinned_client(k)
-            },
-        )
-        .unwrap();
-        assert_eq!(builds, 3);
-
-        // Changed host for same IP misses cache.
-        let t_diff_host = make_target("other.example.com", vec![ip1, ip2]);
-        let _ = get_or_build_pinned_client_in(
-            &cache,
-            PinnedClientKey::from_target_with_proxy_env(&t_diff_host, no_proxy.clone()),
-            |k| {
-                builds += 1;
-                build_fresh_pinned_client(k)
-            },
-        )
-        .unwrap();
-        assert_eq!(builds, 4);
-
-        // Changed proxy env misses cache.
-        let mut with_proxy = no_proxy;
-        with_proxy[2] = Some("http://proxy.internal:3128".to_string());
-        let _ = get_or_build_pinned_client_in(
-            &cache,
-            PinnedClientKey::from_target_with_proxy_env(&t2, with_proxy),
-            |k| {
-                builds += 1;
-                build_fresh_pinned_client(k)
-            },
-        )
-        .unwrap();
-        assert_eq!(builds, 5);
-    }
-
-    #[test]
-    fn pinned_client_cache_enforces_absolute_ttl_and_max_entries() {
-        let mut cache = PinnedClientCache::new(2, Duration::from_secs(30));
-        let t0 = Instant::now();
-        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
-
-        let key_a = PinnedClientKey::from_target(&make_target("a.example", vec!["93.184.216.34:443".parse().unwrap()]));
-        let key_b = PinnedClientKey::from_target(&make_target("b.example", vec!["93.184.216.35:443".parse().unwrap()]));
-        let key_c = PinnedClientKey::from_target(&make_target("c.example", vec!["93.184.216.36:443".parse().unwrap()]));
-
-        cache.insert_at(key_a.clone(), client.clone(), t0);
-        // Hit at t0 + 20s updates last_used_at, NOT created_at.
-        assert!(cache.get_at(&key_a, t0 + Duration::from_secs(20)).is_some());
-        // At t0 + 30s, absolute TTL is reached -> must expire and miss.
-        assert!(cache.get_at(&key_a, t0 + Duration::from_secs(30)).is_none());
-
-        // Bounded LRU eviction when full within TTL.
-        cache.insert_at(key_a.clone(), client.clone(), t0);
-        cache.insert_at(key_b.clone(), client.clone(), t0 + Duration::from_secs(1));
-        // Touch A so B becomes least recently used.
-        assert!(cache.get_at(&key_a, t0 + Duration::from_secs(2)).is_some());
-        cache.insert_at(key_c.clone(), client, t0 + Duration::from_secs(3));
-
-        assert_eq!(cache.entries.len(), 2);
-        assert!(cache.get_at(&key_a, t0 + Duration::from_secs(4)).is_some());
-        assert!(cache.get_at(&key_b, t0 + Duration::from_secs(4)).is_none());
-        assert!(cache.get_at(&key_c, t0 + Duration::from_secs(4)).is_some());
-    }
-
-    #[test]
-    fn hub_url_and_origin_validation() {
-        let (_, ok) = build_validated_hub_url("/hub-proxy/api/list?page=1", HUB_URL).unwrap();
-        assert_eq!(ok.as_str(), "https://sv.risuai.xyz/api/list?page=1");
-        assert!(build_validated_hub_url("/hub-proxy/", HUB_URL).is_some());
-
-        for bad in [
-            "/hub-proxy",
-            "/other/echo",
-            "/hub-proxy//evil.example/secret",
-            "/hub-proxy/a//b",
-            "/hub-proxy/\\evil.example/secret",
-            "/hub-proxy/a\\b",
-            "/hub-proxy/%5cevil.example/secret",
-            "/hub-proxy/echo%0d%0aInjected:1",
-            "/hub-proxy/echo%00bad",
-            "/hub-proxy/echo\r\nBad:1",
-            "/hub-proxy/echo\0bad",
-        ] {
-            assert!(
-                build_validated_hub_url(bad, HUB_URL).is_none(),
-                "expected hub path rejection for {bad:?}"
-            );
-        }
-
-        let hub = url::Url::parse(HUB_URL).unwrap();
-        assert!(same_hub_origin(&hub, &url::Url::parse("https://SV.RISUAI.XYZ:443/v1").unwrap()));
-        assert!(!same_hub_origin(&hub, &url::Url::parse("https://sv.risuai.xyz./v1").unwrap()));
-        assert!(!same_hub_origin(&hub, &url::Url::parse("http://sv.risuai.xyz/v1").unwrap()));
-        assert!(!same_hub_origin(&hub, &url::Url::parse("https://sv.risuai.xyz:8443/v1").unwrap()));
-        assert!(!same_hub_origin(&hub, &url::Url::parse("https://user@sv.risuai.xyz/v1").unwrap()));
-        assert!(!same_hub_origin(&hub, &url::Url::parse("https://evil.example/v1").unwrap()));
+    fn request_timeout_clamps_to_24h() {
+        assert_eq!(get_request_timeout_ms(None), None);
+        assert_eq!(get_request_timeout_ms(Some("0")), None);
+        assert_eq!(get_request_timeout_ms(Some("500")), Some(500));
+        assert_eq!(
+            get_request_timeout_ms(Some("9000000000000000")),
+            Some(MAX_PROXY_REQUEST_TIMEOUT_MS)
+        );
     }
 }

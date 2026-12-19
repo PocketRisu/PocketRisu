@@ -9,6 +9,15 @@ info()  { printf '\033[1;34m[INFO]\033[0m  %s\n' "$*"; }
 warn()  { printf '\033[1;33m[WARN]\033[0m  %s\n' "$*"; }
 error() { printf '\033[1;31m[ERROR]\033[0m %s\n' "$*"; exit 1; }
 
+# Read interactive prompt responses from /dev/tty so `curl ... | bash` works.
+read_tty_answer() {
+    local val=""
+    if [ -r /dev/tty ]; then
+        { read -r val </dev/tty; } 2>/dev/null || val=""
+    fi
+    printf '%s' "$val"
+}
+
 # ── Prerequisites ──────────────────────────────────────────────────────────────
 
 command -v node >/dev/null 2>&1 || error "Node.js is not installed. Please install Node.js 22.12+ first: https://nodejs.org/"
@@ -22,7 +31,7 @@ fi
 
 if ! command -v pnpm >/dev/null 2>&1; then
     info "Installing pnpm..."
-    npm install -g pnpm
+    npm install -g pnpm@10.34.1
 fi
 
 command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || error "curl or wget is required."
@@ -87,7 +96,7 @@ if [ -e "$KEEP_PATH" ]; then
 elif [ -d "$INSTALL_DIR" ]; then
     warn "$INSTALL_DIR already exists."
     printf "Overwrite? (existing save/ and backups/ data will be preserved) [y/N]: "
-    read -r answer
+    answer="$(read_tty_answer)"
     [ "$answer" = "y" ] || [ "$answer" = "Y" ] || error "Aborted."
 
     KEEP_DIR="$KEEP_PATH"
@@ -145,7 +154,7 @@ echo "$TAG" > "$INSTALL_DIR/.installed-version"
 # ── Optional: install cloudflared for remote access ──────────────────────────
 if ! command -v cloudflared >/dev/null 2>&1; then
     printf "Install cloudflared for remote access? [y/N]: "
-    read -r cfanswer
+    cfanswer="$(read_tty_answer)"
     if [ "$cfanswer" = "y" ] || [ "$cfanswer" = "Y" ]; then
         CF_OS=$(uname -s | tr '[:upper:]' '[:lower:]')
         CF_ARCH_RAW=$(uname -m)
@@ -201,5 +210,6 @@ echo ""
 echo "  Then open http://localhost:$PORT in your browser."
 echo ""
 echo "  To update later:"
-echo "    cd $INSTALL_DIR && ./update.sh"
+echo "    Re-run this installer (your save/ and backups/ data will be preserved),"
+echo "    or download the latest release manually from https://github.com/$REPO/releases/latest"
 echo ""

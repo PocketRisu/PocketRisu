@@ -1,12 +1,12 @@
-//! Path confinement, identifier validation, and symlink/traversal guards
-//! mirroring Node PR #61 (`server/node/utils.cjs` & `server/node/server.cjs`).
+//! Path confinement, identifier validation, filesystem helpers, and
+//! symlink/traversal guards shared across backup, inlay, migration, and model-job routes.
 
 use serde_json::Value;
 use std::ffi::OsString;
 use std::fs::Metadata;
 use std::path::{Component, Path, PathBuf};
 
-const MANAGED_BACKUP_PATH_ROOTS: &[&str] = &[
+pub const MANAGED_ROOT_SEGMENTS: &[&str] = &[
     "server",
     "dist",
     "scripts",
@@ -17,9 +17,34 @@ const MANAGED_BACKUP_PATH_ROOTS: &[&str] = &[
 ];
 
 #[cfg(not(windows))]
+const POSIX_TEMP_ROOTS: &[&str] = &[
+    "/var/folders",
+    "/private/var/folders",
+    "/var/tmp",
+    "/private/var/tmp",
+    "/tmp",
+    "/private/tmp",
+];
+
+#[cfg(not(windows))]
 const POSIX_RESTRICTED_SYSTEM_DIRS: &[&str] = &[
-    "/etc", "/proc", "/sys", "/dev", "/bin", "/sbin", "/usr", "/lib", "/lib64", "/boot", "/root",
-    "/System", "/Library",
+    "/etc",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/bin",
+    "/sbin",
+    "/usr",
+    "/lib",
+    "/lib64",
+    "/boot",
+    "/root",
+    "/var",
+    "/System",
+    "/Library",
+    "/Applications",
+    "/private/etc",
+    "/private/var",
 ];
 
 /// Validate an identifier (e.g. model job id) matches `[A-Za-z0-9_-]+` with
@@ -30,6 +55,12 @@ pub fn is_safe_identifier(value: &str, max_len: usize) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// True when `raw` contains ASCII/Unicode control characters (including NUL, CR, LF)
+/// or any `..` path segment.
+pub fn has_unsafe_path_chars(raw: &str) -> bool {
+    raw.chars().any(|c| c.is_control()) || raw.split(['/', '\\']).any(|seg| seg == "..")
 }
 
 /// Strip Windows verbatim prefixes (`\\?\` or `\\?\UNC\`) produced by
@@ -58,6 +89,26 @@ fn contains_nul(path: &Path) -> bool {
 
 fn is_empty_path(path: &Path) -> bool {
     path.as_os_str().is_empty()
+}
+
+/// Lexically collapse `.` and `..` components without touching the filesystem.
+pub fn normalize_lexical(path: &Path) -> PathBuf {
+    let stripped = strip_windows_verbatim(path.to_path_buf());
+    let mut out = PathBuf::new();
+    for comp in stripped.components() {
+        match comp {
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !stripped.is_absolute() {
+                    out.push(comp);
+                }
+            }
+            Component::CurDir => {}
+            _ => out.push(comp),
+        }
+    }
+    out
 }
 
 /// Lexically normalize `target` against `base` (collapsing `.` and `..` without
@@ -188,6 +239,10 @@ pub fn resolve_real_ancestor_path(target: &Path) -> std::io::Result<PathBuf> {
     Ok(cur)
 }
 
+fn resolve_real_ancestor_best_effort(path: &Path) -> PathBuf {
+    resolve_real_ancestor_path(path).unwrap_or_else(|_| normalize_lexical(path))
+}
+
 fn normalized_components(path: &Path) -> Option<Vec<OsString>> {
     if is_empty_path(path) || contains_nul(path) {
         return None;
@@ -216,6 +271,13 @@ pub fn paths_equal(a: &Path, b: &Path) -> bool {
     }
 }
 
+pub fn same_real_path(a: &Path, b: &Path) -> bool {
+    paths_equal(
+        &resolve_real_ancestor_best_effort(a),
+        &resolve_real_ancestor_best_effort(b),
+    )
+}
+
 /// Component-level path containment check mirroring Node `hasPathBoundary`.
 pub fn has_path_boundary(root: &Path, target: &Path, allow_equal: bool) -> bool {
     let Some(root_comps) = normalized_components(root) else {
@@ -234,6 +296,14 @@ pub fn has_path_boundary(root: &Path, target: &Path, allow_equal: bool) -> bool 
         return allow_equal;
     }
     true
+}
+
+/// True when `a` and `b` refer to the same directory or one is an ancestor of
+/// the other (after resolving real ancestors to defeat symlink/.. aliases).
+pub fn paths_overlap(a: &Path, b: &Path) -> bool {
+    let ra = resolve_real_ancestor_best_effort(a);
+    let rb = resolve_real_ancestor_best_effort(b);
+    has_path_boundary(&ra, &rb, true) || has_path_boundary(&rb, &ra, true)
 }
 
 /// Check that `target_path` is strictly inside (or equal to when `allow_equal`)
@@ -281,6 +351,7 @@ pub fn resolve_path_inside_dir(root_dir: &Path, segment: &str) -> Result<PathBuf
         || segment == "."
         || segment == ".."
         || segment.contains("..")
+        || has_unsafe_path_chars(segment)
     {
         return Err("Invalid path segment");
     }
@@ -293,7 +364,9 @@ pub fn resolve_path_inside_dir(root_dir: &Path, segment: &str) -> Result<PathBuf
     Ok(candidate)
 }
 
-/// Reject filesystem roots (`/`, `C:\`) and OS system directories.
+/// Reject filesystem roots (`/`, `C:\`) and OS system directories, while
+/// permitting subdirectories inside standard OS temp roots (e.g. macOS
+/// `/var/folders/...`, `/private/var/folders/...`, `/tmp/...`, `/var/tmp/...`).
 pub fn is_restricted_system_dir(abs_path: &Path) -> bool {
     if is_empty_path(abs_path) || contains_nul(abs_path) {
         return true;
@@ -332,6 +405,22 @@ pub fn is_restricted_system_dir(abs_path: &Path) -> bool {
         }
         #[cfg(not(windows))]
         {
+            // Temp roots themselves are blocked, but subdirectories inside them
+            // (such as macOS /private/var/folders/... or /tmp/...) are allowed.
+            let mut in_temp_subdir = false;
+            for temp_root in POSIX_TEMP_ROOTS {
+                let tr = Path::new(temp_root);
+                if paths_equal(tr, &candidate) {
+                    return true;
+                }
+                if has_path_boundary(tr, &candidate, false) {
+                    in_temp_subdir = true;
+                    break;
+                }
+            }
+            if in_temp_subdir {
+                continue;
+            }
             for blocked_str in POSIX_RESTRICTED_SYSTEM_DIRS {
                 let blocked = Path::new(blocked_str);
                 if has_path_boundary(blocked, &candidate, true) {
@@ -365,7 +454,7 @@ fn check_managed_pair(root: &Path, target: &Path) -> bool {
         return true;
     };
     let lower = first.to_string_lossy().to_lowercase();
-    MANAGED_BACKUP_PATH_ROOTS.contains(&lower.as_str())
+    MANAGED_ROOT_SEGMENTS.contains(&lower.as_str())
 }
 
 pub fn is_managed_backup_path(
@@ -398,13 +487,68 @@ pub fn is_managed_backup_path(
     false
 }
 
+/// Allows exact `default_inlay_dir` (`save/inlays`), while still rejecting the
+/// app root, managed app folders, `save/` itself, and any other `save/*` path.
+pub fn is_managed_inlay_path(
+    server_root: &Path,
+    target: &Path,
+    default_inlay_dir: &Path,
+    save_dir: Option<&Path>,
+) -> bool {
+    if paths_equal(target, default_inlay_dir) || same_real_path(target, default_inlay_dir) {
+        return false;
+    }
+    is_managed_backup_path(target, server_root, save_dir)
+}
+
+/// On macOS, `/tmp` -> `/private/tmp` and `/var` -> `/private/var` are OS-level
+/// symlinks. Expand a trusted root (such as `server_root`, `save_dir`, or an
+/// allowlisted env root) with its canonical real path and `/private` <-> non-`/private`
+/// alias ONLY when the alias resolves to the same real directory.
+fn trusted_root_aliases(root: &Path) -> Vec<PathBuf> {
+    let mut out = vec![root.to_path_buf()];
+    let push_unique = |list: &mut Vec<PathBuf>, p: PathBuf| {
+        if !list.iter().any(|existing| paths_equal(existing, &p)) {
+            list.push(p);
+        }
+    };
+    if let Ok(real) = resolve_real_ancestor_path(root) {
+        push_unique(&mut out, real.clone());
+        #[cfg(target_os = "macos")]
+        {
+            let real_str = real.to_string_lossy();
+            for (priv_prefix, pub_prefix) in [("/private/tmp", "/tmp"), ("/private/var", "/var")] {
+                if let Some(rest) = real_str.strip_prefix(priv_prefix) {
+                    if rest.is_empty() || rest.starts_with('/') {
+                        let alias = PathBuf::from(format!("{pub_prefix}{rest}"));
+                        if resolve_real_ancestor_path(&alias)
+                            .is_ok_and(|r| paths_equal(&r, &real))
+                        {
+                            push_unique(&mut out, alias);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn get_allowed_backup_roots(
     server_root: &Path,
     extra_roots_env: Option<&str>,
 ) -> Vec<PathBuf> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let resolved_server_root = lexical_resolve(&cwd, server_root);
-    let mut roots = vec![resolved_server_root];
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push_root = |p: PathBuf| {
+        for alias in trusted_root_aliases(&p) {
+            if !roots.iter().any(|r| paths_equal(r, &alias)) {
+                roots.push(alias);
+            }
+        }
+    };
+    push_root(resolved_server_root);
     if let Some(raw) = extra_roots_env {
         let trimmed_all = raw.trim();
         if !trimmed_all.is_empty() {
@@ -412,9 +556,7 @@ pub fn get_allowed_backup_roots(
             for entry in trimmed_all.split(delimiter) {
                 let trimmed = entry.trim();
                 if trimmed.is_empty()
-                    || trimmed.contains('\0')
-                    || trimmed.contains('\r')
-                    || trimmed.contains('\n')
+                    || trimmed.chars().any(|c| c.is_control())
                 {
                     continue;
                 }
@@ -426,9 +568,7 @@ pub fn get_allowed_backup_roots(
                 if is_restricted_system_dir(&resolved) {
                     continue;
                 }
-                if !roots.iter().any(|r| paths_equal(r, &resolved)) {
-                    roots.push(resolved);
-                }
+                push_root(resolved);
             }
         }
     }
@@ -451,12 +591,12 @@ pub fn validate_inlay_dir_path(
     extra_roots_env: Option<&str>,
     save_dir: &Path,
 ) -> Result<(PathBuf, PathBuf), String> {
+    if raw_path.chars().any(|c| c.is_control()) {
+        return Err("Invalid inlay path".into());
+    }
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return Err("Path required".into());
-    }
-    if trimmed.contains('\0') || trimmed.contains('\r') || trimmed.contains('\n') {
-        return Err("Invalid inlay path".into());
     }
     let raw_as_path = Path::new(trimmed);
     if !raw_as_path.is_absolute() {
@@ -472,16 +612,12 @@ pub fn validate_inlay_dir_path(
     let candidate = lexical_resolve(&cwd, raw_as_path);
 
     // Case 1: equal to default_inlay_dir (save/inlays)
-    if paths_equal(&candidate, &resolved_default) {
-        return Ok((candidate, resolved_default.clone()));
+    if paths_equal(&candidate, &resolved_default) || same_real_path(&candidate, &resolved_default) {
+        return Ok((candidate, resolved_default));
     }
 
-    // Reject managed app folders (unless equal to default_inlay_dir — already checked
-    // above). The default_inlay_dir is always save/inlays, so the save_dir
-    // boundary check in is_managed_backup_path must not reject it.
-    if !paths_equal(&candidate, &resolved_default)
-        && is_managed_backup_path(&candidate, &resolved_server_root, Some(save_dir))
-    {
+    // Reject managed app folders (unless equal to default_inlay_dir — already checked above).
+    if is_managed_backup_path(&candidate, &resolved_server_root, Some(save_dir)) {
         return Err(
             "Inlay path cannot be inside PocketRisu app files. Choose a separate folder such as data/inlays."
                 .into(),
@@ -492,7 +628,7 @@ pub fn validate_inlay_dir_path(
     }
 
     for root in get_allowed_inlay_roots(&resolved_server_root, extra_roots_env) {
-        let allow_equal = !paths_equal(&root, &resolved_server_root);
+        let allow_equal = !same_real_path(&root, &resolved_server_root);
         if !has_path_boundary(&root, &candidate, allow_equal) {
             continue;
         }
@@ -523,12 +659,12 @@ pub fn validate_backup_dir_path(
     extra_roots_env: Option<&str>,
     save_dir: Option<&Path>,
 ) -> Result<(PathBuf, PathBuf), String> {
+    if raw_path.chars().any(|c| c.is_control()) {
+        return Err("Invalid backup path".into());
+    }
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return Err("Path required".into());
-    }
-    if trimmed.contains('\0') || trimmed.contains('\r') || trimmed.contains('\n') {
-        return Err("Invalid backup path".into());
     }
     let raw_as_path = Path::new(trimmed);
     if !raw_as_path.is_absolute() {
@@ -543,7 +679,7 @@ pub fn validate_backup_dir_path(
     let candidate = lexical_resolve(&cwd, raw_as_path);
 
     for root in get_allowed_backup_roots(&resolved_server_root, extra_roots_env) {
-        let allow_equal = !paths_equal(&root, &resolved_server_root);
+        let allow_equal = !same_real_path(&root, &resolved_server_root);
         if !has_path_boundary(&root, &candidate, allow_equal) {
             continue;
         }
@@ -590,6 +726,7 @@ pub fn resolve_existing_regular_file_in_dir(
         || filename.contains('\\')
         || filename == "."
         || filename == ".."
+        || has_unsafe_path_chars(filename)
     {
         return Err("Invalid filename");
     }
@@ -624,7 +761,7 @@ pub fn resolve_allowed_migration_dir(
     let trimmed = match raw_path {
         None | Some(Value::Null) => return Ok(save_dir.to_path_buf()),
         Some(Value::String(s)) => {
-            if s.contains('\0') || s.contains('\r') || s.contains('\n') {
+            if s.chars().any(|c| c.is_control()) {
                 return Err("Directory path is outside allowed server root");
             }
             let t = s.trim();
@@ -639,12 +776,62 @@ pub fn resolve_allowed_migration_dir(
     let resolved_root = lexical_resolve(&cwd, server_root);
     let resolved_save = lexical_resolve(&cwd, save_dir);
     let candidate = lexical_resolve(&resolved_root, Path::new(trimmed));
-    if is_path_inside_dir(&resolved_root, &candidate, true, true)
-        || is_path_inside_dir(&resolved_save, &candidate, true, true)
-    {
+    let allowed = trusted_root_aliases(&resolved_root)
+        .into_iter()
+        .chain(trusted_root_aliases(&resolved_save))
+        .any(|root_alias| is_path_inside_dir(&root_alias, &candidate, true, true));
+    if allowed {
         Ok(candidate)
     } else {
         Err("Directory path is outside allowed server root")
+    }
+}
+
+#[cfg(unix)]
+fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut cur = normalize_lexical(path);
+    loop {
+        if cur.exists() {
+            return Some(cur);
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
+pub fn same_filesystem(a: &Path, b: &Path) -> bool {
+    if paths_equal(a, b) || same_real_path(a, b) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (Some(ea), Some(eb)) = (nearest_existing_ancestor(a), nearest_existing_ancestor(b)) else {
+            return false;
+        };
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(ea), std::fs::metadata(eb)) {
+            return ma.dev() == mb.dev();
+        }
+        false
+    }
+    #[cfg(windows)]
+    {
+        let ra = resolve_real_ancestor_best_effort(a);
+        let rb = resolve_real_ancestor_best_effort(b);
+        let pa = ra.components().next();
+        let pb = rb.components().next();
+        match (pa, pb) {
+            (Some(Component::Prefix(a)), Some(Component::Prefix(b))) => {
+                a.as_os_str().to_string_lossy().to_ascii_lowercase()
+                    == b.as_os_str().to_string_lossy().to_ascii_lowercase()
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
     }
 }
 
@@ -695,7 +882,7 @@ mod tests {
     }
 
     #[test]
-    fn identifier_validation_matches_node() {
+    fn identifier_and_unsafe_chars_validation() {
         assert!(is_safe_identifier("job_123-abc", 128));
         assert!(is_safe_identifier(&uuid::Uuid::new_v4().to_string(), 128));
         assert!(!is_safe_identifier("", 128));
@@ -706,6 +893,10 @@ mod tests {
         assert!(!is_safe_identifier("a\0b", 128));
         assert!(!is_safe_identifier(&"a".repeat(129), 128));
         assert!(is_safe_identifier(&"a".repeat(128), 128));
+
+        assert!(has_unsafe_path_chars("/a/../b"));
+        assert!(has_unsafe_path_chars("/a/b\0c"));
+        assert!(!has_unsafe_path_chars("/a/b-c/d"));
     }
 
     #[test]
@@ -744,7 +935,7 @@ mod tests {
     }
 
     #[test]
-    fn restricted_system_dirs_are_blocked() {
+    fn restricted_system_dirs_and_temp_subtrees() {
         #[cfg(windows)]
         {
             assert!(is_restricted_system_dir(Path::new(r"C:\")));
@@ -757,9 +948,29 @@ mod tests {
             assert!(is_restricted_system_dir(Path::new("/")));
             assert!(is_restricted_system_dir(Path::new("/etc")));
             assert!(is_restricted_system_dir(Path::new("/etc/sub")));
+            assert!(is_restricted_system_dir(Path::new("/var")));
+            assert!(is_restricted_system_dir(Path::new("/tmp")));
+            assert!(!is_restricted_system_dir(Path::new("/tmp/pocketrisu-test-inlays")));
         }
         let tmp = TempDir::new("safe-sys");
         assert!(!is_restricted_system_dir(&tmp.0.join("data").join("backups")));
+        assert!(same_filesystem(&tmp.0, &tmp.0.join("child-not-yet-created")));
+    }
+
+    #[test]
+    fn managed_and_overlap_checks() {
+        let root = TempDir::new("overlap");
+        let save = root.0.join("save");
+        let default_inlay = save.join("inlays");
+        std::fs::create_dir_all(&default_inlay).unwrap();
+        assert!(!is_managed_inlay_path(&root.0, &default_inlay, &default_inlay, Some(&save)));
+        assert!(is_managed_inlay_path(&root.0, &save, &default_inlay, Some(&save)));
+        assert!(is_managed_inlay_path(&root.0, &save.join("logs"), &default_inlay, Some(&save)));
+        assert!(is_managed_inlay_path(&root.0, &root.0.join("server").join("inlays"), &default_inlay, Some(&save)));
+        assert!(!is_managed_inlay_path(&root.0, &root.0.join("data").join("inlays"), &default_inlay, Some(&save)));
+        assert!(paths_overlap(&default_inlay, &default_inlay.join("sub")));
+        assert!(paths_overlap(&default_inlay.join("sub"), &default_inlay));
+        assert!(!paths_overlap(&root.0.join("inlays-a"), &root.0.join("inlays-b")));
     }
 
     #[test]
@@ -770,7 +981,6 @@ mod tests {
         let allowed_root = TempDir::new("allowed-root");
         let outside = TempDir::new("outside-root");
 
-        // Relative, traversal, NUL, managed dirs, system dirs, outside dirs fail.
         assert!(validate_backup_dir_path("relative/backups", &server_root.0, None, Some(&save_dir)).is_err());
         assert!(validate_backup_dir_path(
             &server_root.0.join("..").join("escaped").to_string_lossy(),
@@ -786,7 +996,7 @@ mod tests {
             Some(&save_dir),
         )
         .is_err());
-        for managed in MANAGED_BACKUP_PATH_ROOTS {
+        for managed in MANAGED_ROOT_SEGMENTS {
             let p = server_root.0.join(managed).join("backups");
             let err = validate_backup_dir_path(
                 &p.to_string_lossy(),
@@ -812,7 +1022,6 @@ mod tests {
         )
         .is_err());
 
-        // Safe folder inside server_root succeeds.
         let safe = server_root.0.join("data").join("backups");
         let (ok_path, ok_root) = validate_backup_dir_path(
             &safe.to_string_lossy(),
@@ -824,7 +1033,6 @@ mod tests {
         assert!(paths_equal(&ok_path, &safe));
         assert!(paths_equal(&ok_root, &server_root.0));
 
-        // POCKETRISU_ALLOWED_BACKUP_ROOTS allows itself and children, still rejects other outside.
         let env_val = allowed_root.0.to_string_lossy().into_owned();
         assert!(validate_backup_dir_path(
             &allowed_root.0.join("custom").to_string_lossy(),
@@ -841,7 +1049,6 @@ mod tests {
         )
         .is_err());
 
-        // Symlink / junction escape from inside server_root to outside is rejected.
         let link = server_root.0.join("escape-dir");
         if create_dir_link(&outside.0, &link) {
             assert!(validate_backup_dir_path(
@@ -856,7 +1063,6 @@ mod tests {
             panic!("POSIX symlink creation unexpectedly failed");
         }
 
-        // Broken symlink escape on Unix is also caught.
         #[cfg(unix)]
         {
             let broken_link = server_root.0.join("broken-escape");
@@ -880,7 +1086,6 @@ mod tests {
         let allowed_root = TempDir::new("inlay-allowed");
         let outside = TempDir::new("inlay-outside");
 
-        // Relative, traversal, NUL, managed dirs, system dirs, outside dirs fail.
         assert!(validate_inlay_dir_path("relative/inlays", &server_root.0, &default_inlay_dir, None, &save_dir).is_err());
         assert!(validate_inlay_dir_path(
             &server_root.0.join("..").join("escaped").to_string_lossy(),
@@ -890,9 +1095,8 @@ mod tests {
             &format!("{}/bad\0dir", server_root.0.display()),
             &server_root.0, &default_inlay_dir, None, &save_dir,
         ).is_err());
-        for managed in MANAGED_BACKUP_PATH_ROOTS {
+        for managed in MANAGED_ROOT_SEGMENTS {
             let p = server_root.0.join(managed).join("inlays");
-            // save/inlays is the default inlay dir — it should succeed
             if paths_equal(&p, &default_inlay_dir) {
                 assert!(validate_inlay_dir_path(
                     &p.to_string_lossy(),
@@ -915,7 +1119,6 @@ mod tests {
             &server_root.0, &default_inlay_dir, None, &save_dir,
         ).is_err());
 
-        // Safe folder inside server_root succeeds.
         let safe = server_root.0.join("data").join("inlays");
         let (ok_path, _) = validate_inlay_dir_path(
             &safe.to_string_lossy(),
@@ -923,14 +1126,12 @@ mod tests {
         ).unwrap();
         assert!(paths_equal(&ok_path, &safe));
 
-        // Default inlay dir (save/inlays) accepted.
         let (dflt, _) = validate_inlay_dir_path(
             &default_inlay_dir.to_string_lossy(),
             &server_root.0, &default_inlay_dir, None, &save_dir,
         ).unwrap();
         assert!(paths_equal(&dflt, &default_inlay_dir));
 
-        // POCKETRISU_ALLOWED_INLAY_ROOTS allows itself and children.
         let env_val = allowed_root.0.to_string_lossy().into_owned();
         assert!(validate_inlay_dir_path(
             &allowed_root.0.join("custom").to_string_lossy(),
@@ -941,7 +1142,6 @@ mod tests {
             &server_root.0, &default_inlay_dir, Some(&env_val), &save_dir,
         ).is_err());
 
-        // Symlink / junction escape from inside server_root to outside is rejected.
         let link = server_root.0.join("escape-inlay");
         if create_dir_link(&outside.0, &link) {
             assert!(validate_inlay_dir_path(

@@ -69,6 +69,8 @@
         'data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95';
 </script>
 
+<!--See ShDialog.svelte: the open=false branch unmounts closed dialogs synchronously instead of waiting on bits-ui's rAF-gated exit-animation teardown, which never fires in a paused Tauri WKWebView. -->
+{#if open}
 <AlertDialog.Root bind:open {onOpenChange}>
     <AlertDialog.Portal>
         <AlertDialog.Overlay
@@ -115,3 +117,4 @@
         </AlertDialog.Content>
     </AlertDialog.Portal>
 </AlertDialog.Root>
+{/if}

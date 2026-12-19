@@ -21,13 +21,17 @@
         const currentSequence = ++sequence;
         if (timer) clearTimeout(timer);
         timer = setTimeout(() => {
+            timer = null;
             tokenizeAccurate(text).then(result => {
                 if (currentSequence === sequence) tokens = result;
-            });
+            }).catch(() => {});
         }, TOKEN_COUNT_DEBOUNCE_MS);
 
         return () => {
-            if (timer) clearTimeout(timer);
+            if (timer) {
+                clearTimeout(timer);
+                timer = null;
+            }
         };
     });
 </script>

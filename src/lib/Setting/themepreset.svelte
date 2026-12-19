@@ -1,9 +1,10 @@
 <script lang="ts">
+    import ShPickerDialog from "src/lib/UI/GUI/ShPickerDialog.svelte";
     import { alertConfirm, notifyError } from "../../ts/alert";
     import { language } from "../../lang";
     import { changeToThemePreset, copyThemePreset, downloadThemePreset, importThemePreset, themePresetTemplate } from "../../ts/storage/database.svelte";
     import { DBState } from 'src/ts/stores.svelte';
-    import { CopyIcon, Share2Icon, PencilIcon, HardDriveUploadIcon, PlusIcon, TrashIcon, XIcon } from "@lucide/svelte";
+    import { CopyIcon, Share2Icon, PencilIcon, HardDriveUploadIcon, PlusIcon, TrashIcon } from "@lucide/svelte";
     import TextInput from "../UI/GUI/TextInput.svelte";
     import { updateColorScheme, updateTextThemeAndCSS } from "src/ts/gui/colorscheme";
     import { updateAnimationSpeed } from "src/ts/gui/animation";
@@ -41,14 +42,7 @@
 
 </script>
 
-<div class="absolute w-full h-full z-40 bg-black/50 flex justify-center items-center">
-    <div class="bg-darkbg p-4 break-any rounded-md flex flex-col max-w-3xl w-124 max-h-full overflow-y-auto">
-        <div class="flex items-center justify-between text-textcolor mb-3">
-            <h2 class="mt-0 mb-0 text-lg font-semibold">{language.themePresets}</h2>
-            <ShButton variant="ghost" size="icon-sm" aria-label="Close" onclick={close}>
-                <XIcon />
-            </ShButton>
-        </div>
+<ShPickerDialog title={language.themePresets} {close} variant="theme">
         <ShSortableList className="flex flex-col" disabled={editMode} onReorder={reorderPresets}>
         {#each DBState.db.themePresets as preset, i (i)}
             <button onclick={() => {
@@ -136,12 +130,4 @@
                 <PencilIcon />{language.settingActionRename}
             </ShButton>
         </div>
-    </div>
-</div>
-
-<style>
-    .break-any{
-        word-break: normal;
-        overflow-wrap: anywhere;
-    }
-</style>
+</ShPickerDialog>

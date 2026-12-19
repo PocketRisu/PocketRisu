@@ -707,8 +707,8 @@ fn rejects_directory_inspect_and_trailing_separator_output() {
         "directory inspect stderr leaked path: {stderr}"
     );
 
-    // Trailing separator destinations must be rejected before creating any temp file.
-    for suffix in ["out.bin/", r"out.bin\"] {
+    // Trailing separator / dot destinations must be rejected before creating any temp file.
+    for suffix in ["out.bin/", r"out.bin\", "missing/."] {
         let bad_out = PathBuf::from(format!("{}{}{}", dir.path().display(), std::path::MAIN_SEPARATOR, suffix));
         let rt_err = roundtrip_file(&input_path, &bad_out, Limits::default()).unwrap_err();
         assert_eq!(rt_err, BackupError::InvalidDestination);

@@ -61,16 +61,18 @@ function collectExternals(entryFiles) {
         if (visited.has(file)) continue;
         visited.add(file);
         const src = fs.readFileSync(file, 'utf-8');
-        // Strip line comments so commented-out requires are ignored.
-        const code = src.replace(/^\s*\/\/.*$/gm, '');
+        // Strip standalone block and line comments so commented-out requires are ignored.
+        const code = src
+            .replace(/^\s*\/\*[\s\S]*?\*\//gm, '')
+            .replace(/^\s*\/\/.*$/gm, '');
         const dynamic = code.match(/(?:require|import)\s*\(\s*[^'")\s]/);
         if (dynamic) {
             console.error(`Non-literal require()/import() in ${file}: ${dynamic[0]}...`);
             console.error('Add the target package to the scan manually or make the specifier static.');
             process.exit(1);
         }
-        for (const m of code.matchAll(/(?:require|import)\s*\(\s*'([^']+)'\s*\)|(?:require|import)\s*\(\s*"([^"]+)"\s*\)/g)) {
-            const spec = m[1] ?? m[2];
+        const addSpec = (spec) => {
+            if (!spec) return;
             if (spec.startsWith('.')) {
                 const resolved = path.resolve(path.dirname(file), spec);
                 if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
@@ -84,6 +86,12 @@ function collectExternals(entryFiles) {
                     externals.add(packageName(spec));
                 }
             }
+        };
+        for (const m of code.matchAll(/(?:require|import)\s*\(\s*'([^']+)'\s*\)|(?:require|import)\s*\(\s*"([^"]+)"\s*\)/g)) {
+            addSpec(m[1] ?? m[2]);
+        }
+        for (const m of code.matchAll(/(?:^|[;\n])\s*(?:import|export)\s+(?:[^;\n'"]*?\s+from\s+)?(?:'([^']+)'|"([^"]+)")/g)) {
+            addSpec(m[1] ?? m[2]);
         }
     }
     return externals;

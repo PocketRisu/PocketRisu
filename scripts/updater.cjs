@@ -261,12 +261,12 @@ function downloadToFile(url, dest, redirectCount = 0) {
 }
 
 function getPlatformSuffix(platform = process.platform, rawArch = process.arch) {
+    // Android/Termux is intentionally excluded from automatic release suffix
+    // matching so it never falls through to glibc linux-* packages (#113).
     if (rawArch !== 'arm64' && rawArch !== 'x64') return null;
     if (platform === 'win32') return `win-${rawArch}`;
     if (platform === 'darwin') return `macos-${rawArch}`;
     if (platform === 'linux') return `linux-${rawArch}`;
-    // Never fall through to a glibc Linux tarball on Android/Termux (issue #113)
-    // or other unsupported platforms.
     return null;
 }
 
@@ -378,12 +378,12 @@ async function main() {
         error(
             process.platform === 'android'
                 ? 'Automatic portable self-update is not supported on Android/Termux. Update manually from GitHub Releases or your source checkout.'
-                : `Unsupported platform/architecture for portable self-update: ${process.platform}-${process.arch}.`,
+                : `Automatic updates are not supported on ${process.platform}-${process.arch}. Download a compatible package manually from:\n  ${release.html_url}`,
         );
     }
     const assets = release.assets || [];
-    const asset = assets.find(a => typeof a.name === 'string' && a.name.startsWith('PocketRisu-') && a.name.includes(suffix))
-        || assets.find(a => typeof a.name === 'string' && a.name.includes(suffix));
+    const asset = assets.find(a => typeof a.name === 'string' && a.name.startsWith('PocketRisu-v') && a.name.includes(suffix))
+        || assets.find(a => typeof a.name === 'string' && a.name.startsWith('RisuAI-NodeOnly-') && a.name.includes(suffix));
     if (!asset) {
         error(`No portable package found for ${suffix}. Download manually from:\n  ${release.html_url}`);
     }
@@ -614,12 +614,12 @@ async function main() {
     }
 }
 
-if (require.main === module) {
-    main().catch((e) => error(e.message));
-}
-
 module.exports = {
     getPlatformSuffix,
     getCustomBackupKeepEntry,
     getCustomInlayKeepEntry,
 };
+
+if (require.main === module) {
+    main().catch((e) => error(e.message));
+}

@@ -325,6 +325,8 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                             push({ type: 'chunk', bytes })
                         }
                     }
+                }).catch(() => {
+                    close()
                 })
             }
             ws.onerror = () => {
@@ -333,10 +335,12 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                     if (ws.readyState >= WebSocket.CLOSING) {
                         finishClosed()
                     }
+                }).catch(() => {
+                    finishClosed()
                 })
             }
             ws.onclose = () => {
-                msgChain = msgChain.then(finishClosed)
+                msgChain = msgChain.then(finishClosed).catch(finishClosed)
             }
 
             const close = () => {
@@ -412,18 +416,27 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                         return false
                     }
                     for (let attempt = 0; attempt < RECONNECT_MAX_ATTEMPTS; attempt++) {
+                        let nextConn: Awaited<ReturnType<typeof openWsConnection>> | null = null
+                        let adopted = false
                         try {
                             await sleepAbortable(baseDelay * 2 ** attempt)
-                            const nextConn = await openWsConnection(bytesDelivered)
+                            nextConn = await openWsConnection(bytesDelivered)
+                            if (signal?.aborted) {
+                                return false
+                            }
                             const ev0 = await raceAbort(nextConn.next())
-                            if (ev0.type === 'headers' && ev0.upstreamStatus != null) {
+                            if (ev0.type === 'headers' && ev0.upstreamStatus != null && !signal?.aborted) {
                                 wsConn = nextConn
+                                adopted = true
                                 progressSinceAttach = false
                                 return true
                             }
-                            nextConn.close()
                         } catch {
                             if (signal?.aborted) return false
+                        } finally {
+                            if (nextConn && !adopted) {
+                                nextConn.close()
+                            }
                         }
                     }
                     return false

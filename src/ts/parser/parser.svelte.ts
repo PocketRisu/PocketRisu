@@ -51,7 +51,7 @@ DOMPurify.addHook("uponSanitizeElement", (node: HTMLElement, data) => {
     if (data.tagName === "iframe") {
        const src = node.getAttribute("src") || "";
        if (!src.startsWith("https://www.youtube.com/embed/")) {
-          return node.parentNode.removeChild(node);
+          return node.parentNode?.removeChild(node);
        }
     }
     if(data.tagName === 'img'){
@@ -1039,6 +1039,39 @@ async function processInlayQueue() {
     isResolvingPlaceholders = false
 }
 
+let inlayPlaceholderObserver: {
+    ctor: typeof IntersectionObserver
+    instance: IntersectionObserver
+} | null = null
+const observedInlayPlaceholders = new WeakSet<HTMLElement>()
+
+function getInlayPlaceholderObserver(): IntersectionObserver {
+    if (!inlayPlaceholderObserver || inlayPlaceholderObserver.ctor !== IntersectionObserver) {
+        const instance = new IntersectionObserver((entries) => {
+            entries.forEach(entry => {
+                if (entry.isIntersecting) {
+                    const el = entry.target as HTMLElement
+                    const id = el.getAttribute('data-inlay-id')
+                    const type = el.getAttribute('data-inlay-type')
+                    observedInlayPlaceholders.delete(el)
+                    instance.unobserve(el)
+                    if (id && isSafeInlayId(id)) {
+                        resolveQueue.push({ el, id, type: type || 'inlay' })
+                        processInlayQueue()
+                    } else if (id) {
+                        el.replaceWith(createMissingInlayPlaceholder(id))
+                    }
+                }
+            })
+        }, { rootMargin: '200px' }) // Start loading a bit before they scroll into view
+        inlayPlaceholderObserver = {
+            ctor: IntersectionObserver,
+            instance,
+        }
+    }
+    return inlayPlaceholderObserver.instance
+}
+
 export function resolveInlayPlaceholders(root: HTMLElement) {
     if (!root) return
     // Images rendered from a cache entry whose dimensions are still loading.
@@ -1050,25 +1083,12 @@ export function resolveInlayPlaceholders(root: HTMLElement) {
     const placeholders = Array.from(root.querySelectorAll('[data-inlay-id]')) as HTMLElement[]
     if (placeholders.length === 0) return
 
-    const observer = new IntersectionObserver((entries) => {
-        entries.forEach(entry => {
-            if (entry.isIntersecting) {
-                const el = entry.target as HTMLElement
-                const id = el.getAttribute('data-inlay-id')
-                const type = el.getAttribute('data-inlay-type')
-                if (id && isSafeInlayId(id)) {
-                    resolveQueue.push({ el, id, type: type || 'inlay' })
-                    observer.unobserve(el)
-                    processInlayQueue()
-                } else if (id) {
-                    observer.unobserve(el)
-                    el.replaceWith(createMissingInlayPlaceholder(id))
-                }
-            }
-        })
-    }, { rootMargin: '200px' }) // Start loading a bit before they scroll into view
-
-    placeholders.forEach(el => observer.observe(el))
+    const observer = getInlayPlaceholderObserver()
+    for (const el of placeholders) {
+        if (observedInlayPlaceholders.has(el)) continue
+        observedInlayPlaceholders.add(el)
+        observer.observe(el)
+    }
 }
 
 export interface simpleCharacterArgument{
@@ -1153,7 +1173,8 @@ export async function ParseMarkdown(
 }
 
 const trimPurifyConfig = {
-    ADD_TAGS: ["iframe", "style", "risu-style", "x-em", 'annotation', 'semantics', 'mrow', 'mi', 'mo', 'mn', 'msup', 'msub', 'mfrac', 'msqrt'],
+    ADD_TAGS: ["iframe", "risu-style", "x-em", 'annotation', 'semantics', 'mrow', 'mi', 'mo', 'mn', 'msup', 'msub', 'mfrac', 'msqrt'],
+    FORBID_TAGS: ["style"],
     ADD_ATTR: ["allow", "allowfullscreen", "frameborder", "scrolling", "risu-ctrl" ,"risu-btn", 'risu-form', 'risu-trigger', 'risu-mark', 'risu-id', 'x-hl-lang', 'x-hl-text', 'data-inlay-id', 'data-inlay-type', 'data-inlay-pending'],
 }
 
@@ -1323,7 +1344,7 @@ export function parseMarkdownSafe(data:string, arg:{
 }
 
 
-const styleRegex = /<style\b[^>]*>([\s\S]*?)<\/style>/gi
+const styleRegex = /<style\b[^>]*>([\s\S]*?)(?:<\/style\b[^>]*>|$)/gi
 function encodeStyle(txt:string){
     return txt.replaceAll(styleRegex, (f, c1) => {
         return "<risu-style>" + Buffer.from(c1).toString('hex') + "</risu-style>"

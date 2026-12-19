@@ -163,10 +163,11 @@ await (async function() {
         return transferables;
     }
 
-    function replaceStreamsWithPorts(obj) {
+    function replaceStreamsWithPorts(obj, onDone) {
         const ports = [];
         const cleanups = [];
         if (!obj || typeof obj !== 'object') return { result: obj, ports, cleanups };
+        let openStreams = 0;
 
         function replace(val) {
             if (!(val instanceof ReadableStream)) return val;
@@ -175,12 +176,15 @@ await (async function() {
             ports.push(ch.port2);
 
             const reader = val.getReader();
+            openStreams++;
             let credits = 0;
             let reading = false;
             let finished = false;
 
             function finish() {
+                if (finished) return;
                 finished = true;
+                if (--openStreams === 0) onDone();
                 ch.port1.onmessage = null;
                 ch.port1.close();
             }
@@ -211,7 +215,7 @@ await (async function() {
 
             ch.port1.onmessage = (e) => {
                 if (e.data?.cancel) {
-                    reader.cancel();
+                    reader.cancel().catch(() => {});
                     finish();
                 } else if (e.data?.pull) {
                     credits++;
@@ -225,8 +229,13 @@ await (async function() {
         if (obj instanceof ReadableStream) return { result: replace(obj), ports, cleanups };
         if (obj.constructor === Object) {
             const out = {};
-            for (const k of Object.keys(obj)) out[k] = replace(obj[k]);
-            return { result: out, ports, cleanups };
+            try {
+                for (const k of Object.keys(obj)) out[k] = replace(obj[k]);
+                return { result: out, ports, cleanups };
+            } catch (error) {
+                for (const cleanup of cleanups) cleanup();
+                throw error;
+            }
         }
 
         return { result: obj, ports, cleanups };
@@ -343,6 +352,9 @@ await (async function() {
             const fn = callbackRegistry.get(data.id);
             const response = { type: 'CALLBACK_RETURN', reqId: data.reqId };
             const usedAbortIds = [];
+            const releaseSignals = () => {
+                for (const id of usedAbortIds) abortControllers.delete(id);
+            };
             let transferables = [];
             let streamCleanups = [];
 
@@ -367,7 +379,7 @@ await (async function() {
                 });
                 const result = await fn(...deserializedArgs);
                 response.result = result;
-                const { result: streamResult, ports: streamPorts, cleanups } = replaceStreamsWithPorts(response.result);
+                const { result: streamResult, ports: streamPorts, cleanups } = replaceStreamsWithPorts(response.result, releaseSignals);
                 response.result = streamResult;
                 streamCleanups = cleanups;
                 transferables = collectTransferables(response, streamPorts);
@@ -376,10 +388,8 @@ await (async function() {
                 delete response.result;
                 response.error = (e && e.message) || String(e || "Guest callback error");
             }
-            // Clean up abort controllers after callback completes
-            for (const id of usedAbortIds) {
-                abortControllers.delete(id);
-            }
+            // A provider can return long before its last stream finishes.
+            if (!streamCleanups.length) releaseSignals();
             try {
                 send(response, transferables);
             } catch (e) {
@@ -406,6 +416,7 @@ await (async function() {
             if (propertyCache.has(prop)) {
                 return propertyCache.get(prop);
             }
+            if (!availableRootMethods.has(prop)) return undefined;
             return (...args) => sendRequest('CALL_ROOT', { method: prop, args: args });
         }
     });
@@ -484,6 +495,7 @@ export class SandboxHost {
     private callbackWrapperCache = new Map<string, Function>();
 
     private pendingCallbacks = new Map<string, { resolve: Function, reject: Function, call?: Promise<unknown> }>();
+    private pendingExecs = new Set<{ handler: (event: MessageEvent) => void, reject: (err: Error) => void }>();
     private terminated = false;
 
     // Teardown hooks for streams bridged over MessagePort. MessagePort has no
@@ -496,15 +508,23 @@ export class SandboxHost {
     }
 
     public executeInIframe(code: string): Promise<any> {
+        if (this.terminated) {
+            return Promise.reject(new Error('Sandbox terminated'));
+        }
         return new Promise((resolve, reject) => {
             const reqId = 'exec_' + Math.random().toString(36).substring(2);
+            const entry = {
+                handler: null as unknown as (event: MessageEvent) => void,
+                reject,
+            };
 
             const handler = (event: MessageEvent) => {
-                if (event.source !== this.iframe.contentWindow) return;
+                if (event.source !== this.iframe?.contentWindow) return;
                 const data = event.data;
 
-                if (data.type === 'EXEC_RESULT' && data.reqId === reqId) {
+                if (data?.type === 'EXEC_RESULT' && data.reqId === reqId) {
                     window.removeEventListener('message', handler);
+                    this.pendingExecs.delete(entry);
                     if (data.error) {
                         reject(new Error(data.error));
                     } else {
@@ -513,6 +533,8 @@ export class SandboxHost {
                 }
             };
 
+            entry.handler = handler;
+            this.pendingExecs.add(entry);
             window.addEventListener('message', handler);
 
             this.iframe.contentWindow?.postMessage({
@@ -674,10 +696,11 @@ export class SandboxHost {
         });
     }
 
-    private replaceStreamsWithPorts(obj: any): { result: any, ports: MessagePort[], cleanups: (() => void)[] } {
+    private replaceStreamsWithPorts(obj: any, onDone: () => void): { result: any, ports: MessagePort[], cleanups: (() => void)[] } {
         const ports: MessagePort[] = [];
         const cleanups: (() => void)[] = [];
         if (!obj || typeof obj !== 'object') return { result: obj, ports, cleanups };
+        let openStreams = 0;
 
         const replace = (val: any): any => {
             if (!(val instanceof ReadableStream)) return val;
@@ -686,12 +709,15 @@ export class SandboxHost {
             ports.push(ch.port2);
 
             const reader = val.getReader();
+            openStreams++;
             let credits = 0;
             let reading = false;
             let finished = false;
 
             const finish = () => {
+                if (finished) return;
                 finished = true;
+                if (--openStreams === 0) onDone();
                 ch.port1.onmessage = null;
                 ch.port1.close();
                 this.activeStreamCleanups.delete(cleanup);
@@ -725,7 +751,7 @@ export class SandboxHost {
 
             ch.port1.onmessage = (e: MessageEvent) => {
                 if (e.data?.cancel) {
-                    reader.cancel();
+                    reader.cancel().catch(() => {});
                     finish();
                 } else if (e.data?.pull) {
                     credits++;
@@ -739,8 +765,13 @@ export class SandboxHost {
         if (obj instanceof ReadableStream) return { result: replace(obj), ports, cleanups };
         if (obj.constructor === Object) {
             const out: any = {};
-            for (const k of Object.keys(obj)) out[k] = replace(obj[k]);
-            return { result: out, ports, cleanups };
+            try {
+                for (const k of Object.keys(obj)) out[k] = replace(obj[k]);
+                return { result: out, ports, cleanups };
+            } catch (error) {
+                for (const cleanup of cleanups) cleanup();
+                throw error;
+            }
         }
 
         return { result: obj, ports, cleanups };
@@ -841,6 +872,7 @@ export class SandboxHost {
         const messageHandler = async (event: MessageEvent) => {
             if (event.source !== this.iframe.contentWindow) return;
             const data = event.data as RpcMessage;
+            if (!data || typeof data !== 'object') return;
 
 
             if (data.type === 'CALLBACK_RETURN') {
@@ -879,6 +911,9 @@ export class SandboxHost {
             if (data.type === 'CALL_ROOT' || data.type === 'CALL_INSTANCE') {
                 const response: RpcMessage = { type: 'RESPONSE', reqId: data.reqId };
                 const usedAbortIds: string[] = [];
+                const releaseSignals = () => {
+                    for (const id of usedAbortIds) this.abortControllers.delete(id);
+                };
                 let transferables: Transferable[] = [];
                 let streamCleanups: (() => void)[] = [];
 
@@ -918,7 +953,7 @@ export class SandboxHost {
 
 
                     response.result = this.serialize(result);
-                    const { result: streamResult, ports: streamPorts, cleanups } = this.replaceStreamsWithPorts(response.result);
+                    const { result: streamResult, ports: streamPorts, cleanups } = this.replaceStreamsWithPorts(response.result, releaseSignals);
                     response.result = streamResult;
                     streamCleanups = cleanups;
                     transferables = this.collectTransferables(response, streamPorts);
@@ -928,11 +963,10 @@ export class SandboxHost {
                     delete response.result;
                     response.error = err?.message || String(err || "Host execution error");
                 } finally {
-                    for (const id of usedAbortIds) this.abortControllers.delete(id);
+                    // nativeFetch resolves at headers. Keep cancellation live for the body.
+                    if (!streamCleanups.length) releaseSignals();
                 }
 
-                console.log("Original request:", data);
-                console.log('Original response:', response, transferables);
                 try {
                     this.iframe.contentWindow?.postMessage(response, '*', transferables);
                 } catch (error) {
@@ -954,6 +988,9 @@ export class SandboxHost {
 
 
         const safeUserCode = userCode.replace(/<\/(script)/gi, '<\\/$1');
+        const rootMethods = Object.keys(this.apiFactory)
+            .filter(name => typeof this.apiFactory[name] === 'function')
+        const guestMethodNames = JSON.stringify(rootMethods).replace(/</g, '\\u003c')
         const html = `
       <!DOCTYPE html>
       <html>
@@ -970,6 +1007,7 @@ export class SandboxHost {
         <script nonce="${this.nonce}">
             document.querySelector('meta#csp-meta')?.remove();
             (async () => {
+                const availableRootMethods = new Set(${guestMethodNames});
                 ${GUEST_BRIDGE_SCRIPT}
                     
                 (async () => {
@@ -1003,6 +1041,11 @@ export class SandboxHost {
         // callers such as request.ts await them with no timeout. Callers that
         // never await (DOM listeners, observers) must not get an unhandled
         // rejection alert for it, so each call is marked handled first.
+        for (const exec of this.pendingExecs) {
+            window.removeEventListener('message', exec.handler);
+            exec.reject(new Error('Sandbox terminated'));
+        }
+        this.pendingExecs.clear();
         for (const pending of this.pendingCallbacks.values()) {
             pending.call?.catch(() => {});
             pending.reject(new Error('Sandbox terminated'));

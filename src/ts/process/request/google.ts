@@ -46,15 +46,20 @@ interface GeminiChat {
 
 // Exponential backoff between Gemini retries (1s, 2s, 4s, 8s cap),
 // resolves immediately when the abort signal fires so stop() can break out.
-function geminiRetryBackoff(failedAttempt: number, signal?: AbortSignal): Promise<void> {
+export function geminiRetryBackoff(failedAttempt: number, signal?: AbortSignal): Promise<void> {
     const ms = Math.min(1000 * (2 ** (failedAttempt - 1)), 8000)
     return new Promise(resolve => {
         if (signal?.aborted) return resolve()
-        const timer = setTimeout(resolve, ms)
-        signal?.addEventListener('abort', () => {
+        const onAbort = () => {
             clearTimeout(timer)
+            signal?.removeEventListener('abort', onAbort)
             resolve()
-        }, { once: true })
+        }
+        const timer = setTimeout(() => {
+            signal?.removeEventListener('abort', onAbort)
+            resolve()
+        }, ms)
+        signal?.addEventListener('abort', onAbort, { once: true })
     })
 }
 
@@ -1147,242 +1152,272 @@ function getTranStream(args:{
     });
 }
 
-function wrapToolStream(
+export function wrapToolStream(
     stream: ReadableStream<StreamResponseChunk>,
     body:any,
     headers:Record<string,string>,
     url:string,
     arg:RequestDataArgumentExtended
 ):ReadableStream<StreamResponseChunk> {
+    let reader: ReadableStreamDefaultReader<StreamResponseChunk> | null = stream.getReader()
+    let cancelled = false
+    let done = false
+    const cleanupReader = async () => {
+        const activeReader = reader
+        reader = null
+        if (activeReader) {
+            if (!done) {
+                await activeReader.cancel().catch(() => {})
+            }
+            try { activeReader.releaseLock() } catch {}
+        }
+    }
+
     return new ReadableStream<StreamResponseChunk>({
         async start(controller) {
 
             const db = getDatabase()
-            let reader = stream.getReader()
             let prefix = ''
             let lastValue = initStreamState()
 
-            while(true){
-                let {done, value} = await reader.read()
+            try {
+                while (!cancelled && reader) {
+                    const readResult = await reader.read()
+                    done = readResult.done
+                    let value = initStreamState(readResult.value)
 
-                value = initStreamState(value)
+                    if (arg.extractJson && (db.jsonSchemaEnabled || arg.schema)) {
+                        value["0"] = extractJSON(value["0"], arg.extractJson)
+                    }
 
-                if(arg.extractJson && (db.jsonSchemaEnabled || arg.schema)){
-                    value["0"] = extractJSON(value["0"], arg.extractJson)
-                }
+                    let content = value["0"]
+                    let thoughts = value["__thoughts"]
+                    let lastThought = value["__last_thought"]
+                    let signText = value["__sign_text"]
+                    let signFunction = value["__sign_function"]
 
-                let content = value["0"]
-                let thoughts = value["__thoughts"]
-                let lastThought = value["__last_thought"]
-                let signText = value["__sign_text"]
-                let signFunction = value["__sign_function"]
+                    if (done) {
+                        value = initStreamState(lastValue)
 
-                if(done){
-                    value = initStreamState(lastValue)
+                        content = value["0"]
+                        thoughts = value["__thoughts"]
+                        lastThought = value["__last_thought"]
 
-                    content = value["0"]
-                    thoughts = value["__thoughts"]
-                    lastThought = value["__last_thought"]
+                        // thoughtSignatures
+                        signText = value["__sign_text"]
+                        signFunction = value["__sign_function"]
 
-                    // thoughtSignatures 
-                    signText = value["__sign_text"]
-                    signFunction = value["__sign_function"]
+                        const calls = JSON.parse(value["__tool_calls"] || '[]') as GeminiFunctionCall[]
+                        if (calls && calls.length > 0) {
+                            const chat = body.contents as GeminiChat[]
 
-                    const calls = JSON.parse(value["__tool_calls"]) as GeminiFunctionCall[]
-                    if(calls && calls.length > 0){
-                        const chat = body.contents as GeminiChat[]
-
-                        // Add the model response part to the request content (only function calls if simplifiedToolUse is enabled)
-                        if(db.simplifiedToolUse){
-                            chat.push({
-                                role: 'model',
-                                parts: calls.map((call) => {
-                                    return {
-                                        functionCall: {
-                                            name: call.name,
-                                            args: call.args
+                            // Add the model response part to the request content (only function calls if simplifiedToolUse is enabled)
+                            if (db.simplifiedToolUse) {
+                                chat.push({
+                                    role: 'model',
+                                    parts: calls.map((call) => {
+                                        return {
+                                            functionCall: {
+                                                name: call.name,
+                                                args: call.args
+                                            }
+                                        } as GeminiPart
+                                    })
+                                })
+                            }
+                            // Add the model response part to the request content (text response and function calls)
+                            else {
+                                chat.push({
+                                    role: 'model',
+                                    parts: [{
+                                        text: content,
+                                        ...(signText ? { thoughtSignature: signText } : {})
+                                    } as GeminiPart]
+                                    .concat(
+                                        calls.map((call, index) => ({
+                                            functionCall: {
+                                                name: call.name,
+                                                args: call.args
+                                            },
+                                            ...(index === 0 && signFunction ? { thoughtSignature: signFunction } : {})
+                                        } as GeminiPart))
+                                    )
+                                })
+                            }
+                            // If the last part is a model response, merge it with the previous model response
+                            if (chat[chat.length - 2]?.role === 'model') {
+                                chat[chat.length - 2].parts = chat[chat.length - 2].parts.concat(chat[chat.length - 1].parts)
+                                chat.pop()
+                            }
+                            const parts: GeminiPart[] = []
+                            const callCodes: string[] = []
+                            const tools = arg?.tools ?? []
+                            // Handle tool calls
+                            for (const call of calls) {
+                                const functionName = call.name
+                                const functionArgs = call.args
+                                const tool = tools.find((t) => t.name === functionName)
+                                if (tool) {
+                                    const result = (await callTool(tool.name, functionArgs)).filter((r) => {
+                                        return r.type === 'text'
+                                    })
+                                    if (result.length === 0) {
+                                        parts.push({
+                                            functionResponse: {
+                                                name: call.name,
+                                                response: 'No response from tool.'
+                                            }
+                                        })
+                                    }
+                                    // Store the encoded tool call history for later use
+                                    if (arg.rememberToolUsage) {
+                                        callCodes.push(await encodeToolCall({
+                                            call: {
+                                                id: call.id,
+                                                name: call.name,
+                                                arg: call.args
+                                            },
+                                            response: result
+                                        }))
+                                    }
+                                    for (let i = 0; i < result.length; i++) {
+                                        let response: any = result[i].text
+                                        try {
+                                            //try json parse
+                                            response = {
+                                                data: JSON.parse(response)
+                                            }
+                                        } catch (error) {
+                                            response = {
+                                                data: response
+                                            }
                                         }
-                                    } as GeminiPart
-                                })
-                            })
-                        }
-                        // Add the model response part to the request content (text response and function calls)
-                        else{
-                            chat.push({
-                                role: 'model',
-                                parts: [{
-                                    text: content,
-                                    ...(signText ? { thoughtSignature: signText } : {})
-                                } as GeminiPart]
-                                .concat(
-                                    calls.map((call, index) => ({
-                                        functionCall: {
-                                            name: call.name,
-                                            args: call.args
-                                        },
-                                        ...(index === 0 && signFunction ? { thoughtSignature: signFunction } : {})
-                                    } as GeminiPart))
-                                )
-                            })
-                        }
-                        // If the last part is a model response, merge it with the previous model response
-                        if(chat[chat.length - 2]?.role === 'model') {
-                            chat[chat.length - 2].parts = chat[chat.length - 2].parts.concat(chat[chat.length - 1].parts)
-                            chat.pop() 
-                        }
-                        const parts: GeminiPart[] = []
-                        const callCodes: string[] = []
-                        const tools = arg?.tools ?? []
-                        // Handle tool calls
-                        for(const call of calls){
-                            const functionName = call.name
-                            const functionArgs = call.args
-                            const tool = tools.find((t) => t.name === functionName)
-                            if(tool){
-                                const result = (await callTool(tool.name, functionArgs)).filter((r) => {
-                                    return r.type === 'text'
-                                })
-                                if(result.length === 0){
+                                        parts.push({
+                                            functionResponse: {
+                                                name: call.name,
+                                                response
+                                            }
+                                        })
+                                    }
+                                } else {
                                     parts.push({
                                         functionResponse: {
                                             name: call.name,
-                                            response: 'No response from tool.'
-                                        }
-                                    })
-                                }
-                                // Store the encoded tool call history for later use
-                                if(arg.rememberToolUsage){
-                                    callCodes.push(await encodeToolCall({
-                                        call: {
-                                            id: call.id,
-                                            name: call.name,
-                                            arg: call.args
-                                        },
-                                        response: result
-                                    }))
-                                }
-                                for(let i=0;i<result.length;i++){
-                                    let response:any = result[i].text
-                                    try {
-                                        //try json parse
-                                        response = {
-                                            data: JSON.parse(response)
-                                        }
-                                    } catch (error) {
-                                        response = {
-                                            data: response
-                                        }
-                                    }
-                                    parts.push({
-                                        functionResponse: {
-                                            name: call.name,
-                                            response
+                                            response: `Tool ${call.name} not found.`
                                         }
                                     })
                                 }
                             }
-                            else{
-                                parts.push({
-                                    functionResponse: {
-                                        name: call.name,
-                                        response: `Tool ${call.name} not found.`
-                                    }
-                                })
-                            }
-                        }
-                        // Add the user response part to the request content (function responses)
-                        chat.push({
-                            parts: parts
-                        })
-
-                        body.contents = chat
-                        
-                        headers['Content-Type'] = 'application/json'
-
-                        let resRec
-                        let attempt = 0
-                        let errorFlag = true
-
-                        do {
-                            attempt++
-                            if (attempt > 1) {
-                                await geminiRetryBackoff(attempt - 1, arg.abortSignal)
-                                if (arg?.abortSignal?.aborted) break
-                            }
-                            resRec = await fetchNative(url, {
-                                logCategory: 'llm',
-                                logSource: 'sub',
-                                logModel: arg.modelInfo?.id,
-                                headers: headers,
-                                body: JSON.stringify(body),
-                                method: 'POST',
-                                chatId: arg.chatId,
-                                signal: arg.abortSignal,
-                                interceptor: 'gemini_tool'
+                            // Add the user response part to the request content (function responses)
+                            chat.push({
+                                parts: parts
                             })
 
-                            if(resRec.status == 200){
-                                errorFlag = false
-                                break
+                            body.contents = chat
+
+                            headers['Content-Type'] = 'application/json'
+
+                            let resRec
+                            let attempt = 0
+                            let errorFlag = true
+
+                            do {
+                                if (cancelled || arg?.abortSignal?.aborted) break
+                                attempt++
+                                if (attempt > 1) {
+                                    await geminiRetryBackoff(attempt - 1, arg.abortSignal)
+                                    if (cancelled || arg?.abortSignal?.aborted) break
+                                }
+                                resRec = await fetchNative(url, {
+                                    logCategory: 'llm',
+                                    logSource: 'sub',
+                                    logModel: arg.modelInfo?.id,
+                                    headers: headers,
+                                    body: JSON.stringify(body),
+                                    method: 'POST',
+                                    chatId: arg.chatId,
+                                    signal: arg.abortSignal,
+                                    interceptor: 'gemini_tool'
+                                })
+
+                                if (resRec.status == 200) {
+                                    errorFlag = false
+                                    break
+                                }
+                                await resRec.body?.cancel().catch(() => {})
+                            } while (attempt <= db.requestRetrys) // Retry up to db.requestRetrys times
+
+                            if (cancelled) return
+                            if (errorFlag || !resRec?.body) {
+                                notifyError(`Failed to fetch model response after tool execution`)
+                                controller.close()
+                                return
                             }
-                        } while (attempt <= db.requestRetrys) // Retry up to db.requestRetrys times
 
-                        if(errorFlag){
-                            notifyError(`Failed to fetch model response after tool execution`)
-                            return controller.close()
+                            const transtream = getTranStream({
+                                modelInfo: arg.modelInfo,
+                                saveSignature: arg.saveSignatures ?? false
+                            })
+                            resRec.body.pipeTo(transtream.writable).catch(() => {})
+
+                            await cleanupReader()
+                            done = false
+                            reader = transtream.readable.getReader()
+
+                            if (db.simplifiedToolUse) {
+                                prefix += callCodes.join('\n\n')
+                            } else {
+                                prefix += (thoughts + lastThought ? `<Thoughts>\n\n${thoughts + lastThought}\n\n</Thoughts>\n\n` : '')
+                                    + (content ? content + '\n\n' : '')
+                                    + callCodes.join('\n\n')
+                            }
+
+                            controller.enqueue({"0": prefix})
+
+                            continue
                         }
 
-                        const transtream = getTranStream({
-                            modelInfo: arg.modelInfo,
-                            saveSignature: arg.saveSignatures ?? false
+                        for (const interceptor of bodyIntercepterStore) {
+                            try {
+                                await interceptor.callback(value, 'meta_gemini_stream')
+                            } catch (e) {
+                                console.error(e)
+                            }
+                        }
+                        if (!cancelled) {
+                            controller.close()
+                        }
+                        return
+                    }
+
+                    lastValue = value
+
+                    if (db.streamGeminiThoughts) {
+                        controller.enqueue({
+                            "0": (prefix ? prefix + '\n\n' : '')
+                                + (thoughts ? `<Thoughts>\n\n${thoughts}\n\n</Thoughts>\n\n` : '')
+                                + (lastThought ? lastThought + '\n\n' : '')
+                                + content
                         })
-                        resRec.body.pipeTo(transtream.writable).catch(() => {})
-
-                        reader = transtream.readable.getReader()
-
-                        if(db.simplifiedToolUse) {
-                            prefix += callCodes.join('\n\n')
-                        }
-                        else {
-                            prefix += (thoughts + lastThought ? `<Thoughts>\n\n${thoughts + lastThought}\n\n</Thoughts>\n\n` : '')
-                                + (content ? content + '\n\n' : '')
-                                + callCodes.join('\n\n')
-                        }
-
-                        controller.enqueue({"0": prefix})
-                        
-                        continue
+                    } else {
+                        controller.enqueue({
+                            "0": (prefix ? prefix + '\n\n' : '')
+                                + (thoughts + lastThought ? `<Thoughts>\n\n${thoughts + lastThought}\n\n</Thoughts>\n\n` : '')
+                                + content
+                        })
                     }
-
-                    for (const interceptor of bodyIntercepterStore) {
-                        try {
-                            await interceptor.callback(value, 'meta_gemini_stream')
-                        }
-                        catch (e) {
-                            console.error(e)
-                        }
-                    }
-                    return controller.close()
                 }
-                
-                lastValue = value
-
-                if(db.streamGeminiThoughts) {
-                    controller.enqueue({
-                        "0": (prefix ? prefix + '\n\n' : '')
-                            + (thoughts ? `<Thoughts>\n\n${thoughts}\n\n</Thoughts>\n\n` : '')
-                            + (lastThought ? lastThought + '\n\n' : '') 
-                            + content
-                    })
+            } catch (err) {
+                if (!cancelled) {
+                    try { controller.error(err) } catch {}
                 }
-                else {
-                    controller.enqueue({
-                        "0": (prefix ? prefix + '\n\n' : '')
-                            + (thoughts + lastThought ? `<Thoughts>\n\n${thoughts + lastThought}\n\n</Thoughts>\n\n` : '')
-                            + content
-                    })
-                }
+            } finally {
+                await cleanupReader()
             }
+        },
+        async cancel() {
+            cancelled = true
+            await cleanupReader()
         }
     })
 }

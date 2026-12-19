@@ -1,7 +1,7 @@
 {
   "id": "anthropic:opus-45",
-  "version": 2,
-  "updatedAt": 1792577393000,
+  "version": 3,
+  "updatedAt": 1797075345920,
   "displayName": "Claude Opus 4.5",
   "displayNameI18n": {
     "ko": "Claude Opus 4.5"
@@ -276,6 +276,9 @@
     ]
   },
   "recommendedTokenizer": "claude",
-  "profileStatus": "outdated",
-  "statusReason": "Below the current Claude 4.6 threshold; superseded by a newer release."
+  "profileStatus": "deprecated",
+  "statusReason": "Claude Opus 4.5 is deprecated and retires on January 22, 2027. Migrate to Claude Opus 5.5.",
+  "statusSourceUrls": [
+    "https://platform.claude.com/docs/en/about-claude/model-deprecations"
+  ]
 }

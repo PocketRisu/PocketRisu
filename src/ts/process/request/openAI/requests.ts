@@ -1280,150 +1280,184 @@ function getTranStream(arg:RequestDataArgumentExtended):TransformStream<Uint8Arr
     })
 }
 
-function wrapToolStream(
+export function wrapToolStream(
     stream: ReadableStream<StreamResponseChunk>,
     body:any,
     headers:Record<string,string>,
     replacerURL:string,
     arg:RequestDataArgumentExtended
 ):ReadableStream<StreamResponseChunk> {
+    let reader: ReadableStreamDefaultReader<StreamResponseChunk> | null = stream.getReader()
+    let cancelled = false
+    let done = false
+    const cleanupReader = async () => {
+        const activeReader = reader
+        reader = null
+        if (activeReader) {
+            if (!done) {
+                await activeReader.cancel().catch(() => {})
+            }
+            try { activeReader.releaseLock() } catch {}
+        }
+    }
+
     return new ReadableStream<StreamResponseChunk>({
         async start(controller) {
-
             const db = getDatabase()
-            let reader = stream.getReader()
             let prefix = ''
-            let lastValue
+            let lastValue: StreamResponseChunk | undefined
 
-            while(true){
-                let {done, value} = await reader.read()
+            try {
+                while (!cancelled && reader) {
+                    const readResult = await reader.read()
+                    done = readResult.done
+                    let value = readResult.value
 
-                let content = value?.['0'] || ''
-                if(done){
-                    value = lastValue ?? {'0': ''}
-                    content = value?.['0'] || ''
-                    
-                    const toolCalls = Object.values(JSON.parse(value?.['__tool_calls'] || '{}') || {}) as ToolCall[]; 
-                    if(toolCalls && toolCalls.length > 0){
-                        const messages = body.messages as OpenAIChatExtra[]
+                    let content = value?.['0'] || ''
+                    if (done) {
+                        value = lastValue ?? {'0': ''}
+                        content = value?.['0'] || ''
 
-                        messages.push({
-                            role: 'assistant',
-                            content: (db.simplifiedToolUse ? '' : content),
-                            tool_calls: toolCalls.map(call => ({
-                                id: call.id,
-                                type: 'function',
-                                function: {
-                                    name: call.function.name,
-                                    arguments: call.function.arguments
-                                }
-                            }))
-                        })
+                        const toolCalls = Object.values(JSON.parse(value?.['__tool_calls'] || '{}') || {}) as ToolCall[];
+                        if (toolCalls && toolCalls.length > 0) {
+                            const messages = body.messages as OpenAIChatExtra[]
 
-                        const callCodes: string[] = []
-                    
-                        for(const toolCall of toolCalls){
-                            if(!toolCall.function || !toolCall.function.name || !toolCall.function.arguments){
-                                continue
-                            }
-                            try {
-                                const functionArgs = JSON.parse(toolCall.function.arguments)
-                                if(arg.tools && arg.tools.length > 0){
-                                    const tool = arg.tools.find(t => t.name === toolCall.function.name)
-                                    if(!tool){
-                                        messages.push({
-                                            role:'tool',
-                                            content: 'No tool found with name: ' + toolCall.function.name,
-                                            tool_call_id: toolCall.id
-                                        })
+                            messages.push({
+                                role: 'assistant',
+                                content: (db.simplifiedToolUse ? '' : content),
+                                tool_calls: toolCalls.map(call => ({
+                                    id: call.id,
+                                    type: 'function',
+                                    function: {
+                                        name: call.function.name,
+                                        arguments: call.function.arguments
                                     }
-                                    else{
-                                        const parsed = functionArgs
-                                        const x = (await callTool(tool.name, parsed)).filter(m => m.type === 'text')
-                                        if(x.length > 0){
+                                }))
+                            })
+
+                            const callCodes: string[] = []
+
+                            for (const toolCall of toolCalls) {
+                                if (!toolCall.function || !toolCall.function.name || !toolCall.function.arguments) {
+                                    continue
+                                }
+                                try {
+                                    const functionArgs = JSON.parse(toolCall.function.arguments)
+                                    if (arg.tools && arg.tools.length > 0) {
+                                        const tool = arg.tools.find(t => t.name === toolCall.function.name)
+                                        if (!tool) {
                                             messages.push({
                                                 role: 'tool',
-                                                content: x[0].text,
+                                                content: 'No tool found with name: ' + toolCall.function.name,
                                                 tool_call_id: toolCall.id
                                             })
-                                            if(arg.rememberToolUsage){
-                                                callCodes.push(await encodeToolCall({
-                                                    call: {
-                                                        id: toolCall.id,
-                                                        name: toolCall.function.name,
-                                                        arg: toolCall.function.arguments
-                                                    },
-                                                    response: x
-                                                }))
+                                        } else {
+                                            const parsed = functionArgs
+                                            const x = (await callTool(tool.name, parsed)).filter(m => m.type === 'text')
+                                            if (x.length > 0) {
+                                                messages.push({
+                                                    role: 'tool',
+                                                    content: x[0].text,
+                                                    tool_call_id: toolCall.id
+                                                })
+                                                if (arg.rememberToolUsage) {
+                                                    callCodes.push(await encodeToolCall({
+                                                        call: {
+                                                            id: toolCall.id,
+                                                            name: toolCall.function.name,
+                                                            arg: toolCall.function.arguments
+                                                        },
+                                                        response: x
+                                                    }))
+                                                }
+                                            } else {
+                                                messages.push({
+                                                    role: 'tool',
+                                                    content: 'Tool call failed with no text response',
+                                                    tool_call_id: toolCall.id
+                                                })
                                             }
                                         }
-                                        else{
-                                            messages.push({
-                                                role: 'tool',
-                                                content: 'Tool call failed with no text response',
-                                                tool_call_id: toolCall.id
-                                            })
-                                        }
                                     }
+                                } catch (error) {
+                                    messages.push({
+                                        role: 'tool',
+                                        content: 'Tool call failed with error: ' + error,
+                                        tool_call_id: toolCall.id
+                                    })
                                 }
-                            } catch (error) {
-                                messages.push({
-                                    role: 'tool',
-                                    content: 'Tool call failed with error: ' + error,
-                                    tool_call_id: toolCall.id
-                                })
                             }
-                        }    
-                        
-                        body.messages = messages
-                        
-                        let resRec
-                        let attempt = 0
-                        let errorFlag = true
-                        
-                        do {
-                            attempt++
-                            resRec = await fetchNative(replacerURL, {
-                                logCategory: 'llm',
-                                logSource: 'sub',
-                                logModel: arg.modelInfo?.id,
-                                body: JSON.stringify(body),
-                                method: "POST",
-                                headers: headers,
-                                signal: arg.abortSignal,
-                                chatId: arg.chatId,
-                                interceptor: 'openai_tool',
-                                ...getLocalNetworkRequestOptions(replacerURL),
-                            })
-                            
-                            if(resRec.status == 200 && resRec.headers.get('Content-Type').includes('text/event-stream')) {
-                                errorFlag = false
-                                break
-                            }     
-                        } while (attempt <= db.requestRetrys) // Retry up to db.requestRetrys times
-                        
-                        if(errorFlag){
-                            notifyError(`Failed to fetch model response after tool execution`)
-                            return controller.close()
-                        }
-                        
-                        const transtream = getTranStream(arg)                    
-                        resRec.body.pipeTo(transtream.writable)
-                        
-                        reader = transtream.readable.getReader()
-                        
-                        prefix += (content && !db.simplifiedToolUse ? content + '\n\n' : '') + callCodes.join('\n\n')
-                        controller.enqueue({"0": prefix})
 
-                        continue
+                            body.messages = messages
+
+                            let resRec
+                            let attempt = 0
+                            let errorFlag = true
+
+                            do {
+                                if (cancelled || arg.abortSignal?.aborted) break
+                                attempt++
+                                resRec = await fetchNative(replacerURL, {
+                                    logCategory: 'llm',
+                                    logSource: 'sub',
+                                    logModel: arg.modelInfo?.id,
+                                    body: JSON.stringify(body),
+                                    method: "POST",
+                                    headers: headers,
+                                    signal: arg.abortSignal,
+                                    chatId: arg.chatId,
+                                    interceptor: 'openai_tool',
+                                    ...getLocalNetworkRequestOptions(replacerURL),
+                                })
+
+                                const contentType = resRec.headers.get('Content-Type') ?? ''
+                                if (resRec.status == 200 && contentType.includes('text/event-stream')) {
+                                    errorFlag = false
+                                    break
+                                }
+                                await resRec.body?.cancel().catch(() => {})
+                            } while (attempt <= db.requestRetrys) // Retry up to db.requestRetrys times
+
+                            if (cancelled) return
+                            if (errorFlag || !resRec?.body) {
+                                notifyError(`Failed to fetch model response after tool execution`)
+                                controller.close()
+                                return
+                            }
+
+                            const transtream = getTranStream(arg)
+                            resRec.body.pipeTo(transtream.writable).catch(() => {})
+
+                            await cleanupReader()
+                            done = false
+                            reader = transtream.readable.getReader()
+
+                            prefix += (content && !db.simplifiedToolUse ? content + '\n\n' : '') + callCodes.join('\n\n')
+                            controller.enqueue({"0": prefix})
+
+                            continue
+                        }
+                        if (!cancelled) {
+                            controller.close()
+                        }
+                        return
                     }
-                    return controller.close()
+
+                    lastValue = value
+
+                    controller.enqueue({"0": (prefix ? prefix + '\n\n' : '') + content})
                 }
-                
-                lastValue = value
-                
-                controller.enqueue({"0": (prefix ? prefix + '\n\n' : '') + content})
+            } catch (err) {
+                if (!cancelled) {
+                    try { controller.error(err) } catch {}
+                }
+            } finally {
+                await cleanupReader()
             }
+        },
+        async cancel() {
+            cancelled = true
+            await cleanupReader()
         }
     })
 }

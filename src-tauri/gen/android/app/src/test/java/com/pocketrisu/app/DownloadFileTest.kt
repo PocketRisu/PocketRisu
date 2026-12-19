@@ -60,6 +60,24 @@ class DownloadFileTest {
         "https://risu.example.com:443/app",
       )
     )
+    assertTrue(
+      isBridgeOrigin(
+        "http://127.0.0.1:31000/__client/download/abc",
+        "http://127.0.0.1:31000/",
+      )
+    )
+    assertTrue(
+      isBridgeOrigin(
+        "http://localhost:31000/api/backup/export",
+        "http://127.0.0.1:31000/?force_app=1",
+      )
+    )
+    assertFalse(
+      isBridgeOrigin(
+        "https://risu.example.com/api/backup/export",
+        "https://risu.example.com:443/app",
+      )
+    )
 
     // Cross-port loopback, external third-party, and protocol mismatches are rejected.
     assertFalse(
@@ -155,7 +173,7 @@ class DownloadFileTest {
 
     val t1 = thread(isDaemon = true) {
       try {
-        for (reqIdx in 0 until 6) {
+        for (reqIdx in 0 until 7) {
           server1.accept().use { sock ->
             val reader = sock.getInputStream().bufferedReader(Charsets.UTF_8)
             val lines = mutableListOf<String>()
@@ -171,6 +189,8 @@ class DownloadFileTest {
                 "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
               requestLine.startsWith("GET /final ") ->
                 "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+              requestLine.startsWith("GET /__client/download/tok1 ") ->
+                "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nstaged"
               requestLine.startsWith("GET /cross ") ->
                 "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:$port2/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
               requestLine.startsWith("GET /not-found ") ->
@@ -201,8 +221,23 @@ class DownloadFileTest {
         conn.disconnect()
       }
       assertEquals(2, capturedHeaders.size)
-      assertTrue(capturedHeaders[1].any { it.equals("X-PocketRisu-Consume: 1", ignoreCase = true) })
+      assertFalse(capturedHeaders[1].any { it.startsWith("X-PocketRisu-Consume:", ignoreCase = true) })
       assertTrue(capturedHeaders[1].any { it.equals("Cookie: sid=secret", ignoreCase = true) })
+
+      val (stagedConn, stagedUrl) = openFollowingSafeRedirects(
+        "http://127.0.0.1:$port1/__client/download/tok1",
+        "PocketRisuTest/1.0",
+        "sid=secret",
+      )
+      try {
+        assertEquals("http://127.0.0.1:$port1/__client/download/tok1", stagedUrl)
+        assertEquals("staged", stagedConn.inputStream.readBytes().toString(Charsets.UTF_8))
+      } finally {
+        stagedConn.disconnect()
+      }
+      assertEquals(3, capturedHeaders.size)
+      assertTrue(capturedHeaders[2].any { it.equals("X-PocketRisu-Consume: 1", ignoreCase = true) })
+      assertTrue(capturedHeaders[2].any { it.equals("Cookie: sid=secret", ignoreCase = true) })
 
       val crossErr = expectIllegalState {
         openFollowingSafeRedirects("http://127.0.0.1:$port1/cross", null, "sid=secret")
@@ -254,11 +289,18 @@ class DownloadFileTest {
     assertTrue(err.message.orEmpty().contains("exceeds maximum allowed size"))
   }
 
-  @Test fun sanitizesAndBoundsDownloadFilenames() {
+  @Test fun sanitizesControlCharactersAndTrailingDotsSpaces() {
     assertEquals("evil_name_.bin", sanitizeDownloadName("../../evil:name?.bin"))
+    assertEquals("a_b.bin", sanitizeDownloadName("a\u007Fb.bin"))
     assertEquals("bad_name", sanitizeDownloadName("bad\u0000\u007fname"))
+    assertEquals("export.risup", sanitizeDownloadName("  export.risup. .  "))
+    assertEquals("foo", sanitizeDownloadName("foo. . "))
+    assertEquals("download.bin", sanitizeDownloadName(" . . "))
+    assertEquals("download.bin", sanitizeDownloadName(".."))
     assertEquals("download.bin", sanitizeDownloadName("..."))
+  }
 
+  @Test fun sanitizesAndBoundsDownloadFilenamesWithoutSplittingCodepointsOrExtension() {
     val longAscii = "${"a".repeat(300)}.risubackup"
     val sanitizedAscii = sanitizeDownloadName(longAscii)
     assertTrue(sanitizedAscii.endsWith(".risubackup"))
@@ -268,5 +310,12 @@ class DownloadFileTest {
     val sanitizedKorean = sanitizeDownloadName(longKorean)
     assertTrue(sanitizedKorean.endsWith(".charx"))
     assertTrue(sanitizedKorean.toByteArray(Charsets.UTF_8).size <= MAX_DOWNLOAD_FILENAME_BYTES)
+
+    val longEmoji = "${"😀".repeat(60)}.bin"
+    val sanitizedEmoji = sanitizeDownloadName(longEmoji)
+    assertTrue(sanitizedEmoji.endsWith(".bin"))
+    assertTrue(sanitizedEmoji.toByteArray(Charsets.UTF_8).size <= MAX_DOWNLOAD_FILENAME_BYTES)
+    // Ensure valid UTF-16 surrogates (no unpaired high/low surrogates)
+    assertEquals(sanitizedEmoji, String(sanitizedEmoji.toByteArray(Charsets.UTF_8), Charsets.UTF_8))
   }
 }

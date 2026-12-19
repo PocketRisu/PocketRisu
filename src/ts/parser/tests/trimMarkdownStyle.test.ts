@@ -165,4 +165,20 @@ describe('trimMarkdown style handling', () => {
         expect(out).toContain('data:,')
         expect(out).toContain('.chattext .x-risu-box{color:red;}')
     })
+
+    it('strips raw unscoped <style> passed directly to trimMarkdown', async () => {
+        const { trimMarkdown } = await import('../parser.svelte')
+        const out = trimMarkdown('<style>body { display: none; }</style><p>hi</p>')
+        expect(out).not.toContain('<style')
+        expect(out).not.toContain('display')
+        expect(out).toContain('<p>hi</p>')
+    })
+
+    it('scopes <style> blocks closed with trailing whitespace or unclosed tags', async () => {
+        const wsClose = await ParseMarkdown('<style>.a { color: red; }</style ><div class="a">x</div>', null, 'back')
+        expect(wsClose).toContain('<style>.chattext .x-risu-a{color:red;}</style>')
+
+        const unclosed = await ParseMarkdown('<style>.b { color: blue; }', null, 'back')
+        expect(unclosed).toContain('<style>.chattext .x-risu-b{color:blue;}</style>')
+    })
 })

@@ -499,6 +499,7 @@ export class NodeStorage{
             return [
                 'No auth header',
                 'Invalid Signature',
+                'Invalid Token',
                 'Token Expired'
             ].includes(data?.error)
         } catch {
@@ -630,6 +631,10 @@ export class NodeStorage{
             clearTimeout(timer)
         }
         return withBodyIdleTimeout(response, SAVE_BODY_IDLE_MS, () => controller.abort(), input)
+    }
+
+    public async authenticatedFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+        return await this.authFetchOnce(input, init, true)
     }
 
     private async authFetchOnce(input: RequestInfo | URL, init: RequestInit = {}, retry = true) {
@@ -1002,8 +1007,19 @@ export class NodeStorage{
         return { success: true, etag: nextEtag, persistWarning, serverTimings }
     }
 
+    private dispatchSessionDeactivatedFromText(text: string): string | null {
+        let code: string | null = null
+        try {
+            const parsed = JSON.parse(text)
+            code = typeof parsed?.code === 'string' ? parsed.code : null
+        } catch { /* no JSON body */ }
+        window.dispatchEvent(new CustomEvent('risu-session-deactivated', { detail: { code } }))
+        return code
+    }
+
     // ── Bulk asset operations (3-2-B) ──────────────────────────────────────────
-    async getItems(keys: string[]): Promise<{key: string, value: Buffer}[]> {
+    private async fetchGetItemsBatch(keys: string[]): Promise<{key: string, value: Buffer}[]> {
+        if (keys.length === 0) return []
         const da = await this.authFetch('/api/assets/bulk-read', {
             method: 'POST',
             body: JSON.stringify(keys),
@@ -1012,7 +1028,13 @@ export class NodeStorage{
                 'accept': 'application/octet-stream'
             }
         })
-        if (da.status < 200 || da.status >= 300) throw 'getItems Error'
+        if (da.status === 413 && keys.length > 1) {
+            const mid = Math.ceil(keys.length / 2)
+            const left = await this.fetchGetItemsBatch(keys.slice(0, mid))
+            const right = await this.fetchGetItemsBatch(keys.slice(mid))
+            return left.concat(right)
+        }
+        if (da.status < 200 || da.status >= 300) throw await this.storageRequestError('getItems', da)
 
         const ct = da.headers.get('content-type') || ''
         if (ct.includes('application/octet-stream')) {
@@ -1034,6 +1056,17 @@ export class NodeStorage{
         // Fallback: JSON+base64
         const results: {key: string, value: string}[] = await da.json()
         return results.map(r => ({ key: r.key, value: Buffer.from(r.value, 'base64') }))
+    }
+
+    async getItems(keys: string[]): Promise<{key: string, value: Buffer}[]> {
+        const BULK_READ_CLIENT_BATCH = 500
+        const all: {key: string, value: Buffer}[] = []
+        for (let i = 0; i < keys.length; i += BULK_READ_CLIENT_BATCH) {
+            const batch = keys.slice(i, i + BULK_READ_CLIENT_BATCH)
+            const rows = await this.fetchGetItemsBatch(batch)
+            all.push(...rows)
+        }
+        return all
     }
 
     async setItems(entries: {key: string, value: Uint8Array}[]) {
@@ -1184,7 +1217,8 @@ export class NodeStorage{
     // first. No x-session-id: registering a boot here would disturb the
     // writer lock.
     private async startCookieDownload(url: string): Promise<void> {
-        const res = await fetch('/api/session', {
+        await this.checkAuth()
+        const res = await this.fetchFn('/api/session', {
             method: 'POST',
             headers: { 'risu-auth': await this.createAuth() },
         })
@@ -1206,30 +1240,47 @@ export class NodeStorage{
         return await da.json()
     }
 
+    private async readNdjsonStream(
+        body: ReadableStream<Uint8Array>,
+        onLine: (line: string) => void
+    ): Promise<void> {
+        const reader = body.getReader()
+        const decoder = new TextDecoder()
+        let buffer = ''
+        let done = false
+        try {
+            while (true) {
+                const readResult = await reader.read()
+                done = readResult.done
+                if (done) break
+                buffer += decoder.decode(readResult.value, { stream: true })
+                const lines = buffer.split('\n')
+                buffer = lines.pop()!
+                for (const line of lines) {
+                    if (!line.trim()) continue
+                    onLine(line)
+                }
+            }
+            buffer += decoder.decode()
+            if (buffer.trim()) {
+                onLine(buffer)
+            }
+        } finally {
+            if (!done) {
+                await reader.cancel().catch(() => {})
+            }
+            reader.releaseLock()
+        }
+    }
+
     // Streams every plugin-storage value (NDJSON `[key, json]` per line).
     async getPluginStorageAll(onEntry: (key: string, text: string) => void): Promise<void> {
         const da = await this.authFetch('/api/plugin-storage/all', { method: 'GET' })
         if (da.status < 200 || da.status >= 300) throw await this.storageRequestError('pluginStorageAll', da)
-        const reader = da.body!.getReader()
-        const decoder = new TextDecoder()
-        let buffer = ''
-        while (true) {
-            const { done, value } = await reader.read()
-            if (done) break
-            buffer += decoder.decode(value, { stream: true })
-            const lines = buffer.split('\n')
-            buffer = lines.pop()!
-            for (const line of lines) {
-                if (!line) continue
-                const [key, text] = JSON.parse(line)
-                onEntry(key, text)
-            }
-        }
-        buffer += decoder.decode()
-        if (buffer.trim()) {
-            const [key, text] = JSON.parse(buffer)
+        await this.readNdjsonStream(da.body!, (line) => {
+            const [key, text] = JSON.parse(line)
             onEntry(key, text)
-        }
+        })
     }
 
     async settingsBackupEstimate(): Promise<SettingsBackupEstimate> {
@@ -1313,15 +1364,16 @@ export class NodeStorage{
             let serverErrorMsg: string | null = null
             let serverErrorCode: string | null = null
 
-            const drainNdjson = () => {
+            const drainNdjson = (flushFinal = false) => {
                 const text = xhr.responseText
-                if (text.length <= parsedIndex) return
-                leftover += text.slice(parsedIndex)
-                parsedIndex = text.length
+                if (text.length > parsedIndex) {
+                    leftover += text.slice(parsedIndex)
+                    parsedIndex = text.length
+                }
                 const lines = leftover.split('\n')
-                leftover = lines.pop() ?? ''
+                leftover = flushFinal ? '' : (lines.pop() ?? '')
                 for (const line of lines) {
-                    if (!line) continue
+                    if (!line.trim()) continue
                     let msg: any
                     try { msg = JSON.parse(line) } catch { continue }
                     if (msg.type === 'progress' && uploadComplete) {
@@ -1340,7 +1392,7 @@ export class NodeStorage{
 
             xhr.onprogress = () => {
                 armPostUploadWatchdog()
-                drainNdjson()
+                drainNdjson(false)
             }
             xhr.onerror = () => fail(new Error('backup import request failed'))
             xhr.onabort = () => fail(new Error('backup import aborted'))
@@ -1348,6 +1400,9 @@ export class NodeStorage{
                 if (settled) return
                 clearPostUploadTimer()
                 if (xhr.status < 200 || xhr.status >= 300) {
+                    if (xhr.status === 423) {
+                        this.dispatchSessionDeactivatedFromText(xhr.responseText)
+                    }
                     let msg = `backup import error: ${xhr.status}`
                     try {
                         const body = JSON.parse(xhr.responseText)
@@ -1356,7 +1411,7 @@ export class NodeStorage{
                     fail(new Error(msg))
                     return
                 }
-                drainNdjson()
+                drainNdjson(true)
                 if (serverErrorMsg) fail(new BackupImportError(serverErrorMsg, serverErrorCode))
                 else if (result) {
                     settled = true
@@ -1386,29 +1441,18 @@ export class NodeStorage{
             throw new Error(body.error || `server backup save error: ${da.status}`)
         }
 
-        const reader = da.body!.getReader()
-        const decoder = new TextDecoder()
-        let buffer = ''
         let result: {ok: boolean, filename: string, size: number, dir?: string} | null = null
 
-        while (true) {
-            const { done, value } = await reader.read()
-            if (done) break
-            buffer += decoder.decode(value, { stream: true })
-            const lines = buffer.split('\n')
-            buffer = lines.pop()!
-            for (const line of lines) {
-                if (!line) continue
-                const msg = JSON.parse(line)
-                if (msg.type === 'progress') {
-                    onProgress?.(msg.current, msg.total, msg.bytes, msg.totalBytes)
-                } else if (msg.type === 'done') {
-                    result = msg
-                } else if (msg.type === 'error') {
-                    throw new Error(msg.message)
-                }
+        await this.readNdjsonStream(da.body!, (line) => {
+            const msg = JSON.parse(line)
+            if (msg.type === 'progress') {
+                onProgress?.(msg.current, msg.total, msg.bytes, msg.totalBytes)
+            } else if (msg.type === 'done') {
+                result = msg
+            } else if (msg.type === 'error') {
+                throw new Error(msg.message)
             }
-        }
+        })
         if (!result) throw new Error('Server backup: no result received')
         return result
     }
@@ -1438,29 +1482,18 @@ export class NodeStorage{
             throw new Error(body.error || `server backup restore error: ${da.status}`)
         }
 
-        const reader = da.body!.getReader()
-        const decoder = new TextDecoder()
-        let buffer = ''
         let result: {ok: boolean, assetsRestored: number, coldStorageFailed?: number, pluginStorageColdFailed?: number} | null = null
 
-        while (true) {
-            const { done, value } = await reader.read()
-            if (done) break
-            buffer += decoder.decode(value, { stream: true })
-            const lines = buffer.split('\n')
-            buffer = lines.pop()!
-            for (const line of lines) {
-                if (!line) continue
-                const msg = JSON.parse(line)
-                if (msg.type === 'progress') {
-                    onProgress?.(msg.bytes, msg.totalBytes)
-                } else if (msg.type === 'done') {
-                    result = msg
-                } else if (msg.type === 'error') {
-                    throw new Error(msg.message)
-                }
+        await this.readNdjsonStream(da.body!, (line) => {
+            const msg = JSON.parse(line)
+            if (msg.type === 'progress') {
+                onProgress?.(msg.bytes, msg.totalBytes)
+            } else if (msg.type === 'done') {
+                result = msg
+            } else if (msg.type === 'error') {
+                throw new Error(msg.message)
             }
-        }
+        })
         if (!result) throw new Error('Server backup restore: no result received')
         return result
     }
@@ -1737,6 +1770,7 @@ export class NodeStorage{
         file: Blob,
         onProgress?: (loaded: number, total: number) => void
     ): Promise<{ok: boolean, imported: number}> {
+        await this.checkAuth()
         const authHeader = await this.createAuth()
 
         return await new Promise((resolve, reject) => {
@@ -1754,8 +1788,12 @@ export class NodeStorage{
             }
 
             xhr.onerror = () => reject(new Error('zip upload failed'))
+            xhr.onabort = () => reject(new Error('zip upload aborted'))
             xhr.onload = () => {
                 if (xhr.status < 200 || xhr.status >= 300) {
+                    if (xhr.status === 423) {
+                        this.dispatchSessionDeactivatedFromText(xhr.responseText)
+                    }
                     let msg = `zip import error: ${xhr.status}`
                     try { msg = JSON.parse(xhr.responseText).error || msg } catch {}
                     reject(new Error(msg))

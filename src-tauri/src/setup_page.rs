@@ -277,7 +277,8 @@ pub fn render_setup_page(app_version: &str, csp_nonce: &str) -> String {
       <ul>
         <li>
           <strong>Same PC (Windows / macOS):</strong> Run <code>pnpm runserver</code> or
-          <code>node server/node/server.cjs</code> and use <code>http://127.0.0.1:6001</code>.
+          <code>node server/node/server.cjs</code> and use <code>http://127.0.0.1:6001</code>, or run
+          Rust <code>pocketrisu-server</code> and use <code>http://127.0.0.1:16177</code>.
         </li>
         <li>
           <strong>Same Wi-Fi / LAN (Android / another PC):</strong> Enter
@@ -288,8 +289,11 @@ pub fn render_setup_page(app_version: &str, csp_nonce: &str) -> String {
           (<code>https://&lt;machine&gt;.&lt;tailnet&gt;.ts.net</code>), HTTPS reverse proxy URL, or Quick Tunnel URL.
         </li>
         <li>
-          The experimental Rust prototype server (<code>server/rust</code>) currently only exposes
-          <code>/healthz</code> and static serving; full application API routes require the Node backend.
+          The Rust server <code>pocketrisu-server</code> (<code>pnpm build:rust</code> then
+          <code>pnpm runserver:rust</code>) implements the same full API as
+          <code>node server/node/server.cjs</code> and works with this app; it listens on
+          <code>http://127.0.0.1:16177</code> unless you pass <code>--host</code>/<code>--port</code>.
+          Only pre-release Rust prototype builds served just <code>/healthz</code> and static files.
         </li>
       </ul>
     </section>
@@ -305,8 +309,34 @@ pub fn render_setup_page(app_version: &str, csp_nonce: &str) -> String {
     const envWarning = document.getElementById('env-warning');
     const envWarningDetail = document.getElementById('env-warning-detail');
     const input = document.getElementById('backend-url');
+    const headlessAuth = document.getElementById('headless-auth');
     const tokenInput = document.getElementById('headless-token');
-    document.getElementById('headless-auth').hidden = Boolean(globalThis.__POCKETRISU_SETUP_TOKEN__);
+    function syncHeadlessAuth() {{
+      const hasToken = Boolean(globalThis.__POCKETRISU_SETUP_TOKEN__);
+      headlessAuth.hidden = hasToken;
+      if (hasToken) {{
+        tokenInput.value = '';
+      }}
+      return hasToken;
+    }}
+    if (!syncHeadlessAuth()) {{
+      const recheckToken = () => {{
+        if (syncHeadlessAuth()) {{
+          document.removeEventListener('DOMContentLoaded', recheckToken);
+          window.removeEventListener('load', recheckToken);
+          window.removeEventListener('focus', recheckToken);
+          document.removeEventListener('pointerdown', recheckToken, true);
+          document.removeEventListener('keydown', recheckToken, true);
+        }}
+      }};
+      document.addEventListener('DOMContentLoaded', recheckToken);
+      window.addEventListener('load', recheckToken);
+      window.addEventListener('focus', recheckToken);
+      document.addEventListener('pointerdown', recheckToken, true);
+      document.addEventListener('keydown', recheckToken, true);
+      setTimeout(recheckToken, 0);
+      setTimeout(recheckToken, 150);
+    }}
     const sourceHint = document.getElementById('config-source-hint');
     const form = document.getElementById('backend-form');
     const btnSave = document.getElementById('btn-save');
@@ -395,9 +425,11 @@ pub fn render_setup_page(app_version: &str, csp_nonce: &str) -> String {
     }}
 
     async function loadStatus(autoOpenIfReady) {{
+      syncHeadlessAuth();
       if (autoOpenIfReady) setBusy(true);
       try {{
         const res = await fetch('/__desktop/api/status', {{ cache: 'no-store' }});
+        syncHeadlessAuth();
         const data = await res.json();
         if (!inputDirty && !input.value) {{
           input.value = data.backendUrl || DEFAULT_BACKEND_URL;
@@ -416,6 +448,7 @@ pub fn render_setup_page(app_version: &str, csp_nonce: &str) -> String {
     }}
 
     async function postDesktop(path, payload) {{
+      syncHeadlessAuth();
       const res = await fetch(path, {{
         method: 'POST',
         headers: {{
@@ -499,7 +532,7 @@ pub fn render_setup_page(app_version: &str, csp_nonce: &str) -> String {
     )
 }
 
-fn escape_html(input: &str) -> String {
+pub(crate) fn escape_html(input: &str) -> String {
     input
         .replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -511,6 +544,16 @@ fn escape_html(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renders_setup_page_with_async_token_recheck_and_escaped_fields() {
+        let html = render_setup_page("1.19.0<test>", "nonce\"123");
+        assert!(html.contains("v1.19.0&lt;test&gt;"));
+        assert!(html.contains("<script nonce=\"nonce&quot;123\">"));
+        assert!(html.contains("function syncHeadlessAuth()"));
+        assert!(html.contains("document.addEventListener('DOMContentLoaded', recheckToken)"));
+        assert!(html.contains("globalThis.__POCKETRISU_SETUP_TOKEN__"));
+    }
 
     #[test]
     fn escapes_html_and_constrains_open_backend_origin_to_loopback() {

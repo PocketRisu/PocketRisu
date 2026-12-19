@@ -28,6 +28,24 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Verify release version alignment
+        run: |
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const tauri = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8")).version;
+            const cargo = (fs.readFileSync("src-tauri/Cargo.toml", "utf8").match(/^version\s*=\s*"([^"]+)"/m) || [])[1] || "";
+            if (pkg !== tauri || pkg !== cargo) {
+              console.error(`Version mismatch: package.json=${pkg}, tauri.conf.json=${tauri}, Cargo.toml=${cargo}`);
+              process.exit(1);
+            }
+            const ref = process.env.GITHUB_REF_NAME || "";
+            if (process.env.GITHUB_REF_TYPE === "tag" && ref.startsWith("v") && ref.slice(1) !== pkg) {
+              console.error(`Tag ${ref} does not match manifest version ${pkg}`);
+              process.exit(1);
+            }
+          '
+
       - name: Build
         run: pnpm build
         env:
@@ -43,7 +61,6 @@ jobs:
             !server/node/*.test.ts
             package.json
             pnpm-lock.yaml
-            update.sh
           retention-days: 1
 
   portable:
@@ -119,7 +136,7 @@ jobs:
         id: version
         shell: bash
         run: |
-          if [[ "$GITHUB_REF_NAME" == v* ]]; then
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [[ "$GITHUB_REF_NAME" == v* ]]; then
             echo "version=${GITHUB_REF_NAME#v}" >> $GITHUB_OUTPUT
           else
             echo "version=$(node -e "console.log(require('./portable/package.json').version)")" >> $GITHUB_OUTPUT
@@ -131,7 +148,7 @@ jobs:
         run: |
           mkdir -p portable/bin
           curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-win-x64.zip" -o node.zip
-          unzip -q node.zip
+          7z x -y node.zip "node-v${NODE_VERSION}-win-x64/node.exe"
           cp "node-v${NODE_VERSION}-win-x64/node.exe" portable/bin/node.exe
 
       - name: Download Node.js binary (Linux)
@@ -218,8 +235,9 @@ jobs:
       - name: Create macOS app bundle
         if: matrix.platform == 'macos'
         shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
           APP="portable/PocketRisu.app"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
           ICONSET="$(mktemp -d)/AppIcon.iconset"
@@ -262,16 +280,23 @@ jobs:
           PORTABLE_DIR="$(cd "$(dirname "$0")/../../.." && pwd)"
           cd "$PORTABLE_DIR"
           PORT="${PORT:-6001}"
+          if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+              PORT=6001
+          fi
           if [ ! -f "bin/node" ]; then
               osascript -e 'display dialog "PocketRisu.app must remain inside the PocketRisu portable folder." buttons {"OK"} default button 1 with icon stop'
               exit 1
           fi
           (sleep 2 && open "http://localhost:$PORT") &
-          osascript << ENDSCRIPT
-          tell application "Terminal"
-              activate
-              do script "cd '$PORTABLE_DIR' && PORT=$PORT exec ./bin/node server/node/server.cjs"
-          end tell
+          osascript - "$PORTABLE_DIR" "$PORT" << 'ENDSCRIPT'
+          on run argv
+              set portableDir to item 1 of argv
+              set portNum to item 2 of argv
+              tell application "Terminal"
+                  activate
+                  do script "cd " & quoted form of portableDir & " && PORT=" & quoted form of portNum & " exec ./bin/node server/node/server.cjs"
+              end tell
+          end run
           ENDSCRIPT
           LAUNCHER
           chmod +x "$APP/Contents/MacOS/PocketRisu"
@@ -280,7 +305,7 @@ jobs:
         if: matrix.platform == 'win'
         shell: bash
         run: |
-          printf '@echo off\r\n"%%~dp0bin\\node.exe" "%%~dp0scripts\\updater.cjs"\r\nif errorlevel 1 goto :fail\r\nif exist "%%~dp0.update-tmp" (\r\nif exist "%%~dp0.update-tmp\\new-bin\\" (\r\nxcopy /E /I /Y "%%~dp0.update-tmp\\new-bin\\*" "%%~dp0bin\\" >nul\r\nif errorlevel 1 goto :fail\r\n) else (\r\nif not exist "%%~dp0.update-tmp\\skip-bin-update" goto :fail\r\n)\r\nif not exist "%%~dp0.update-tmp\\latest-version" goto :fail\r\ncopy /Y "%%~dp0.update-tmp\\latest-version" "%%~dp0.installed-version" >nul\r\nif errorlevel 1 goto :fail\r\nrmdir /s /q "%%~dp0.update-tmp" 2>nul\r\n)\r\necho Update complete.\r\npause\r\nexit /b 0\r\n:fail\r\necho Update finalization failed. Existing installation was left in place where possible.\r\npause\r\nexit /b 1\r\n' > portable/update.bat
+          printf '@echo off\r\n"%%~dp0bin\\node.exe" "%%~dp0scripts\\updater.cjs"\r\nif errorlevel 1 goto :fail\r\nif exist "%%~dp0.update-tmp" (\r\nif exist "%%~dp0.update-tmp\\new-bin\\" (\r\nxcopy /E /I /Y "%%~dp0.update-tmp\\new-bin\\*" "%%~dp0bin\\." >nul\r\nif errorlevel 1 goto :fail\r\n) else (\r\nif not exist "%%~dp0.update-tmp\\skip-bin-update" goto :fail\r\n)\r\nif not exist "%%~dp0.update-tmp\\latest-version" goto :fail\r\ncopy /Y "%%~dp0.update-tmp\\latest-version" "%%~dp0.installed-version" >nul\r\nif errorlevel 1 goto :fail\r\nrmdir /s /q "%%~dp0.update-tmp" 2>nul\r\n)\r\necho Update complete.\r\npause\r\nexit /b 0\r\n:fail\r\necho Update finalization failed. Existing installation was left in place where possible.\r\npause\r\nexit /b 1\r\n' > portable/update.bat
 
       - name: Add launcher scripts (Unix)
         if: matrix.platform != 'win'
@@ -303,7 +328,9 @@ jobs:
           SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
           cd "$SCRIPT_DIR"
           bin/node scripts/updater.cjs
-          rm -rf .update-tmp 2>/dev/null
+          status=$?
+          rm -rf .update-tmp 2>/dev/null || true
+          exit $status
           EOF
           chmod +x portable/start.sh portable/update.sh
 
@@ -350,8 +377,9 @@ jobs:
       - name: Package portable (Windows)
         if: matrix.platform == 'win'
         shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
           NAME="PocketRisu-v${VERSION}-win-x64"
           LEGACY_NAME="RisuAI-NodeOnly-v${VERSION}-win-x64"
           cd portable
@@ -364,8 +392,9 @@ jobs:
       - name: Package portable (Unix)
         if: matrix.platform != 'win'
         shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
           NAME="PocketRisu-v${VERSION}-${{ matrix.platform }}-${{ matrix.arch }}"
           LEGACY_NAME="RisuAI-NodeOnly-v${VERSION}-${{ matrix.platform }}-${{ matrix.arch }}"
           mv portable "$NAME"
@@ -385,8 +414,390 @@ jobs:
             RisuAI-NodeOnly-*
           retention-days: 1
 
+  portable-android:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            scripts
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Download build artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: app-build
+          path: portable/
+
+      - name: Install server dependencies without native glibc scripts
+        shell: bash
+        run: |
+          mkdir -p portable/scripts
+          cp scripts/updater.cjs portable/scripts/updater.cjs
+          node scripts/portable/gen-server-deps.cjs portable server-deps-check
+          if ! diff -q --strip-trailing-cr server-deps-check/package.json scripts/portable/server-deps/package.json >/dev/null; then
+            echo "scripts/portable/server-deps/ is stale — server dependencies changed."
+            exit 1
+          fi
+          mkdir server-deps
+          cp scripts/portable/server-deps/package.json scripts/portable/server-deps/pnpm-lock.yaml server-deps/
+          cd server-deps
+          echo "node-linker=hoisted" > .npmrc
+          pnpm install --prod --frozen-lockfile --ignore-scripts
+          rm -rf node_modules/@msgpackr-extract/msgpackr-extract-linux-*
+          # Refuse any glibc-linked .node/ELF binaries inside the Android bundle
+          while IFS= read -r -d '' bin; do
+            if file "$bin" | grep -q 'ELF'; then
+              if readelf -d "$bin" 2>/dev/null | grep -Eq 'libc\.so\.6|ld-linux'; then
+                echo "Found glibc ELF binary in Android portable package: $bin" >&2
+                exit 1
+              fi
+            fi
+          done < <(find node_modules -type f \( -name '*.node' -o -name '*.so' -o -name '*.so.*' \) -print0)
+          mv node_modules ../portable/node_modules
+
+      - name: Extract version
+        id: version
+        shell: bash
+        run: |
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [[ "$GITHUB_REF_NAME" == v* ]]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=$(node -e "console.log(require('./portable/package.json').version)")" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Add Termux launcher and portable marker
+        shell: bash
+        run: |
+          cp scripts/termux/start-android.sh portable/start.sh
+          chmod +x portable/start.sh
+          touch portable/.portable
+
+      - name: Package Android ARM64 Node portable
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          NAME="PocketRisu-v${VERSION}-android-arm64"
+          mv portable "$NAME"
+          tar -czf "${NAME}.tar.gz" "$NAME"
+          rm -rf "$NAME"
+
+      - name: Upload Android ARM64 Node portable artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: portable-android-arm64
+          path: PocketRisu-v*-android-arm64.tar.gz
+          retention-days: 1
+
+  rust-server:
+    needs: build
+    env:
+      CLOUDFLARED_VERSION: '2026.12.1'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: win
+            arch: x64
+          - os: ubuntu-latest
+            platform: linux
+            arch: x64
+          - os: ubuntu-24.04-arm
+            platform: linux
+            arch: arm64
+          - os: macos-latest
+            platform: macos
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server/rust -> target
+
+      - name: Build Rust server binaries
+        run: cargo build --release --locked --manifest-path server/rust/Cargo.toml --workspace
+
+      - name: Download build artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: app-build
+          path: app-build/
+
+      - name: Extract version
+        id: version
+        shell: bash
+        run: |
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [[ "$GITHUB_REF_NAME" == v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' app-build/package.json | head -n 1)"
+          fi
+          if [ -z "$VERSION" ]; then
+            echo "Failed to determine release version" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Download cloudflared (Windows)
+        if: matrix.platform == 'win'
+        shell: bash
+        run: |
+          mkdir -p rust-portable/bin
+          CLOUDFLARED_SHA256="a2d069c637a199e208a83fc38247ae7cccd128d90d2335ed74f31224cb83db3b"
+          curl -fsSL "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-windows-amd64.exe" -o rust-portable/bin/cloudflared.exe
+          echo "${CLOUDFLARED_SHA256} *rust-portable/bin/cloudflared.exe" | sha256sum -c -
+
+      - name: Download cloudflared (Linux)
+        if: matrix.platform == 'linux'
+        shell: bash
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p rust-portable/bin
+          case "${MATRIX_ARCH}" in
+            x64)
+              CLOUDFLARED_ARCH="amd64"
+              CLOUDFLARED_SHA256="0b11d07d65a43a66da5f9a883a8defe8aa5da0d69b4cfcf461601cd32cbf7657"
+              ;;
+            arm64)
+              CLOUDFLARED_ARCH="arm64"
+              CLOUDFLARED_SHA256="b577984c074b37547753266775915340caf31b43893d26f62093bec172b89ae9"
+              ;;
+            *)
+              echo "Unsupported architecture: ${MATRIX_ARCH}" >&2
+              exit 1
+              ;;
+          esac
+          curl -fsSL "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-${CLOUDFLARED_ARCH}" -o rust-portable/bin/cloudflared
+          echo "${CLOUDFLARED_SHA256}  rust-portable/bin/cloudflared" | sha256sum -c -
+          chmod +x rust-portable/bin/cloudflared
+
+      - name: Download cloudflared (macOS)
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          mkdir -p rust-portable/bin
+          # SHA-256 matches the official GitHub release asset digest for 2026.12.1
+          # (Cloudflare's release body lists a stale hash for darwin-arm64.tgz).
+          CLOUDFLARED_SHA256="9d632cca1a44988dc173a7de348589e5b0bdb67d37903f0474dfb0d62215aebb"
+          curl -fsSL "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-darwin-arm64.tgz" -o cloudflared.tgz
+          echo "${CLOUDFLARED_SHA256}  cloudflared.tgz" | shasum -a 256 -c -
+          tar -xzf cloudflared.tgz
+          mv cloudflared rust-portable/bin/cloudflared
+          chmod +x rust-portable/bin/cloudflared
+
+      - name: Assemble Rust portable package
+        shell: bash
+        run: |
+          mkdir -p rust-portable
+          cp -R app-build/dist rust-portable/dist
+          cp app-build/package.json rust-portable/package.json
+          if [ "${{ matrix.platform }}" = "win" ]; then
+            cp server/rust/target/release/pocketrisu-server.exe rust-portable/
+            cp server/rust/target/release/pocketrisu-backup.exe rust-portable/
+            printf '@echo off\r\ncd /d "%%~dp0"\r\nif "%%PORT%%"=="" set PORT=16177\r\n"%%~dp0pocketrisu-server.exe" --port "%%PORT%%" --dist "%%~dp0dist" --save "%%~dp0save"\r\n' > rust-portable/start.bat
+          else
+            cp server/rust/target/release/pocketrisu-server rust-portable/
+            cp server/rust/target/release/pocketrisu-backup rust-portable/
+            chmod +x rust-portable/pocketrisu-server rust-portable/pocketrisu-backup
+            cat > rust-portable/start.sh << 'EOF'
+          #!/bin/bash
+          SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+          cd "$SCRIPT_DIR"
+          PORT="${PORT:-16177}"
+          exec ./pocketrisu-server --port "$PORT" --dist ./dist --save ./save
+          EOF
+            chmod +x rust-portable/start.sh
+          fi
+          touch rust-portable/.portable
+
+      - name: Smoke test Rust server boot
+        shell: bash
+        run: |
+          cd rust-portable
+          if [ "${{ matrix.platform }}" = "win" ]; then BIN=./pocketrisu-server.exe; else BIN=./pocketrisu-server; fi
+          "$BIN" --port 6099 --dist ./dist --save ./save --no-tls > smoke.log 2>&1 &
+          SERVER_PID=$!
+          OK=0
+          for i in $(seq 1 30); do
+            if curl -fsS -o /dev/null http://127.0.0.1:6099/healthz 2>/dev/null \
+              && body="$(curl -fsS http://127.0.0.1:6099/ 2>/dev/null)" \
+              && grep -q "__NODE__" <<<"$body"; then
+              OK=1
+              break
+            fi
+            sleep 1
+          done
+          kill $SERVER_PID 2>/dev/null || true
+          wait $SERVER_PID 2>/dev/null || true
+          if [ "$OK" != "1" ]; then
+            echo "Rust server failed to respond on port 6099 (/healthz and /). Boot log:"
+            cat smoke.log
+            exit 1
+          fi
+          echo "Rust server booted and served /healthz and / successfully."
+          for i in 1 2 3; do
+            rm -rf save backups smoke.log 2>/dev/null && break
+            sleep 2
+          done
+          if [ -e save ] || [ -e backups ] || [ -e smoke.log ]; then
+            echo "Failed to remove smoke test artifacts."
+            exit 1
+          fi
+
+      - name: Package Rust portable (Windows)
+        if: matrix.platform == 'win'
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          NAME="pocketrisu-server-v${VERSION}-win-x64"
+          cd rust-portable
+          7z a -tzip "../${NAME}.zip" .
+
+      - name: Package Rust portable (Unix)
+        if: matrix.platform != 'win'
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          NAME="pocketrisu-server-v${VERSION}-${{ matrix.platform }}-${{ matrix.arch }}"
+          mv rust-portable "$NAME"
+          tar -czf "${NAME}.tar.gz" "$NAME"
+          rm -rf "$NAME"
+
+      - name: Upload Rust portable artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-server-${{ matrix.platform }}-${{ matrix.arch }}
+          path: pocketrisu-server-v*
+          retention-days: 1
+
+  rust-server-android:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Rust toolchain (Android ARM64 target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server/rust -> target
+          shared-key: android-arm64
+
+      - name: Install Android NDK 28.2.13676358
+        shell: bash
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT" ]; then
+            echo "Android SDK root not found on runner" >&2
+            exit 1
+          fi
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358"
+          NDK_BIN="$SDK_ROOT/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$NDK_BIN/aarch64-linux-android24-clang"
+          echo "NDK_BIN=$NDK_BIN" >> "$GITHUB_ENV"
+
+      - name: Build Rust server binaries for Android ARM64 (API 24)
+        shell: bash
+        env:
+          CC_aarch64_linux_android: ${{ env.NDK_BIN }}/aarch64-linux-android24-clang
+          CXX_aarch64_linux_android: ${{ env.NDK_BIN }}/aarch64-linux-android24-clang++
+          AR_aarch64_linux_android: ${{ env.NDK_BIN }}/llvm-ar
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: ${{ env.NDK_BIN }}/aarch64-linux-android24-clang
+        run: |
+          cargo build --release --locked \
+            --manifest-path server/rust/Cargo.toml \
+            --target aarch64-linux-android \
+            -p pocketrisu-server -p pocketrisu-backup
+
+      - name: Verify Android ARM64 ELF binaries
+        shell: bash
+        run: |
+          for bin in \
+            server/rust/target/aarch64-linux-android/release/pocketrisu-server \
+            server/rust/target/aarch64-linux-android/release/pocketrisu-backup; do
+            echo "Checking $bin..."
+            readelf -h "$bin" | grep -q 'AArch64' || { echo "$bin is not AArch64" >&2; exit 1; }
+            readelf -l "$bin" | grep -q '/system/bin/linker64' || { echo "$bin does not use /system/bin/linker64" >&2; exit 1; }
+            if readelf -d "$bin" | grep -q 'libc\.so\.6'; then
+              echo "$bin links glibc libc.so.6" >&2
+              exit 1
+            fi
+          done
+
+      - name: Download build artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: app-build
+          path: app-build/
+
+      - name: Extract version
+        id: version
+        shell: bash
+        run: |
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [[ "$GITHUB_REF_NAME" == v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' app-build/package.json | head -n 1)"
+          fi
+          if [ -z "$VERSION" ]; then
+            echo "Failed to determine release version" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Assemble and package Android ARM64 Rust portable
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          NAME="pocketrisu-server-v${VERSION}-android-arm64"
+          mkdir -p "$NAME"
+          cp -R app-build/dist "$NAME/dist"
+          cp app-build/package.json "$NAME/package.json"
+          cp server/rust/target/aarch64-linux-android/release/pocketrisu-server "$NAME/"
+          cp server/rust/target/aarch64-linux-android/release/pocketrisu-backup "$NAME/"
+          cp scripts/termux/start-android-rust.sh "$NAME/start.sh"
+          chmod +x "$NAME/pocketrisu-server" "$NAME/pocketrisu-backup" "$NAME/start.sh"
+          touch "$NAME/.portable"
+          tar -czf "${NAME}.tar.gz" "$NAME"
+          rm -rf "$NAME"
+
+      - name: Upload Android ARM64 Rust portable artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-server-android-arm64
+          path: pocketrisu-server-v*-android-arm64.tar.gz
+          retention-days: 1
+
   release:
-    needs: portable
+    needs: [portable, portable-android, rust-server, rust-server-android]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -398,6 +809,16 @@ jobs:
           pattern: portable-*
           merge-multiple: true
 
+      - name: Download all Rust portable artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: rust-server-*
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: LC_ALL=C sha256sum PocketRisu-* pocketrisu-server-v* RisuAI-NodeOnly-* | sort -k2 > SHA256SUMS.txt
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
@@ -407,4 +828,6 @@ jobs:
           draft: true
           files: |
             PocketRisu-*
+            pocketrisu-server-v*
             RisuAI-NodeOnly-*
+            SHA256SUMS.txt

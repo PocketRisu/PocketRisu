@@ -1,0 +1,80 @@
+{
+  "id": "nanogpt:kimi-k31-pro",
+  "version": 1,
+  "updatedAt": 1797075345920,
+  "displayName": "Kimi K3.1 Pro",
+  "displayNameI18n": {
+    "ko": "Kimi K3.1 Pro"
+  },
+  "providerBaseId": "nanogpt",
+  "description": "Kimi K3.1 Pro via NanoGPT (moonshotai/kimi-k3.1-pro).",
+  "descriptionI18n": {
+    "ko": "Kimi K3.1 Pro (NanoGPT, moonshotai/kimi-k3.1-pro)."
+  },
+  "tags": [
+    "nanogpt",
+    "kimi"
+  ],
+  "sortOrder": 559,
+  "modelId": "moonshotai/kimi-k3.1-pro",
+  "endpoint": {
+    "kind": "static",
+    "url": "https://nano-gpt.com/api/v1/chat/completions"
+  },
+  "auth": {
+    "kind": "bearer",
+    "fields": [
+      "apiKey"
+    ]
+  },
+  "defaults": {},
+  "schema": [
+    {
+      "key": "reasoning_effort",
+      "type": "string",
+      "label": "Reasoning Effort",
+      "enum": [
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        },
+        {
+          "value": "max",
+          "label": "Max"
+        }
+      ],
+      "mapsTo": {
+        "target": "body",
+        "path": "reasoning_effort"
+      }
+    }
+  ],
+  "uiSchema": {
+    "groups": [],
+    "fields": []
+  },
+  "capabilities": [
+    "streaming",
+    "reasoning",
+    "vision",
+    "tools",
+    "json"
+  ],
+  "sourceUrls": [
+    "https://nano-gpt.com/api/v1/models?detailed=true",
+    "https://nano-gpt.com/docs"
+  ],
+  "limits": {
+    "known": true,
+    "contextWindowTokens": 1048576,
+    "sourceUrls": [
+      "https://nano-gpt.com/api/v1/models?detailed=true"
+    ]
+  },
+  "recommendedTokenizer": "tik",
+  "profileStatus": "current"
+}

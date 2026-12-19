@@ -12,7 +12,6 @@ function stripDangerousKeys(value: unknown): unknown {
     }
     return out
 }
-
 function cloneForInterceptor<T>(value: T): T {
     if (value === null || typeof value !== 'object') return value
     try {
@@ -49,6 +48,16 @@ function hasBodyInterceptors(): boolean {
     return false
 }
 
+function nextJsonBody(draft: unknown, result: unknown): unknown {
+    if (result === undefined || result === null) return draft
+    if (isJsonObjectOrArray(result)) return result
+    if (typeof result === 'string') {
+        const reparsed = parseJsonObjectOrArray(result)
+        return reparsed ?? draft
+    }
+    // Ignore falsy/primitive returns ('', false, 0, etc.) so they cannot corrupt JSON payloads.
+    return draft
+}
 /**
  * Runs registered V3 body interceptors against an object request body
  * (`globalFetch` path). Each callback receives a draft clone so a throwing
@@ -63,16 +72,9 @@ export async function applyBodyInterceptorsToObject<T>(body: T, tag: string): Pr
         const draft = cloneForInterceptor(current)
         try {
             const result = await interceptor.callback(draft, tag)
-            if (result !== undefined && result !== null) {
-                if (typeof result === 'string' && isJsonObjectOrArray(current)) {
-                    const parsed = parseJsonObjectOrArray(result)
-                    current = parsed ?? result
-                } else {
-                    current = result
-                }
-            } else {
-                current = draft
-            }
+            current = isJsonObjectOrArray(current)
+                ? nextJsonBody(draft, result)
+                : (result !== undefined && result !== null ? result : draft)
         } catch (err) {
             console.error(err)
         }
@@ -100,7 +102,7 @@ export async function applyBodyInterceptorsToString(body: string, tag: string): 
         for (const interceptor of bodyIntercepterStore) {
             try {
                 const result = await interceptor.callback(current, tag)
-                if (typeof result === 'string') {
+                if (typeof result === 'string' && result.length > 0) {
                     current = result
                 } else if (isJsonObjectOrArray(result)) {
                     current = JSON.stringify(result)
@@ -113,28 +115,19 @@ export async function applyBodyInterceptorsToString(body: string, tag: string): 
     }
 
     let current: unknown = parsedInitial
-    let mutated = false
+    let ranAny = false
     for (const interceptor of bodyIntercepterStore) {
         const draft = cloneForInterceptor(current)
         try {
             const result = await interceptor.callback(draft, tag)
-            if (result !== undefined && result !== null) {
-                if (typeof result === 'string') {
-                    const reparsed = parseJsonObjectOrArray(result)
-                    current = reparsed ?? result
-                } else {
-                    current = result
-                }
-            } else {
-                current = draft
-            }
-            mutated = true
+            current = nextJsonBody(draft, result)
+            ranAny = true
         } catch (err) {
             console.error(err)
         }
     }
 
-    if (!mutated) return body
+    if (!ranAny) return body
     if (typeof current === 'string') return current
     return JSON.stringify(current)
 }
@@ -169,6 +162,7 @@ function isExternalProviderUrl(input: RequestInfo | URL): boolean {
  * Wraps a model-preset transport fetch so registered body interceptors run
  * exactly once per outbound provider request — before request logging and
  * before server job creation (and without re-running on job→proxy fallback).
+ * Relative and same-origin `/api/*` paths (e.g. token endpoints) are never intercepted.
  */
 export function wrapPresetBodyInterceptor(fetchImpl: typeof fetch, adapterKind: string): typeof fetch {
     const tag = `preset_${adapterKind}`

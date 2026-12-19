@@ -1,22 +1,22 @@
 {
   "id": "nanogpt:qwen37-plus",
-  "version": 1,
-  "updatedAt": 1784964727000,
+  "version": 2,
+  "updatedAt": 1797075345920,
   "displayName": "Qwen3.7 Plus",
   "displayNameI18n": {
     "ko": "Qwen3.7 Plus"
   },
   "providerBaseId": "nanogpt",
-  "description": "Qwen3.7 Plus via NanoGPT (qwen3.7-plus).",
+  "description": "Qwen3.7 Plus via NanoGPT (qwen/qwen3.7-plus).",
   "descriptionI18n": {
-    "ko": "Qwen3.7 Plus (NanoGPT, qwen3.7-plus)."
+    "ko": "Qwen3.7 Plus (NanoGPT, qwen/qwen3.7-plus)."
   },
   "tags": [
     "nanogpt",
     "qwen"
   ],
   "sortOrder": 539,
-  "modelId": "qwen3.7-plus",
+  "modelId": "qwen/qwen3.7-plus",
   "endpoint": {
     "kind": "static",
     "url": "https://nano-gpt.com/api/v1/chat/completions"
@@ -28,7 +28,47 @@
     ]
   },
   "defaults": {},
-  "schema": [],
+  "schema": [
+    {
+      "key": "modelId",
+      "type": "string",
+      "label": "Model ID",
+      "description": "If an existing preset still uses qwen3.7-plus, select qwen/qwen3.7-plus.",
+      "required": true,
+      "mapsTo": {
+        "target": "body",
+        "path": "model"
+      },
+      "descriptionI18n": {
+        "ko": "기존 프리셋에 qwen3.7-plus 값이 남아 있으면 qwen/qwen3.7-plus 값을 선택하세요."
+      },
+      "enum": [
+        {
+          "value": "qwen/qwen3.7-plus",
+          "label": "qwen/qwen3.7-plus"
+        }
+      ]
+    },
+    {
+      "key": "reasoning_effort",
+      "type": "string",
+      "label": "Reasoning Effort",
+      "enum": [
+        {
+          "value": "none",
+          "label": "None"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        }
+      ],
+      "mapsTo": {
+        "target": "body",
+        "path": "reasoning_effort"
+      }
+    }
+  ],
   "uiSchema": {
     "groups": [],
     "fields": []
@@ -37,24 +77,19 @@
     "streaming",
     "reasoning",
     "vision",
-    "tools",
-    "json"
+    "tools"
   ],
   "sourceUrls": [
-    "https://nano-gpt.com/api/v1/models",
+    "https://nano-gpt.com/api/v1/models?detailed=true",
     "https://nano-gpt.com/docs"
   ],
   "limits": {
     "known": true,
-    "contextWindowTokens": 1000000,
-    "notes": "Native model spec; NanoGPT does not expose per-model limits via /api/v1/models.",
-    "notesI18n": {
-      "ko": "모델 자체 스펙 기준. NanoGPT는 /api/v1/models로 모델별 한도를 노출하지 않습니다."
-    },
+    "contextWindowTokens": 991808,
+    "maxOutputTokens": 65536,
     "sourceUrls": [
-      "https://nano-gpt.com/api/v1/models"
-    ],
-    "maxOutputTokens": 65536
+      "https://nano-gpt.com/api/v1/models?detailed=true"
+    ]
   },
   "recommendedTokenizer": "tik",
   "profileStatus": "current"

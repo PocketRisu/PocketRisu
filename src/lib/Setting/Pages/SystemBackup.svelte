@@ -104,8 +104,7 @@
         snapshotLoading = true
         snapshotError = null
         try {
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/db/snapshots', { headers: { 'risu-auth': auth } })
+            const res = await forageStorage.authenticatedFetch('/api/db/snapshots')
             if (!res.ok) throw new Error(`HTTP ${res.status}`)
             const json = await res.json()
             snapshots = json.snapshots ?? []
@@ -120,9 +119,8 @@
         const when = snap.timestamp ? new Date(snap.timestamp).toLocaleString() : snap.key
         if (!(await alertConfirm(language.backupSnapshotDeleteConfirm(when)))) return
         try {
-            const auth = await forageStorage.createAuth()
             const url = '/api/db/snapshots?key=' + encodeURIComponent(snap.key)
-            const res = await fetch(url, { method: 'DELETE', headers: { 'risu-auth': auth } })
+            const res = await forageStorage.authenticatedFetch(url, { method: 'DELETE' })
             if (!res.ok) {
                 const json = await res.json().catch(() => ({}))
                 throw new Error(json?.error || `HTTP ${res.status}`)
@@ -143,10 +141,9 @@
             // invalidates caches, rebuilds chat store. Avoids the race where
             // a client-side setDatabase + reload could lose data because the
             // debounced save hadn't flushed yet.
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/db/snapshots/restore', {
+            const res = await forageStorage.authenticatedFetch('/api/db/snapshots/restore', {
                 method: 'POST',
-                headers: { 'risu-auth': auth, 'content-type': 'application/json' },
+                headers: { 'content-type': 'application/json' },
                 body: JSON.stringify({ key: snap.key }),
             })
             const json = await res.json().catch(() => ({}))
@@ -161,8 +158,7 @@
     // ── Snapshot limits ──────────────────────────────────────────────────────
     async function loadLimits() {
         try {
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/db/snapshots/limits', { headers: { 'risu-auth': auth } })
+            const res = await forageStorage.authenticatedFetch('/api/db/snapshots/limits')
             if (!res.ok) throw new Error(`HTTP ${res.status}`)
             limits = await res.json()
         } catch (err) {
@@ -197,10 +193,9 @@
         limitsDialogBusy = true
         limitsDialogError = null
         try {
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/db/snapshots/limits', {
+            const res = await forageStorage.authenticatedFetch('/api/db/snapshots/limits', {
                 method: 'PUT',
-                headers: { 'risu-auth': auth, 'content-type': 'application/json' },
+                headers: { 'content-type': 'application/json' },
                 body: JSON.stringify({ maxCount: c, maxBytes: mb * 1024 * 1024 }),
             })
             const json = await res.json().catch(() => ({}))
@@ -221,8 +216,7 @@
     // ── Backup path ──────────────────────────────────────────────────────────
     async function loadPath() {
         try {
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/backup/server/path', { headers: { 'risu-auth': auth } })
+            const res = await forageStorage.authenticatedFetch('/api/backup/server/path')
             if (!res.ok) throw new Error(`HTTP ${res.status}`)
             pathInfo = await res.json()
         } catch (err) {
@@ -246,10 +240,9 @@
         pathDialogBusy = true
         pathDialogError = null
         try {
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/backup/server/path', {
+            const res = await forageStorage.authenticatedFetch('/api/backup/server/path', {
                 method: 'PUT',
-                headers: { 'risu-auth': auth, 'content-type': 'application/json' },
+                headers: { 'content-type': 'application/json' },
                 body: JSON.stringify({ path: trimmed }),
             })
             const json = await res.json().catch(() => ({}))
@@ -272,8 +265,7 @@
     // ── Stats (for disk warnings + insufficient guard) ──────────────────────
     async function loadStats() {
         try {
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/db/stats', { headers: { 'risu-auth': auth } })
+            const res = await forageStorage.authenticatedFetch('/api/db/stats')
             if (!res.ok) return
             const json = await res.json()
             // Prefer backupDisk (mounts to actual backup destination); fall
@@ -288,8 +280,7 @@
     // ── Boot reminder ────────────────────────────────────────────────────────
     async function loadBootReminder() {
         try {
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/backup/boot-reminder', { headers: { 'risu-auth': auth } })
+            const res = await forageStorage.authenticatedFetch('/api/backup/boot-reminder')
             if (!res.ok) throw new Error(`HTTP ${res.status}`)
             const json = await res.json()
             bootReminder = !!json.enabled
@@ -301,10 +292,9 @@
 
     async function saveBootReminder(next: boolean) {
         try {
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/backup/boot-reminder', {
+            const res = await forageStorage.authenticatedFetch('/api/backup/boot-reminder', {
                 method: 'PUT',
-                headers: { 'risu-auth': auth, 'content-type': 'application/json' },
+                headers: { 'content-type': 'application/json' },
                 body: JSON.stringify({ enabled: next }),
             })
             if (!res.ok) throw new Error(`HTTP ${res.status}`)

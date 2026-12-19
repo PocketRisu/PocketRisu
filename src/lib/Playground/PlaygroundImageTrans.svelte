@@ -37,8 +37,13 @@
         const img = new Image();
         inputImage = img;
         //@ts-expect-error Uint8Array buffer type (ArrayBufferLike) is incompatible with BlobPart's ArrayBuffer
-        img.src = URL.createObjectURL(new Blob([file.data]));
-        await img.decode();
+        const imgUrl = URL.createObjectURL(new Blob([file.data]));
+        img.src = imgUrl;
+        try {
+            await img.decode();
+        } finally {
+            URL.revokeObjectURL(imgUrl);
+        }
         aspectRatio = img.width / img.height;
         canvas.width = img.width;
         canvas.height = img.height;
