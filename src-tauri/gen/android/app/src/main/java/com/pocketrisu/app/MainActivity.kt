@@ -13,6 +13,7 @@ import android.provider.MediaStore
 import android.view.View
 import android.webkit.CookieManager
 import android.webkit.URLUtil
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -25,8 +26,10 @@ import androidx.core.view.WindowInsetsCompat
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.UUID
 import java.util.concurrent.Executors
 
 class MainActivity : TauriActivity() {
@@ -98,14 +101,14 @@ class MainActivity : TauriActivity() {
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
     activeWebView = webView
+    hardenWebViewSettings(webView.settings)
     webView.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
-      if (!url.startsWith("http://") && !url.startsWith("https://")) {
-        return@setDownloadListener
-      }
+      val pageUrl = webView.url ?: activeWebView?.url
       // Only the active loopback bridge origin may download: the cookie jar is
       // per host (127.0.0.1), so any other port would receive every backend's
       // session cookies.
-      if (!isBridgeOrigin(url, webView.url)) {
+      if (!isBridgeOrigin(url, pageUrl)) {
+        Toast.makeText(applicationContext, "Blocked untrusted download URL", Toast.LENGTH_SHORT).show()
         return@setDownloadListener
       }
       val cookie = CookieManager.getInstance().getCookie(url)
@@ -132,83 +135,22 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  @Suppress("DEPRECATION")
+  private fun hardenWebViewSettings(settings: WebSettings) {
+    settings.allowFileAccess = false
+    settings.allowFileAccessFromFileURLs = false
+    settings.allowUniversalAccessFromFileURLs = false
+    settings.setGeolocationEnabled(false)
+    settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      settings.safeBrowsingEnabled = true
+    }
+  }
+
   override fun onDestroy() {
     activeWebView = null
     downloadExecutor.shutdown()
     super.onDestroy()
-  }
-
-  private fun effectivePort(url: URL): Int {
-    if (url.port != -1) return url.port
-    return if (url.protocol.equals("https", ignoreCase = true)) 443 else 80
-  }
-
-  private fun isSameOrigin(a: URL, b: URL): Boolean {
-    return a.protocol.equals(b.protocol, ignoreCase = true) &&
-      a.host.equals(b.host, ignoreCase = true) &&
-      effectivePort(a) == effectivePort(b)
-  }
-
-  private fun isBridgeOrigin(target: String, pageUrl: String?): Boolean {
-    if (pageUrl.isNullOrEmpty()) return false
-    return try {
-      val t = URL(target)
-      val p = URL(pageUrl)
-      val loopback = t.host.equals("127.0.0.1") || t.host.equals("localhost", ignoreCase = true)
-      loopback && isSameOrigin(t, p)
-    } catch (_: Exception) {
-      false
-    }
-  }
-
-  private fun openFollowingSafeRedirects(
-    initialUrl: String,
-    userAgent: String?,
-    cookie: String?,
-  ): Pair<HttpURLConnection, String> {
-    val originUrl = URL(initialUrl)
-    var currentUrl = originUrl
-    for (hop in 0..5) {
-      val conn = (currentUrl.openConnection() as HttpURLConnection).apply {
-        instanceFollowRedirects = false
-        connectTimeout = 15_000
-        readTimeout = 300_000
-        // Only the staged-download route consumes its token on fetch.
-        if (currentUrl.path.startsWith("/__client/download/")) {
-          setRequestProperty("X-PocketRisu-Consume", "1")
-        }
-        if (!cookie.isNullOrEmpty() && isSameOrigin(originUrl, currentUrl)) {
-          setRequestProperty("Cookie", cookie)
-        }
-        if (!userAgent.isNullOrEmpty()) {
-          setRequestProperty("User-Agent", userAgent)
-        }
-      }
-      val code = conn.responseCode
-      if (code in 300..399 && code != HttpURLConnection.HTTP_NOT_MODIFIED) {
-        val location = conn.getHeaderField("Location")
-        conn.disconnect()
-        if (location.isNullOrBlank()) {
-          throw IllegalStateException("Redirect without Location (HTTP $code)")
-        }
-        val nextUrl = URL(currentUrl, location)
-        if (!nextUrl.protocol.equals("http", ignoreCase = true) &&
-          !nextUrl.protocol.equals("https", ignoreCase = true)
-        ) {
-          throw IllegalStateException("Unsupported redirect scheme: ${nextUrl.protocol}")
-        }
-        // Every legitimate download stays on the bridge origin; a redirect
-        // elsewhere would bypass the WebView navigation allowlist and save an
-        // arbitrary file into Downloads.
-        if (!isSameOrigin(originUrl, nextUrl)) {
-          throw IllegalStateException("Cross-origin download redirect refused")
-        }
-        currentUrl = nextUrl
-        continue
-      }
-      return conn to currentUrl.toString()
-    }
-    throw IllegalStateException("Too many redirects")
   }
 
   private fun saveHttpDownload(
@@ -222,9 +164,15 @@ class MainActivity : TauriActivity() {
     try {
       val (opened, finalUrl) = openFollowingSafeRedirects(url, userAgent, cookie)
       conn = opened
-      val code = conn.responseCode
-      if (code !in 200..299) {
-        throw IllegalStateException("HTTP $code")
+      requireSuccessStatus(conn.responseCode)
+      val maxBytes = maxDownloadBytesForUrl(finalUrl)
+      val declaredLength = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+        conn.contentLengthLong
+      } else {
+        conn.contentLength.toLong()
+      }
+      if (declaredLength > maxBytes) {
+        throw IllegalStateException("Download exceeds maximum allowed size ($maxBytes bytes)")
       }
       val headerDisposition = conn.getHeaderField("Content-Disposition") ?: contentDisposition
       val rawMime = (conn.contentType ?: mimetype ?: "application/octet-stream")
@@ -234,7 +182,7 @@ class MainActivity : TauriActivity() {
       val fileName = resolveDownloadFileName(finalUrl, headerDisposition, rawMime)
 
       conn.inputStream.use { input ->
-        writeToDownloads(input, fileName, rawMime)
+        writeToDownloads(input, fileName, rawMime, maxBytes)
       }
 
       runOnUiThread {
@@ -253,8 +201,12 @@ class MainActivity : TauriActivity() {
     }
   }
 
-  private fun writeToDownloads(input: InputStream, fileName: String, mimeType: String) {
-    val buffer = ByteArray(64 * 1024)
+  private fun writeToDownloads(
+    input: InputStream,
+    fileName: String,
+    mimeType: String,
+    maxBytes: Long,
+  ) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
       val values = ContentValues().apply {
         put(MediaStore.Downloads.DISPLAY_NAME, fileName)
@@ -266,11 +218,7 @@ class MainActivity : TauriActivity() {
         ?: throw IllegalStateException("Failed to create Downloads entry")
       try {
         resolver.openOutputStream(uri)?.use { output ->
-          while (true) {
-            val read = input.read(buffer)
-            if (read <= 0) break
-            output.write(buffer, 0, read)
-          }
+          copyWithLimit(input, output, maxBytes)
         } ?: throw IllegalStateException("Failed to open Downloads output stream")
         val completed = ContentValues().apply {
           put(MediaStore.Downloads.IS_PENDING, 0)
@@ -291,11 +239,7 @@ class MainActivity : TauriActivity() {
     val target = uniqueDownloadFile(dir, fileName)
     try {
       FileOutputStream(target).use { output ->
-        while (true) {
-          val read = input.read(buffer)
-          if (read <= 0) break
-          output.write(buffer, 0, read)
-        }
+        copyWithLimit(input, output, maxBytes)
       }
     } catch (err: Exception) {
       target.delete()
@@ -337,45 +281,182 @@ class MainActivity : TauriActivity() {
 
 }
 
-internal fun truncateFilenameUtf8(name: String, maxBytes: Int = 200): String {
-  if (name.toByteArray(Charsets.UTF_8).size <= maxBytes) {
-    return name
+internal const val MAX_STAGED_DOWNLOAD_BYTES: Long = 256L * 1024L * 1024L
+internal const val MAX_BACKEND_DOWNLOAD_BYTES: Long = 2L * 1024L * 1024L * 1024L
+internal const val MAX_DOWNLOAD_FILENAME_BYTES: Int = 180
+internal const val MAX_PRESERVED_EXT_BYTES: Int = 32
+
+internal fun parseHttpUrl(raw: String?): URL? {
+  if (raw.isNullOrBlank()) return null
+  if (raw.any { it.code < 0x20 || it.code == 0x7f }) return null
+  val trimmed = raw.trim()
+  val parsed = try {
+    URL(trimmed)
+  } catch (_: Exception) {
+    return null
   }
-  val dotIdx = name.lastIndexOf('.')
-  val (stem, ext) = if (dotIdx > 0 && name.substring(dotIdx).toByteArray(Charsets.UTF_8).size <= 32) {
-    name.substring(0, dotIdx) to name.substring(dotIdx)
+  if (!parsed.protocol.equals("http", ignoreCase = true) &&
+    !parsed.protocol.equals("https", ignoreCase = true)
+  ) {
+    return null
+  }
+  if (parsed.host.isNullOrBlank() || parsed.host.any { it.isWhitespace() || it == '\\' }) {
+    return null
+  }
+  if (parsed.userInfo != null) return null
+  if (parsed.port == 0) return null
+  return parsed
+}
+
+internal fun effectivePort(url: URL): Int {
+  if (url.port != -1) return url.port
+  return if (url.protocol.equals("https", ignoreCase = true)) 443 else 80
+}
+
+internal fun isSameOrigin(a: URL, b: URL): Boolean {
+  return a.protocol.equals(b.protocol, ignoreCase = true) &&
+    a.host.equals(b.host, ignoreCase = true) &&
+    effectivePort(a) == effectivePort(b)
+}
+
+internal fun isLoopbackHost(host: String?): Boolean {
+  return host.equals("127.0.0.1", ignoreCase = true) ||
+    host.equals("localhost", ignoreCase = true)
+}
+
+internal fun isAllowedDownloadUrl(downloadUrl: String?, activePageUrl: String?): Boolean {
+  val dl = parseHttpUrl(downloadUrl) ?: return false
+  val active = parseHttpUrl(activePageUrl) ?: return false
+  if (isSameOrigin(dl, active)) return true
+  return dl.protocol.equals(active.protocol, ignoreCase = true) &&
+    isLoopbackHost(dl.host) &&
+    isLoopbackHost(active.host) &&
+    effectivePort(dl) == effectivePort(active)
+}
+
+internal fun isBridgeOrigin(target: String?, pageUrl: String?): Boolean {
+  val parsed = parseHttpUrl(target) ?: return false
+  return parsed.protocol.equals("http", ignoreCase = true) &&
+    isLoopbackHost(parsed.host) &&
+    isAllowedDownloadUrl(target, pageUrl)
+}
+
+internal fun resolveSafeRedirectUrl(originUrl: URL, currentUrl: URL, location: String?): URL {
+  if (location.isNullOrBlank() || location.any { it.code < 0x20 || it.code == 0x7f }) {
+    throw IllegalStateException("Redirect missing valid Location")
+  }
+  val candidate = try {
+    URL(currentUrl, location.trim())
+  } catch (err: Exception) {
+    throw IllegalStateException("Invalid redirect Location: ${err.message}")
+  }
+  val nextUrl = parseHttpUrl(candidate.toString())
+    ?: throw IllegalStateException("Unsupported redirect URL")
+  if (!isSameOrigin(originUrl, nextUrl)) {
+    throw IllegalStateException(
+      "Cross-origin redirect blocked: ${nextUrl.protocol}://${nextUrl.host}:${effectivePort(nextUrl)}"
+    )
+  }
+  return nextUrl
+}
+
+internal fun requireSuccessStatus(statusCode: Int) {
+  if (statusCode !in 200..299) {
+    throw IllegalStateException("HTTP $statusCode")
+  }
+}
+
+internal fun maxDownloadBytesForUrl(downloadUrl: String): Long {
+  val parsed = parseHttpUrl(downloadUrl) ?: return MAX_STAGED_DOWNLOAD_BYTES
+  return if (parsed.path.startsWith("/__client/download/")) {
+    MAX_STAGED_DOWNLOAD_BYTES
   } else {
-    name to ""
+    MAX_BACKEND_DOWNLOAD_BYTES
   }
-  val extBytes = ext.toByteArray(Charsets.UTF_8).size
-  val stemBudget = (maxBytes - extBytes).coerceAtLeast(0)
-  val sb = StringBuilder()
-  var usedBytes = 0
-  var i = 0
-  while (i < stem.length) {
-    val cp = stem.codePointAt(i)
-    val charCount = Character.charCount(cp)
-    val chunk = stem.substring(i, i + charCount)
-    val chunkBytes = chunk.toByteArray(Charsets.UTF_8).size
-    if (usedBytes + chunkBytes > stemBudget) {
-      break
+}
+
+internal fun openFollowingSafeRedirects(
+  initialUrl: String,
+  userAgent: String?,
+  cookie: String?,
+): Pair<HttpURLConnection, String> {
+  val originUrl = parseHttpUrl(initialUrl)
+    ?: throw IllegalStateException("Unsupported download URL")
+  var currentUrl = originUrl
+  for (hop in 0..5) {
+    val conn = (currentUrl.openConnection() as HttpURLConnection).apply {
+      instanceFollowRedirects = false
+      connectTimeout = 15_000
+      readTimeout = 300_000
+      // Only the staged-download route consumes its token on fetch.
+      if (currentUrl.path.startsWith("/__client/download/")) {
+        setRequestProperty("X-PocketRisu-Consume", "1")
+      }
+      if (!cookie.isNullOrEmpty() && isSameOrigin(originUrl, currentUrl)) {
+        setRequestProperty("Cookie", cookie)
+      }
+      if (!userAgent.isNullOrEmpty()) {
+        setRequestProperty("User-Agent", userAgent)
+      }
     }
-    sb.append(chunk)
-    usedBytes += chunkBytes
-    i += charCount
+    val code = try {
+      conn.responseCode
+    } catch (err: Exception) {
+      conn.disconnect()
+      throw err
+    }
+    if (code in 300..399 && code != HttpURLConnection.HTTP_NOT_MODIFIED) {
+      val location = conn.getHeaderField("Location")
+      conn.disconnect()
+      currentUrl = resolveSafeRedirectUrl(originUrl, currentUrl, location)
+      continue
+    }
+    if (code !in 200..299) {
+      conn.disconnect()
+      requireSuccessStatus(code)
+    }
+    return conn to currentUrl.toString()
   }
-  val truncatedStem = sb.toString().trimEnd('.', ' ')
-  return if (truncatedStem.isEmpty()) {
-    if (ext.isEmpty()) "download.bin" else "download$ext"
-  } else {
-    "$truncatedStem$ext"
+  throw IllegalStateException("Too many redirects")
+}
+
+internal fun copyWithLimit(input: InputStream, output: OutputStream, maxBytes: Long): Long {
+  val buffer = ByteArray(64 * 1024)
+  var total = 0L
+  while (true) {
+    val read = input.read(buffer)
+    if (read <= 0) break
+    total += read.toLong()
+    if (total > maxBytes) {
+      throw IllegalStateException("Download exceeds maximum allowed size ($maxBytes bytes)")
+    }
+    output.write(buffer, 0, read)
   }
+  return total
+}
+
+internal fun truncateUtf8Bytes(value: String, maxBytes: Int): String {
+  if (maxBytes <= 0) return ""
+  val out = StringBuilder()
+  var used = 0
+  var idx = 0
+  while (idx < value.length) {
+    val cp = value.codePointAt(idx)
+    val charCount = Character.charCount(cp)
+    val slice = value.substring(idx, idx + charCount)
+    val byteLen = slice.toByteArray(Charsets.UTF_8).size
+    if (used + byteLen > maxBytes) break
+    out.append(slice)
+    used += byteLen
+    idx += charCount
+  }
+  return out.toString()
 }
 
 internal fun sanitizeDownloadName(raw: String): String {
   val leaf = raw.substringAfterLast('/').substringAfterLast('\\')
   val cleaned = leaf.map { ch ->
-    if (ch.code < 0x20 || ch.code == 0x7F || ch.isISOControl() || ch in "<>:\"/\\|?*") {
+    if (ch.code < 0x20 || ch.code == 0x7f || ch.isISOControl() || ch in charArrayOf('<', '>', ':', '"', '/', '\\', '|', '?', '*')) {
       '_'
     } else {
       ch
@@ -384,18 +465,44 @@ internal fun sanitizeDownloadName(raw: String): String {
   if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") {
     return "download.bin"
   }
-  return truncateFilenameUtf8(cleaned, 200)
+  if (cleaned.toByteArray(Charsets.UTF_8).size <= MAX_DOWNLOAD_FILENAME_BYTES) {
+    return cleaned
+  }
+  val dotIdx = cleaned.lastIndexOf('.')
+  val bounded = if (dotIdx > 0) {
+    val stem = cleaned.substring(0, dotIdx)
+    val ext = cleaned.substring(dotIdx)
+    val extBytes = ext.toByteArray(Charsets.UTF_8).size
+    if (extBytes in 1..MAX_PRESERVED_EXT_BYTES && extBytes < MAX_DOWNLOAD_FILENAME_BYTES) {
+      val truncatedStem = truncateUtf8Bytes(stem, MAX_DOWNLOAD_FILENAME_BYTES - extBytes)
+        .trimEnd('.', ' ')
+      val safeStem = if (truncatedStem.isEmpty() || truncatedStem == "." || truncatedStem == "..") {
+        "download"
+      } else {
+        truncatedStem
+      }
+      "$safeStem$ext"
+    } else {
+      truncateUtf8Bytes(cleaned, MAX_DOWNLOAD_FILENAME_BYTES).trimEnd('.', ' ')
+    }
+  } else {
+    truncateUtf8Bytes(cleaned, MAX_DOWNLOAD_FILENAME_BYTES).trimEnd('.', ' ')
+  }
+  return if (bounded.isEmpty() || bounded == "." || bounded == "..") "download.bin" else bounded
 }
 
 internal fun uniqueDownloadFile(dir: File, fileName: String): File {
-  val initial = File(dir, fileName)
+  val safeName = sanitizeDownloadName(fileName)
+  val initial = File(dir, safeName)
   if (initial.createNewFile()) return initial
-  val dotIdx = fileName.lastIndexOf('.')
-  val stem = if (dotIdx > 0) fileName.substring(0, dotIdx) else fileName
-  val ext = if (dotIdx > 0) fileName.substring(dotIdx) else ""
+  val dotIdx = safeName.lastIndexOf('.')
+  val stem = if (dotIdx > 0) safeName.substring(0, dotIdx) else safeName
+  val ext = if (dotIdx > 0) safeName.substring(dotIdx) else ""
   for (idx in 1..9999) {
     val candidate = File(dir, "$stem ($idx)$ext")
     if (candidate.createNewFile()) return candidate
   }
-  throw IllegalStateException("Too many files named $fileName")
+  val uuidCandidate = File(dir, "$stem-${UUID.randomUUID().toString().replace("-", "")}$ext")
+  if (uuidCandidate.createNewFile()) return uuidCandidate
+  throw IllegalStateException("Too many files named $safeName")
 }

@@ -1020,17 +1020,19 @@ describe('recoverTerminalJob — post-processing parity (#119)', () => {
         const { recovery } = await loadModules()
         const chat = makeChat()
         mocks.db.characters = [makeChar(chat)]
-        const replacer = vi.fn((text: string) => text.slice(0, 3))
+        const replacer = vi.fn((text: string) => text.slice(0, 3)) // shortens text
         mocks.replacerafterRequest.add(replacer)
         const jsonJournal = JSON.stringify({ choices: [{ message: { content: 'Hello world' } }] })
         setupServer({ journals: { 'job-1': jsonJournal } })
 
+        // First attempt: save fails after in-memory insert
         mocks.saveChatToServer.mockRejectedValueOnce(new Error('network blip'))
         await recovery.recoverTerminalJob(makeJob({ streaming: false }) as any)
         expect(chat.message).toHaveLength(1)
         expect(chat.message[0].data).toBe('Hel')
         expect(replacer).toHaveBeenCalledTimes(1)
 
+        // Second attempt: message already exists, must NOT re-run replacer or overwrite with raw text
         mocks.saveChatToServer.mockResolvedValueOnce(undefined)
         await recovery.recoverTerminalJob(makeJob({ streaming: false }) as any)
         expect(chat.message).toHaveLength(1)

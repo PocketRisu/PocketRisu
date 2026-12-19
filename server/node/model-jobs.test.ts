@@ -1218,6 +1218,20 @@ describe('model-jobs security and WS heartbeat', () => {
             expect(job.decoupledStreaming).toBe(true)
             expect(job.escapeOutput).toBe(true)
 
+            const defaultCreated = await store.createJob({
+                targetUrl: `http://127.0.0.1:${upstreamPort}/v1/chat`,
+                method: 'POST',
+                chatId: 'chat-defaults',
+                generationId: 'gen-defaults',
+                streaming: false,
+                body: '{}',
+            })
+            await defaultCreated.runPromise
+            const defaultJob = store.getJob(defaultCreated.jobId)
+            expect(defaultJob.decoupledStreaming).toBe(false)
+            expect(defaultJob.escapeOutput).toBe(false)
+
+            // Verify HTTP POST /api/model-jobs forwards decoupledStreaming & escapeOutput too
             const app = express()
             app.use(express.json())
             store.registerRoutes(app, { auth: async () => true })

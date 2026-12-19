@@ -186,6 +186,31 @@ export async function loadLoreBookV3Prompt(sendContext?: ActiveSendContext){
                 const [, pattern, flags] = parsed
                 regexes.push({ pattern, flags, source: regexString })
             }
+            if(regexes.length === 0){
+                return false
+            }
+            const allMode = arg.all ?? false
+            if(allMode){
+                for(const {pattern, flags, source} of regexes){
+                    let keyMatched = false
+                    for(const mText of mList){
+                        const matches = await boundedRegex<boolean>('test', pattern, flags, mText.data)
+                        if(matches){
+                            matchLog.push({
+                                prompt: mText.prompt,
+                                source: mText.source,
+                                activated: source
+                            })
+                            keyMatched = true
+                            break
+                        }
+                    }
+                    if(!keyMatched){
+                        return false
+                    }
+                }
+                return true
+            }
             for(const mText of mList){
                 for(const {pattern, flags, source} of regexes){
                     const matches = await boundedRegex<boolean>('test', pattern, flags, mText.data)
@@ -210,8 +235,51 @@ export async function loadLoreBookV3Prompt(sendContext?: ActiveSendContext){
             }
         })
 
-        let allMode = arg.all ?? false
-        let allModeMatched = true
+        const allMode = arg.all ?? false
+        if(arg.keys.length === 0){
+            return false
+        }
+
+        if(allMode){
+            const matchedKeys = new Set<number>()
+            for(const m of mList){
+                if(arg.fullWordMatching){
+                    const splited = m.data.split(' ')
+                    for(let k = 0; k < arg.keys.length; k++){
+                        if(matchedKeys.has(k)) continue
+                        const key = arg.keys[k]
+                        if(splited.includes(key.toLocaleLowerCase())){
+                            matchLog.push({
+                                prompt: m.prompt,
+                                source: m.source,
+                                activated: key
+                            })
+                            matchedKeys.add(k)
+                        }
+                    }
+                }
+                else{
+                    const mText = m.data.replace(/ /g,'')
+                    for(let k = 0; k < arg.keys.length; k++){
+                        if(matchedKeys.has(k)) continue
+                        const key = arg.keys[k]
+                        const realKey = key.toLocaleLowerCase().replace(/ /g,'')
+                        if(mText.includes(realKey)){
+                            matchLog.push({
+                                prompt: m.prompt,
+                                source: m.source,
+                                activated: key
+                            })
+                            matchedKeys.add(k)
+                        }
+                    }
+                }
+                if(matchedKeys.size === arg.keys.length){
+                    return true
+                }
+            }
+            return false
+        }
 
         for(const m of mList){
             let mText = m.data
@@ -224,12 +292,7 @@ export async function loadLoreBookV3Prompt(sendContext?: ActiveSendContext){
                             source: m.source,
                             activated: key
                         })
-                        if(!allMode){
-                            return true
-                        }
-                    }
-                    else if(allMode){
-                        allModeMatched = false
+                        return true
                     }
                 }
             }
@@ -243,18 +306,10 @@ export async function loadLoreBookV3Prompt(sendContext?: ActiveSendContext){
                             source: m.source,
                             activated: key
                         })
-                        if(!allMode){
-                            return true
-                        }
-                    }
-                    else if(allMode){
-                        allModeMatched = false
+                        return true
                     }
                 }
             }
-        }
-        if(allMode && allModeMatched){
-            return true
         }
         return false
     

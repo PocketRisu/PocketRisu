@@ -1061,7 +1061,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         }
         let inlays:string[] = []
         if(msg.role === 'char'){
-            formatedChat = formatedChat.replace(/{{(inlay|inlayed|inlayeddata)::(.+?)}}/g, (
+            formatedChat = formatedChat.replace(/\{\{(inlay|inlayed|inlayeddata)::([^\r\n{}]+)\}\}/g, (
                 match: string,
                 p1: string,
                 p2: string
@@ -1073,7 +1073,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
             })
         }
         else{
-            const inlayMatch = formatedChat.match(/{{(inlay|inlayed|inlayeddata)::(.+?)}}/g)
+            const inlayMatch = formatedChat.match(/\{\{(inlay|inlayed|inlayeddata)::([^\r\n{}]+)\}\}/g)
             if(inlayMatch){
                 for(const inlay of inlayMatch){
                     inlays.push(inlay)

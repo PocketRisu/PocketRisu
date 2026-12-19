@@ -169,6 +169,7 @@ function createChunkStore(db, opts = {}) {
     // chunk hashes) is copied — chunks stay shared, so a snapshot costs ~nothing
     // and never duplicates bytes. Mirrors kvCopyValue: missing src is a no-op.
     const snapshotValue = db.transaction((srcKey, dstKey) => {
+        if (srcKey === dstKey) return;
         const row = kvGet.get(srcKey);
         if (!row) return;
         delManifest.run(dstKey);

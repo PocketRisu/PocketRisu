@@ -29,7 +29,7 @@ export const defaultCBSRegisterArg: CBSRegisterArg = {
     getGlobalChatVar: () => '',
     calcString: () => 0,
     dateTimeFormat: (format: string, timestamp?: number) => {
-        const date = timestamp ? new Date(timestamp * 1000) : new Date();
+        const date = timestamp ? new Date(timestamp) : new Date();
         return date.toISOString();
     },
     getModules: () => [],
@@ -116,6 +116,11 @@ export type CBSRegisterArg = {
     isMobile: boolean,
     appVer: string,
 }
+
+const MAX_CBR_COUNT = 1000;
+const MAX_RANGE_ITEMS = 10000;
+const MAX_DICE_ROLLS = 1000;
+const MAX_ARRAY_ASSERT_LENGTH = 10000;
 
 export function registerCBS(arg:CBSRegisterArg) {
     const { 
@@ -730,10 +735,10 @@ export function registerCBS(arg:CBSRegisterArg) {
         callback: (str, matcherArg, args, vars) => {
             const db = getDatabase()
             const { selchar, chat } = resolveTarget(db)
-            if(!selchar || !chat){
+            if(!selchar || !chat || !chat.message?.length){
                 return ''
             }
-            return chat.message[chat.message.length - 1].data
+            return chat.message[chat.message.length - 1]?.data ?? ''
         },
         alias: [],
         description: 'Returns the content/data of the last message in the current chat, regardless of role (user/char). Returns empty string if no character selected.\n\nUsage:: {{lastmessage}}',
@@ -1217,18 +1222,24 @@ export function registerCBS(arg:CBSRegisterArg) {
         callback: (str, matcherArg, args, vars) => {
             try {
                 const agmts = args.slice(1)
-                let current = args[0]
+                let current: any = args[0]
                 for(const arg of agmts){
-                    const parsed = JSON.parse(current)
-                    if(parsed === null || (typeof(parsed) !== 'object' && !Array.isArray(parsed))){
+                    const parsed = typeof current === 'string' ? JSON.parse(current) : current
+                    if(parsed === null || typeof(parsed) !== 'object'){
+                        return 'null'
+                    }
+                    if(!Object.hasOwn(parsed, arg)){
                         return 'null'
                     }
                     current = parsed[arg]
-                    if(!current){
+                    if(current === undefined || current === null){
                         return 'null'
                     }
                 }
-                return current
+                if(current === undefined || current === null){
+                    return 'null'
+                }
+                return typeof current === 'string' ? current : JSON.stringify(current)
             } catch (error) {
                 return 'null'
             }
@@ -1286,7 +1297,7 @@ export function registerCBS(arg:CBSRegisterArg) {
         callback: (str, matcherArg, args, vars) => {
             const arr = parseArray(args[0])
             const index = Number(args[1])
-            if(index >= arr.length){
+            if(Number.isInteger(index) && index >= arr.length && index < MAX_ARRAY_ASSERT_LENGTH){
                 arr[index] = args[2]
             }
             return makeArray(arr)
@@ -1394,9 +1405,10 @@ export function registerCBS(arg:CBSRegisterArg) {
     registerFunction({
         name: 'cbr',
         callback: (str, matcherArg, args, vars) => {
-
             if(args.length > 0){
-                return str.repeat(Number(args[0]) < 1 ? 1 : Number(args[0]))
+                const count = Math.floor(Number(args[0]))
+                const clamped = Number.isFinite(count) && count >= 1 ? Math.min(count, MAX_CBR_COUNT) : 1
+                return '\\n'.repeat(clamped)
             }
             return '\\n'
         },
@@ -1559,8 +1571,29 @@ export function registerCBS(arg:CBSRegisterArg) {
             const step = arr.length > 2 ? Number(arr[2]) : 1
             let out:string[] = []
 
-            for(let i=start;i<end;i+=step){
-                out.push(i.toString())
+            if(!Number.isFinite(start) || !Number.isFinite(end) || !Number.isFinite(step) || step === 0){
+                return makeArray(out)
+            }
+
+            if(step > 0){
+                for(let i = start; i < end && out.length < MAX_RANGE_ITEMS; ){
+                    out.push(i.toString())
+                    const next = i + step
+                    if(!Number.isFinite(next) || next <= i){
+                        break
+                    }
+                    i = next
+                }
+            }
+            else{
+                for(let i = start; i > end && out.length < MAX_RANGE_ITEMS; ){
+                    out.push(i.toString())
+                    const next = i + step
+                    if(!Number.isFinite(next) || next >= i){
+                        break
+                    }
+                    i = next
+                }
             }
             
             return makeArray(out)
@@ -1580,8 +1613,8 @@ export function registerCBS(arg:CBSRegisterArg) {
             const secondParam = args[1]
             let t = 0
             if(secondParam){
-                t = (Number(secondParam) / 1000)
-                if(isNaN(t)){
+                t = Number(secondParam)
+                if(!Number.isFinite(t)){
                     t = 0
                 }
             }
@@ -1602,8 +1635,8 @@ export function registerCBS(arg:CBSRegisterArg) {
             const secondParam = args[1]
             let t = 0
             if(secondParam){
-                t = (Number(secondParam) / 1000)
-                if(isNaN(t)){
+                t = Number(secondParam)
+                if(!Number.isFinite(t)){
                     t = 0
                 }
             }
@@ -1839,11 +1872,12 @@ export function registerCBS(arg:CBSRegisterArg) {
             const notation = args[0].split('d')
             const num = Number(notation[0])
             const sides = Number(notation[1])
-            if(isNaN(num) || isNaN(sides)){
+            if(!Number.isFinite(num) || !Number.isFinite(sides)){
                 return 'NaN'
             }
+            const rolls = Math.min(num, MAX_DICE_ROLLS)
             let total = 0
-            for(let i = 0; i < num; i++){
+            for(let i = 0; i < rolls; i++){
                 total += Math.floor(Math.random() * sides) + 1
             }
             return total.toString()
@@ -2071,11 +2105,12 @@ export function registerCBS(arg:CBSRegisterArg) {
             else if(notation.length === 1){
                 sides = Number(notation[0])
             }
-            if(isNaN(num) || isNaN(sides) || num < 1 || sides < 1){
+            if(!Number.isFinite(num) || !Number.isFinite(sides) || num < 1 || sides < 1){
                 return 'NaN'
             }
+            const rolls = Math.min(num, MAX_DICE_ROLLS)
             let total = 0
-            for(let i = 0; i < num; i++){
+            for(let i = 0; i < rolls; i++){
                 total += Math.floor(Math.random() * sides) + 1
             }
             return total.toString()
@@ -2100,11 +2135,12 @@ export function registerCBS(arg:CBSRegisterArg) {
             else if(notation.length === 1){
                 sides = Number(notation[0])
             }
-            if(isNaN(num) || isNaN(sides) || num < 1 || sides < 1){
+            if(!Number.isFinite(num) || !Number.isFinite(sides) || num < 1 || sides < 1){
                 return 'NaN'
             }
+            const rolls = Math.min(num, MAX_DICE_ROLLS)
             let total = 0
-            for(let i = 0; i < num; i++){
+            for(let i = 0; i < rolls; i++){
                 const db = getDatabase()
                 const { selchar, chat: selChat } = resolveTarget(db)
                 const cid = selChat.message.length + (i * 15)

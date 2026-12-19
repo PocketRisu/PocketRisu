@@ -387,6 +387,7 @@ export function encodeMultilangString(data:{[code:string]:string}){
         result = data.xx
     }
     for(const key in data){
+        if(key === 'xx') continue
         result = `${result}\n# \`${key}\`\n${data[key]}`
     }
     return result
@@ -943,10 +944,11 @@ export function parseKeyValue(template:string){
     
         const keyValue:[string, string][] = []
     
-        for(const line of template.split('\n')){
-            const [key, value] = line.split('=')
-            if(key && value){
-                keyValue.push([key, value])
+        for(const rawLine of template.split('\n')){
+            const line = rawLine.replace(/\r$/, '')
+            const eq = line.indexOf('=')
+            if(eq > 0 && eq < line.length - 1){
+                keyValue.push([line.slice(0, eq), line.slice(eq + 1)])
             }
         }
     
@@ -1281,7 +1283,11 @@ export async function getKeypairStore(name:string):Promise<CryptoKeyPair | null>
 
 export function base64url(source: Uint8Array | ArrayBuffer): string {
     const bytes = source instanceof ArrayBuffer ? new Uint8Array(source) : source;
-    let encodedSource = btoa(String.fromCharCode.apply(null, [...bytes]))
+    const chunks: string[] = [];
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+        chunks.push(String.fromCharCode(...bytes.subarray(i, i + 0x8000)));
+    }
+    let encodedSource = btoa(chunks.join(''))
         .replace(/=+$/, "")
         .replace(/\+/g, "-")
         .replace(/\//g, "_");

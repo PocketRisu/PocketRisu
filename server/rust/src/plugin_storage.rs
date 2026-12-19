@@ -253,8 +253,16 @@ impl PluginStorage {
                 "INSERT OR REPLACE INTO kv(key, value, updated_at) SELECT ?1, value, ?2 FROM kv WHERE key = ?3",
             )?;
             for entry in entries {
-                let enc = entry.get(0).and_then(|v| v.as_str()).unwrap_or("");
-                let sha = entry.get(1).and_then(|v| v.as_str()).unwrap_or("");
+                let Some(enc) = entry.get(0).and_then(|v| v.as_str()) else {
+                    return Err(rusqlite::Error::ToSqlConversionFailure(
+                        format!("plugin-storage snapshot {snapshot_id}: invalid entry").into(),
+                    ));
+                };
+                let Some(sha) = entry.get(1).and_then(|v| v.as_str()) else {
+                    return Err(rusqlite::Error::ToSqlConversionFailure(
+                        format!("plugin-storage snapshot {snapshot_id}: invalid entry").into(),
+                    ));
+                };
                 let copied = copy_stmt.execute(rusqlite::params![format!("{PREFIX}{enc}"), now, blob_key_for(sha)])?;
                 if copied != 1 {
                     return Err(rusqlite::Error::ToSqlConversionFailure(

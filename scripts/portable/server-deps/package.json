@@ -3,17 +3,17 @@
   "version": "0.0.0",
   "private": true,
   "dependencies": {
-    "better-sqlite3": "12.9.0",
-    "compression": "1.8.1",
+    "better-sqlite3": "13.2.0",
+    "compression": "1.8.2",
     "compression-streams-polyfill": "0.1.7",
-    "express": "4.22.1",
-    "express-rate-limit": "8.3.1",
-    "fast-json-patch": "3.1.1",
-    "fflate": "0.8.2",
+    "express": "4.22.3",
+    "express-rate-limit": "8.7.6",
+    "fast-json-patch": "3.1.4",
+    "fflate": "0.8.4",
     "msgpackr": "1.11.9",
     "node-html-parser": "6.1.13",
     "wasm-vips": "0.0.17",
-    "ws": "8.18.3"
+    "ws": "8.23.3"
   },
   "pnpm": {
     "onlyBuiltDependencies": [

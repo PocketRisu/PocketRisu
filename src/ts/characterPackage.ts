@@ -60,7 +60,7 @@ interface InlayMetaEntry {
 
 // ── Helpers ──
 
-const INLAY_REF_REGEX = /\{\{(?:inlay|inlayed|inlayeddata)::(.+?)\}\}/g
+const INLAY_REF_REGEX = /\{\{(?:inlay|inlayed|inlayeddata)::([^\r\n{}]+)\}\}/g
 
 export function scanCharacterInlayIds(char: character): Set<string> {
     const ids = new Set<string>()

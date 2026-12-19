@@ -15,18 +15,35 @@ export type LLMParameter =
 
 export type ModelModeExtended = 'model' | 'submodel' | 'memory' | 'emotion' | 'otherAx' | 'translate'
 
+function isUnsafePropKey(key: string): boolean {
+    return key === '__proto__' || key === 'constructor' || key === 'prototype'
+}
+
 export function setObjectValue<T>(obj: T, key: string, value: any): T {
-    const splitKey = key.split('.')
-    if (splitKey.length > 1) {
-        const firstKey = splitKey.shift()
-        if (!obj[firstKey]) {
-            obj[firstKey] = {}
-        }
-        obj[firstKey] = setObjectValue(obj[firstKey], splitKey.join('.'), value)
+    if (!obj || typeof obj !== 'object' || typeof key !== 'string' || key.length === 0) {
         return obj
     }
-
-    obj[key] = value
+    const splitKey = key.split('.')
+    if (splitKey.some((part) => part.length === 0 || isUnsafePropKey(part))) {
+        return obj
+    }
+    let cur: any = obj
+    for (let i = 0; i < splitKey.length - 1; i++) {
+        const part = splitKey[i]
+        if (part === '__proto__' || part === 'constructor' || part === 'prototype') {
+            return obj
+        }
+        const next = Object.prototype.hasOwnProperty.call(cur, part) ? cur[part] : undefined
+        if (!next || typeof next !== 'object' || Array.isArray(next)) {
+            cur[part] = {}
+        }
+        cur = cur[part]
+    }
+    const last = splitKey[splitKey.length - 1]
+    if (last === '__proto__' || last === 'constructor' || last === 'prototype') {
+        return obj
+    }
+    cur[last] = value
     return obj
 }
 
@@ -77,16 +94,22 @@ export function applyAdditionalParameters<T extends Record<string, any>>(
 
         if (value === '{{none}}') {
             if (key.startsWith('header::')) {
-                delete headers[key.replace('header::', '')]
+                const headerKey = key.replace('header::', '')
+                if (!isUnsafePropKey(headerKey)) {
+                    delete headers[headerKey]
+                }
             }
-            else {
+            else if (!isUnsafePropKey(key)) {
                 delete body[key]
             }
             continue
         }
 
         if (key.startsWith('header::')) {
-            headers[key.replace('header::', '')] = value
+            const headerKey = key.replace('header::', '')
+            if (headerKey.length > 0 && !isUnsafePropKey(headerKey)) {
+                headers[headerKey] = value
+            }
             continue
         }
 

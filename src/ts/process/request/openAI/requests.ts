@@ -1147,13 +1147,15 @@ function getTranStream(arg:RequestDataArgumentExtended):TransformStream<Uint8Arr
                 for(const data of datas){
                     if(data.startsWith("data: ")){
                         try {
-                            const rawChunk = data.replace("data: ", "")
+                            const rawChunk = data.slice(6).trim()
                             if(rawChunk === "[DONE]"){
                                 if(arg.modelInfo.flags.includes(LLMFlags.deepSeekThinkingOutput)){
-                                    readed["0"] = readed["0"].replace(/(.*)\<\/think\>/gms, (m, p1) => {
-                                        reasoningContent = p1
-                                        return ""
-                                    })
+                                    if(readed["0"]){
+                                        readed["0"] = readed["0"].replace(/(.*)\<\/think\>/gms, (m, p1) => {
+                                            reasoningContent = p1
+                                            return ""
+                                        })
+                                    }
                 
                                     if(reasoningContent){
                                         reasoningContent = reasoningContent.replace(/\<think\>/gm, '')
@@ -1169,7 +1171,8 @@ function getTranStream(arg:RequestDataArgumentExtended):TransformStream<Uint8Arr
                                 }
                                 else if(reasoningContent){
                                     control.enqueue({
-                                        "0": `<Thoughts>\n${reasoningContent}\n</Thoughts>\n${readed["0"]}`
+                                        ...readed,
+                                        "0": `<Thoughts>\n${reasoningContent}\n</Thoughts>\n${readed["0"] ?? ""}`
                                     })
                                 }
                                 else{
@@ -1242,10 +1245,12 @@ function getTranStream(arg:RequestDataArgumentExtended):TransformStream<Uint8Arr
                 }
                 
                 if(arg.modelInfo.flags.includes(LLMFlags.deepSeekThinkingOutput)){
-                    readed["0"] = readed["0"].replace(/(.*)\<\/think\>/gms, (m, p1) => {
-                        reasoningContent = p1
-                        return ""
-                    })
+                    if(readed["0"]){
+                        readed["0"] = readed["0"].replace(/(.*)\<\/think\>/gms, (m, p1) => {
+                            reasoningContent = p1
+                            return ""
+                        })
+                    }
 
                     if(reasoningContent){
                         reasoningContent = reasoningContent.replace(/\<think\>/gm, '')
@@ -1261,7 +1266,8 @@ function getTranStream(arg:RequestDataArgumentExtended):TransformStream<Uint8Arr
                 }
                 else if(reasoningContent){
                     control.enqueue({
-                        "0": `<Thoughts>\n${reasoningContent}\n</Thoughts>\n${readed["0"]}`
+                        ...readed,
+                        "0": `<Thoughts>\n${reasoningContent}\n</Thoughts>\n${readed["0"] ?? ""}`
                     })
                 }
                 else{

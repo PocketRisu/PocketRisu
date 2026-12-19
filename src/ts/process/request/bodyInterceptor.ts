@@ -1,5 +1,17 @@
 import { bodyIntercepterStore } from 'src/ts/stores.svelte'
 
+const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+function stripDangerousKeys(value: unknown): unknown {
+    if (value === null || typeof value !== 'object') return value
+    if (Array.isArray(value)) return value.map(stripDangerousKeys)
+    const out: Record<string, unknown> = {}
+    for (const key of Object.keys(value)) {
+        if (DANGEROUS_KEYS.has(key)) continue
+        out[key] = stripDangerousKeys((value as Record<string, unknown>)[key])
+    }
+    return out
+}
 function cloneForInterceptor<T>(value: T): T {
     if (value === null || typeof value !== 'object') return value
     try {
@@ -20,7 +32,8 @@ function isJsonObjectOrArray(value: unknown): value is Record<string, unknown> |
 function parseJsonObjectOrArray(raw: string): Record<string, unknown> | unknown[] | null {
     try {
         const parsed = JSON.parse(raw)
-        return isJsonObjectOrArray(parsed) ? parsed : null
+        if (!isJsonObjectOrArray(parsed)) return null
+        return stripDangerousKeys(parsed) as Record<string, unknown> | unknown[]
     } catch {
         return null
     }
@@ -45,7 +58,6 @@ function nextJsonBody(draft: unknown, result: unknown): unknown {
     // Ignore falsy/primitive returns ('', false, 0, etc.) so they cannot corrupt JSON payloads.
     return draft
 }
-
 /**
  * Runs registered V3 body interceptors against an object request body
  * (`globalFetch` path). Each callback receives a draft clone so a throwing
@@ -122,14 +134,35 @@ export async function applyBodyInterceptorsToString(body: string, tag: string): 
 
 function isExternalProviderUrl(input: RequestInfo | URL): boolean {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
-    return /^https?:\/\//i.test(url)
+    let parsed: URL
+    try {
+        parsed = new URL(url)
+    } catch {
+        return false
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+    // Absolute same-origin internal URLs are skipped
+    const sameOrigin = globalThis.location?.origin
+    if (sameOrigin && parsed.origin === sameOrigin) {
+        const path = parsed.pathname
+        if (
+            path === '/api' ||
+            path.startsWith('/api/') ||
+            path.startsWith('/proxy') ||
+            path.startsWith('/hub-proxy') ||
+            path.startsWith('/proxy-stream-jobs')
+        ) {
+            return false
+        }
+    }
+    return true
 }
 
 /**
  * Wraps a model-preset transport fetch so registered body interceptors run
  * exactly once per outbound provider request — before request logging and
  * before server job creation (and without re-running on job→proxy fallback).
- * Relative `/api/*` paths (e.g. token endpoints) are never intercepted.
+ * Relative and same-origin `/api/*` paths (e.g. token endpoints) are never intercepted.
  */
 export function wrapPresetBodyInterceptor(fetchImpl: typeof fetch, adapterKind: string): typeof fetch {
     const tag = `preset_${adapterKind}`

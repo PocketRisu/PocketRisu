@@ -1105,12 +1105,10 @@ describe('fast-path — per-module granularity', () => {
 
         const changed = clone(db)
         changed.characters[0].globalLore.splice(0, 1)
-        const { patch } = await p.set(clone(changed), { ...emptyToSave(), character: ['a'] })
-        expect(patch.length).toBeGreaterThan(0)
-        for (const op of patch) {
-            expect(op.path.startsWith('/characters/0')).toBe(true)
-        }
-    })
+        const { patch } = await p.set(changed, { ...emptyToSave(), character: ['a'] })
+        expect(patch.length).toBeGreaterThan(125_000)
+        expect(patch.find((op) => !op.path.startsWith('/characters/0'))).toBeUndefined()
+    }, 15_000)
 
     test('character lorebook edit round-trips through applyPatch', async () => {
         const { applyPatch: apply } = await import('fast-json-patch')

@@ -38,12 +38,22 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
 
 FROM debian:bookworm-slim AS runtime
 ARG TARGETARCH
+ARG CLOUDFLARED_VERSION=2026.12.1
+ARG CLOUDFLARED_SHA256_AMD64=0b11d07d65a43a66da5f9a883a8defe8aa5da0d69b4cfcf461601cd32cbf7657
+ARG CLOUDFLARED_SHA256_ARM64=b577984c074b37547753266775915340caf31b43893d26f62093bec172b89ae9
 WORKDIR /app
 
-RUN apt-get update \
+RUN set -eu \
+    && case "${TARGETARCH:-}" in \
+        amd64) CLOUDFLARED_SHA256="${CLOUDFLARED_SHA256_AMD64}" ;; \
+        arm64) CLOUDFLARED_SHA256="${CLOUDFLARED_SHA256_ARM64}" ;; \
+        *) echo "Unsupported TARGETARCH: ${TARGETARCH:-}" >&2; exit 1 ;; \
+       esac \
+    && apt-get update \
     && apt-get install -y --no-install-recommends curl ca-certificates \
-    && curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${TARGETARCH}" \
+    && curl -fsSL "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-${TARGETARCH}" \
        -o /usr/local/bin/cloudflared \
+    && echo "${CLOUDFLARED_SHA256}  /usr/local/bin/cloudflared" | sha256sum -c - \
     && chmod +x /usr/local/bin/cloudflared \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home pocketrisu

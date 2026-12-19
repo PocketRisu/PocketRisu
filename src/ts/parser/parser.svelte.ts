@@ -726,10 +726,52 @@ type InlayDimensions = { width: number; height: number }
 
 const blobUrlCache = new Map<string, InlayCacheEntry>()
 const inlayImageExts = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif']
+const HEX_LUT: readonly string[] = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'))
+const utf8Encoder = new TextEncoder()
+const SAFE_INLAY_ASSET_URL_RE = /^\/api\/asset\/([0-9a-f]+)$/i
+const INLAY_ASSET_TOKEN_RE = /\{\{(inlay|inlayed|inlayeddata)::([^\r\n{}]+)\}\}/g
+
+function escapeHtmlAttr(value: string): string {
+    return value
+        .replace(/&/g, '&amp;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+}
+
+export function isSafeInlayId(id: string): boolean {
+    return typeof id === 'string'
+        && id.length > 0
+        && !id.startsWith('.')
+        && !id.endsWith('.')
+        && !id.includes('..')
+        && !id.includes(':')
+        && !id.includes('\0')
+        && !id.includes('/')
+        && !id.includes('\\')
+        && !/[\r\n{}]/.test(id)
+}
+
+function utf8ToHex(input: string): string {
+    const bytes = utf8Encoder.encode(input)
+    let hex = ''
+    for (let i = 0; i < bytes.length; i++) {
+        hex += HEX_LUT[bytes[i]]
+    }
+    return hex
+}
 
 /** Build a direct-serve URL for a KV key via /api/asset/ */
 function assetUrl(kvKey: string): string {
-    return `/api/asset/${Buffer.from(kvKey, 'utf-8').toString('hex')}`
+    return `/api/asset/${utf8ToHex(kvKey)}`
+}
+
+function toSafeInlayAssetUrl(url: string): string | null {
+    if (typeof url !== 'string') return null
+    const match = SAFE_INLAY_ASSET_URL_RE.exec(url)
+    if (!match) return null
+    return `/api/asset/${encodeURIComponent(match[1])}`
 }
 
 function getInlayDimensions(source: { width?: number; height?: number } | undefined): InlayDimensions | undefined {
@@ -816,42 +858,49 @@ function createMissingInlayPlaceholder(id: string): HTMLDivElement {
 }
 
 export function parseInlayAssets(data:string){
-    const inlayMatch = data.match(/{{(inlay|inlayed|inlayeddata)::(.+?)}}/g)
+    const inlayMatch = data.match(INLAY_ASSET_TOKEN_RE)
     if(inlayMatch){
         for(const inlay of inlayMatch){
             const inlayType = inlay.startsWith('{{inlayed') ? 'inlayed' : 'inlay'
             const id = inlay.substring(inlay.indexOf('::') + 2, inlay.length - 2)
+            const escapedId = escapeHtmlAttr(id)
             let prefix = inlayType !== 'inlay' ? `<div class="risu-inlay-image">` : ''
             let postfix = inlayType !== 'inlay' ? `</div>\n\n` : ''
 
             let cached = blobUrlCache.get(id)
             if(!cached){
                 // If not in memory cache, inject placeholder
-                const placeholder = `${prefix}<div data-inlay-id="${id}" data-inlay-type="${inlayType}" class="risu-inlay-placeholder risu-loading-spinner" style="width: 100%; min-height: 100px; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,0.1); border-radius: 8px;"></div>${postfix}`
-                data = data.replace(inlay, placeholder)
+                const placeholder = `${prefix}<div data-inlay-id="${escapedId}" data-inlay-type="${inlayType}" class="risu-inlay-placeholder risu-loading-spinner" style="width: 100%; min-height: 100px; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,0.1); border-radius: 8px;"></div>${postfix}`
+                data = data.replace(inlay, () => placeholder)
                 continue
             }
 
-            const url = cached.url
+            const safeUrl = toSafeInlayAssetUrl(cached.url)
+            if(!safeUrl){
+                const placeholder = `${prefix}<div data-inlay-id="${escapedId}" data-inlay-type="${inlayType}" class="risu-inlay-placeholder risu-loading-spinner" style="width: 100%; min-height: 100px; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,0.1); border-radius: 8px;"></div>${postfix}`
+                data = data.replace(inlay, () => placeholder)
+                continue
+            }
+            const escapedUrl = escapeHtmlAttr(safeUrl)
             switch(cached.type){
                 case 'image':
                     // Hide inlay images when hideAllImages is enabled
                     if(DBState.db.hideAllImages){
-                        data = data.replace(inlay, '')
+                        data = data.replace(inlay, () => '')
                         break
                     }
                     // No dimensions yet but a lookup in flight: mark the
                     // element so resolveInlayPlaceholders can reconnect it.
                     const pending = !getInlayDimensions(cached) && pendingInlayDimensions.has(id)
-                        ? ` data-inlay-pending="${id}"`
+                        ? ` data-inlay-pending="${escapedId}"`
                         : ''
-                    data = data.replace(inlay, `${prefix}<img src="${url}"${getInlayDimensionAttributes(cached)}${pending}/>${postfix}`)
+                    data = data.replace(inlay, () => `${prefix}<img src="${escapedUrl}"${getInlayDimensionAttributes(cached)}${pending}/>${postfix}`)
                     break
                 case 'video':
-                    data = data.replace(inlay, `${prefix}<video controls><source src="${url}" type="video/mp4"></video>${postfix}`)
+                    data = data.replace(inlay, () => `${prefix}<video controls><source src="${escapedUrl}" type="video/mp4"></video>${postfix}`)
                     break
                 case 'audio':
-                    data = data.replace(inlay, `${prefix}<audio controls><source src="${url}" type="audio/mpeg"></audio>${postfix}`)
+                    data = data.replace(inlay, () => `${prefix}<audio controls><source src="${escapedUrl}" type="audio/mpeg"></audio>${postfix}`)
                     break
             }
         }
@@ -905,39 +954,47 @@ async function processInlayQueue() {
         for (const { el, id } of batch) {
             try {
                 if (!el.parentNode) continue
+                if (!isSafeInlayId(id)) {
+                    el.replaceWith(createMissingInlayPlaceholder(id))
+                    continue
+                }
 
                 const cached = blobUrlCache.get(id)
-                const url = cached?.url ?? assetUrl(`inlay/${id}`)
+                const safeUrl = toSafeInlayAssetUrl(cached?.url ?? assetUrl(`inlay/${id}`))
+                if (!safeUrl) {
+                    el.replaceWith(createMissingInlayPlaceholder(id))
+                    continue
+                }
                 const type = cached?.type ?? 'image'
-                if (!cached) blobUrlCache.set(id, { url, type })
+                if (!cached) blobUrlCache.set(id, { url: safeUrl, type })
 
                 switch (type) {
                     case 'image':
                         if (DBState.db.hideAllImages) { el.remove(); break }
                         const img = document.createElement('img')
-                        img.src = url
+                        img.src = safeUrl
                         sizeInlayImage(img, id)
                         img.style.animation = 'risu-fade-in 0.3s ease-out'
                         // Fallback for legacy inlays without inlay_info:
                         // if <img> fails, probe Content-Type and swap to video/audio
                         img.onerror = async () => {
                             try {
-                                const head = await fetch(url, { method: 'HEAD' })
+                                const head = await fetch(safeUrl, { method: 'HEAD' })
                                 const ct = head.headers.get('content-type') || ''
                                 if (ct.startsWith('video/')) {
-                                    blobUrlCache.set(id, { url, type: 'video' })
+                                    blobUrlCache.set(id, { url: safeUrl, type: 'video' })
                                     const video = document.createElement('video')
                                     video.controls = true
                                     const src = document.createElement('source')
-                                    src.src = url; src.type = ct
+                                    src.src = safeUrl; src.type = ct
                                     video.appendChild(src)
                                     img.replaceWith(video)
                                 } else if (ct.startsWith('audio/')) {
-                                    blobUrlCache.set(id, { url, type: 'audio' })
+                                    blobUrlCache.set(id, { url: safeUrl, type: 'audio' })
                                     const audio = document.createElement('audio')
                                     audio.controls = true
                                     const src = document.createElement('source')
-                                    src.src = url; src.type = ct
+                                    src.src = safeUrl; src.type = ct
                                     audio.appendChild(src)
                                     img.replaceWith(audio)
                                 } else {
@@ -953,7 +1010,7 @@ async function processInlayQueue() {
                         const video = document.createElement('video')
                         video.controls = true
                         const source = document.createElement('source')
-                        source.src = url
+                        source.src = safeUrl
                         source.type = 'video/mp4'
                         video.appendChild(source)
                         el.replaceWith(video)
@@ -963,7 +1020,7 @@ async function processInlayQueue() {
                         const audio = document.createElement('audio')
                         audio.controls = true
                         const source = document.createElement('source')
-                        source.src = url
+                        source.src = safeUrl
                         source.type = 'audio/mpeg'
                         audio.appendChild(source)
                         el.replaceWith(audio)
@@ -998,9 +1055,11 @@ function getInlayPlaceholderObserver(): IntersectionObserver {
                     const type = el.getAttribute('data-inlay-type')
                     observedInlayPlaceholders.delete(el)
                     instance.unobserve(el)
-                    if (id) {
+                    if (id && isSafeInlayId(id)) {
                         resolveQueue.push({ el, id, type: type || 'inlay' })
                         processInlayQueue()
+                    } else if (id) {
+                        el.replaceWith(createMissingInlayPlaceholder(id))
                     }
                 }
             })
@@ -1475,23 +1534,27 @@ const dateTimeFormat = (main:string, time = 0) => {
     if(main.length > 300){
         return ''
     }
-    return main
-        .replace(/YYYY/g, date.getFullYear().toString())
-        .replace(/YY/g, date.getFullYear().toString().substring(2))
-        .replace(/MMMM/g, Intl.DateTimeFormat('en', { month: 'long' }).format(date))
-        .replace(/MMM/g, Intl.DateTimeFormat('en', { month: 'short' }).format(date))
-        .replace(/MM/g, (date.getMonth() + 1).toString().padStart(2, '0'))
-        .replace(/DDDD/g, Math.floor((date.getTime() - new Date(date.getFullYear(), 0, 0).getTime()) / (1000 * 60 * 60 * 24)).toString())
-        .replace(/DD/g, date.getDate().toString().padStart(2, '0'))
-        .replace(/dddd/g, Intl.DateTimeFormat('en', { weekday: 'long' }).format(date))
-        .replace(/ddd/g, Intl.DateTimeFormat('en', { weekday: 'short' }).format(date))
-        .replace(/HH/g, date.getHours().toString().padStart(2, '0'))
-        .replace(/hh/g, (date.getHours() % 12 || 12).toString().padStart(2, '0'))
-        .replace(/mm/g, date.getMinutes().toString().padStart(2, '0'))
-        .replace(/ss/g, date.getSeconds().toString().padStart(2, '0'))
-        .replace(/X/g, Math.floor(date.getTime() / 1000).toString())
-        .replace(/x/g, date.getTime().toString())
-        .replace(/A/g, date.getHours() >= 12 ? 'PM' : 'AM')
+    return main.replace(/YYYY|YY|MMMM|MMM|MM|DDDD|DD|dddd|ddd|HH|hh|mm|ss|X|x|A/g, (token) => {
+        switch (token) {
+            case 'YYYY': return date.getFullYear().toString()
+            case 'YY': return date.getFullYear().toString().substring(2)
+            case 'MMMM': return Intl.DateTimeFormat('en', { month: 'long' }).format(date)
+            case 'MMM': return Intl.DateTimeFormat('en', { month: 'short' }).format(date)
+            case 'MM': return (date.getMonth() + 1).toString().padStart(2, '0')
+            case 'DDDD': return Math.floor((date.getTime() - new Date(date.getFullYear(), 0, 0).getTime()) / (1000 * 60 * 60 * 24)).toString()
+            case 'DD': return date.getDate().toString().padStart(2, '0')
+            case 'dddd': return Intl.DateTimeFormat('en', { weekday: 'long' }).format(date)
+            case 'ddd': return Intl.DateTimeFormat('en', { weekday: 'short' }).format(date)
+            case 'HH': return date.getHours().toString().padStart(2, '0')
+            case 'hh': return (date.getHours() % 12 || 12).toString().padStart(2, '0')
+            case 'mm': return date.getMinutes().toString().padStart(2, '0')
+            case 'ss': return date.getSeconds().toString().padStart(2, '0')
+            case 'X': return Math.floor(date.getTime() / 1000).toString()
+            case 'x': return date.getTime().toString()
+            case 'A': return date.getHours() >= 12 ? 'PM' : 'AM'
+            default: return token
+        }
+    })
 
 }
 
@@ -1989,9 +2052,9 @@ export function risuChatParser(da:string, arg:{
         arg:string[]
     }> = arg.functions ?? (new Map())
 
-    arg.callStack = (arg.callStack ?? 0) + 1
+    const callStack = (arg.callStack ?? 0) + 1
 
-    if(arg.callStack > 20){
+    if(callStack > 20){
         return 'ERROR: Call stack limit reached'
     }
 
@@ -2007,7 +2070,7 @@ export function risuChatParser(da:string, arg:{
         runVar: arg.runVar ?? false,
         consistantChar: arg.consistantChar ?? false,
         cbsConditions: arg.cbsConditions ?? {},
-        callStack: arg.callStack,
+        callStack: callStack,
         getNested: () => {
             return nested
         },
@@ -2139,7 +2202,7 @@ export function risuChatParser(da:string, arg:{
                     }
                 }
                 if(dat.startsWith('call::')){
-                    if(arg.callStack && arg.callStack > 20){
+                    if(callStack > 20){
                         nested[0] += `ERROR: Call stack limit reached`
                         break
                     }
@@ -2152,8 +2215,11 @@ export function risuChatParser(da:string, arg:{
                         for(let i = 0;i < argData.length;i++){
                             data = data.replaceAll(`{{arg::${i}}}`, argData[i])
                         }
-                        arg.functions = functions
-                        nested[0] += risuChatParser(data, arg)
+                        nested[0] += risuChatParser(data, {
+                            ...arg,
+                            functions,
+                            callStack,
+                        })
                         break
                     }
                 }

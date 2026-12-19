@@ -613,7 +613,7 @@ impl RequestLogs {
         let read_sums = |r: &rusqlite::Row, offset: usize| -> rusqlite::Result<Value> {
             Ok(json!({
                 "requests": r.get::<_, i64>(offset)?,
-                "failed": r.get::<_, i64>(offset + 1)?,
+                "failed": r.get::<_, Option<i64>>(offset + 1)?.unwrap_or(0),
                 "inputTokens": r.get::<_, Option<i64>>(offset + 2)?.unwrap_or(0),
                 "outputTokens": r.get::<_, Option<i64>>(offset + 3)?.unwrap_or(0),
                 "cachedTokens": r.get::<_, Option<i64>>(offset + 4)?.unwrap_or(0),

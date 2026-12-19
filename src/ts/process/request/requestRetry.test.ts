@@ -3,11 +3,11 @@ import { expect, test, vi } from 'vitest'
 
 const { send, before, after, trigger } = vi.hoisted(() => ({
     send: vi.fn(),
-    before: vi.fn(messages => {
+    before: vi.fn((messages: { role: string; content: string }[]) => {
         messages[0].content += 'B'
         return messages
     }),
-    after: vi.fn(text => `${text}-AFTER`),
+    after: vi.fn((text: string) => `${text}-AFTER`),
     trigger: vi.fn((_char, _mode, args) => {
         const messages = JSON.parse(args.displayData)
         messages[0].content += 'T'
@@ -29,7 +29,6 @@ vi.mock('../../parser/parser.svelte', () => ({
     risuEscape: (s: string) => s.replace(/[{}()]/g, ch => ({ '{': '\uE9B8', '}': '\uE9B9', '(': '\uE9BA', ')': '\uE9BB' }[ch] ?? ch)),
 }))
 vi.mock('./openAI/requests', () => ({ requestOpenAI: send }))
-
 vi.mock('../../model/modellist', async () => {
     const types = await import('../../model/types')
     return { ...types, getModelInfo: (id: string) => ({ id, flags: [], format: types.LLMFormat.OpenAICompatible }) }
@@ -43,7 +42,6 @@ test('each attempt applies request hooks to the original messages once', async (
     expect(send.mock.calls.map(([arg]) => arg.formated[0].content)).toEqual(['ABT', 'ABT'])
     expect(messages[0].content).toBe('A')
 })
-
 test('previewBody skips risuEscape and afterRequest replacers', async () => {
     const { pluginV2 } = await import('../../plugins/plugins.svelte')
     pluginV2.replacerafterRequest.add(after)

@@ -24,7 +24,7 @@ vi.mock(import('./storage/database.svelte'), () => ({
     getDatabase: () => mocks.dbRef.db,
 } as any))
 
-import { getPersonaPrompt, selectFileByDom } from './util'
+import { base64url, encodeMultilangString, getPersonaPrompt, parseKeyValue, parseMultilangString, selectFileByDom } from './util'
 
 // Regression guard for the persona-prompt bind bug:
 // when a chat has a bindedPersona, getPersonaPrompt() must return that
@@ -182,5 +182,27 @@ describe('browser file picker', () => {
         input.dispatchEvent(new Event('change'))
         expect(await result).toEqual([file])
         expect(input.isConnected).toBe(false)
+    })
+})
+
+describe('util formatting and encoding helpers', () => {
+    it('encodeMultilangString does not duplicate the default xx section', () => {
+        const encoded = encodeMultilangString({ xx: 'default', ko: '안녕' })
+        expect(encoded).toBe("default\n# `ko`\n안녕")
+        expect(encoded).not.toContain('# `xx`')
+        expect(parseMultilangString(encoded).ko).toBe('안녕')
+    })
+
+    it('parseKeyValue preserves = inside values and strips CRLF', () => {
+        expect(parseKeyValue('url=https://a.test?x=1&y=2\r\ntoken=abc==')).toEqual([
+            ['url', 'https://a.test?x=1&y=2'],
+            ['token', 'abc=='],
+        ])
+    })
+
+    it('base64url handles large buffers without overflowing the call stack', () => {
+        const big = new Uint8Array(200_000)
+        for (let i = 0; i < big.length; i++) big[i] = i & 0xff
+        expect(base64url(big)).toBe(Buffer.from(big).toString('base64url'))
     })
 })

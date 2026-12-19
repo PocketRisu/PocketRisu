@@ -6,7 +6,8 @@ use crate::config::DEFAULT_BACKEND_URL;
 /// offline or when the configured PocketRisu backend is unreachable.
 pub fn render_setup_page(app_version: &str, csp_nonce: &str) -> String {
     let default_url_json = serde_json::to_string(DEFAULT_BACKEND_URL)
-        .unwrap_or_else(|_| "\"http://127.0.0.1:6001\"".to_string());
+        .unwrap_or_else(|_| "\"http://127.0.0.1:6001\"".to_string())
+        .replace('<', "\\u003c");
     let version_escaped = escape_html(app_version);
     let nonce_escaped = escape_html(csp_nonce);
 
@@ -359,8 +360,17 @@ pub fn render_setup_page(app_version: &str, csp_nonce: &str) -> String {
     }}
 
     function openBackendOrigin(target) {{
-      const cleanTarget = String(target || window.location.origin).replace(/\/+$/, '');
-      window.location.replace(`${{cleanTarget}}/?force_app=1`);
+      let safeOrigin = window.location.origin;
+      try {{
+        const parsed = new URL(String(target || window.location.origin));
+        if (
+          parsed.protocol === 'http:' &&
+          (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
+        ) {{
+          safeOrigin = parsed.origin;
+        }}
+      }} catch (_) {{}}
+      window.location.replace(`${{safeOrigin}}/?force_app=1`);
     }}
 
     function updateOpenButton(statusData) {{
@@ -543,5 +553,16 @@ mod tests {
         assert!(html.contains("function syncHeadlessAuth()"));
         assert!(html.contains("document.addEventListener('DOMContentLoaded', recheckToken)"));
         assert!(html.contains("globalThis.__POCKETRISU_SETUP_TOKEN__"));
+    }
+
+    #[test]
+    fn escapes_html_and_constrains_open_backend_origin_to_loopback() {
+        let html = render_setup_page("1.18.0<script>alert(1)</script>", "nonce\"'><&");
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(html.contains("v1.18.0&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("<script nonce=\"nonce&quot;&#39;&gt;&lt;&amp;\">"));
+        assert!(html.contains("parsed.protocol === 'http:'"));
+        assert!(html.contains("parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost'"));
+        assert!(!html.contains("innerHTML"));
     }
 }

@@ -3,9 +3,10 @@ import type { character } from "../storage/database.svelte";
 import { risuChatParser } from "./scripts";
 
 export function exampleMessage(char:character, userName:string):OpenAIChat[]{
-    if(char.exampleMessage === ''){
+    if(!char.exampleMessage){
         return []
     }
+    const charNamePrefix = char.name ? `${char.name.toLocaleLowerCase()}:` : null
 
     const messages = char.exampleMessage.split('\n')
     let result:OpenAIChat[] = []
@@ -31,11 +32,16 @@ export function exampleMessage(char:character, userName:string):OpenAIChat[]{
             })
             currentMessage = null
         }
-        else if(lowered.startsWith('{{char}}:')  || lowered.startsWith('<bot>:') || lowered.startsWith(`${char.name}:`)){
+        else if(lowered.startsWith('{{char}}:') || lowered.startsWith('<bot>:') || (charNamePrefix !== null && lowered.startsWith(charNamePrefix))){
             add()
+            const contentStart = lowered.startsWith('{{char}}:')
+                ? '{{char}}:'.length
+                : lowered.startsWith('<bot>:')
+                    ? '<bot>:'.length
+                    : char.name.length + 1
             currentMessage = {
                 role: "assistant",
-                content: trimed.split(':', 2)[1].trimStart(),
+                content: trimed.slice(contentStart).trimStart(),
                 name: 'example_assistant' 
             }
         }
@@ -43,7 +49,7 @@ export function exampleMessage(char:character, userName:string):OpenAIChat[]{
             add()
             currentMessage = {
                 role: "user",
-                content: trimed.split(':', 2)[1].trimStart(),
+                content: trimed.slice(trimed.indexOf(':') + 1).trimStart(),
                 name: 'example_user'
             }
         }

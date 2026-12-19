@@ -11,6 +11,9 @@ import type { RequestDataArgumentExtended, requestDataResponse, StreamResponseCh
 import { toLogSource } from './logSource'
 import { applyAdditionalParameters, applyParameters, getAdditionalParameters, type LLMParameter } from './shared'
 import { bodyIntercepterStore } from "src/ts/stores.svelte"
+import { isValidGoogleServiceAccountEmail } from './googleEmail'
+
+export { isValidGoogleServiceAccountEmail }
 
 type GeminiFunctionCall = {
     id?: string;
@@ -453,9 +456,10 @@ export async function requestGoogleCloudVertex(arg:RequestDataArgumentExtended):
             throw new Error("Web Crypto API is not available in this environment. Please ensure you are using HTTPS.");
         }
         // Input validation
-        if (!email.includes("gserviceaccount.com")) {
-            throw new Error("Invalid Vertex client email. Must include gserviceaccount.com");
+        if (!isValidGoogleServiceAccountEmail(email)) {
+            throw new Error("Invalid Vertex client email. Must be a valid gserviceaccount.com address.");
         }
+        const normalizedEmail = email.trim();
         if (!key.includes("-----BEGIN PRIVATE KEY-----") ||
             !key.includes("-----END PRIVATE KEY-----")) {
             throw new Error("Invalid Vertex private key. Must include proper key markers.");
@@ -478,7 +482,7 @@ export async function requestGoogleCloudVertex(arg:RequestDataArgumentExtended):
         };
 
         const claimSet = {
-            iss: email,
+            iss: normalizedEmail,
             iat: time,
             exp: time + 3600,
             scope: "https://www.googleapis.com/auth/cloud-platform",
@@ -770,7 +774,14 @@ async function requestGoogle(url:string, body:any, headers:{[key:string]:string}
                             content: part.text,
                         }]
                     })
-                    rDatas[rDatas.length - 1].text = `{{inlayeddata::${sigId}}}\n\n` + rDatas[rDatas.length - 1].text
+                    if(rDatas.length > 0){
+                        rDatas[rDatas.length - 1].text = `{{inlayeddata::${sigId}}}\n\n` + rDatas[rDatas.length - 1].text
+                    }
+                    else{
+                        rDatas.push({
+                            text: `{{inlayeddata::${sigId}}}\n\n`
+                        })
+                    }
                 }
 
                 if(part.inlineData){
@@ -1024,87 +1035,118 @@ function getTranStream(args:{
     saveSignature:boolean
 }):TransformStream<Uint8Array, StreamResponseChunk> {
     let buffer = '';
-    const { modelInfo, saveSignature } = args
-    return new TransformStream<Uint8Array, StreamResponseChunk>({
-        transform(chunk, control) {
-            buffer += new TextDecoder().decode(chunk);
-            const lines = buffer.split('\n');
+    const decoder = new TextDecoder();
+    const readed = initStreamState();
+    const { modelInfo, saveSignature } = args;
 
-            let readed = initStreamState();
+    const processLine = (rawLine: string): { updated: boolean; done: boolean } => {
+        const line = rawLine.replace(/\r$/, '');
+        if (!line.startsWith('data: ')) return { updated: false, done: false };
+        const dataStr = line.slice(6).trim();
+        if (dataStr === '[DONE]') return { updated: false, done: true };
 
-            try {
-                for (const line of lines) {
-                    if (line.startsWith('data: ')) {
-                        const dataStr = line.slice(6).trim();
-                        if (dataStr === '[DONE]') return;
-                    
-                        const jsonData = JSON.parse(dataStr);
-                        
-                        if (jsonData.candidates?.[0]?.content?.parts) {
-                            const parts = jsonData.candidates[0].content.parts;
-                            for (const part of parts) {
-                                if (part.text) {
-                                    readed["__thoughts"] += readed["__last_thought"];
-                                    readed["__last_thought"] = "";
-                                    if (part.thought){
-                                        readed["__last_thought"] = part.text;
-                                    }
-                                    else {
-                                        readed["0"] += part.text;
-                                    }
-                                    if (part.thoughtSignature) {
-                                        readed["__sign_text"] = part.thoughtSignature;
-                                        if(saveSignature){
-                                            //Its a promise, but we don't need to await it here
-                                            const sigId = v4()
-                                            saveInlayedSignature(sigId, {
-                                                source: modelInfo.internalID || modelInfo.id,
-                                                sourceFormat: modelInfo.format,
-                                                signatures: [{
-                                                    type: 'text',
-                                                    content: part.text,
-                                                }]
-                                            })
-                                            readed["0"] += `{{inlayeddata::${sigId}}}`;
-                                        }
-                                    }
-                                }
-                                if (part.functionCall) {
-                                    const toolCallsData = JSON.parse(readed["__tool_calls"]);
-                                    toolCallsData.push(part.functionCall);
-                                    readed["__tool_calls"] = JSON.stringify(toolCallsData);
-                                    if(part.thoughtSignature){
-                                        readed["__sign_function"] = part.thoughtSignature;
-                                        const sigId = v4()
+        try {
+            const jsonData = JSON.parse(dataStr);
+            let updated = false;
 
-                                        if(saveSignature){
-                                            //Its a promise, but we don't need to await it here
-                                            saveInlayedSignature(sigId, {
-                                                source: modelInfo.internalID || modelInfo.id,
-                                                sourceFormat: modelInfo.format,
-                                                signatures: [{
-                                                    type: 'function',
-                                                    content: `${part.functionCall.name}(${JSON.stringify(part.functionCall.args)})`,
-                                                }]
-                                            })
-                                            readed["0"] += `{{inlayeddata::${sigId}}}`;
-                                        }
-                                    }
-                                }
+            if (jsonData.candidates?.[0]?.content?.parts) {
+                const parts = jsonData.candidates[0].content.parts;
+                for (const part of parts) {
+                    if (part.text) {
+                        readed["__thoughts"] += readed["__last_thought"];
+                        readed["__last_thought"] = "";
+                        if (part.thought){
+                            readed["__last_thought"] = part.text;
+                        }
+                        else {
+                            readed["0"] += part.text;
+                        }
+                        if (part.thoughtSignature) {
+                            readed["__sign_text"] = part.thoughtSignature;
+                            if(saveSignature){
+                                //Its a promise, but we don't need to await it here
+                                const sigId = v4()
+                                saveInlayedSignature(sigId, {
+                                    source: modelInfo.internalID || modelInfo.id,
+                                    sourceFormat: modelInfo.format,
+                                    signatures: [{
+                                        type: 'text',
+                                        content: part.text,
+                                    }]
+                                })
+                                readed["0"] += `{{inlayeddata::${sigId}}}`;
                             }
                         }
+                        updated = true;
+                    }
+                    if (part.functionCall) {
+                        const toolCallsData = JSON.parse(readed["__tool_calls"]);
+                        toolCallsData.push(part.functionCall);
+                        readed["__tool_calls"] = JSON.stringify(toolCallsData);
+                        if(part.thoughtSignature){
+                            readed["__sign_function"] = part.thoughtSignature;
+                            const sigId = v4()
 
-                        if(jsonData.usageMetadata){
-                            readed['__usageMetadata'] = JSON.stringify(jsonData.usageMetadata)
+                            if(saveSignature){
+                                //Its a promise, but we don't need to await it here
+                                saveInlayedSignature(sigId, {
+                                    source: modelInfo.internalID || modelInfo.id,
+                                    sourceFormat: modelInfo.format,
+                                    signatures: [{
+                                        type: 'function',
+                                        content: `${part.functionCall.name}(${JSON.stringify(part.functionCall.args)})`,
+                                    }]
+                                })
+                                readed["0"] += `{{inlayeddata::${sigId}}}`;
+                            }
                         }
-                        if(jsonData.modelStatus){
-                            readed['__modelStatus'] = JSON.stringify(jsonData.modelStatus)
-                        }
-                    } 
+                        updated = true;
+                    }
                 }
-                control.enqueue(readed)
-            } catch (error) { 
+            }
 
+            if(jsonData.usageMetadata){
+                readed['__usageMetadata'] = JSON.stringify(jsonData.usageMetadata);
+                updated = true;
+            }
+            if(jsonData.modelStatus){
+                readed['__modelStatus'] = JSON.stringify(jsonData.modelStatus);
+                updated = true;
+            }
+            return { updated, done: false };
+        } catch {
+            return { updated: false, done: false };
+        }
+    };
+
+    return new TransformStream<Uint8Array, StreamResponseChunk>({
+        transform(chunk, control) {
+            buffer += decoder.decode(chunk, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop() ?? '';
+
+            let dirty = false;
+            for (const line of lines) {
+                const res = processLine(line);
+                if (res.updated) dirty = true;
+                if (res.done) break;
+            }
+            if (dirty) {
+                control.enqueue({ ...readed });
+            }
+        },
+        flush(control) {
+            buffer += decoder.decode();
+            if (!buffer) return;
+            let dirty = false;
+            for (const line of buffer.split('\n')) {
+                const res = processLine(line);
+                if (res.updated) dirty = true;
+                if (res.done) break;
+            }
+            buffer = '';
+            if (dirty) {
+                control.enqueue({ ...readed });
             }
         }
     });

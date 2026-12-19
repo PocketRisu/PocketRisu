@@ -15,10 +15,12 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use percent_encoding::percent_decode_str;
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 pub const HUB_URL: &str = "https://sv.risuai.xyz";
@@ -113,30 +115,7 @@ fn bad_request(error: &str) -> Response {
 /// upgrades (`sec-fetch-site: cross-site` or `origin` host:port != `Host`),
 /// while allowing non-browser clients that omit `Origin`.
 pub fn is_same_host_ws_request(headers: &HeaderMap) -> bool {
-    if headers
-        .get("sec-fetch-site")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.eq_ignore_ascii_case("cross-site"))
-    {
-        return false;
-    }
-    let Some(origin) = headers
-        .get("origin")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return true;
-    };
-    let Some(req_host) = headers
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return false;
-    };
-    crate::auth::origin_matches_host(origin, req_host)
+    crate::auth::is_same_host_browser_request(headers, None)
 }
 
 // ── Forward headers ──────────────────────────────────────────────────────────
@@ -529,8 +508,332 @@ impl reqwest::dns::Resolve for PinnedDnsResolver {
     }
 }
 
+const PINNED_CLIENT_CACHE_MAX_ENTRIES: usize = 64;
+const PINNED_CLIENT_CACHE_TTL: Duration = Duration::from_secs(30);
+const PINNED_CLIENT_POOL_MAX_IDLE_PER_HOST: usize = 8;
+const PROXY_ENV_KEYS: [&str; 8] = [
+    "HTTP_PROXY", "http_proxy",
+    "HTTPS_PROXY", "https_proxy",
+    "ALL_PROXY", "all_proxy",
+    "NO_PROXY", "no_proxy",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PinnedClientKey {
+    runtime_id: Option<tokio::runtime::Id>,
+    host_for_resolve: String,
+    normalized_host: String,
+    addrs: Vec<SocketAddr>,
+    proxy_env: [Option<String>; 8],
+    read_timeout: Option<Duration>,
+    disable_tcp_keepalive: bool,
+}
+
+impl PinnedClientKey {
+    fn new(
+        host_for_resolve: &str,
+        normalized_host: &str,
+        addrs: &[SocketAddr],
+        read_timeout: Option<Duration>,
+        disable_tcp_keepalive: bool,
+    ) -> Self {
+        let mut sorted_addrs = addrs.to_vec();
+        sorted_addrs.sort();
+        sorted_addrs.dedup();
+        Self {
+            runtime_id: tokio::runtime::Handle::try_current().ok().map(|h| h.id()),
+            host_for_resolve: host_for_resolve.to_ascii_lowercase(),
+            normalized_host: normalized_host.to_ascii_lowercase(),
+            addrs: sorted_addrs,
+            proxy_env: PROXY_ENV_KEYS.map(|k| std::env::var(k).ok()),
+            read_timeout,
+            disable_tcp_keepalive,
+        }
+    }
+}
+
+struct PinnedClientEntry {
+    client: reqwest::Client,
+    created_at: Instant,
+    last_used_at: Instant,
+}
+
+struct PinnedClientCache {
+    entries: HashMap<PinnedClientKey, PinnedClientEntry>,
+    max_entries: usize,
+    ttl: Duration,
+}
+
+impl PinnedClientCache {
+    fn new(max_entries: usize, ttl: Duration) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_entries,
+            ttl,
+        }
+    }
+
+    fn is_expired(&self, entry: &PinnedClientEntry, now: Instant) -> bool {
+        now.saturating_duration_since(entry.created_at) >= self.ttl
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        let ttl = self.ttl;
+        self.entries
+            .retain(|_, entry| now.saturating_duration_since(entry.created_at) < ttl);
+    }
+
+    fn get_at(&mut self, key: &PinnedClientKey, now: Instant) -> Option<reqwest::Client> {
+        let expired = self.entries.get(key).is_some_and(|e| self.is_expired(e, now));
+        if expired {
+            self.entries.remove(key);
+            return None;
+        }
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used_at = now;
+        Some(entry.client.clone())
+    }
+
+    fn insert_at(&mut self, key: PinnedClientKey, client: reqwest::Client, now: Instant) -> reqwest::Client {
+        self.prune_expired(now);
+        if self.max_entries == 0 {
+            return client;
+        }
+        if let Some(existing) = self.entries.get_mut(&key) {
+            existing.last_used_at = now;
+            return existing.client.clone();
+        }
+        while self.entries.len() >= self.max_entries {
+            let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&lru_key);
+        }
+        self.entries.insert(
+            key,
+            PinnedClientEntry {
+                client: client.clone(),
+                created_at: now,
+                last_used_at: now,
+            },
+        );
+        client
+    }
+}
+
+fn pinned_client_cache() -> &'static Mutex<PinnedClientCache> {
+    static CACHE: OnceLock<Mutex<PinnedClientCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(PinnedClientCache::new(
+            PINNED_CLIENT_CACHE_MAX_ENTRIES,
+            PINNED_CLIENT_CACHE_TTL,
+        ))
+    })
+}
+
+fn build_fresh_pinned_client(key: &PinnedClientKey) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_idle_timeout(Some(PINNED_CLIENT_CACHE_TTL))
+        .pool_max_idle_per_host(PINNED_CLIENT_POOL_MAX_IDLE_PER_HOST)
+        .dns_resolver(Arc::new(PinnedDnsResolver {
+            expected_host: key.normalized_host.clone(),
+            addrs: key.addrs.clone(),
+        }));
+    if let Some(rt) = key.read_timeout {
+        builder = builder.read_timeout(rt);
+    }
+    if key.disable_tcp_keepalive {
+        builder = builder.tcp_keepalive(None);
+    }
+    builder.build()
+}
+
+fn get_or_build_pinned_client_in<F>(
+    cache: &Mutex<PinnedClientCache>,
+    key: PinnedClientKey,
+    build_fn: F,
+) -> Result<reqwest::Client, reqwest::Error>
+where
+    F: FnOnce(&PinnedClientKey) -> Result<reqwest::Client, reqwest::Error>,
+{
+    {
+        let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(client) = guard.get_at(&key, Instant::now()) {
+            return Ok(client);
+        }
+    }
+    let built = build_fn(&key)?;
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    Ok(guard.insert_at(key, built, Instant::now()))
+}
+
+#[derive(Debug, Clone)]
+pub struct ValidatedOutboundTarget {
+    pub url: url::Url,
+    pub host_for_resolve: String,
+    pub normalized_host: String,
+    pub port: u16,
+    pub addrs: Vec<SocketAddr>,
+    pub is_literal_ip: bool,
+}
+
+#[derive(Debug)]
+pub enum SafeUpstreamError {
+    Ssrf(SsrfError),
+    Request(reqwest::Error),
+}
+
+pub struct SafeUpstreamRequest<'a> {
+    pub target: ValidatedOutboundTarget,
+    pub method: Method,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<bytes::Bytes>,
+    pub timeout: Duration,
+    pub max_redirects: usize,
+    pub reject_redirects: bool,
+    pub allow_private_origins: Option<&'a HashSet<String>>,
+    pub exclude_port: u16,
+}
+
+fn validated_outbound_from_target(t: ValidatedTarget) -> Result<ValidatedOutboundTarget, SsrfError> {
+    let port = t.url.port_or_known_default().filter(|p| *p > 0).ok_or_else(|| SsrfError {
+        status: StatusCode::BAD_REQUEST,
+        message: "Invalid target URL".to_string(),
+    })?;
+    let host_for_resolve = t.url.host_str().unwrap_or("").to_string();
+    let normalized_host = normalize_host_for_security(&host_for_resolve);
+    let is_literal_ip = normalized_host.parse::<IpAddr>().is_ok();
+    let addrs = t.addresses.iter().map(|ip| SocketAddr::new(*ip, port)).collect();
+    Ok(ValidatedOutboundTarget {
+        url: t.url,
+        host_for_resolve,
+        normalized_host,
+        port,
+        addrs,
+        is_literal_ip,
+    })
+}
+
+fn build_cached_pinned_client(
+    state: &AppState,
+    target: &ValidatedOutboundTarget,
+) -> Result<reqwest::Client, reqwest::Error> {
+    if target.is_literal_ip {
+        return Ok(state.proxy_http.clone());
+    }
+    let key = PinnedClientKey::new(
+        &target.host_for_resolve,
+        &target.normalized_host,
+        &target.addrs,
+        None,
+        false,
+    );
+    get_or_build_pinned_client_in(pinned_client_cache(), key, build_fresh_pinned_client)
+}
+
+/// Send an outbound HTTP/HTTPS request using pre-validated, DNS-pinned IPs with
+/// optional bounded, per-hop SSRF-validated redirect handling.
+pub async fn send_safe_upstream_request(
+    state: &AppState,
+    req_spec: SafeUpstreamRequest<'_>,
+) -> Result<reqwest::Response, SafeUpstreamError> {
+    let empty_origins = HashSet::new();
+    let allow_private = req_spec.allow_private_origins.unwrap_or(&empty_origins);
+    let mut current_target = req_spec.target;
+    let mut current_method = req_spec.method;
+    let mut current_headers = req_spec.headers;
+    let mut current_body = req_spec.body;
+
+    for hop in 0.. {
+        let client = build_cached_pinned_client(state, &current_target)
+            .map_err(SafeUpstreamError::Request)?;
+        let mut req = client
+            .request(current_method.clone(), current_target.url.as_str())
+            .timeout(req_spec.timeout);
+        for (k, v) in &current_headers {
+            if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
+                req = req.header(name, val);
+            }
+        }
+        if current_method != Method::GET && current_method != Method::HEAD {
+            if let Some(body) = current_body.clone() {
+                req = req.body(body);
+            }
+        }
+        let resp = req.send().await.map_err(SafeUpstreamError::Request)?;
+        let status_u16 = resp.status().as_u16();
+        let is_redirect = is_redirect_status(status_u16);
+
+        if req_spec.reject_redirects && is_redirect {
+            return Err(SafeUpstreamError::Ssrf(SsrfError {
+                status: StatusCode::BAD_GATEWAY,
+                message: "Upstream redirects are disabled for this request".to_string(),
+            }));
+        }
+
+        if req_spec.max_redirects > 0 && is_redirect {
+            if let Some(location) = resp
+                .headers()
+                .get(axum::http::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if hop >= req_spec.max_redirects {
+                    return Err(SafeUpstreamError::Ssrf(SsrfError {
+                        status: StatusCode::BAD_GATEWAY,
+                        message: format!("Too many redirects (limit: {})", req_spec.max_redirects),
+                    }));
+                }
+                let next_url = current_target.url.join(location).map_err(|_| {
+                    SafeUpstreamError::Ssrf(SsrfError {
+                        status: StatusCode::BAD_GATEWAY,
+                        message: "Invalid redirect location".to_string(),
+                    })
+                })?;
+
+                if next_url.origin() != current_target.url.origin() {
+                    current_headers = cross_origin_forward_headers(current_headers);
+                }
+                current_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("host"));
+
+                if (status_u16 == 303 && current_method != Method::GET && current_method != Method::HEAD)
+                    || ((status_u16 == 301 || status_u16 == 302) && current_method == Method::POST)
+                {
+                    current_method = Method::GET;
+                    current_body = None;
+                    current_headers.retain(|(k, _)| !BODY_RELATED_HEADERS.contains(&k.to_ascii_lowercase().as_str()));
+                }
+
+                drop(resp);
+                let policy = SsrfPolicy {
+                    allow_private_origins: allow_private,
+                    self_port: req_spec.exclude_port,
+                    redirect_hop: true,
+                };
+                let validated = validate_outbound_target_url(next_url.as_str(), &policy)
+                    .await
+                    .map_err(SafeUpstreamError::Ssrf)?;
+                current_target = validated_outbound_from_target(validated)
+                    .map_err(SafeUpstreamError::Ssrf)?;
+                continue;
+            }
+        }
+
+        return Ok(resp);
+    }
+
+    unreachable!("redirect loop exits via return or Err")
+}
+
 impl ValidatedTarget {
-    /// Build a one-shot client pinned strictly to `self.addresses` with redirects disabled.
+    /// Build or reuse a DNS-pinned client strictly pinned to `self.addresses` with redirects disabled.
     /// Fails closed on builder error rather than falling back to an unpinned client.
     pub fn build_pinned_client(
         &self,
@@ -542,7 +845,8 @@ impl ValidatedTarget {
             .port_or_known_default()
             .filter(|p| *p > 0)
             .ok_or_else(|| "Invalid target URL".to_string())?;
-        let expected_host = normalize_host_for_security(self.url.host_str().unwrap_or(""));
+        let raw_host = self.url.host_str().unwrap_or("");
+        let expected_host = normalize_host_for_security(raw_host);
         if expected_host.is_empty() || self.addresses.is_empty() {
             return Err("Disallowed target URL".to_string());
         }
@@ -551,16 +855,15 @@ impl ValidatedTarget {
             .iter()
             .map(|ip| SocketAddr::new(*ip, port))
             .collect();
-        let mut builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(Arc::new(PinnedDnsResolver { expected_host, addrs: sock_addrs }));
-        if let Some(rt) = read_timeout {
-            builder = builder.read_timeout(rt);
-        }
-        if disable_tcp_keepalive {
-            builder = builder.tcp_keepalive(None);
-        }
-        builder.build().map_err(|err| format!("Failed to build pinned client: {err}"))
+        let key = PinnedClientKey::new(
+            raw_host,
+            &expected_host,
+            &sock_addrs,
+            read_timeout,
+            disable_tcp_keepalive,
+        );
+        get_or_build_pinned_client_in(pinned_client_cache(), key, build_fresh_pinned_client)
+            .map_err(|err| format!("Failed to build pinned client: {err}"))
     }
 }
 
@@ -1132,35 +1435,188 @@ pub async fn reverse_proxy(
 
 // ── Hub proxy ────────────────────────────────────────────────────────────────
 
-pub async fn hub_proxy(State(state): State<Arc<AppState>>, method: Method, headers: HeaderMap, uri: Uri, body: Body) -> Response {
-    let hub = match url::Url::parse(&hub_url()) {
-        Ok(hub) => hub,
-        Err(_) => return bad_request("Invalid hub URL"),
-    };
-    // server.cjs: /^\/hub-proxy/i
-    let raw_path = uri.path();
-    let path = if raw_path.len() >= 10 && raw_path[..10].eq_ignore_ascii_case("/hub-proxy") {
-        raw_path[10..].to_string()
-    } else {
-        raw_path.to_string()
-    };
-    let path_and_query = match uri.query() {
-        Some(q) => format!("{path}?{q}"),
-        None => path,
-    };
-    let external = match hub.join(path_and_query.trim_start_matches('/')) {
-        Ok(u) => u,
-        Err(_) => return bad_request("Invalid hub path"),
-    };
-    if external.origin() != hub.origin() {
-        return bad_request("Invalid hub path");
+pub const HUB_PROXY_MAX_REDIRECTS: usize = 1;
+
+const HUB_STRIP_RESPONSE_HEADERS: &[&str] = &[
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "upgrade",
+    "set-cookie",
+    "content-security-policy",
+    "content-security-policy-report-only",
+    "clear-site-data",
+    "content-encoding",
+    "content-length",
+];
+
+pub fn same_hub_origin(a: &url::Url, b: &url::Url) -> bool {
+    if (a.scheme() != "https" && a.scheme() != "http") || a.scheme() != b.scheme() {
+        return false;
     }
+    if !a.username().is_empty()
+        || a.password().is_some()
+        || !b.username().is_empty()
+        || b.password().is_some()
+    {
+        return false;
+    }
+    if a.origin() != b.origin() {
+        return false;
+    }
+    let (Some(pa), Some(pb)) = (a.port_or_known_default(), b.port_or_known_default()) else {
+        return false;
+    };
+    if pa != pb {
+        return false;
+    }
+    let (Some(ca), Some(cb)) = (canonical_origin_from_url(a), canonical_origin_from_url(b)) else {
+        return false;
+    };
+    if ca != cb {
+        return false;
+    }
+    match (a.host_str(), b.host_str()) {
+        (Some(ha), Some(hb)) => normalize_target_host(ha) == normalize_target_host(hb),
+        _ => false,
+    }
+}
+
+pub fn build_validated_hub_url(original_uri: &str, base_hub_url: &str) -> Option<(url::Url, url::Url)> {
+    let hub_base = url::Url::parse(base_hub_url).ok()?;
+    if hub_base.scheme() != "https" && hub_base.scheme() != "http" {
+        return None;
+    }
+    if !hub_base.username().is_empty() || hub_base.password().is_some() {
+        return None;
+    }
+    let prefix = "/hub-proxy";
+    if original_uri.len() < prefix.len() || !original_uri[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    let path_and_query = &original_uri[prefix.len()..];
+    if !path_and_query.starts_with('/') {
+        return None;
+    }
+    if path_and_query.contains('\r') || path_and_query.contains('\n') || path_and_query.contains('\0') {
+        return None;
+    }
+    let raw_path = path_and_query.split('?').next().unwrap_or(path_and_query);
+    if raw_path.contains("//") || raw_path.contains("/\\") || raw_path.contains('\\') {
+        return None;
+    }
+    let lower_path = raw_path.to_ascii_lowercase();
+    if lower_path.contains("%00")
+        || lower_path.contains("%0d")
+        || lower_path.contains("%0a")
+        || lower_path.contains("%5c")
+    {
+        return None;
+    }
+    let external = hub_base.join(path_and_query).ok()?;
+    if !same_hub_origin(&external, &hub_base) {
+        return None;
+    }
+    Some((hub_base, external))
+}
+
+async fn default_hub_dns_lookup(host: String, port: u16) -> Result<Vec<IpAddr>, std::io::Error> {
+    let addrs = tokio::net::lookup_host((host.as_str(), port)).await?;
+    Ok(addrs.map(|sa| sa.ip()).collect())
+}
+
+fn collect_local_interface_ips() -> HashSet<IpAddr> {
+    local_interface_addresses().into_iter().collect()
+}
+
+async fn validate_hub_target_with<F, Fut, L>(
+    raw_url: &str,
+    allow_private_origins: Option<&HashSet<String>>,
+    exclude_port: u16,
+    redirect_hop: bool,
+    lookup: &F,
+    local_addrs_fn: &L,
+) -> Result<ValidatedOutboundTarget, SsrfError>
+where
+    F: Fn(String, u16) -> Fut,
+    Fut: Future<Output = Result<Vec<IpAddr>, std::io::Error>>,
+    L: Fn() -> HashSet<IpAddr>,
+{
+    let empty_origins = HashSet::new();
+    let policy = SsrfPolicy {
+        allow_private_origins: allow_private_origins.unwrap_or(&empty_origins),
+        self_port: exclude_port,
+        redirect_hop,
+    };
+    let parsed = url::Url::parse(raw_url.trim()).map_err(|_| policy.invalid())?;
+    let host = parsed.host_str().map(normalize_host_for_security).unwrap_or_default();
+    if host.is_empty() {
+        return Err(policy.invalid());
+    }
+    let port = parsed.port_or_known_default().ok_or_else(|| policy.invalid())?;
+    let allow_private = canonical_origin_from_url(&parsed)
+        .is_some_and(|origin| policy.allow_private_origins.contains(origin.as_str()));
+    let needs_dns = host.parse::<IpAddr>().is_err()
+        && !is_always_blocked_metadata_or_link_local_host(&host)
+        && (allow_private || !is_local_hostname(&host));
+    let resolved = if needs_dns {
+        lookup(host.clone(), port).await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let interfaces: Vec<IpAddr> = local_addrs_fn().into_iter().collect();
+    let validated = validate_outbound_target_with(raw_url, &policy, &resolved, &interfaces)?;
+    validated_outbound_from_target(validated)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn hub_proxy_with<F, Fut, L>(
+    state: Arc<AppState>,
+    base_hub_url: &str,
+    method: Method,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Body,
+    allow_private_origins: Option<&HashSet<String>>,
+    lookup: F,
+    local_addrs_fn: L,
+) -> Response
+where
+    F: Fn(String, u16) -> Fut,
+    Fut: Future<Output = Result<Vec<IpAddr>, std::io::Error>>,
+    L: Fn() -> HashSet<IpAddr>,
+{
+    let original_uri = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or_else(|| uri.path());
+    let Some((hub_base, external)) = build_validated_hub_url(original_uri, base_hub_url) else {
+        return bad_request("Invalid hub path");
+    };
     let needs_password = headers.get("authorization").and_then(|v| v.to_str().ok()) == Some("X-Node-Server-Auth");
     if needs_password {
         if let Err(fail) = check_auth(&state, &headers, false) {
             return auth_fail_response(fail);
         }
     }
+    let exclude_port = state.port.load(Ordering::Relaxed);
+    let mut current_target = match validate_hub_target_with(
+        external.as_str(),
+        allow_private_origins,
+        exclude_port,
+        false,
+        &lookup,
+        &local_addrs_fn,
+    )
+    .await
+    {
+        Ok(target) => target,
+        Err(err) => return ssrf_response(err),
+    };
     let body_bytes = if method == Method::GET || method == Method::HEAD {
         None
     } else {
@@ -1177,67 +1633,75 @@ pub async fn hub_proxy(State(state): State<Arc<AppState>>, method: Method, heade
     } else {
         String::new()
     };
-    // The hub may hand us a redirect, but never somewhere else: leaving the hub
-    // origin would turn it into an open proxy (server.cjs `hubProxyFunc`).
-    let mut hop = 0usize;
-    let mut current = external;
-    let mut current_method = method.clone();
+
+    let connection_tokens: HashSet<String> = headers
+        .get_all("connection")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut forwarded_headers: Vec<(String, String)> = Vec::new();
+    for (k, v) in headers.iter() {
+        let lower = k.as_str().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host"
+                | "connection"
+                | "keep-alive"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "te"
+                | "trailer"
+                | "upgrade"
+                | "content-length"
+                | "x-risu-node-path"
+                | "risu-auth"
+                | "cookie"
+                | "origin"
+                | "referer"
+                | "x-session-id"
+                | "x-user-active"
+                | "content-encoding"
+                | "transfer-encoding"
+        ) || connection_tokens.contains(&lower)
+            || (needs_password && lower == "authorization")
+        {
+            continue;
+        }
+        if let Ok(val) = v.to_str() {
+            forwarded_headers.push((lower, val.to_string()));
+        }
+    }
+    forwarded_headers.push(("origin".to_string(), hub_base.origin().ascii_serialization()));
+    if needs_password {
+        forwarded_headers.push(("authorization".to_string(), format!("Bearer {token}")));
+    }
+
+    let mut current_method = method;
     let mut current_body = body_bytes;
-    let mut strip_body_headers = false;
-    loop {
-        let mut req = state
-            .proxy_http
-            .request(current_method.clone(), current.as_str())
-            .timeout(std::time::Duration::from_secs(60));
-        // server.cjs hubProxyFunc: drop RFC 9110 hop-by-hop headers (including
-        // the ones the client lists in `Connection`) and our own session /
-        // referrer headers, which must never reach the external hub.
-        let connection_tokens: Vec<String> = headers
-            .get_all("connection")
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(','))
-            .map(|t| t.trim().to_ascii_lowercase())
-            .filter(|t| !t.is_empty())
-            .collect();
-        for (k, v) in headers.iter() {
-            let lower = k.as_str().to_lowercase();
-            if matches!(
-                lower.as_str(),
-                "host"
-                    | "connection"
-                    | "keep-alive"
-                    | "proxy-authenticate"
-                    | "proxy-authorization"
-                    | "te"
-                    | "trailer"
-                    | "upgrade"
-                    | "content-length"
-                    | "x-risu-node-path"
-                    | "risu-auth"
-                    | "cookie"
-                    | "origin"
-                    | "referer"
-                    | "x-session-id"
-                    | "x-user-active"
-                    | "content-encoding"
-                    | "transfer-encoding"
-            ) || connection_tokens.contains(&lower)
-                || (needs_password && lower == "authorization")
-                || (strip_body_headers && BODY_RELATED_HEADERS.contains(&lower.as_str()))
-            {
-                continue;
+
+    for hop in 0..=HUB_PROXY_MAX_REDIRECTS {
+        let client = match build_cached_pinned_client(&state, &current_target) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("[HubProxy] pinned client build failed: {err}");
+                return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "Hub proxy request failed" }))).into_response();
             }
-            if let Ok(name) = HeaderName::from_bytes(k.as_str().as_bytes()) {
-                req = req.header(name, v.clone());
+        };
+        let mut req = client
+            .request(current_method.clone(), current_target.url.as_str())
+            .timeout(Duration::from_secs(60));
+        for (name, val) in &forwarded_headers {
+            if let (Ok(hname), Ok(hval)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(val)) {
+                req = req.header(hname, hval);
             }
         }
-        req = req.header("origin", hub.origin().ascii_serialization());
-        if needs_password {
-            req = req.header("authorization", format!("Bearer {token}"));
-        }
-        if let Some(bytes) = &current_body {
-            req = req.body(bytes.clone());
+        if current_method != Method::GET && current_method != Method::HEAD {
+            if let Some(bytes) = &current_body {
+                req = req.body(bytes.clone());
+            }
         }
         let resp = match req.send().await {
             Ok(resp) => resp,
@@ -1249,47 +1713,93 @@ pub async fn hub_proxy(State(state): State<Arc<AppState>>, method: Method, heade
         let status = resp.status().as_u16();
         let location = resp
             .headers()
-            .get("location")
+            .get(axum::http::header::LOCATION)
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let Some(location) = location.filter(|_| is_redirect_status(status)) else {
-            return relay_response(
-                resp,
-                &[
-                    "set-cookie", "content-security-policy", "content-security-policy-report-only", "clear-site-data",
-                ],
-                &[("x-content-type-options", "nosniff"), ("content-security-policy", "default-src 'none'; sandbox")],
-                None,
-            );
-        };
-        // server.cjs MAX_HUB_REDIRECTS = 3.
-        const MAX_HUB_REDIRECTS: usize = 3;
-        if hop == MAX_HUB_REDIRECTS {
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": format!("Too many redirects (limit: {MAX_HUB_REDIRECTS})") })),
+        if let Some(loc) = location.filter(|_| is_redirect_status(status)) {
+            if hop >= HUB_PROXY_MAX_REDIRECTS {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "error": format!("Too many hub redirects (limit: {HUB_PROXY_MAX_REDIRECTS})") })),
+                )
+                    .into_response();
+            }
+            let Ok(redirect_url) = current_target.url.join(&loc) else {
+                return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "Invalid hub redirect location" }))).into_response();
+            };
+            if !same_hub_origin(&redirect_url, &hub_base) {
+                return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "Hub redirected to a different origin" }))).into_response();
+            }
+            if (status == 303 && current_method != Method::GET && current_method != Method::HEAD)
+                || ((status == 301 || status == 302) && current_method == Method::POST)
+            {
+                current_method = Method::GET;
+                current_body = None;
+                forwarded_headers.retain(|(k, _)| !BODY_RELATED_HEADERS.contains(&k.as_str()));
+            }
+            drop(resp);
+            current_target = match validate_hub_target_with(
+                redirect_url.as_str(),
+                allow_private_origins,
+                exclude_port,
+                true,
+                &lookup,
+                &local_addrs_fn,
             )
-                .into_response();
+            .await
+            {
+                Ok(v) => v,
+                Err(err) => return ssrf_response(err),
+            };
+            continue;
         }
-        let next = match current.join(&location) {
-            Ok(next) => next,
-            Err(_) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "Invalid redirect location" }))).into_response(),
-        };
-        if next.origin() != hub.origin() {
-            return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "Hub redirected to a different origin" }))).into_response();
+        let mut out = relay_response(
+            resp,
+            HUB_STRIP_RESPONSE_HEADERS,
+            &[
+                ("x-content-type-options", "nosniff"),
+                ("content-security-policy", "default-src 'none'; sandbox"),
+            ],
+            None,
+        );
+        if current_method == Method::HEAD {
+            *out.body_mut() = Body::empty();
         }
-        if (status == 303 && current_method != Method::GET && current_method != Method::HEAD)
-            || ((status == 301 || status == 302) && current_method == Method::POST)
-        {
-            current_method = Method::GET;
-            current_body = None;
-            strip_body_headers = true;
-        }
-        current = next;
-        hop += 1;
+        return out;
     }
+
+    unreachable!("hub proxy redirect loop exits via return")
+}
+
+pub async fn hub_proxy(State(state): State<Arc<AppState>>, method: Method, headers: HeaderMap, uri: Uri, body: Body) -> Response {
+    let custom_hub = std::env::var("POCKETRISU_HUB_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let base_url = custom_hub.as_deref().unwrap_or(HUB_URL);
+    let override_origins = custom_hub
+        .as_deref()
+        .and_then(|u| url::Url::parse(u).ok())
+        .and_then(|u| canonical_origin_from_url(&u))
+        .map(|origin| {
+            let mut set = HashSet::new();
+            set.insert(origin);
+            set
+        });
+    hub_proxy_with(
+        state,
+        base_url,
+        method,
+        headers,
+        uri,
+        body,
+        override_origins.as_ref(),
+        default_hub_dns_lookup,
+        collect_local_interface_ips,
+    )
+    .await
 }
 
 /// getSionywAccessToken: oauth refresh-token flow, cached in memory.

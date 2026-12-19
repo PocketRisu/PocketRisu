@@ -248,6 +248,9 @@ fn snapshot_cost(conn: &Connection, key: &str, base_key: &str) -> rusqlite::Resu
 }
 
 fn snapshot_value_tx(tx: &rusqlite::Transaction<'_>, src_key: &str, dst_key: &str, now_ms: u64) -> rusqlite::Result<()> {
+    if src_key == dst_key {
+        return Ok(());
+    }
     let Some(value) = kv_get_raw(tx, src_key)? else { return Ok(()) };
     tx.execute("DELETE FROM manifest_chunks WHERE manifest_key=?1", params![dst_key])?;
     if is_chunked(&value) {

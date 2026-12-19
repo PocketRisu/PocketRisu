@@ -338,13 +338,14 @@ export async function requestClaude(arg:RequestDataArgumentExtended):Promise<req
     let finalChat:Claude3ExtendedChat[] = claudeChat
 
     if(aiModel === 'reverse_proxy'){
-        finalChat = claudeChat.map((v) => {
+        finalChat = claudeChat.map((v): Claude3ExtendedChat => {
             if(v.content.length > 0 && v.content[0].type === 'text'){
                 return {
                     role: v.role,
                     content: v.content[0].text
                 }
             }
+            return v
         })
     }
 
@@ -803,7 +804,6 @@ export async function requestClaude(arg:RequestDataArgumentExtended):Promise<req
 
 export async function requestClaudeHTTP(replacerURL:string, headers:{[key:string]:string}, body:any, arg:RequestDataArgumentExtended):Promise<requestDataResponse> {
     const db = getDatabase()
-
     if(arg.useStreaming){
         
         const res = await fetchNative(replacerURL, {
@@ -955,9 +955,14 @@ export async function requestClaudeHTTP(replacerURL:string, headers:{[key:string
                     }
                     if(done && !breakWhile && !cancelled){
                         parserData += decoder.decode()
-                        const trailing = parserData.trimEnd()
-                        if(trailing.startsWith('data: ')){
-                            parseEvent(trailing.slice(6))
+                        const prevLen = text.length
+                        for(const rawLine of parserData.split('\n')){
+                            const line = rawLine.trimEnd()
+                            if(line.startsWith('data: ')){
+                                parseEvent(line.slice(6))
+                            }
+                        }
+                        if(text.length !== prevLen){
                             controller.enqueue({
                                 "0": text
                             })

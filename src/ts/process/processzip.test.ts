@@ -1,11 +1,12 @@
 import { describe, expect, it, vi } from 'vitest'
-import { zipSync } from 'fflate'
+import { unzipSync, zipSync } from 'fflate'
 
-vi.mock('../globalApi.svelte', () => ({
-    AppendableBuffer: class {
+vi.mock('../globalApi.svelte', () => {
+    class AppendableBuffer {
         private parts: Uint8Array[] = []
         private size = 0
         append(data: Uint8Array) { this.parts.push(data); this.size += data.length }
+        clear() { this.parts = []; this.size = 0 }
         length() { return this.size }
         get buffer() {
             const out = new Uint8Array(this.size)
@@ -13,15 +14,25 @@ vi.mock('../globalApi.svelte', () => ({
             for (const part of this.parts) { out.set(part, offset); offset += part.length }
             return out
         }
-    },
-    saveAsset: vi.fn(async () => 'saved'),
-}))
+    }
+    class VirtualWriter {
+        buf = new AppendableBuffer()
+        write(data: Uint8Array) { this.buf.append(data) }
+        close() {}
+    }
+    return {
+        AppendableBuffer,
+        VirtualWriter,
+        saveAsset: vi.fn(async () => 'saved'),
+    }
+})
 vi.mock('../util', () => ({ asBuffer: (data: Uint8Array) => data, Semaphore: class { async acquire() {} release() {} }, sleep: vi.fn() }))
 vi.mock('../alert', () => ({ alertStore: { set: vi.fn() } }))
 vi.mock('../parser/parser.svelte', () => ({ hasher: vi.fn() }))
 vi.mock('../characterCards', () => ({ hubURL: '' }))
 
-const { unzipImportArchive, CharXImporter } = await import('./processzip')
+const { unzipImportArchive, CharXImporter, CharXWriter } = await import('./processzip')
+const { VirtualWriter } = await import('../globalApi.svelte')
 
 describe('bounded archive import', () => {
     it('reads a normal character package with a nested card', async () => {
@@ -72,5 +83,33 @@ describe('bounded archive import', () => {
         controller.abort()
         await expect(parsing).rejects.toMatchObject({ name: 'AbortError' })
         expect(cancelled).toBe(true)
+    })
+})
+
+describe('CharXWriter filename sanitization', () => {
+    it('preserves extensionless filenames and dotted directory paths instead of erasing them to empty string', async () => {
+        const vw = new VirtualWriter()
+        const writer = new CharXWriter(vw as any)
+        await writer.init()
+        await writer.write('assets/other/portrait', new TextEncoder().encode('img1'))
+        await writer.write('assets/other/portrait', new TextEncoder().encode('img2'))
+        await writer.write('README', new TextEncoder().encode('hello'))
+        await writer.write('v1.0/notes', new TextEncoder().encode('notes1'))
+        await writer.write('v1.0/notes', new TextEncoder().encode('notes2'))
+        await writer.write('card.json', new TextEncoder().encode('{}'))
+        await writer.end()
+
+        const entries = unzipSync(vw.buf.buffer)
+        expect(Object.keys(entries).sort()).toEqual([
+            'README',
+            'assets/other/portrait',
+            'assets/other/portrait_1',
+            'card.json',
+            'v1.0/notes',
+            'v1.0/notes_1',
+        ])
+        expect(new TextDecoder().decode(entries['assets/other/portrait'])).toBe('img1')
+        expect(new TextDecoder().decode(entries['assets/other/portrait_1'])).toBe('img2')
+        expect(new TextDecoder().decode(entries['README'])).toBe('hello')
     })
 })

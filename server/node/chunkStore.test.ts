@@ -421,4 +421,14 @@ describe('chunkStore integrity and marker edge cases', () => {
         expect(store.gc()).toBe(snapOnlyHashes)
         expect(countManifest(db, 'snap')).toBe(0)
     })
+
+    it('snapshotValue is a safe no-op when srcKey === dstKey on a chunked key', () => {
+        const db = freshDb()
+        const store = createChunkStore(db, T)
+        const buf = randomBytes(200_000)
+        store.putValue('self-key', buf)
+        expect(store.isChunkedKey('self-key')).toBe(true)
+        store.snapshotValue('self-key', 'self-key')
+        expect((store.getValue('self-key') as Buffer).equals(buf)).toBe(true)
+    })
 })

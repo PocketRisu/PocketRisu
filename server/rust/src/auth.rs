@@ -282,18 +282,26 @@ pub fn rate_limit(
 }
 
 pub fn is_loopback_remote(addr: Option<std::net::SocketAddr>) -> bool {
-    addr.map(|a| a.ip().is_loopback()).unwrap_or(true)
+    addr.is_some_and(|a| match a.ip() {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    })
 }
 
 /// Normalize and compare an HTTP(S) `Origin` header against the request `Host`
 /// authority, handling default ports (`:80`/`:443`), IPv6 brackets, and case
-/// folding while rejecting non-HTTP(S) schemes and malformed `Host` headers.
+/// folding while rejecting non-HTTP(S) schemes and malformed `Origin`/`Host` headers.
 pub(crate) fn origin_matches_host(origin: &str, host: &str) -> bool {
     let origin_trimmed = origin.trim();
     let host_trimmed = host.trim();
     if origin_trimmed.is_empty()
         || host_trimmed.is_empty()
-        || host_trimmed.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '@' | '?' | '#'))
+        || host_trimmed.ends_with(':')
+        || host_trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'@'))
     {
         return false;
     }
@@ -302,7 +310,14 @@ pub(crate) fn origin_matches_host(origin: &str, host: &str) -> bool {
     if !matches!(scheme, "http" | "https") {
         return false;
     }
-    let Some(origin_host) = parsed_origin.host_str() else { return false };
+    if !parsed_origin.username().is_empty()
+        || parsed_origin.password().is_some()
+        || parsed_origin.path() != "/"
+        || parsed_origin.query().is_some()
+        || parsed_origin.fragment().is_some()
+    {
+        return false;
+    }
     let Ok(parsed_host) = url::Url::parse(&format!("{scheme}://{host_trimmed}")) else {
         return false;
     };
@@ -314,32 +329,60 @@ pub(crate) fn origin_matches_host(origin: &str, host: &str) -> bool {
     {
         return false;
     }
-    let Some(req_host) = parsed_host.host_str() else { return false };
-    origin_host.eq_ignore_ascii_case(req_host)
-        && parsed_origin.port_or_known_default() == parsed_host.port_or_known_default()
+    match (
+        parsed_origin.host_str(),
+        parsed_origin.port_or_known_default(),
+        parsed_host.host_str(),
+        parsed_host.port_or_known_default(),
+    ) {
+        (Some(oh), Some(op), Some(rh), Some(rp)) => oh.eq_ignore_ascii_case(rh) && op == rp,
+        _ => false,
+    }
 }
 
 /// server.cjs isSameHostBrowserRequest (167-186): an explicit cross-site
 /// fetch is rejected outright; a present Origin must match the request Host
-/// authority (with default ports and case normalized); requests with no Origin
-/// (curl, server-to-server) are allowed through.
+/// authority (with default ports and case normalized); duplicate Origin/Host
+/// headers are rejected; requests with no Origin (curl, server-to-server) are
+/// allowed through.
 pub fn is_same_host_browser_request(headers: &HeaderMap, host: Option<&str>) -> bool {
-    if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
-        if site.eq_ignore_ascii_case("cross-site") {
-            return false;
-        }
+    if headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("cross-site"))
+    {
+        return false;
     }
-    if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
-        if !origin.trim().is_empty() {
-            let Some(req_host) = host.map(str::trim).filter(|s| !s.is_empty()) else {
+    let mut origin_values = headers.get_all("origin").iter();
+    let Some(origin_header) = origin_values.next() else {
+        return true;
+    };
+    if origin_values.next().is_some() {
+        return false;
+    }
+    let Ok(origin) = origin_header.to_str().map(str::trim) else {
+        return false;
+    };
+    if origin.is_empty() {
+        return true;
+    }
+    let req_host_raw = match host {
+        Some(h) => h,
+        None => {
+            let mut host_values = headers.get_all("host").iter();
+            let Some(h) = host_values.next() else {
                 return false;
             };
-            if !origin_matches_host(origin, req_host) {
+            if host_values.next().is_some() {
                 return false;
             }
+            let Ok(s) = h.to_str() else {
+                return false;
+            };
+            s
         }
-    }
-    true
+    };
+    origin_matches_host(origin, req_host_raw)
 }
 
 pub fn set_session_cookie(headers: &mut HeaderMap, token: &str, expires_at: u64, secure: bool) {

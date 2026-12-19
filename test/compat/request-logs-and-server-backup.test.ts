@@ -8,9 +8,9 @@
  * chosen by helpers/spawnServer.ts.
  */
 import { describe, test, expect, beforeAll, afterAll } from 'vitest'
-import os from 'node:os'
 import path from 'node:path'
-import { mkdtemp, readFile } from 'node:fs/promises'
+import { realpathSync } from 'node:fs'
+import { mkdir, readFile } from 'node:fs/promises'
 import { spawnServer, type ServerHandle } from './helpers/spawnServer.js'
 import { createClient, type RisuClient } from './helpers/client.js'
 import { createSeedBackup } from './helpers/seed.js'
@@ -148,7 +148,9 @@ describe('/api/patch timings parity', () => {
 
 describe('/api/backup/server/save parity', () => {
   test('streams progress + done frames and writes a reassembled backup into the configured dir', async () => {
-    const backupDir = await mkdtemp(path.join(os.tmpdir(), 'risu-compat-server-backup-'))
+    const rawBackupDir = path.join(srv.cwd, 'data', 'compat-server-backup')
+    await mkdir(rawBackupDir, { recursive: true })
+    const backupDir = realpathSync(rawBackupDir)
     const putPath = await client.fetch('/api/backup/server/path', {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },

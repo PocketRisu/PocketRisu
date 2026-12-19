@@ -223,7 +223,11 @@ function zeroFill(row) {
 }
 
 const parseCsv = (v) => typeof v === 'string' && v.length ? v.split(',').filter(Boolean) : undefined;
-const parseNum = (v) => v ? Number(v) : undefined;
+const parseNum = (v) => {
+    if (v === undefined || v === null || v === '') return undefined;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : undefined;
+};
 
 // ─── Factory ─────────────────────────────────────────────────────────────────
 function createRequestLogs(opts = {}) {
@@ -431,8 +435,8 @@ function createRequestLogs(opts = {}) {
         if (chatId) { conditions.push(`chat_id = ?`); params.push(String(chatId)); }
         if (successOnly) conditions.push(`success = 1`);
         if (failedOnly) conditions.push(`success = 0`);
-        if (typeof since === 'number') { conditions.push(`timestamp >= ?`); params.push(since); }
-        if (typeof until === 'number') { conditions.push(`timestamp <= ?`); params.push(until); }
+        if (typeof since === 'number' && Number.isFinite(since)) { conditions.push(`timestamp >= ?`); params.push(since); }
+        if (typeof until === 'number' && Number.isFinite(until)) { conditions.push(`timestamp <= ?`); params.push(until); }
         return { conditions, params };
     }
 
@@ -441,7 +445,7 @@ function createRequestLogs(opts = {}) {
         const { conditions, params } = buildRequestWhere(query);
         // Cursor is id (not timestamp) so burst-written rows sharing a
         // timestamp paginate deterministically — same rule as the system log.
-        if (typeof beforeId === 'number') { conditions.push(`id < ?`); params.push(beforeId); }
+        if (typeof beforeId === 'number' && Number.isFinite(beforeId)) { conditions.push(`id < ?`); params.push(beforeId); }
         const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
         const lim = Math.min(Math.max(Number(limit) || 50, 1), 500);
         const columns = withBodies ? '*' : LIST_COLUMNS;
@@ -486,8 +490,8 @@ function createRequestLogs(opts = {}) {
             conditions.push(`model IN (${models.map(() => '?').join(',')})`);
             params.push(...models);
         }
-        if (typeof since === 'number') { conditions.push(`timestamp >= ?`); params.push(since); }
-        if (typeof until === 'number') { conditions.push(`timestamp <= ?`); params.push(until); }
+        if (typeof since === 'number' && Number.isFinite(since)) { conditions.push(`timestamp >= ?`); params.push(since); }
+        if (typeof until === 'number' && Number.isFinite(until)) { conditions.push(`timestamp <= ?`); params.push(until); }
         if (successOnly) conditions.push(`success = 1`);
         return { conditions, params };
     }

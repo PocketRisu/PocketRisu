@@ -195,19 +195,27 @@ function pickEffective(
     return fallback
 }
 
-function setNested(obj: Record<string, unknown>, path: string, value: unknown): void {
+function isUnsafePropKey(key: string): boolean {
+    return key === '__proto__' || key === 'constructor' || key === 'prototype'
+}
+
+export function setNested(obj: Record<string, unknown>, path: string, value: unknown): void {
     if (path.length === 0) return
     const parts = path.split('.')
+    if (parts.some((p) => p.length === 0 || isUnsafePropKey(p))) return
     let cur: Record<string, unknown> = obj
     for (let i = 0; i < parts.length - 1; i++) {
         const part = parts[i]
-        const next = cur[part]
+        if (part === '__proto__' || part === 'constructor' || part === 'prototype') return
+        const next = Object.prototype.hasOwnProperty.call(cur, part) ? cur[part] : undefined
         if (typeof next !== 'object' || next === null || Array.isArray(next)) {
             cur[part] = {}
         }
         cur = cur[part] as Record<string, unknown>
     }
-    cur[parts[parts.length - 1]] = value
+    const last = parts[parts.length - 1]
+    if (last === '__proto__' || last === 'constructor' || last === 'prototype') return
+    cur[last] = value
 }
 
 // Apply the freeform textarea (one entry per line) to body+headers.
@@ -235,12 +243,19 @@ function applyAdditionalParamsText(
         if (key.length === 0) continue
 
         if (value === '{{none}}') {
-            if (key.startsWith('header::')) delete headers[key.slice(8)]
-            else delete body[key]
+            if (key.startsWith('header::')) {
+                const headerKey = key.slice(8)
+                if (!isUnsafePropKey(headerKey)) delete headers[headerKey]
+            } else if (!isUnsafePropKey(key)) {
+                delete body[key]
+            }
             continue
         }
         if (key.startsWith('header::')) {
-            headers[key.slice(8)] = value
+            const headerKey = key.slice(8)
+            if (headerKey.length > 0 && !isUnsafePropKey(headerKey)) {
+                headers[headerKey] = value
+            }
             continue
         }
         if (value.startsWith('json::')) {

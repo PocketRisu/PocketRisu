@@ -27,7 +27,7 @@ COPY server/node ./server/node
 COPY scripts/portable ./scripts/portable
 COPY scripts/updater.cjs ./scripts/updater.cjs
 RUN node scripts/portable/gen-server-deps.cjs . /tmp/server-deps-check \
-    && cmp /tmp/server-deps-check/package.json scripts/portable/server-deps/package.json \
+    && diff -q --strip-trailing-cr /tmp/server-deps-check/package.json scripts/portable/server-deps/package.json \
     && mkdir server-deps \
     && cp scripts/portable/server-deps/package.json scripts/portable/server-deps/pnpm-lock.yaml server-deps/
 RUN --mount=type=cache,id=pnpm,target=/pnpm/store cd server-deps && pnpm install --prod --frozen-lockfile
@@ -35,9 +35,10 @@ RUN --mount=type=cache,id=pnpm,target=/pnpm/store cd server-deps && pnpm install
 # ------------------------------------------------------------------------------------------
 
 FROM deps AS builder
-COPY . .
-# Install including dev deps
+COPY patches ./patches
+# Install including dev deps before copying source so edits don't bust node_modules cache
 RUN --mount=type=cache,id=pnpm,target=/pnpm/store pnpm install --frozen-lockfile
+COPY . .
 ENV NODE_OPTIONS="--max-old-space-size=4096"
 RUN --mount=type=cache,id=pnpm,target=/pnpm/store pnpm build
 
@@ -45,13 +46,23 @@ RUN --mount=type=cache,id=pnpm,target=/pnpm/store pnpm build
 
 FROM base AS runtime
 ARG TARGETARCH
+ARG CLOUDFLARED_VERSION=2026.12.1
+ARG CLOUDFLARED_SHA256_AMD64=0b11d07d65a43a66da5f9a883a8defe8aa5da0d69b4cfcf461601cd32cbf7657
+ARG CLOUDFLARED_SHA256_ARM64=b577984c074b37547753266775915340caf31b43893d26f62093bec172b89ae9
 WORKDIR /app
 
 # Install cloudflared for remote access tunnel support
-RUN apt-get update \
+RUN set -eu \
+    && case "${TARGETARCH:-}" in \
+        amd64) CLOUDFLARED_SHA256="${CLOUDFLARED_SHA256_AMD64}" ;; \
+        arm64) CLOUDFLARED_SHA256="${CLOUDFLARED_SHA256_ARM64}" ;; \
+        *) echo "Unsupported TARGETARCH: ${TARGETARCH:-}" >&2; exit 1 ;; \
+       esac \
+    && apt-get update \
     && apt-get install -y --no-install-recommends curl ca-certificates \
-    && curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${TARGETARCH}" \
+    && curl -fsSL "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-${TARGETARCH}" \
        -o /usr/local/bin/cloudflared \
+    && echo "${CLOUDFLARED_SHA256}  /usr/local/bin/cloudflared" | sha256sum -c - \
     && chmod +x /usr/local/bin/cloudflared \
     && apt-get purge -y curl \
     && apt-get autoremove -y \

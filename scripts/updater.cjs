@@ -46,21 +46,75 @@ function getCurrentVersion() {
 // ROOT (e.g. <ROOT>/data/backups), the server writes the absolute path here so
 // the updater can preserve the top-level segment instead of wiping it.
 // Outside-ROOT paths return null (updater never touches them anyway).
-function getCustomKeepEntryForMarker(markerFile, label, rootDir = ROOT) {
-    const markerPath = path.join(rootDir, 'save', markerFile);
+function getCustomKeepEntryForMarker(markerFilename, label, rootDir = ROOT, onError = error) {
+    const markerPath = path.join(rootDir, 'save', markerFilename);
     try {
         if (!fs.existsSync(markerPath)) return null;
         const raw = fs.readFileSync(markerPath, 'utf-8').trim();
         if (!raw) return null;
+        // Reject control chars and traversal segments
+        if (/[\x00-\x1f\x7f]/.test(raw)) return null;
+        if (raw.split(/[\/\\]/).includes('..')) return null;
+        if (!path.isAbsolute(raw)) return null;
         const abs = path.resolve(raw);
-        const rel = path.relative(rootDir, abs);
-        if (rel.startsWith('..') || path.isAbsolute(rel)) return null;
-        if (!rel) {
-            error(`Custom ${label} directory points at the PocketRisu app root. Move it to a separate folder before updating.`);
+        // Resolve canonical real ancestor against rootDir to catch symlinks
+        const realRoot = (() => {
+            try { return fs.realpathSync(rootDir); } catch { return rootDir; }
+        })();
+        const realAbs = (() => {
+            // Walk backwards to find the deepest existing ancestor
+            let cur = abs;
+            const tail = [];
+            const visited = new Set();
+            let hops = 0;
+            const MAX_HOPS = 40;
+            while (true) {
+                if (visited.has(cur) || hops >= MAX_HOPS) return null;
+                visited.add(cur);
+                hops++;
+                try {
+                    const st = fs.lstatSync(cur);
+                    if (st.isSymbolicLink()) {
+                        const target = fs.readlinkSync(cur);
+                        cur = path.resolve(path.dirname(cur), target);
+                        continue;
+                    }
+                    // Canonicalize: realpathSync(cur) + re-append tail
+                    return path.join(fs.realpathSync(cur), ...tail.reverse());
+                } catch {
+                    if (cur === path.dirname(cur)) {
+                        return path.join(fs.realpathSync(cur), ...tail.reverse());
+                    }
+                    tail.push(path.basename(cur));
+                    cur = path.dirname(cur);
+                }
+            }
+        })();
+        if (realAbs === null) return null;
+        // Check that the resolved real path is still inside rootDir
+        const rel = path.relative(realRoot, realAbs);
+        if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return null;
+        // Also check the lexical relative from rootDir
+        const relLex = path.relative(rootDir, abs);
+        if (relLex === '..' || relLex.startsWith('..' + path.sep) || path.isAbsolute(relLex)) return null;
+        if (!relLex) {
+            onError(`Custom ${label} directory points at the PocketRisu app root. Move it to a separate folder before updating.`);
+            return null;
         }
-        const top = rel.split(path.sep)[0];
-        if (MANAGED_BACKUP_PATH_ROOTS.has(top)) {
-            error(`Custom ${label} directory is inside PocketRisu app files (${rel}). Move it to a separate folder such as data/${label}s before updating.`);
+        const top = relLex.split(path.sep)[0];
+        if (top.toLowerCase() === 'save') return null;
+        if (MANAGED_BACKUP_PATH_ROOTS.has(top.toLowerCase())) {
+            onError(`Custom ${label} directory is inside PocketRisu app files (${relLex}). Move it to a separate folder such as data/${label} before updating.`);
+            return null;
+        }
+        // Check the real path doesn't resolve into managed roots
+        if (rel) {
+            const realTop = rel.split(path.sep)[0];
+            if (realTop && realTop.toLowerCase() === 'save') return null;
+            if (realTop && MANAGED_BACKUP_PATH_ROOTS.has(realTop.toLowerCase())) {
+                onError(`Custom ${label} directory is inside PocketRisu app files (${relLex}). Move it to a separate folder such as data/${label} before updating.`);
+                return null;
+            }
         }
         return top || null;
     } catch {
@@ -68,12 +122,12 @@ function getCustomKeepEntryForMarker(markerFile, label, rootDir = ROOT) {
     }
 }
 
-function getCustomBackupKeepEntry(rootDir = ROOT) {
-    return getCustomKeepEntryForMarker('__backup_path', 'backup', rootDir);
+function getCustomBackupKeepEntry(rootDir = ROOT, onError = error) {
+    return getCustomKeepEntryForMarker('__backup_path', 'backup', rootDir, onError);
 }
 
-function getCustomInlayKeepEntry(rootDir = ROOT) {
-    return getCustomKeepEntryForMarker('__inlay_path', 'inlay', rootDir);
+function getCustomInlayKeepEntry(rootDir = ROOT, onError = error) {
+    return getCustomKeepEntryForMarker('__inlay_path', 'inlay', rootDir, onError);
 }
 
 function readInstalledManifest() {
@@ -208,13 +262,12 @@ function downloadToFile(url, dest, redirectCount = 0) {
 
 function getPlatformSuffix(platform = process.platform, rawArch = process.arch) {
     // Android/Termux is intentionally excluded from automatic release suffix
-    // matching so it never falls through to glibc linux-* packages.
-    const platformMap = { win32: 'win', darwin: 'macos', linux: 'linux' };
-    const osName = Object.prototype.hasOwnProperty.call(platformMap, platform) ? platformMap[platform] : null;
-    if (!osName) return null;
-    const arch = rawArch === 'arm64' ? 'arm64' : rawArch === 'x64' ? 'x64' : null;
-    if (!arch) return null;
-    return `${osName}-${arch}`;
+    // matching so it never falls through to glibc linux-* packages (#113).
+    if (rawArch !== 'arm64' && rawArch !== 'x64') return null;
+    if (platform === 'win32') return `win-${rawArch}`;
+    if (platform === 'darwin') return `macos-${rawArch}`;
+    if (platform === 'linux') return `linux-${rawArch}`;
+    return null;
 }
 
 function resolveExtractedRoot(extractedDir) {
@@ -322,7 +375,11 @@ async function main() {
 
     const suffix = getPlatformSuffix();
     if (!suffix) {
-        error(`Automatic updates are not supported on ${process.platform}-${process.arch}. Download a compatible package manually from:\n  ${release.html_url}`);
+        error(
+            process.platform === 'android'
+                ? 'Automatic portable self-update is not supported on Android/Termux. Update manually from GitHub Releases or your source checkout.'
+                : `Automatic updates are not supported on ${process.platform}-${process.arch}. Download a compatible package manually from:\n  ${release.html_url}`,
+        );
     }
     const assets = release.assets || [];
     const asset = assets.find(a => typeof a.name === 'string' && a.name.startsWith('PocketRisu-v') && a.name.includes(suffix))

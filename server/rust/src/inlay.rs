@@ -231,8 +231,10 @@ pub fn resolve_inlay_file_path(dir: &Path, id: &str) -> Option<PathBuf> {
     }
     if let Some(sidecar) = read_inlay_sidecar(dir, id) {
         let candidate = inlay_file_path(dir, id, &sidecar.ext)?;
-        if candidate.exists() {
-            return Some(candidate);
+        if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+            if !meta.file_type().is_symlink() && meta.is_file() {
+                return Some(candidate);
+            }
         }
     }
     let entries = std::fs::read_dir(dir).ok()?;
@@ -243,7 +245,12 @@ pub fn resolve_inlay_file_path(dir: &Path, id: &str) -> Option<PathBuf> {
             continue;
         }
         let Some((stem, _)) = name.rsplit_once('.') else { continue };
-        if stem == id && entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+        if stem == id
+            && entry
+                .file_type()
+                .map(|ft| !ft.is_symlink() && ft.is_file())
+                .unwrap_or(false)
+        {
             return Some(entry.path());
         }
     }
@@ -252,6 +259,10 @@ pub fn resolve_inlay_file_path(dir: &Path, id: &str) -> Option<PathBuf> {
 
 pub fn read_inlay_file(dir: &Path, id: &str) -> Option<InlayFile> {
     let file_path = resolve_inlay_file_path(dir, id)?;
+    let symlink_meta = std::fs::symlink_metadata(&file_path).ok()?;
+    if symlink_meta.file_type().is_symlink() || !symlink_meta.is_file() {
+        return None;
+    }
     let ext = file_path
         .extension()
         .and_then(|e| e.to_str())
@@ -338,6 +349,11 @@ pub fn write_inlay_file(dir: &Path, id: &str, ext: &str, buffer: &[u8], info: Op
 
 pub fn delete_inlay_raw_file(dir: &Path, id: &str) {
     let Some(file_path) = resolve_inlay_file_path(dir, id) else { return };
+    if let Ok(meta) = std::fs::symlink_metadata(&file_path) {
+        if meta.file_type().is_symlink() {
+            return;
+        }
+    }
     if let Ok(stat) = std::fs::metadata(&file_path) {
         let version = inlay_source_version(
             stat.modified()
@@ -373,6 +389,10 @@ pub fn list_inlay_files(dir: &Path) -> Vec<InlayListEntry> {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name == INLAY_MIGRATION_MARKER || name.ends_with(".meta.json") {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else { continue };
+        if !file_type.is_file() || file_type.is_symlink() {
             continue;
         }
         let Ok(metadata) = entry.metadata() else { continue };
@@ -529,8 +549,16 @@ pub fn copy_inlay_directory(from_dir: &Path, to_dir: &Path) -> std::io::Result<(
         if name.starts_with('.') {
             continue;
         }
+        let Ok(Some((_canon, _))) = crate::path_guard::resolve_existing_regular_file_in_dir(from_dir, &name) else {
+            continue;
+        };
         let src_path = entry.path();
         let dst_path = to_dir.join(&name);
+        if let Ok(dst_meta) = std::fs::symlink_metadata(&dst_path) {
+            if dst_meta.file_type().is_symlink() {
+                continue;
+            }
+        }
         let skip = match std::fs::symlink_metadata(&dst_path) {
             Ok(dst_meta) if dst_meta.is_file() && !dst_meta.file_type().is_symlink() && dst_meta.len() == meta.len() => {
                 sha256_file(&src_path)? == sha256_file(&dst_path)?
@@ -562,9 +590,21 @@ pub fn copy_inlay_directory(from_dir: &Path, to_dir: &Path) -> std::io::Result<(
 
 pub fn cleanup_migrated_inlay_source(from_dir: &Path, sources: &[PathBuf]) {
     for src in sources {
+        let Ok(meta) = std::fs::symlink_metadata(src) else { continue };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        if !crate::path_guard::is_path_inside_dir(from_dir, src, false, true) {
+            continue;
+        }
         let _ = std::fs::remove_file(src);
     }
-    let _ = std::fs::remove_dir_all(thumb_dir(from_dir));
+    let td = thumb_dir(from_dir);
+    if let Ok(meta) = std::fs::symlink_metadata(&td) {
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            let _ = std::fs::remove_dir_all(&td);
+        }
+    }
 }
 
 /// Remove inlay assets, sidecars, `.thumbs/`, and `.migrated_to_fs` inside
@@ -574,7 +614,13 @@ pub fn clear_inlay_directory_contents(dir: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name == THUMB_DIR_NAME {
-            let _ = std::fs::remove_dir_all(entry.path());
+            if let Ok(meta) = std::fs::symlink_metadata(entry.path()) {
+                if meta.is_dir() && !meta.file_type().is_symlink() {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                } else if meta.file_type().is_symlink() {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
             continue;
         }
         if name == INLAY_MIGRATION_MARKER {
@@ -675,6 +721,9 @@ pub fn ensure_inlay_thumb(dir: &Path, id: &str, width: u32) -> Option<(Vec<u8>, 
         image
     };
     let buffer = encode_lossy_webp(&thumb, 75)?;
+    if buffer.is_empty() {
+        return None;
+    }
     let tdir = thumb_dir(dir);
     let _ = std::fs::create_dir_all(&tdir);
     let tmp_path = tdir.join(format!(".tmp-{id}-{}-{:x}", now_ms(), rand::random::<u32>()));

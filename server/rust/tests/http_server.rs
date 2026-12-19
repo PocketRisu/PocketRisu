@@ -960,7 +960,7 @@ fn request_logs_routes_answer_with_the_node_shapes() {
     let save = temp.path().join("save");
     fs::create_dir_all(&save).expect("create save");
     let jwt = jwt_for(&save);
-    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], Some(temp.path()));
     let auth = [("risu-auth", jwt.as_str())];
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1039,7 +1039,7 @@ fn cold_db_read_leaves_no_tmp_debug_files() {
     for stray in ["/tmp/keys.log", "/tmp/readview.log"] {
         let _ = fs::remove_file(stray);
     }
-    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], Some(temp.path()));
     let resp = http_exchange(
         &server.addr,
         "GET",
@@ -1063,7 +1063,7 @@ fn patch_route_returns_numeric_timings_and_last_persist() {
     fs::create_dir_all(&save).expect("create save");
     seed_database(&save);
     let jwt = jwt_for(&save);
-    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], Some(temp.path()));
     let db_hex = pocketrisu_server::httpx::DB_HEX_KEY;
 
     let server_hash = |server: &RunningServer, jwt: &str| -> String {
@@ -1127,7 +1127,7 @@ fn backup_server_save_streams_ndjson_and_writes_a_restorable_backup() {
     }
     seed_database(&save);
     let jwt = jwt_for(&save);
-    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], Some(temp.path()));
 
     let resp = http_exchange(&server.addr, "POST", "/api/backup/server/save", &[("risu-auth", jwt.as_str())], b"");
     assert_eq!(resp.status, 200);
@@ -1178,7 +1178,7 @@ fn pending_sends_rate_limit_ignores_spoofed_forwarded_headers() {
     let temp = TempDir::new("pending-sends");
     let save = temp.path().join("save");
     fs::create_dir_all(&save).expect("create save");
-    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], Some(temp.path()));
     // 31 unauthenticated POSTs, each claiming a different client IP: the
     // bucket is the socket, so the 31st hits the 30/30s cap regardless.
     let mut statuses = Vec::new();
@@ -1468,7 +1468,7 @@ fn inlay_compress_uses_lossy_webp_quality_and_handles_jpeg_and_bmp() {
     let save = temp.path().join("save");
     fs::create_dir_all(&save).expect("create save");
     let jwt = jwt_for(&save);
-    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], Some(temp.path()));
 
     let session = http_exchange(&server.addr, "POST", "/api/session", &[("risu-auth", jwt.as_str())], b"");
     assert_eq!(session.status, 200);
@@ -1940,7 +1940,7 @@ fn ws_streams_model_job_bytes_and_performs_clean_close_handshake() {
         db.kv_set("database/database.bin", &pocketrisu_server::risu_save::encode_risu_save_legacy(&doc)).unwrap();
     }
     let jwt = jwt_for(&save);
-    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], Some(temp.path()));
     let auth = [("risu-auth", jwt.as_str()), ("content-type", "application/json")];
 
     // 1. Model-job WS must stream non-empty binary payload and send a Close frame.
@@ -2051,7 +2051,7 @@ fn inlay_compress_accepts_same_host_session_cookie_without_jwt() {
     let save = temp.path().join("save");
     fs::create_dir_all(&save).expect("create save");
     let jwt = jwt_for(&save);
-    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], Some(temp.path()));
 
     let session = http_exchange(&server.addr, "POST", "/api/session", &[("risu-auth", jwt.as_str())], b"");
     assert_eq!(session.status, 200);
@@ -2172,7 +2172,7 @@ fn model_job_abort_allows_recreate_and_stream_skips_gzip_compression() {
         db.kv_set("database/database.bin", &pocketrisu_server::risu_save::encode_risu_save_legacy(&doc)).unwrap();
     }
     let jwt = jwt_for(&save);
-    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], Some(temp.path()));
     let auth = [("risu-auth", jwt.as_str()), ("content-type", "application/json")];
 
     let job1 = http_json(
@@ -2297,7 +2297,7 @@ fn proxy_stream_job_emits_error_not_done_on_abrupt_upstream_drop() {
         db.kv_set("database/database.bin", &pocketrisu_server::risu_save::encode_risu_save_legacy(&doc)).unwrap();
     }
     let jwt = jwt_for(&save);
-    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], Some(temp.path()));
     let auth = [("risu-auth", jwt.as_str()), ("content-type", "application/json")];
 
     let pj = http_json(
@@ -2370,7 +2370,7 @@ fn wave3_stats_queries_non_db_patch_bulk_and_streaming_plugin_storage() {
     }
 
     let jwt = jwt_for(&save);
-    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], Some(temp.path()));
     let auth = [("risu-auth", jwt.as_str()), ("content-type", "application/json")];
 
     let send_raw = |method: &str, path: &str, hdrs: &[(&str, &str)], body: &[u8]| -> (u16, String, Vec<u8>) {
@@ -2566,7 +2566,7 @@ fn wave1_hardening_logs_backup_path_zip_bomb_and_chat_delta() {
     let server_logs = http_json(&server.addr, "GET", "/api/logs?origin=server", &[("risu-auth", jwt.as_str())], b"");
     assert_eq!(server_logs["content"].as_array().unwrap().len(), 0);
 
-    // 2. PUT /api/backup/server/path rejects lexical "safe/../save" escape and accepts relative "data/backups".
+    // 2. PUT /api/backup/server/path rejects lexical "safe/../save" escape & relative paths, and accepts absolute "<root>/data/backups".
     let esc_res = http_exchange(
         &server.addr,
         "PUT",
@@ -2575,14 +2575,24 @@ fn wave1_hardening_logs_backup_path_zip_bomb_and_chat_delta() {
         br#"{"path":"safe/../save/bad"}"#,
     );
     assert_eq!(esc_res.status, 400, "{}", String::from_utf8_lossy(&esc_res.body));
-    let rel_res = http_json(
+    let rel_rejected = http_exchange(
         &server.addr,
         "PUT",
         "/api/backup/server/path",
         &auth_sess,
         br#"{"path":"data/backups"}"#,
     );
-    assert!(rel_res["path"].as_str().unwrap_or("").ends_with("data/backups") || rel_res["path"].as_str().unwrap_or("").ends_with(r"data\backups"), "{rel_res}");
+    assert_eq!(rel_rejected.status, 400, "{}", String::from_utf8_lossy(&rel_rejected.body));
+    let abs_backup = temp.path().join("data").join("backups");
+    let abs_body = serde_json::json!({ "path": abs_backup.to_string_lossy() }).to_string();
+    let abs_res = http_json(
+        &server.addr,
+        "PUT",
+        "/api/backup/server/path",
+        &auth_sess,
+        abs_body.as_bytes(),
+    );
+    assert!(abs_res["path"].as_str().unwrap_or("").ends_with("data/backups") || abs_res["path"].as_str().unwrap_or("").ends_with(r"data\backups"), "{abs_res}");
 
     // 3. POST /api/migrate/save-folder/upload rejects deflate zip bomb above cap (64 KiB) with 413.
     let mut zip_buf = Vec::new();
@@ -2691,7 +2701,7 @@ fn wave2_model_job_long_stream_and_route_hardening() {
         db.kv_set("database/database.bin", &pocketrisu_server::risu_save::encode_risu_save_legacy(&doc)).unwrap();
     }
     let jwt = jwt_for(&save);
-    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], Some(temp.path()));
     let sess = http_json(
         &server.addr,
         "POST",
@@ -2856,7 +2866,7 @@ fn proxy_stream_ws_completed_job_drains_and_closes_cleanly() {
         db.kv_set("database/database.bin", &pocketrisu_server::risu_save::encode_risu_save_legacy(&doc)).unwrap();
     }
     let jwt = jwt_for(&save);
-    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], Some(temp.path()));
     let auth = [("risu-auth", jwt.as_str()), ("content-type", "application/json")];
 
     let pj = http_json(
@@ -2998,7 +3008,7 @@ fn manifests_conflict_and_hydration_validation() {
     };
 
     let jwt = jwt_for(&save);
-    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], Some(temp.path()));
     let sess = http_json(
         &server.addr,
         "POST",
@@ -3176,7 +3186,7 @@ fn remaining_409_mutual_exclusion_gates() {
         db.kv_set("config/server-backup-path", bkp_dir.to_str().unwrap().as_bytes()).unwrap();
     }
     let jwt = jwt_for(&save);
-    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], None);
+    let server = RunningServer::spawn(&["--port", "0", "--save", save.to_str().unwrap()], Some(temp.path()));
     let sess = http_json(
         &server.addr,
         "POST",

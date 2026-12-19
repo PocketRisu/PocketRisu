@@ -101,6 +101,7 @@
 
     let walCleanupOpen = $state(false)
 
+    // Inlay directory configuration (Issue #126)
     interface InlayPathInfo { path: string; default: string; isDefault: boolean }
     let inlayPathInfo = $state<InlayPathInfo | null>(null)
     let inlayPathDialogOpen = $state(false)
@@ -221,7 +222,9 @@
                 return
             }
             inlayPathDialogOpen = false
-            const movedCount = typeof data?.migrated === 'number' ? data.migrated : 0
+            const movedCount = typeof data?.migrated === 'number'
+                ? data.migrated
+                : (typeof data?.migratedCount === 'number' ? data.migratedCount : 0)
             notifySuccess(movedCount > 0 ? language.inlayPathSuccessMigrated(movedCount) : language.inlayPathSuccess)
             await Promise.all([loadInlayPath(), loadStats()])
         } catch (err) {
@@ -450,9 +453,9 @@
         return rows.filter(r => r.size > 0)
     })
 
-    // Footprint relative to save/ disk — file backups counted only when they
-    // live on the same filesystem as save/ (otherwise they're elsewhere and
-    // don't consume save/ space).
+    // Footprint relative to save/ disk — file backups and filesystem inlays are
+    // counted only when they live on the same filesystem as save/ (otherwise
+    // they live on another mount and don't consume save/ space).
     const risuFootprint = $derived(
         stats
             ? stats.files.db + stats.files.wal + stats.files.shm

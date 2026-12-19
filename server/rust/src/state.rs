@@ -483,44 +483,57 @@ impl AppState {
         // kv config key written by /api/backup/server/path.
         let default_backups_dir = std::env::current_dir().unwrap_or_else(|_| save_dir.clone()).join("backups");
         let cwd = std::env::current_dir().unwrap_or_else(|_| save_dir.clone());
+        let backup_roots_env = std::env::var("POCKETRISU_ALLOWED_BACKUP_ROOTS").ok();
         let configured_backup_path = db
             .kv_get("config/server-backup-path")
             .map(|v| String::from_utf8_lossy(&v).trim().to_string())
             .filter(|v| !v.is_empty())
             // server.cjs readBackupsDirConfig: a tampered or stale value must
-            // not redirect backups into app-managed or relative directories.
-            .filter(|v| {
-                let p = std::path::Path::new(v);
-                p.is_absolute() && !crate::path_guard::is_managed_backup_path(&cwd, p)
+            // not redirect backups outside allowed roots or into app-managed dirs.
+            .and_then(|v| {
+                crate::path_guard::validate_backup_dir_path(
+                    &v,
+                    &cwd,
+                    backup_roots_env.as_deref(),
+                    Some(&save_dir),
+                )
+                .ok()
+                .map(|(p, _)| p.to_string_lossy().into_owned())
             });
         let active_backups_dir = configured_backup_path
             .as_deref()
             .map(PathBuf::from)
             .unwrap_or_else(|| default_backups_dir.clone());
         let default_inlay_dir = crate::inlay::default_inlay_dir(&save_dir);
+        let inlay_roots_env = std::env::var("POCKETRISU_ALLOWED_INLAY_ROOTS").ok();
         let configured_inlay_path = db
             .kv_get("config/inlay-dir-path")
             .map(|v| String::from_utf8_lossy(&v).trim().to_string())
             .filter(|v| !v.is_empty())
-            .filter(|v| {
-                let p = std::path::Path::new(v);
-                let ok = p.is_absolute()
-                    && !crate::path_guard::has_unsafe_path_chars(v)
-                    && !crate::path_guard::is_managed_inlay_path(&cwd, p, &default_inlay_dir)
-                    && !crate::path_guard::is_restricted_system_dir(p)
-                    && !crate::path_guard::paths_overlap(p, &active_backups_dir)
-                    && !crate::path_guard::same_real_path(p, &default_inlay_dir)
-                    && !std::fs::symlink_metadata(p)
-                        .map(|m| m.file_type().is_symlink() || !m.is_dir())
-                        .unwrap_or(false);
-                if !ok {
+            .and_then(|v| {
+                let validated = crate::path_guard::validate_inlay_dir_path(
+                    &v,
+                    &cwd,
+                    &default_inlay_dir,
+                    inlay_roots_env.as_deref(),
+                    &save_dir,
+                )
+                .ok()
+                .map(|(p, _)| p);
+                let ok_path = validated.filter(|p| {
+                    !crate::path_guard::paths_overlap(p, &active_backups_dir)
+                        && !crate::path_guard::same_real_path(p, &default_inlay_dir)
+                        && !std::fs::symlink_metadata(p)
+                            .map(|m| m.file_type().is_symlink() || !m.is_dir())
+                            .unwrap_or(false)
+                });
+                if ok_path.is_none() {
                     eprintln!("[inlays] Ignoring invalid configured inlay directory '{v}'; using default {}", default_inlay_dir.display());
                 }
-                ok
+                ok_path
             });
         let active_inlay_dir = match configured_inlay_path {
-            Some(ref p) => {
-                let path = crate::path_guard::normalize_lexical(std::path::Path::new(p));
+            Some(path) => {
                 if let Err(err) = std::fs::create_dir_all(&path) {
                     eprintln!("[inlays] Failed to create configured inlay directory '{}': {err}; falling back to default {}", path.display(), default_inlay_dir.display());
                     default_inlay_dir.clone()
@@ -625,10 +638,11 @@ impl AppState {
             log_level: AtomicU8::new(2),
             started_at_ms: now_ms(),
             client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(std::time::Duration::from_secs(15))
                 .timeout(std::time::Duration::from_secs(60))
                 .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+                .expect("failed to build reqwest client"),
             tunnel_child: TokioMutex::new(None),
             tunnel_url: TokioMutex::new(None),
             patch_lock: Arc::new(TokioMutex::new(())),

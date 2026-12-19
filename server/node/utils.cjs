@@ -1,12 +1,14 @@
 const { attachSplitChats } = require('./splitChats.mjs');
 const { Packr, Unpackr, decode } = require('msgpackr');
 const fflate = require('fflate');
-const { randomUUID, createHash, timingSafeEqual } = require('crypto');
+const { randomUUID, timingSafeEqual } = require('crypto');
 const dns = require('dns');
+const fsSync = require('fs');
 const http = require('http');
 const https = require('https');
 const net = require('net');
 const os = require('os');
+const path = require('path');
 const { logger } = require('./logs.cjs');
 
 // Magic headers for different save formats
@@ -185,6 +187,10 @@ async function boundedDecompress(data) {
  * @returns {string|false} - The header type
  */
 function checkHeader(data) {
+    if (typeof data === 'string' || Array.isArray(data) || !(data instanceof Uint8Array)) {
+        return false;
+    }
+
     let header = 'raw';
 
     if (data.length < magicHeader.length) {
@@ -240,6 +246,9 @@ class RisuSaveDecoder {
     }
 
     async decode(data, options = {}) {
+        if (typeof data === 'string' || Array.isArray(data) || !(data instanceof Uint8Array)) {
+            throw new TypeError('RisuSave data must be a Buffer or Uint8Array');
+        }
         // `resolveRemote(name)` is an optional async function that returns the
         // raw bytes (Uint8Array | Buffer | null) for a remote block file, e.g.
         // `kvGet('remotes/<name>.local.bin')`. When omitted, REMOTE blocks are
@@ -421,7 +430,7 @@ class RisuSaveDecoder {
         attachSplitChats(db.characters, chatRecords);
         // Fix botpreset bugs
         if (!Array.isArray(db.botPresets) || db.botPresets.length === 0) {
-            db.botPresets = [{ ...presetTemplate, id: randomUUID() }];
+            db.botPresets = [{ ...structuredClone(presetTemplate), id: randomUUID() }];
             db.botPresetsId = 0;
         }
         // Outer decodeRisuSave also normalizes ids across every decode path
@@ -446,6 +455,9 @@ class RisuSaveDecoder {
  * @returns {Promise<Object>} - The decoded database
  */
 async function decodeRisuSave(data, options = {}) {
+    if (typeof data === 'string' || Array.isArray(data) || !(data instanceof Uint8Array)) {
+        throw new TypeError('RisuSave data must be a Buffer or Uint8Array');
+    }
     // Decode through the internal implementation, then normalize botPreset ids
     // exactly once at the boundary so every header type (raw/compressed/stream/
     // risusave) and the catch-fallback paths all guarantee id-populated presets.
@@ -454,6 +466,9 @@ async function decodeRisuSave(data, options = {}) {
 }
 
 async function _decodeRisuSaveInternal(data, options = {}) {
+    if (typeof data === 'string' || Array.isArray(data) || !(data instanceof Uint8Array)) {
+        throw new TypeError('RisuSave data must be a Buffer or Uint8Array');
+    }
     try {
         const header = checkHeader(data);
         switch (header) {
@@ -501,7 +516,8 @@ async function _decodeRisuSaveInternal(data, options = {}) {
  * @returns {boolean}
  */
 function hasBlock(data, target) {
-    if (!data || data.length < magicRisuSaveHeader.length) return false;
+    if (typeof data === 'string' || Array.isArray(data) || !(data instanceof Uint8Array)) return false;
+    if (data.length < magicRisuSaveHeader.length) return false;
     if (checkHeader(data) !== 'risusave') return false;
 
     let offset = magicRisuSaveHeader.length;
@@ -705,13 +721,179 @@ function normalizeForwardHeaders(input, { crossOrigin = false } = {}) {
     return normalized;
 }
 
+function asSingleString(value) {
+    if (typeof value !== 'string' || Array.isArray(value)) {
+        return null;
+    }
+    return value;
+}
+
 function timingSafeStringEqual(a, b) {
     if (typeof a !== 'string' || typeof b !== 'string') {
         return false;
     }
-    const hashA = createHash('sha256').update(a, 'utf-8').digest();
-    const hashB = createHash('sha256').update(b, 'utf-8').digest();
-    return timingSafeEqual(hashA, hashB);
+    const bufA = Buffer.from(a, 'utf-8');
+    const bufB = Buffer.from(b, 'utf-8');
+    const len = Math.max(bufA.length, bufB.length, 1);
+    const padA = Buffer.alloc(len);
+    const padB = Buffer.alloc(len);
+    bufA.copy(padA);
+    bufB.copy(padB);
+    return timingSafeEqual(padA, padB) && bufA.length === bufB.length;
+}
+
+function isSafeIdentifier(value, { maxLength = 128 } = {}) {
+    return typeof value === 'string'
+        && value.length > 0
+        && value.length <= maxLength
+        && /^[a-zA-Z0-9_-]+$/.test(value);
+}
+
+function resolveRealAncestorPath(targetPath) {
+    let cur = path.resolve(targetPath);
+    const tail = [];
+    while (!fsSync.existsSync(cur)) {
+        const parent = path.dirname(cur);
+        if (parent === cur) break;
+        tail.unshift(path.basename(cur));
+        cur = parent;
+    }
+    try {
+        cur = fsSync.realpathSync(cur);
+    } catch { /* fall back to resolved path */ }
+    return tail.length > 0 ? path.join(cur, ...tail) : cur;
+}
+
+function resolveRealAncestorWithinRoot(rootDir, targetPath) {
+    if (typeof rootDir !== 'string' || !rootDir || rootDir.includes('\0')) return null;
+    if (typeof targetPath !== 'string' || !targetPath || targetPath.includes('\0')) return null;
+    const resolvedRoot = path.resolve(rootDir);
+    const rootPrefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : resolvedRoot + path.sep;
+    const rel = path.relative(resolvedRoot, path.resolve(targetPath));
+    if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+        return null;
+    }
+    const anchored = rel ? path.resolve(resolvedRoot, rel) : resolvedRoot;
+    if (anchored !== resolvedRoot && !anchored.startsWith(rootPrefix)) {
+        return null;
+    }
+    let cur = anchored;
+    const tail = [];
+    while (cur !== resolvedRoot && cur.startsWith(rootPrefix) && !fsSync.existsSync(cur)) {
+        const parent = path.dirname(cur);
+        if (parent === cur) break;
+        tail.unshift(path.basename(cur));
+        cur = parent;
+    }
+    if (cur === resolvedRoot) {
+        cur = resolveRealAncestorPath(resolvedRoot);
+    } else if (cur.startsWith(rootPrefix)) {
+        try {
+            cur = fsSync.realpathSync(cur);
+        } catch { /* fall back to resolved path */ }
+    } else {
+        return null;
+    }
+    return tail.length > 0 ? path.join(cur, ...tail) : cur;
+}
+
+function hasPathBoundary(rootPath, targetPath, { allowEqual = false } = {}) {
+    const resolvedRoot = path.resolve(rootPath);
+    const resolvedTarget = path.resolve(targetPath);
+    const rel = path.relative(resolvedRoot, resolvedTarget);
+    if (!rel) {
+        return Boolean(allowEqual);
+    }
+    if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+        return false;
+    }
+    const rootPrefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : resolvedRoot + path.sep;
+    if (process.platform === 'win32') {
+        return resolvedTarget.toLowerCase().startsWith(rootPrefix.toLowerCase());
+    }
+    return resolvedTarget.startsWith(rootPrefix);
+}
+
+function isPathInsideDir(rootDir, targetPath, { allowEqual = false, checkRealpath = true } = {}) {
+    if (typeof rootDir !== 'string' || !rootDir || rootDir.includes('\0')) return false;
+    if (typeof targetPath !== 'string' || !targetPath || targetPath.includes('\0')) return false;
+    const resolvedRoot = path.resolve(rootDir);
+    const rootPrefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : resolvedRoot + path.sep;
+    const rel = path.relative(resolvedRoot, path.resolve(targetPath));
+    if (!rel) {
+        if (!allowEqual) return false;
+    } else if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+        return false;
+    }
+    const anchored = rel ? path.resolve(resolvedRoot, rel) : resolvedRoot;
+    if (anchored !== resolvedRoot && !anchored.startsWith(rootPrefix)) {
+        return false;
+    }
+    if (checkRealpath) {
+        const realRoot = resolveRealAncestorPath(resolvedRoot);
+        const realTarget = resolveRealAncestorWithinRoot(resolvedRoot, anchored);
+        if (!realTarget || !hasPathBoundary(realRoot, realTarget, { allowEqual })) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function resolvePathInsideDir(rootDir, ...segments) {
+    if (typeof rootDir !== 'string' || !rootDir || rootDir.includes('\0')) {
+        const err = new Error('Invalid root directory');
+        err.code = 'ERR_PATH_ESCAPE';
+        throw err;
+    }
+    for (const seg of segments) {
+        if (typeof seg !== 'string' || !seg || seg.includes('\0')) {
+            const err = new Error('Invalid path segment');
+            err.code = 'ERR_PATH_ESCAPE';
+            throw err;
+        }
+    }
+    const resolvedRoot = path.resolve(rootDir);
+    const resolvedTarget = path.resolve(resolvedRoot, ...segments);
+    if (!isPathInsideDir(resolvedRoot, resolvedTarget, { allowEqual: false, checkRealpath: true })) {
+        const err = new Error(`Path escapes allowed directory: ${resolvedTarget}`);
+        err.code = 'ERR_PATH_ESCAPE';
+        throw err;
+    }
+    return resolvedTarget;
+}
+
+const POSIX_RESTRICTED_SYSTEM_DIRS = [
+    '/etc', '/private/etc', '/proc', '/sys', '/dev', '/bin', '/sbin',
+    '/usr', '/lib', '/lib64', '/boot', '/root', '/System', '/Library', '/Applications',
+];
+
+function isRestrictedSystemDir(absPath, { checkRealpath = true } = {}) {
+    if (typeof absPath !== 'string' || !absPath || absPath.includes('\0')) return true;
+    const resolved = path.resolve(absPath);
+    const candidates = checkRealpath ? [resolved, resolveRealAncestorPath(resolved)] : [resolved];
+    for (const candidate of candidates) {
+        if (path.parse(candidate).root === candidate) {
+            return true;
+        }
+        if (process.platform === 'win32') {
+            const winRoot = path.resolve(process.env.SystemRoot || 'C:\\Windows');
+            const pf = path.resolve(process.env.ProgramFiles || 'C:\\Program Files');
+            const pf86 = path.resolve(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)');
+            const pd = path.resolve(process.env.ProgramData || 'C:\\ProgramData');
+            for (const blocked of [winRoot, pf, pf86, pd]) {
+                if (hasPathBoundary(blocked, candidate, { allowEqual: true })) {
+                    return true;
+                }
+            }
+        } else {
+            for (const blocked of POSIX_RESTRICTED_SYSTEM_DIRS) {
+                if (hasPathBoundary(blocked, candidate, { allowEqual: true })) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 function buildReverseProxyHeaders(reqHeaders, { risuHeaderRaw, clientIp } = {}) {
@@ -1493,7 +1675,14 @@ module.exports = {
     calculateHash,
     normalizeJSON,
     normalizeForwardHeaders,
+    asSingleString,
     timingSafeStringEqual,
+    isSafeIdentifier,
+    resolveRealAncestorPath,
+    resolveRealAncestorWithinRoot,
+    isPathInsideDir,
+    resolvePathInsideDir,
+    isRestrictedSystemDir,
     buildReverseProxyHeaders,
     serializeForwardBody,
     validateBackupEntryNameLength,

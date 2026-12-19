@@ -767,7 +767,7 @@ async function importCharacterCardSpec<T extends boolean = false>(card:Character
     let im = img ? await saveAsset(img) : undefined
     let db = getDatabase()
 
-    const risuext = safeStructuredClone(data.extensions.risuai)
+    const risuext = data.extensions?.risuai ? safeStructuredClone(data.extensions.risuai) : undefined
     let emotions:[string, string][] = []
     let bias:[string, number][] = []
     let viewScreen: "none" | "emotion" | "imggen" = 'none'
@@ -1018,7 +1018,7 @@ async function importCharacterCardSpec<T extends boolean = false>(card:Character
         alternateGreetings:data.alternate_greetings ?? [],
         tags:data.tags ?? [],
         creator:data.creator ?? '',
-        characterVersion: `${data.character_version}` || '',
+        characterVersion: data.character_version != null ? String(data.character_version) : '',
         personality:data.personality ?? '',
         scenario:data.scenario ?? '',
         firstMsgIndex: -1,
@@ -1248,7 +1248,7 @@ function createBaseV2(char:character) {
             },
             tags: char.tags ?? [],
             creator: char.additionalData?.creator ?? '',
-            character_version: `${char.additionalData?.character_version}` || '',
+            character_version: char.additionalData?.character_version != null ? String(char.additionalData.character_version) : '',
             extensions: {
                 risuai: {
                     // emotions: char.emotionImages,
@@ -1663,7 +1663,7 @@ export function createBaseV3(char:character){
             },
             tags: char.tags ?? [],
             creator: char.additionalData?.creator ?? '',
-            character_version: `${char.additionalData?.character_version}` || '',
+            character_version: char.additionalData?.character_version != null ? String(char.additionalData.character_version) : '',
             extensions: {
                 risuai: {
                     bias: char.bias,

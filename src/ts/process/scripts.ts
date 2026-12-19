@@ -259,9 +259,8 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
                                         return v
                                     })
                                     .replace(/\$\&/g, inData)
-                                    .replace(/(?<!\$)\$<([^>]+)>/g, (v) => {
-                                        const groupName = parseInt(v.substring(2, v.length - 1))
-                                        if(matched.groups && matched.groups[groupName]){
+                                    .replace(/(?<!\$)\$<([^>]+)>/g, (v, groupName: string) => {
+                                        if(matched.groups && Object.hasOwn(matched.groups, groupName) && matched.groups[groupName] !== undefined){
                                             return matched.groups[groupName]
                                         }
                                         return v

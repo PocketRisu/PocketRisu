@@ -55,7 +55,7 @@ function toRPN(expression:string) {
     }
 
     expression2.forEach(token => {
-        if (parseFloat(token) || token === '0') {
+        if (!Number.isNaN(parseFloat(token))) {
             outputQueue += token + ' ';
         } else if (operatorsKeys.includes(token)) {
             while (operatorStack.length > 0 &&
@@ -81,8 +81,10 @@ function calculateRPN(expression:string) {
     let stack:number[] = [];
 
     expression.split(' ').forEach(token => {
-        if (parseFloat(token) || token === '0') {
-            stack.push(parseFloat(token));
+        if (token === '') return;
+        const parsed = parseFloat(token);
+        if (!Number.isNaN(parsed)) {
+            stack.push(parsed === 0 ? 0 : parsed);
         } else {
             let [b, a] = [stack.pop(), stack.pop()];
             switch (token) {

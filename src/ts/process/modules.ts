@@ -313,6 +313,9 @@ export async function importModule(){
         try {
             const buf = Buffer.from(fileData)
             const module = await readModule(buf)
+            if(!module){
+                return
+            }
             db.modules.push(module)
             notifySuccess(language.successImport)
         } catch (error) {
@@ -399,7 +402,7 @@ export async function importModule(){
     alertNormal(language.errors.noData)
 }
 
-function getModuleById(id:string){
+function getModuleById(id:string, targetChat?: Chat){
     const db = getDatabase()
     for(let i=0;i<db.modules.length;i++){
         if(db.modules[i].id === id){
@@ -408,7 +411,7 @@ function getModuleById(id:string){
     }
 
     if(id === '$embedded'){
-        const persona = checkPersonaBinded()
+        const persona = checkPersonaBinded(targetChat)
         if(persona && persona.embeddedModule){
             return persona.embeddedModule
         }
@@ -416,7 +419,7 @@ function getModuleById(id:string){
     return null
 }
 
-function getModuleByIds(ids:string[]){
+function getModuleByIds(ids:string[], targetChat?: Chat){
     const db = getDatabase()
     if(!ids || ids.length === 0 || !Array.isArray(db?.modules)){
         return []
@@ -428,7 +431,7 @@ function getModuleByIds(ids:string[]){
     // The bound persona's embedded module lives on the persona, not in
     // db.modules; getModules() lists its id but it was never resolved here.
     if(idSet.has('$embedded')){
-        const embedded = getModuleById('$embedded')
+        const embedded = getModuleById('$embedded', targetChat)
         if(embedded){
             modules.push(embedded)
         }
@@ -482,7 +485,7 @@ export function getModules(targetChar?: character, targetChat?: Chat){
         return cached
     }
 
-    let modules:RisuModule[] = getModuleByIds(ids)
+    let modules:RisuModule[] = getModuleByIds(ids, currentChat)
     if(moduleCache.size >= MODULE_CACHE_MAX){
         const oldestKey = moduleCache.keys().next().value
         if(oldestKey !== undefined) moduleCache.delete(oldestKey)
@@ -637,9 +640,7 @@ export function moduleUpdate(){
         }
     })
 
-    if(backgroundEmbedding){
-        moduleBackgroundEmbedding.set(backgroundEmbedding)
-    }
+    moduleBackgroundEmbedding.set(backgroundEmbedding)
     HideIconStore.set(getCurrentCharacter()?.hideChatIcon || moduleHideIcon)
 
     if(lastModuleIds !== ids){

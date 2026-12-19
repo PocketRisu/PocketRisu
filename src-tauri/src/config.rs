@@ -16,6 +16,7 @@ pub const ENV_BRIDGE_PORT: &str = "POCKETRISU_DESKTOP_BRIDGE_PORT";
 pub const ENV_BRIDGE_ADDR_FILE: &str = "POCKETRISU_DESKTOP_BRIDGE_ADDR_FILE";
 
 const CONFIG_FILENAME: &str = "backend.json";
+const MAX_BACKEND_URL_LEN: usize = 2048;
 
 /// Stable non-privileged loopback port band (`18000..29999`) below Linux/Android
 /// `ip_local_port_range` (`32768..60999`) and IANA/Windows ephemeral ports (`49152..65535`).
@@ -63,6 +64,14 @@ pub fn validate_and_normalize_backend_url(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("Backend URL cannot be empty.".to_string());
     }
+    if trimmed.len() > MAX_BACKEND_URL_LEN {
+        return Err(format!(
+            "Backend URL exceeds maximum length ({MAX_BACKEND_URL_LEN} bytes)."
+        ));
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("Backend URL must not contain control characters.".to_string());
+    }
 
     let parsed =
         Url::parse(trimmed).map_err(|err| format!("Invalid backend URL '{trimmed}': {err}"))?;
@@ -78,6 +87,10 @@ pub fn validate_and_normalize_backend_url(raw: &str) -> Result<String, String> {
 
     if parsed.host_str().is_none() {
         return Err("Backend URL must include a hostname or IP address.".to_string());
+    }
+
+    if parsed.port() == Some(0) {
+        return Err("Backend URL port must not be 0.".to_string());
     }
 
     if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -439,6 +452,11 @@ mod tests {
         assert!(validate_and_normalize_backend_url("http://127.0.0.1:6001?foo=bar").is_err());
         assert!(validate_and_normalize_backend_url("http://127.0.0.1:6001#frag").is_err());
         assert!(validate_and_normalize_backend_url("not-a-url").is_err());
+        assert!(validate_and_normalize_backend_url("http://127.0.0.1:6001/\r\nbad").is_err());
+        assert!(validate_and_normalize_backend_url("http://127.0.0.1:6001/\tbad").is_err());
+        assert!(validate_and_normalize_backend_url("http://127.0.0.1:0").is_err());
+        let too_long = format!("https://example.com/{}", "a".repeat(MAX_BACKEND_URL_LEN));
+        assert!(validate_and_normalize_backend_url(&too_long).is_err());
     }
 
     #[test]

@@ -127,11 +127,13 @@ fn fallback_owner_id(prefix: &str, name: Option<&str>, index: usize) -> String {
     format!("{prefix}-{}", &hash[..24])
 }
 
+fn non_empty_str(value: Option<&Value>) -> Option<&str> {
+    value.and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+}
+
 pub fn module_owner_id(module: &Value, index: usize) -> String {
-    let id = module
-        .get("id")
-        .or_else(|| module.get("namespace"))
-        .and_then(|v| v.as_str())
+    let id = non_empty_str(module.get("id"))
+        .or_else(|| non_empty_str(module.get("namespace")))
         .map(|s| s.to_string());
     match id {
         Some(id) => id,
@@ -140,18 +142,14 @@ pub fn module_owner_id(module: &Value, index: usize) -> String {
 }
 
 pub fn character_owner_id(character: &Value, index: usize) -> String {
-    character
-        .get("chaId")
-        .and_then(|v| v.as_str())
+    non_empty_str(character.get("chaId"))
         .map(|s| s.to_string())
         .unwrap_or_else(|| fallback_owner_id("character", character.get("name").and_then(|v| v.as_str()), index))
 }
 
 pub fn persona_owner_id(persona: &Value, index: usize) -> String {
-    persona
-        .get("id")
-        .or_else(|| persona.get("personaId"))
-        .and_then(|v| v.as_str())
+    non_empty_str(persona.get("id"))
+        .or_else(|| non_empty_str(persona.get("personaId")))
         .map(|s| s.to_string())
         .unwrap_or_else(|| fallback_owner_id("persona", persona.get("name").and_then(|v| v.as_str()), index))
 }
