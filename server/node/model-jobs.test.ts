@@ -1165,4 +1165,94 @@ describe('model-jobs security and WS heartbeat', () => {
             fs.rmSync(dir, { recursive: true, force: true })
         }
     })
+
+    it('migrates legacy schema and persists decoupledStreaming and escapeOutput flags', async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-jobs-flags-'))
+        const Database = require('better-sqlite3')
+        const legacyDb = new Database(path.join(dir, 'model-jobs.db'))
+        legacyDb.exec(`
+            CREATE TABLE model_jobs (
+                id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, character_id TEXT, generation_id TEXT,
+                adapter_kind TEXT, model TEXT, model_label TEXT, target_origin TEXT,
+                kind TEXT NOT NULL DEFAULT 'main', streaming INTEGER NOT NULL DEFAULT 0,
+                input_tokens INTEGER, output_tokens INTEGER, max_context INTEGER,
+                status TEXT NOT NULL, upstream_status INTEGER, content_type TEXT, error TEXT,
+                created_at INTEGER NOT NULL, ended_at INTEGER, bytes INTEGER NOT NULL DEFAULT 0,
+                claimed INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO model_jobs (id, chat_id, kind, streaming, status, created_at)
+            VALUES ('legacy-job', 'chat-legacy', 'main', 1, 'done', 1000);
+        `)
+        legacyDb.close()
+
+        const upstream = http.createServer((_req, res) => {
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ ok: true }))
+        })
+        await new Promise((r) => upstream.listen(0, '127.0.0.1', r))
+        const upstreamPort = (upstream.address() as any).port
+        const store = createModelJobs({
+            saveDir: dir,
+            getAllowedPrivateOrigins: async () => new Set([`http://127.0.0.1:${upstreamPort}`]),
+        })
+        try {
+            const legacy = store.getJob('legacy-job')
+            expect(legacy.decoupledStreaming).toBe(false)
+            expect(legacy.escapeOutput).toBe(false)
+
+            const created = await store.createJob({
+                targetUrl: `http://127.0.0.1:${upstreamPort}/v1/chat`,
+                method: 'POST',
+                chatId: 'chat-flags',
+                generationId: 'gen-flags',
+                adapterKind: 'openai-compatible',
+                streaming: true,
+                decoupledStreaming: true,
+                escapeOutput: true,
+                body: '{}',
+            })
+            expect(created.jobId).toBeTruthy()
+            await created.runPromise
+            const job = store.getJob(created.jobId)
+            expect(job.streaming).toBe(true)
+            expect(job.decoupledStreaming).toBe(true)
+            expect(job.escapeOutput).toBe(true)
+
+            const app = express()
+            app.use(express.json())
+            store.registerRoutes(app, { auth: async () => true })
+            const server = http.createServer(app)
+            await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+            try {
+                const port = (server.address() as net.AddressInfo).port
+                const postRes = await fetch(`http://127.0.0.1:${port}/api/model-jobs`, {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({
+                        targetUrl: `http://127.0.0.1:${upstreamPort}/v1/chat`,
+                        method: 'POST',
+                        chatId: 'chat-http-flags',
+                        generationId: 'gen-http-flags',
+                        adapterKind: 'openai-compatible',
+                        streaming: true,
+                        decoupledStreaming: true,
+                        escapeOutput: true,
+                        body: '{}',
+                    }),
+                })
+                expect(postRes.status).toBe(200)
+                const { jobId } = await postRes.json()
+                const httpJob = await waitForStatus(`http://127.0.0.1:${port}`, jobId, ['done'])
+                expect(httpJob.streaming).toBe(true)
+                expect(httpJob.decoupledStreaming).toBe(true)
+                expect(httpJob.escapeOutput).toBe(true)
+            } finally {
+                await new Promise<void>((resolve) => server.close(() => resolve()))
+            }
+        } finally {
+            store.close()
+            await new Promise((r) => upstream.close(r))
+            fs.rmSync(dir, { recursive: true, force: true })
+        }
+    })
 })

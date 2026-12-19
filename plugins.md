@@ -1130,7 +1130,7 @@ await Risuai.unregisterMCP('plugin:my-tools');
 
 ### Body Interceptors
 
-Intercept and modify HTTP request bodies sent to LLM APIs (sensitive fields like API keys are stripped before your callback):
+Intercept and modify HTTP request bodies sent to LLM APIs (sensitive fields like API keys are stripped before your callback). JSON request bodies are passed as a parsed JavaScript object across `globalFetch`, `fetchNative`, and model-preset requests (`preset_openai-compatible`, `preset_anthropic-messages`, `preset_google-gemini`). Relative `/api/*` endpoints are never intercepted:
 
 ```javascript
 const interceptor = await Risuai.registerBodyIntercepter(async (body, type) => {

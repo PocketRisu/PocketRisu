@@ -37,6 +37,7 @@ import { TOOL_CAPABLE_ADAPTER_KINDS, type AdapterKind, type ModelPreset } from "
 import { resolveWireModelId } from "src/ts/preset/adapter/wireInvariants";
 import { pumpPresetStream } from "./presetStreamPump";
 import { makeJobFetch, ModelJobBusyError, ModelJobConnectionLostError } from "./jobFetch";
+import { wrapPresetBodyInterceptor } from "./bodyInterceptor";
 import { toLogSource, toRequestKind } from "./logSource";
 import { resolveChatModelBinding, classicModelIdFor, buildModelPresetCredential, applyPromptPresetParams, presetSupportsVision } from "./modelPresetBinding";
 import { expandAdapterMessages, toAdapterMessage, toolResponseText } from "./modelPresetMessages";
@@ -245,11 +246,11 @@ export async function requestChatData(arg:requestDataArgument, model:ModelModeEx
                 }
             }
 
-            if(da.type === 'success' && arg.escape){
+            if(da.type === 'success' && !arg.previewBody && arg.escape){
                 da.result = risuEscape(da.result)
             }
 
-            if(da.type === 'success' && pluginV2.replacerafterRequest.size > 0){
+            if(da.type === 'success' && !arg.previewBody && pluginV2.replacerafterRequest.size > 0){
                 for(const replacer of pluginV2.replacerafterRequest){
                     da.result = await replacer(da.result, model)
                 }
@@ -790,6 +791,8 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
             maxContext: arg.generationInfo?.maxContext,
             jobKind: arg.realChatId ? 'main' : 'aux',
             streaming: resolvePresetStreaming(preset, arg),
+            decoupledStreaming: preset.decoupledStreaming === true,
+            escapeOutput: arg.escape === true,
             timeoutMs: (getDatabase().localNetworkTimeoutSec ?? 600) * 1000,
             fallbackFetch: proxiedFetch,
         })
@@ -803,8 +806,11 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
     // genInfo.generationId). Cache housekeeping deliberately stays outside the
     // scope: it rides proxiedFetch directly, and admitting it would let a
     // cachedContents call land where the chat request's usage belongs.
+    // Body interceptors wrap the outside so they run ONCE per outbound provider
+    // request — before logging and before server job creation (and without
+    // re-running if makeJobFetch falls back to proxiedFetch).
     if (useServerJob) logScope.setRoute('job')
-    const fetchImpl = logScope.wrap(transportFetch)
+    const fetchImpl = wrapPresetBodyInterceptor(logScope.wrap(transportFetch), kind)
 
     // Vision gate: send attached images when the adapter implements image wire AND
     // either the profile declares the 'vision' capability OR the user opted in via
@@ -906,7 +912,7 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
             // Mirror the real request's options so the preview shows the body that
             // would actually be sent (cache breakpoints included).
             const prepared = await previewModelPreset(kind, preset, {
-                messages, tools, fetchImpl,
+                messages, tools, fetchImpl: proxiedFetch,
                 anthropicCache1h: getDatabase().claude1HourCaching === true,
             }, credential)
             return {

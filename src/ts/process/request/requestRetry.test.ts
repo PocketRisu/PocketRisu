@@ -1,12 +1,13 @@
 import { requestChatData } from './request'
 import { expect, test, vi } from 'vitest'
 
-const { send, before, trigger } = vi.hoisted(() => ({
+const { send, before, after, trigger } = vi.hoisted(() => ({
     send: vi.fn(),
     before: vi.fn(messages => {
         messages[0].content += 'B'
         return messages
     }),
+    after: vi.fn(text => `${text}-AFTER`),
     trigger: vi.fn((_char, _mode, args) => {
         const messages = JSON.parse(args.displayData)
         messages[0].content += 'T'
@@ -22,7 +23,11 @@ vi.mock('../../plugins/plugins.svelte', () => ({
     pluginV2: { replacerbeforeRequest: new Set([before]), replacerafterRequest: new Set() },
 }))
 vi.mock('../triggers', () => ({ runTrigger: trigger }))
-vi.mock('../../parser/parser.svelte', () => ({ risuChatParser: vi.fn(), risuUnescape: (s: string) => s }))
+vi.mock('../../parser/parser.svelte', () => ({
+    risuChatParser: vi.fn(),
+    risuUnescape: (s: string) => s,
+    risuEscape: (s: string) => s.replace(/[{}()]/g, ch => ({ '{': '\uE9B8', '}': '\uE9B9', '(': '\uE9BA', ')': '\uE9BB' }[ch] ?? ch)),
+}))
 vi.mock('./openAI/requests', () => ({ requestOpenAI: send }))
 
 vi.mock('../../model/modellist', async () => {
@@ -37,4 +42,23 @@ test('each attempt applies request hooks to the original messages once', async (
     expect(response.type).toBe('success')
     expect(send.mock.calls.map(([arg]) => arg.formated[0].content)).toEqual(['ABT', 'ABT'])
     expect(messages[0].content).toBe('A')
+})
+
+test('previewBody skips risuEscape and afterRequest replacers', async () => {
+    const { pluginV2 } = await import('../../plugins/plugins.svelte')
+    pluginV2.replacerafterRequest.add(after)
+    const previewJson = JSON.stringify({ url: 'https://api.example.com', body: { ok: true } })
+    send.mockResolvedValueOnce({ type: 'success', result: previewJson })
+    try {
+        const response = await requestChatData(
+            { formated: [{ role: 'user' as const, content: 'hi' }], bias: {}, tools: [], previewBody: true, escape: true },
+            'model',
+        )
+        expect(response.type).toBe('success')
+        expect(response.result).toBe(previewJson)
+        expect(JSON.parse(response.result)).toEqual({ url: 'https://api.example.com', body: { ok: true } })
+        expect(after).not.toHaveBeenCalled()
+    } finally {
+        pluginV2.replacerafterRequest.delete(after)
+    }
 })

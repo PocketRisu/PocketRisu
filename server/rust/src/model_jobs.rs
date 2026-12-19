@@ -71,12 +71,15 @@ pub fn open_schema_conn(conn: &rusqlite::Connection) {
             id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, character_id TEXT, generation_id TEXT,
             adapter_kind TEXT, model TEXT, model_label TEXT, target_origin TEXT,
             kind TEXT NOT NULL DEFAULT 'main', streaming INTEGER NOT NULL DEFAULT 0,
+            decoupled_streaming INTEGER NOT NULL DEFAULT 0, escape_output INTEGER NOT NULL DEFAULT 0,
             input_tokens INTEGER, output_tokens INTEGER, max_context INTEGER,
             status TEXT NOT NULL, upstream_status INTEGER, content_type TEXT, error TEXT,
             created_at INTEGER NOT NULL, ended_at INTEGER, bytes INTEGER NOT NULL DEFAULT 0,
             claimed INTEGER NOT NULL DEFAULT 0)",
         [],
     );
+    let _ = conn.execute("ALTER TABLE model_jobs ADD COLUMN decoupled_streaming INTEGER NOT NULL DEFAULT 0", []);
+    let _ = conn.execute("ALTER TABLE model_jobs ADD COLUMN escape_output INTEGER NOT NULL DEFAULT 0", []);
     let _ = conn.execute("CREATE INDEX IF NOT EXISTS idx_model_jobs_chat ON model_jobs(chat_id, status)", []);
     let _ = conn.execute("CREATE INDEX IF NOT EXISTS idx_model_jobs_char ON model_jobs(character_id, status)", []);
     let _ = conn.execute(
@@ -99,6 +102,8 @@ fn row_to_json(row: &rusqlite::Row, active: Option<&ModelJobHandle>) -> Value {
         "chatId": text(row, "chat_id").unwrap_or_default(),
         "kind": text(row, "kind").unwrap_or_else(|| "main".into()),
         "streaming": int(row, "streaming").unwrap_or(0) != 0,
+        "decoupledStreaming": int(row, "decoupled_streaming").unwrap_or(0) != 0,
+        "escapeOutput": int(row, "escape_output").unwrap_or(0) != 0,
         "status": text(row, "status").unwrap_or_default(),
         "createdAt": int(row, "created_at").unwrap_or(0),
         "bytes": bytes,
@@ -138,7 +143,7 @@ pub fn get_job(state: &AppState, job_id: &str) -> Option<Value> {
     let handles = state.model_jobs.map.lock().unwrap_or_else(|e| e.into_inner());
     let row = conn
         .query_row(
-            "SELECT id, chat_id, character_id, generation_id, adapter_kind, model, model_label, target_origin, kind, streaming, input_tokens, output_tokens, max_context, status, upstream_status, content_type, error, created_at, ended_at, bytes, claimed FROM model_jobs WHERE id = ?1",
+            "SELECT id, chat_id, character_id, generation_id, adapter_kind, model, model_label, target_origin, kind, streaming, decoupled_streaming, escape_output, input_tokens, output_tokens, max_context, status, upstream_status, content_type, error, created_at, ended_at, bytes, claimed FROM model_jobs WHERE id = ?1",
             params![job_id],
             |r| Ok(row_to_json(r, handles.get(job_id).map(|h| &**h))),
         )
@@ -150,9 +155,9 @@ pub fn get_job(state: &AppState, job_id: &str) -> Option<Value> {
 
 pub fn list_jobs(state: &AppState, filter: &str) -> Option<Vec<Value>> {
     let sql = if filter == "active" {
-        "SELECT id, chat_id, character_id, generation_id, adapter_kind, model, model_label, target_origin, kind, streaming, input_tokens, output_tokens, max_context, status, upstream_status, content_type, error, created_at, ended_at, bytes, claimed FROM model_jobs WHERE status = 'running' AND kind = 'main' ORDER BY created_at DESC"
+        "SELECT id, chat_id, character_id, generation_id, adapter_kind, model, model_label, target_origin, kind, streaming, decoupled_streaming, escape_output, input_tokens, output_tokens, max_context, status, upstream_status, content_type, error, created_at, ended_at, bytes, claimed FROM model_jobs WHERE status = 'running' AND kind = 'main' ORDER BY created_at DESC"
     } else if filter == "unclaimed" {
-        "SELECT id, chat_id, character_id, generation_id, adapter_kind, model, model_label, target_origin, kind, streaming, input_tokens, output_tokens, max_context, status, upstream_status, content_type, error, created_at, ended_at, bytes, claimed FROM model_jobs WHERE status IN ('done','failed') AND claimed = 0 AND kind = 'main' ORDER BY created_at ASC"
+        "SELECT id, chat_id, character_id, generation_id, adapter_kind, model, model_label, target_origin, kind, streaming, decoupled_streaming, escape_output, input_tokens, output_tokens, max_context, status, upstream_status, content_type, error, created_at, ended_at, bytes, claimed FROM model_jobs WHERE status IN ('done','failed') AND claimed = 0 AND kind = 'main' ORDER BY created_at ASC"
     } else {
         return None;
     };
@@ -247,6 +252,8 @@ pub struct CreateJobArgs<'a> {
     pub max_context: Option<f64>,
     pub kind: &'a str,
     pub streaming: bool,
+    pub decoupled_streaming: bool,
+    pub escape_output: bool,
     pub timeout_ms: Option<f64>,
 }
 
@@ -326,8 +333,8 @@ pub async fn create_job(state: &Arc<AppState>, args: &CreateJobArgs<'_>) -> Crea
         return fail(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": format!("Failed to create model job journal: {err}") }));
     }
     if let Err(err) = conn.execute(
-        "INSERT INTO model_jobs (id, chat_id, character_id, generation_id, adapter_kind, model, model_label, target_origin, kind, streaming, input_tokens, output_tokens, max_context, status, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'running', ?14)",
+        "INSERT INTO model_jobs (id, chat_id, character_id, generation_id, adapter_kind, model, model_label, target_origin, kind, streaming, decoupled_streaming, escape_output, input_tokens, output_tokens, max_context, status, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'running', ?16)",
         params![
             job_id,
             chat_id,
@@ -339,6 +346,8 @@ pub async fn create_job(state: &Arc<AppState>, args: &CreateJobArgs<'_>) -> Crea
             target_origin,
             kind,
             if args.streaming { 1 } else { 0 },
+            if args.decoupled_streaming { 1 } else { 0 },
+            if args.escape_output { 1 } else { 0 },
             round(args.input_tokens),
             round(args.output_tokens),
             round(args.max_context),
@@ -734,6 +743,8 @@ pub async fn create_model_job_route(State(state): State<Arc<AppState>>, headers:
         max_context: body.get("maxContext").and_then(|v| v.as_f64()),
         kind: body.get("kind").and_then(|v| v.as_str()).unwrap_or("main"),
         streaming: body.get("streaming").and_then(|v| v.as_bool()).unwrap_or(false),
+        decoupled_streaming: body.get("decoupledStreaming").and_then(|v| v.as_bool()).unwrap_or(false),
+        escape_output: body.get("escapeOutput").and_then(|v| v.as_bool()).unwrap_or(false),
         timeout_ms: body.get("timeoutMs").and_then(|v| v.as_f64()),
     };
     let result = create_job(&state, &args).await;
@@ -1527,6 +1538,83 @@ mod tests {
         assert!(orphan.exists());
         cleanup_terminal_jobs(&state);
         assert!(!orphan.exists(), "cleanup_terminal_jobs must sweep orphan journals");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn migrates_legacy_schema_and_persists_post_processing_flags() {
+        let dir = std::env::temp_dir().join(format!("prust-mj-flags-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Seed a legacy model-jobs.db missing decoupled_streaming and escape_output.
+        {
+            let conn = rusqlite::Connection::open(dir.join("model-jobs.db")).unwrap();
+            conn.execute(
+                "CREATE TABLE model_jobs (
+                    id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, character_id TEXT, generation_id TEXT,
+                    adapter_kind TEXT, model TEXT, model_label TEXT, target_origin TEXT,
+                    kind TEXT NOT NULL DEFAULT 'main', streaming INTEGER NOT NULL DEFAULT 0,
+                    input_tokens INTEGER, output_tokens INTEGER, max_context INTEGER,
+                    status TEXT NOT NULL, upstream_status INTEGER, content_type TEXT, error TEXT,
+                    created_at INTEGER NOT NULL, ended_at INTEGER, bytes INTEGER NOT NULL DEFAULT 0,
+                    claimed INTEGER NOT NULL DEFAULT 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO model_jobs (id, chat_id, kind, streaming, status, created_at)
+                 VALUES ('legacy-job', 'chat-legacy', 'main', 1, 'done', 1000)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let db = Arc::new(crate::db::open_db(&dir).unwrap());
+        let target_url = "http://127.0.0.1:9/v1/chat";
+        let doc = json!({
+            "localNetworkMode": true,
+            "forceReplaceUrl": target_url,
+            "characters": []
+        });
+        db.kv_set("database/database.bin", &crate::risu_save::encode_risu_save_legacy(&doc)).unwrap();
+        let state = Arc::new(AppState::new(db, dir.clone(), None));
+        let legacy = get_job(&state, "legacy-job").expect("legacy job must migrate cleanly");
+        assert_eq!(legacy["decoupledStreaming"], json!(false));
+        assert_eq!(legacy["escapeOutput"], json!(false));
+
+        let res = create_job(
+            &state,
+            &CreateJobArgs {
+                target_url,
+                method: "POST",
+                headers: json!({}),
+                body: Some("{}"),
+                chat_id: "chat-flags",
+                character_id: None,
+                generation_id: Some("gen-flags"),
+                adapter_kind: Some("openai-compatible"),
+                model: None,
+                model_label: None,
+                input_tokens: None,
+                output_tokens: None,
+                max_context: None,
+                kind: "main",
+                streaming: true,
+                decoupled_streaming: true,
+                escape_output: true,
+                timeout_ms: None,
+            },
+        )
+        .await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+        let job_id = res.job_id.unwrap();
+        let job = get_job(&state, &job_id).unwrap();
+        assert_eq!(job["streaming"], json!(true));
+        assert_eq!(job["decoupledStreaming"], json!(true));
+        assert_eq!(job["escapeOutput"], json!(true));
+        let listed = list_jobs(&state, "active").unwrap();
+        let listed_job = listed.iter().find(|j| j["id"] == job_id).expect("active list must include job");
+        assert_eq!(listed_job["decoupledStreaming"], json!(true));
+        assert_eq!(listed_job["escapeOutput"], json!(true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
