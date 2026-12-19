@@ -6,21 +6,24 @@ on:
       - 'v*'
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v6
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: pnpm
@@ -52,7 +55,7 @@ jobs:
           NODE_OPTIONS: '--max-old-space-size=4096'
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: app-build
           path: |
@@ -65,6 +68,8 @@ jobs:
 
   portable:
     needs: build
+    permissions:
+      contents: read
     env:
       NODE_VERSION: '24.24.0'
       CLOUDFLARED_VERSION: '2026.12.1'
@@ -87,21 +92,22 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           sparse-checkout: |
             scripts
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v6
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
 
       - name: Download build artifact
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: app-build
           path: portable/
@@ -137,37 +143,55 @@ jobs:
         shell: bash
         run: |
           if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [[ "$GITHUB_REF_NAME" == v* ]]; then
-            echo "version=${GITHUB_REF_NAME#v}" >> $GITHUB_OUTPUT
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           else
-            echo "version=$(node -e "console.log(require('./portable/package.json').version)")" >> $GITHUB_OUTPUT
+            echo "version=$(node -e "console.log(require('./portable/package.json').version)")" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Download Node.js binary (Windows)
         if: matrix.platform == 'win'
         shell: bash
         run: |
+          NODE_SHA256="97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc"
           mkdir -p portable/bin
           curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-win-x64.zip" -o node.zip
+          echo "${NODE_SHA256} *node.zip" | sha256sum -c -
           7z x -y node.zip "node-v${NODE_VERSION}-win-x64/node.exe"
           cp "node-v${NODE_VERSION}-win-x64/node.exe" portable/bin/node.exe
 
       - name: Download Node.js binary (Linux)
         if: matrix.platform == 'linux'
         shell: bash
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
         run: |
-          NODE_ARCH="${{ matrix.arch }}"
+          case "${MATRIX_ARCH}" in
+            x64)
+              NODE_SHA256="e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17"
+              ;;
+            arm64)
+              NODE_SHA256="1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31"
+              ;;
+            *)
+              echo "Unsupported architecture: ${MATRIX_ARCH}" >&2
+              exit 1
+              ;;
+          esac
           mkdir -p portable/bin
-          curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz" -o node.tar.xz
+          curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${MATRIX_ARCH}.tar.xz" -o node.tar.xz
+          echo "${NODE_SHA256}  node.tar.xz" | sha256sum -c -
           tar -xJf node.tar.xz
-          cp "node-v${NODE_VERSION}-linux-${NODE_ARCH}/bin/node" portable/bin/node
+          cp "node-v${NODE_VERSION}-linux-${MATRIX_ARCH}/bin/node" portable/bin/node
           chmod +x portable/bin/node
 
       - name: Download Node.js binary (macOS)
         if: matrix.platform == 'macos'
         shell: bash
         run: |
+          NODE_SHA256="a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14"
           mkdir -p portable/bin
           curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-darwin-arm64.tar.gz" -o node.tar.gz
+          echo "${NODE_SHA256}  node.tar.gz" | shasum -a 256 -c -
           tar -xzf node.tar.gz
           cp "node-v${NODE_VERSION}-darwin-arm64/bin/node" portable/bin/node
           chmod +x portable/bin/node
@@ -243,11 +267,11 @@ jobs:
           ICONSET="$(mktemp -d)/AppIcon.iconset"
           mkdir -p "$ICONSET"
           for size in 16 32 128 256 512; do
-            sips -z $size $size portable/dist/logo_512.png --out "$ICONSET/icon_${size}x${size}.png" >/dev/null 2>&1
+            sips -z "$size" "$size" portable/dist/logo_512.png --out "$ICONSET/icon_${size}x${size}.png" >/dev/null 2>&1
           done
           for size in 32 64 256 512; do
             half=$((size / 2))
-            sips -z $size $size portable/dist/logo_512.png --out "$ICONSET/icon_${half}x${half}@2x.png" >/dev/null 2>&1
+            sips -z "$size" "$size" portable/dist/logo_512.png --out "$ICONSET/icon_${half}x${half}@2x.png" >/dev/null 2>&1
           done
           cp "$ICONSET/icon_512x512.png" "$ICONSET/icon_512x512@2x.png"
           iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
@@ -278,9 +302,9 @@ jobs:
           cat > "$APP/Contents/MacOS/PocketRisu" << 'LAUNCHER'
           #!/bin/bash
           PORTABLE_DIR="$(cd "$(dirname "$0")/../../.." && pwd)"
-          cd "$PORTABLE_DIR"
+          cd "$PORTABLE_DIR" || exit 1
           PORT="${PORT:-6001}"
-          if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+          if [[ ! "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( PORT < 1 || PORT > 65535 )); then
               PORT=6001
           fi
           if [ ! -f "bin/node" ]; then
@@ -291,10 +315,10 @@ jobs:
           osascript - "$PORTABLE_DIR" "$PORT" << 'ENDSCRIPT'
           on run argv
               set portableDir to item 1 of argv
-              set portNum to item 2 of argv
+              set appPort to item 2 of argv
               tell application "Terminal"
                   activate
-                  do script "cd " & quoted form of portableDir & " && PORT=" & quoted form of portNum & " exec ./bin/node server/node/server.cjs"
+                  do script "cd " & quoted form of portableDir & " && PORT=" & quoted form of appPort & " exec ./bin/node server/node/server.cjs"
               end tell
           end run
           ENDSCRIPT
@@ -314,8 +338,12 @@ jobs:
           cat > portable/start.sh << 'EOF'
           #!/bin/bash
           SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-          cd "$SCRIPT_DIR"
+          cd "$SCRIPT_DIR" || exit 1
           PORT="${PORT:-6001}"
+          if [[ ! "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( PORT < 1 || PORT > 65535 )); then
+              PORT=6001
+          fi
+          export PORT
           if command -v xdg-open >/dev/null 2>&1; then
               xdg-open "http://localhost:$PORT" 2>/dev/null &
           elif command -v open >/dev/null 2>&1; then
@@ -326,7 +354,7 @@ jobs:
           cat > portable/update.sh << 'EOF'
           #!/bin/bash
           SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-          cd "$SCRIPT_DIR"
+          cd "$SCRIPT_DIR" || exit 1
           bin/node scripts/updater.cjs
           status=$?
           rm -rf .update-tmp 2>/dev/null || true
@@ -343,9 +371,11 @@ jobs:
       # node_modules; catches any server dependency the generator missed.
       - name: Smoke test server boot
         shell: bash
+        env:
+          MATRIX_PLATFORM: ${{ matrix.platform }}
         run: |
           cd portable
-          if [ "${{ matrix.platform }}" = "win" ]; then NODE=bin/node.exe; else NODE=bin/node; fi
+          if [ "$MATRIX_PLATFORM" = "win" ]; then NODE=bin/node.exe; else NODE=bin/node; fi
           PORT=6099 "./$NODE" server/node/server.cjs > smoke.log 2>&1 &
           SERVER_PID=$!
           OK=0
@@ -353,8 +383,8 @@ jobs:
             if curl -fsS -o /dev/null http://127.0.0.1:6099/ 2>/dev/null; then OK=1; break; fi
             sleep 1
           done
-          kill $SERVER_PID 2>/dev/null || true
-          wait $SERVER_PID 2>/dev/null || true
+          kill "$SERVER_PID" 2>/dev/null || true
+          wait "$SERVER_PID" 2>/dev/null || true
           if [ "$OK" != "1" ]; then
             echo "Server failed to respond on port 6099. Boot log:"
             cat smoke.log
@@ -394,9 +424,11 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+          MATRIX_ARCH: ${{ matrix.arch }}
         run: |
-          NAME="PocketRisu-v${VERSION}-${{ matrix.platform }}-${{ matrix.arch }}"
-          LEGACY_NAME="RisuAI-NodeOnly-v${VERSION}-${{ matrix.platform }}-${{ matrix.arch }}"
+          NAME="PocketRisu-v${VERSION}-${MATRIX_PLATFORM}-${MATRIX_ARCH}"
+          LEGACY_NAME="RisuAI-NodeOnly-v${VERSION}-${MATRIX_PLATFORM}-${MATRIX_ARCH}"
           mv portable "$NAME"
           tar -czf "${NAME}.tar.gz" "$NAME"
           rm -rf "$NAME"
@@ -406,7 +438,7 @@ jobs:
           cp "${NAME}.tar.gz" "${LEGACY_NAME}.tar.gz"
 
       - name: Upload portable artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: portable-${{ matrix.platform }}-${{ matrix.arch }}
           path: |
@@ -417,23 +449,26 @@ jobs:
   portable-android:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           sparse-checkout: |
             scripts
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v6
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
 
       - name: Download build artifact
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: app-build
           path: portable/
@@ -493,7 +528,7 @@ jobs:
           rm -rf "$NAME"
 
       - name: Upload Android ARM64 Node portable artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: portable-android-arm64
           path: PocketRisu-v*-android-arm64.tar.gz
@@ -501,6 +536,8 @@ jobs:
 
   rust-server:
     needs: build
+    permissions:
+      contents: read
     env:
       CLOUDFLARED_VERSION: '2026.12.1'
     strategy:
@@ -522,13 +559,15 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: server/rust -> target
 
@@ -536,7 +575,7 @@ jobs:
         run: cargo build --release --locked --manifest-path server/rust/Cargo.toml --workspace
 
       - name: Download build artifact
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: app-build
           path: app-build/
@@ -606,11 +645,13 @@ jobs:
 
       - name: Assemble Rust portable package
         shell: bash
+        env:
+          MATRIX_PLATFORM: ${{ matrix.platform }}
         run: |
           mkdir -p rust-portable
           cp -R app-build/dist rust-portable/dist
           cp app-build/package.json rust-portable/package.json
-          if [ "${{ matrix.platform }}" = "win" ]; then
+          if [ "$MATRIX_PLATFORM" = "win" ]; then
             cp server/rust/target/release/pocketrisu-server.exe rust-portable/
             cp server/rust/target/release/pocketrisu-backup.exe rust-portable/
             printf '@echo off\r\ncd /d "%%~dp0"\r\nif "%%PORT%%"=="" set PORT=16177\r\n"%%~dp0pocketrisu-server.exe" --port "%%PORT%%" --dist "%%~dp0dist" --save "%%~dp0save"\r\n' > rust-portable/start.bat
@@ -621,8 +662,11 @@ jobs:
             cat > rust-portable/start.sh << 'EOF'
           #!/bin/bash
           SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-          cd "$SCRIPT_DIR"
+          cd "$SCRIPT_DIR" || exit 1
           PORT="${PORT:-16177}"
+          if [[ ! "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( PORT < 1 || PORT > 65535 )); then
+              PORT=16177
+          fi
           exec ./pocketrisu-server --port "$PORT" --dist ./dist --save ./save
           EOF
             chmod +x rust-portable/start.sh
@@ -631,9 +675,11 @@ jobs:
 
       - name: Smoke test Rust server boot
         shell: bash
+        env:
+          MATRIX_PLATFORM: ${{ matrix.platform }}
         run: |
           cd rust-portable
-          if [ "${{ matrix.platform }}" = "win" ]; then BIN=./pocketrisu-server.exe; else BIN=./pocketrisu-server; fi
+          if [ "$MATRIX_PLATFORM" = "win" ]; then BIN=./pocketrisu-server.exe; else BIN=./pocketrisu-server; fi
           "$BIN" --port 6099 --dist ./dist --save ./save --no-tls > smoke.log 2>&1 &
           SERVER_PID=$!
           OK=0
@@ -646,8 +692,8 @@ jobs:
             fi
             sleep 1
           done
-          kill $SERVER_PID 2>/dev/null || true
-          wait $SERVER_PID 2>/dev/null || true
+          kill "$SERVER_PID" 2>/dev/null || true
+          wait "$SERVER_PID" 2>/dev/null || true
           if [ "$OK" != "1" ]; then
             echo "Rust server failed to respond on port 6099 (/healthz and /). Boot log:"
             cat smoke.log
@@ -678,14 +724,16 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+          MATRIX_ARCH: ${{ matrix.arch }}
         run: |
-          NAME="pocketrisu-server-v${VERSION}-${{ matrix.platform }}-${{ matrix.arch }}"
+          NAME="pocketrisu-server-v${VERSION}-${MATRIX_PLATFORM}-${MATRIX_ARCH}"
           mv rust-portable "$NAME"
           tar -czf "${NAME}.tar.gz" "$NAME"
           rm -rf "$NAME"
 
       - name: Upload Rust portable artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-server-${{ matrix.platform }}-${{ matrix.arch }}
           path: pocketrisu-server-v*
@@ -694,17 +742,21 @@ jobs:
   rust-server-android:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Rust toolchain (Android ARM64 target)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: aarch64-linux-android
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: server/rust -> target
           shared-key: android-arm64
@@ -752,7 +804,7 @@ jobs:
           done
 
       - name: Download build artifact
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: app-build
           path: app-build/
@@ -790,7 +842,7 @@ jobs:
           rm -rf "$NAME"
 
       - name: Upload Android ARM64 Rust portable artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-server-android-arm64
           path: pocketrisu-server-v*-android-arm64.tar.gz
@@ -804,13 +856,13 @@ jobs:
       contents: write
     steps:
       - name: Download all portable artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: portable-*
           merge-multiple: true
 
       - name: Download all Rust portable artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: rust-server-*
           merge-multiple: true
@@ -820,7 +872,7 @@ jobs:
         run: LC_ALL=C sha256sum PocketRisu-* pocketrisu-server-v* RisuAI-NodeOnly-* | sort -k2 > SHA256SUMS.txt
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ github.ref_name }}
           name: ${{ github.ref_name }}

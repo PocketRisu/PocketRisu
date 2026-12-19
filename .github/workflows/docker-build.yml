@@ -34,16 +34,19 @@ jobs:
     steps:
       - name: Lowercase image name
         id: lower
-        run: echo "image_name=${IMAGE_NAME,,}" >> $GITHUB_OUTPUT
+        shell: bash
+        run: echo "image_name=${IMAGE_NAME,,}" >> "$GITHUB_OUTPUT"
 
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to the Container registry
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -51,11 +54,14 @@ jobs:
 
       - name: Platform slug
         id: slug
-        run: echo "pair=$(echo '${{ matrix.platform }}' | tr '/' '-')" >> $GITHUB_OUTPUT
+        shell: bash
+        env:
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+        run: echo "pair=${MATRIX_PLATFORM//\//-}" >> "$GITHUB_OUTPUT"
 
       - name: Build and push by digest
         id: build
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: ${{ matrix.platform }}
@@ -64,13 +70,15 @@ jobs:
           cache-to: type=gha,scope=${{ steps.slug.outputs.pair }},mode=max
 
       - name: Export digest
+        shell: bash
+        env:
+          BUILD_DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           mkdir -p /tmp/digests
-          digest="${{ steps.build.outputs.digest }}"
-          touch "/tmp/digests/${digest#sha256:}"
+          touch "/tmp/digests/${BUILD_DIGEST#sha256:}"
 
       - name: Upload digest
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: digest-${{ steps.slug.outputs.pair }}
           path: /tmp/digests/*
@@ -87,20 +95,21 @@ jobs:
     steps:
       - name: Lowercase image name
         id: lower
-        run: echo "image_name=${IMAGE_NAME,,}" >> $GITHUB_OUTPUT
+        shell: bash
+        run: echo "image_name=${IMAGE_NAME,,}" >> "$GITHUB_OUTPUT"
 
       - name: Download digests
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: /tmp/digests
           pattern: digest-*
           merge-multiple: true
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to the Container registry
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -138,6 +147,7 @@ jobs:
           IS_TAG: ${{ steps.version.outputs.is_tag }}
           IS_PRERELEASE: ${{ steps.version.outputs.is_prerelease }}
         run: |
+          shopt -s nullglob
           IMAGE="${REGISTRY}/${IMAGE_NAME_LOWER}"
           tags=()
           if [[ "$IS_TAG" == "true" ]]; then
@@ -148,14 +158,21 @@ jobs:
           else
             tags+=(-t "${IMAGE}:${VERSION}")
           fi
-          docker buildx imagetools create "${tags[@]}" \
-            $(printf "${IMAGE}@sha256:%s " *)
+          sources=()
+          for digest in *; do
+            sources+=("${IMAGE}@sha256:${digest}")
+          done
+          if (( ${#sources[@]} == 0 )); then
+            echo "No digest files found in /tmp/digests" >&2
+            exit 1
+          fi
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
 
       # Dual publish to legacy GHCR path for v1.5.x Docker users
       # (ghcr.io/mrbart3885/risuai-nodeonly). Only runs on the upstream repo.
       - name: Log in to legacy GHCR
         if: github.repository == 'PocketRisu/PocketRisu'
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: mrbart3885
@@ -172,6 +189,7 @@ jobs:
           IS_TAG: ${{ steps.version.outputs.is_tag }}
           IS_PRERELEASE: ${{ steps.version.outputs.is_prerelease }}
         run: |
+          shopt -s nullglob
           NEW="${REGISTRY}/${IMAGE_NAME_LOWER}"
           LEGACY="${REGISTRY}/mrbart3885/risuai-nodeonly"
           tags=()
@@ -183,8 +201,15 @@ jobs:
           else
             tags+=(-t "${LEGACY}:${VERSION}")
           fi
-          docker buildx imagetools create "${tags[@]}" \
-            $(printf "${NEW}@sha256:%s " *)
+          sources=()
+          for digest in *; do
+            sources+=("${NEW}@sha256:${digest}")
+          done
+          if (( ${#sources[@]} == 0 )); then
+            echo "No digest files found in /tmp/digests" >&2
+            exit 1
+          fi
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
 
   build-rust:
     strategy:
@@ -203,16 +228,19 @@ jobs:
     steps:
       - name: Lowercase image name
         id: lower
-        run: echo "image_name=${IMAGE_NAME,,}" >> $GITHUB_OUTPUT
+        shell: bash
+        run: echo "image_name=${IMAGE_NAME,,}" >> "$GITHUB_OUTPUT"
 
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to the Container registry
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -220,11 +248,14 @@ jobs:
 
       - name: Platform slug
         id: slug
-        run: echo "pair=$(echo '${{ matrix.platform }}' | tr '/' '-')" >> $GITHUB_OUTPUT
+        shell: bash
+        env:
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+        run: echo "pair=${MATRIX_PLATFORM//\//-}" >> "$GITHUB_OUTPUT"
 
       - name: Build and push Rust server image by digest
         id: build
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ./Dockerfile.rust
@@ -234,13 +265,15 @@ jobs:
           cache-to: type=gha,scope=rust-${{ steps.slug.outputs.pair }},mode=max
 
       - name: Export digest
+        shell: bash
+        env:
+          BUILD_DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           mkdir -p /tmp/rust-digests
-          digest="${{ steps.build.outputs.digest }}"
-          touch "/tmp/rust-digests/${digest#sha256:}"
+          touch "/tmp/rust-digests/${BUILD_DIGEST#sha256:}"
 
       - name: Upload Rust digest
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-digest-${{ steps.slug.outputs.pair }}
           path: /tmp/rust-digests/*
@@ -257,20 +290,21 @@ jobs:
     steps:
       - name: Lowercase image name
         id: lower
-        run: echo "image_name=${IMAGE_NAME,,}" >> $GITHUB_OUTPUT
+        shell: bash
+        run: echo "image_name=${IMAGE_NAME,,}" >> "$GITHUB_OUTPUT"
 
       - name: Download Rust digests
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: /tmp/rust-digests
           pattern: rust-digest-*
           merge-multiple: true
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to the Container registry
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -308,6 +342,7 @@ jobs:
           IS_TAG: ${{ steps.version.outputs.is_tag }}
           IS_PRERELEASE: ${{ steps.version.outputs.is_prerelease }}
         run: |
+          shopt -s nullglob
           IMAGE="${REGISTRY}/${IMAGE_NAME_LOWER}"
           tags=()
           if [[ "$IS_TAG" == "true" ]]; then
@@ -318,8 +353,15 @@ jobs:
           else
             tags+=(-t "${IMAGE}:${VERSION}-rust")
           fi
-          docker buildx imagetools create "${tags[@]}" \
-            $(printf "${IMAGE}@sha256:%s " *)
+          sources=()
+          for digest in *; do
+            sources+=("${IMAGE}@sha256:${digest}")
+          done
+          if (( ${#sources[@]} == 0 )); then
+            echo "No digest files found in /tmp/rust-digests" >&2
+            exit 1
+          fi
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
 
   cleanup-old-images:
     needs: [merge, merge-rust]
@@ -329,7 +371,7 @@ jobs:
       packages: write
     steps:
       - name: Delete orphaned untagged versions
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             const owner = context.repo.owner;
