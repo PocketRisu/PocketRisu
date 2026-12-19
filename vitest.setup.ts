@@ -1,4 +1,21 @@
-import { vi } from 'vitest'
+import { afterAll, vi } from 'vitest'
+
+// Capture real setTimeout before any test replaces globals with fake timers.
+const nativeSetTimeout = globalThis.setTimeout.bind(globalThis)
+
+// bits-ui's body-scroll-lock schedules a 24ms window.setTimeout(resetBodyStyle)
+// on dialog unmount; if a test file ends before it fires, happy-dom tears down
+// `document` first and the dangling callback throws ReferenceError.
+afterAll(async () => {
+  if (typeof document === 'undefined') return
+  if (vi.isFakeTimers()) {
+    await vi.runOnlyPendingTimersAsync()
+    return
+  }
+  await new Promise<void>((resolve) => {
+    nativeSetTimeout(resolve, 40)
+  })
+})
 
 // Suppress warning
 vi.mock(import('katex'), () => ({}))
