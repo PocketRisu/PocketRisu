@@ -55,8 +55,9 @@ test('previewBody skips risuEscape and afterRequest replacers', async () => {
             'model',
         )
         expect(response.type).toBe('success')
+        expect(typeof response.result).toBe('string')
         expect(response.result).toBe(previewJson)
-        expect(JSON.parse(response.result)).toEqual({ url: 'https://api.example.com', body: { ok: true } })
+        expect(JSON.parse(response.result as string)).toEqual({ url: 'https://api.example.com', body: { ok: true } })
         expect(after).not.toHaveBeenCalled()
     } finally {
         pluginV2.replacerafterRequest.delete(after)
