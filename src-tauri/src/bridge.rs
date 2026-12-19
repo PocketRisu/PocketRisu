@@ -378,13 +378,16 @@ fn build_ws_connector(ca_pem: Option<&[u8]>) -> Result<Option<WsConnector>, Stri
             );
         }
     }
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|err| format!("Failed to configure WebSocket TLS protocol versions: {err}"))?
-    .with_root_certificates(root_store)
-    .with_no_client_auth();
+    // rustls 0.23.48 deprecated `ring::default_provider()` in favor of `aws-lc-rs`,
+    // but src-tauri stays on `ring` alongside reqwest 0.12 / tokio-tungstenite 0.26
+    // and Android cross-compilation builds.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|err| format!("Failed to configure WebSocket TLS protocol versions: {err}"))?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
     Ok(Some(WsConnector::Rustls(Arc::new(config))))
 }
 

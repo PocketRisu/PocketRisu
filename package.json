@@ -107,7 +107,7 @@
     "@sveltejs/vite-plugin-svelte": "^7.0.0",
     "@swc/core": "1.5.7",
     "@tailwindcss/typography": "^0.5.19",
-    "@tauri-apps/cli": "^2.13.0",
+    "@tauri-apps/cli": "^2.13.1",
     "@tsconfig/svelte": "^5.0.6",
     "@types/diff": "^6.0.0",
     "@types/libsodium-wrappers-sumo": "^0.7.8",
