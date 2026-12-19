@@ -169,4 +169,55 @@ describe('openAI requestOpenAI getTranStream fixes', () => {
         const finalText = await readLastChunkText(res.result as ReadableStream<{ [key: string]: string }>)
         expect(finalText).toBe('<Thoughts>\nStep 1\n</Thoughts>\n')
     })
+
+    test('deepSeekThinkingOutput extracts think tags and handles large unclosed content linearly without ReDoS', async () => {
+        const normalSse = sseStreamFromChunks([
+            'data: {"choices":[{"index":0,"delta":{"content":"<think>chain of thought</think>Final answer"}}]}\n\n' +
+            'data: [DONE]\n\n',
+        ])
+        mocks.fetchNative.mockResolvedValueOnce(new Response(normalSse, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' },
+        }))
+
+        const normalRes = await requestOpenAI(makeArg({
+            modelInfo: {
+                id: 'deepseek-r1',
+                internalID: 'deepseek-r1',
+                format: LLMFormat.OpenAICompatible,
+                flags: [LLMFlags.deepSeekThinkingOutput],
+                parameters: [],
+            },
+        }))
+        expect(normalRes.type).toBe('streaming')
+        expect(await readLastChunkText(normalRes.result as ReadableStream<{ [key: string]: string }>)).toBe(
+            '<Thoughts>\nchain of thought\n</Thoughts>\nFinal answer'
+        )
+
+        const largeUnclosed = 'x'.repeat(60_000)
+        const adversarialSse = sseStreamFromChunks([
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: largeUnclosed } }] })}\n\n` +
+            'data: [DONE]\n\n',
+        ])
+        mocks.fetchNative.mockResolvedValueOnce(new Response(adversarialSse, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' },
+        }))
+
+        const t0 = performance.now()
+        const advRes = await requestOpenAI(makeArg({
+            modelInfo: {
+                id: 'deepseek-r1',
+                internalID: 'deepseek-r1',
+                format: LLMFormat.OpenAICompatible,
+                flags: [LLMFlags.deepSeekThinkingOutput],
+                parameters: [],
+            },
+        }))
+        expect(advRes.type).toBe('streaming')
+        const advText = await readLastChunkText(advRes.result as ReadableStream<{ [key: string]: string }>)
+        const elapsed = performance.now() - t0
+        expect(advText).toBe(largeUnclosed)
+        expect(elapsed).toBeLessThan(500)
+    })
 })

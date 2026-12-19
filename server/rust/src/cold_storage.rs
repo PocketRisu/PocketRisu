@@ -69,10 +69,18 @@ pub struct ColdBackupEntry {
 }
 
 pub fn parse_cold_storage_json_buffer(buffer: &[u8], allow_plain_json: bool) -> Result<ParsedEntry, String> {
-    let mut decoder = GzDecoder::new(buffer).take((COLD_STORAGE_MAX_GUNZIP_BYTES + 1) as u64);
+    parse_cold_storage_json_buffer_with_limit(buffer, allow_plain_json, COLD_STORAGE_MAX_GUNZIP_BYTES)
+}
+
+fn parse_cold_storage_json_buffer_with_limit(
+    buffer: &[u8],
+    allow_plain_json: bool,
+    max_gunzip_bytes: usize,
+) -> Result<ParsedEntry, String> {
+    let mut decoder = GzDecoder::new(buffer).take((max_gunzip_bytes + 1) as u64);
     let mut out = Vec::new();
     if decoder.read_to_end(&mut out).is_ok() {
-        if out.len() > COLD_STORAGE_MAX_GUNZIP_BYTES {
+        if out.len() > max_gunzip_bytes {
             return Err("cold storage payload exceeds size limit".into());
         }
         return serde_json::from_slice(&out)
@@ -83,7 +91,7 @@ pub fn parse_cold_storage_json_buffer(buffer: &[u8], allow_plain_json: bool) -> 
     if !allow_plain_json {
         return Err("gunzip failed".into());
     }
-    if buffer.len() > COLD_STORAGE_MAX_GUNZIP_BYTES {
+    if buffer.len() > max_gunzip_bytes {
         return Err("cold storage payload exceeds size limit".into());
     }
     serde_json::from_slice(buffer)
@@ -137,14 +145,13 @@ pub fn read_cold_storage_json_entry(
     let Some(value) = value else { return Ok(None) };
     let allow_plain = allow_plain_json_fallback || storage_key != canonical_key;
     let parsed = parse_cold_storage_json_buffer(&value, allow_plain)?;
-    if migrate_legacy
-        && (storage_key != canonical_key || parsed.format != "gzip")
-        && db
+    if migrate_legacy && (storage_key != canonical_key || parsed.format != "gzip") {
+        let migrated = db
             .kv_set(&canonical_key, &encode_cold_storage_canonical_buffer(&parsed.cold_data))
-            .is_ok()
-        && storage_key != canonical_key
-    {
-        let _ = db.kv_del(&storage_key);
+            .is_ok();
+        if migrated && storage_key != canonical_key {
+            let _ = db.kv_del(&storage_key);
+        }
     }
     Ok(Some(ColdStorageEntry {
         cold_data: parsed.cold_data,
@@ -363,5 +370,17 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert!(read_cold_plugin_item(&db, "k1").unwrap().is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_cold_storage_rejects_oversized_gzip_without_unbounded_read() {
+        let huge_json = format!("{{\"pad\":\"{}\"}}", "a".repeat(64 * 1024));
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all_bytes(huge_json.as_bytes());
+        let compressed = encoder.finish().unwrap();
+        let err = parse_cold_storage_json_buffer_with_limit(&compressed, true, 1024)
+            .err()
+            .expect("oversized gzip must be rejected");
+        assert!(err.contains("size limit"), "unexpected error: {err}");
     }
 }

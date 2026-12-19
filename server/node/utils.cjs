@@ -333,7 +333,12 @@ class RisuSaveDecoder {
                     case RisuSaveType.ROOT: {
                         const rootData = JSON.parse(this.blocks[key].content);
                         for (const rootKey in rootData) {
-                            if (!db[rootKey] && !rootKey.startsWith('__')) {
+                            if (Object.hasOwn(rootData, rootKey)
+                                && !db[rootKey]
+                                && !rootKey.startsWith('__')
+                                && rootKey !== '__proto__'
+                                && rootKey !== 'constructor'
+                                && rootKey !== 'prototype') {
                                 db[rootKey] = rootData[rootKey];
                             }
                         }
@@ -749,14 +754,18 @@ function isSafeIdentifier(value, { maxLength = 128 } = {}) {
         && /^[a-zA-Z0-9_-]+$/.test(value);
 }
 
+const MAX_REAL_ANCESTOR_HOPS = 256;
+
 function resolveRealAncestorPath(targetPath) {
     let cur = path.resolve(targetPath);
     const tail = [];
+    let hops = 0;
     while (!fsSync.existsSync(cur)) {
         const parent = path.dirname(cur);
-        if (parent === cur) break;
+        if (parent === cur || hops >= MAX_REAL_ANCESTOR_HOPS) break;
         tail.unshift(path.basename(cur));
         cur = parent;
+        hops += 1;
     }
     try {
         cur = fsSync.realpathSync(cur);
@@ -779,11 +788,13 @@ function resolveRealAncestorWithinRoot(rootDir, targetPath) {
     }
     let cur = anchored;
     const tail = [];
+    let hops = 0;
     while (cur !== resolvedRoot && cur.startsWith(rootPrefix) && !fsSync.existsSync(cur)) {
         const parent = path.dirname(cur);
-        if (parent === cur) break;
+        if (parent === cur || hops >= MAX_REAL_ANCESTOR_HOPS) break;
         tail.unshift(path.basename(cur));
         cur = parent;
+        hops += 1;
     }
     if (cur === resolvedRoot) {
         cur = resolveRealAncestorPath(resolvedRoot);

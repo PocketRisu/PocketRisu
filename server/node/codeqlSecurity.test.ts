@@ -441,4 +441,37 @@ describe('CodeQL security regressions (Node backend)', () => {
       expect(elapsedMs).toBeLessThan(100)
     })
   })
+
+  describe('RisuSaveDecoder root prototype guard & ancestor traversal depth bound', () => {
+    it('strips prototype pollution keys from ROOT blocks in RisuSaveDecoder', async () => {
+      const payload = Buffer.from(
+        '{"ok":1,"__proto__":{"p":1},"constructor":{"c":1},"prototype":{"pr":1}}',
+        'utf-8',
+      )
+      const name = Buffer.from('root', 'utf-8')
+      const header = Buffer.from('RISUSAVE\0', 'utf-8')
+      const lenBuf = Buffer.alloc(4)
+      lenBuf.writeUInt32LE(payload.length, 0)
+      const raw = Buffer.concat([header, Buffer.from([1, 0, name.length]), name, lenBuf, payload])
+
+      const decoded = await utils.decodeRisuSave(raw)
+      expect(decoded.ok).toBe(1)
+      expect(Object.hasOwn(decoded, '__proto__')).toBe(false)
+      expect(Object.hasOwn(decoded, 'constructor')).toBe(false)
+      expect(Object.hasOwn(decoded, 'prototype')).toBe(false)
+      expect(({} as any).p).toBeUndefined()
+    })
+
+    it('bounds ancestor traversal hops on deep nonexistent paths', () => {
+      const root = os.tmpdir()
+      const deep = path.join(root, ...Array.from({ length: 300 }, (_, i) => `d${i}`))
+      const resolved = utils.resolveRealAncestorPath(deep)
+      expect(typeof resolved).toBe('string')
+      expect(resolved.endsWith(path.join('d298', 'd299'))).toBe(true)
+
+      const within = utils.resolveRealAncestorWithinRoot(root, deep)
+      expect(typeof within).toBe('string')
+      expect(within?.endsWith(path.join('d298', 'd299'))).toBe(true)
+    })
+  })
 })
