@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { get } from 'svelte/store'
 import { mount, tick, unmount } from 'svelte'
 import AlertComp from './AlertComp.svelte'
@@ -31,9 +31,17 @@ function footerConfirmButton() {
     return buttons[buttons.length - 1] as HTMLButtonElement
 }
 
+beforeEach(() => {
+    vi.useFakeTimers()
+})
+
 afterEach(async () => {
     alertStore.set({ type: 'none', msg: '' })
     await Promise.all(mounted.splice(0).map((component) => unmount(component as never)))
+    // bits-ui's body-scroll-lock schedules a 24ms cleanup setTimeout on unmount;
+    // flush it before happy-dom tears down `document`.
+    await vi.runOnlyPendingTimersAsync()
+    vi.useRealTimers()
     document.body.removeAttribute('style')
     document.body.replaceChildren()
 })
