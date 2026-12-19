@@ -683,11 +683,12 @@ pub fn collect_export_entries(
     }
     let skip_inlay = settings_only || target_upstream;
     if !skip_inlay {
-        for entry in inlay::list_inlay_files(&state.save_dir) {
+        let inlay_dir = state.inlay_dir();
+        for entry in inlay::list_inlay_files(&inlay_dir) {
             let size = std::fs::metadata(&entry.file_path).map(|m| m.len()).unwrap_or(0);
             let backup_name = format!("inlay/{}.{}", entry.id, entry.ext);
             entries.push(ExportEntry { kind: EntryKind::File(entry.file_path), backup_name: backup_name.clone(), sort_key: format!("inlay/{}", entry.id), size });
-            if let Some(sidecar) = inlay::inlay_sidecar_path(&state.save_dir, &entry.id) {
+            if let Some(sidecar) = inlay::inlay_sidecar_path(&inlay_dir, &entry.id) {
                 if let Ok(stat) = std::fs::metadata(&sidecar) {
                     entries.push(ExportEntry { kind: EntryKind::File(sidecar), backup_name: format!("inlay_sidecar/{}", entry.id), sort_key: format!("inlay_sidecar/{}", entry.id), size: stat.len() });
                 }
@@ -962,7 +963,7 @@ pub async fn import_backup_from_source_with_options(
             .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Database flush failed: {e}"), "BACKUP_DB"))?
             .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, err, "BACKUP_DB"))?;
     }
-    let inlay_dir = inlay::inlay_dir(&state.save_dir);
+    let inlay_dir = state.inlay_dir();
     let stage_id = uuid::Uuid::new_v4();
     let staging_root = inlay_dir.join(format!(".import-staging-{stage_id}"));
     let stage_prefix = format!("__import_stage/{stage_id}/");
@@ -978,7 +979,7 @@ pub async fn import_backup_from_source_with_options(
         let pre_import_snapshot = state_worker.db.create_backup_and_rotate(true).ok().flatten();
         state_worker.db.set_pre_import_snapshot(pre_import_snapshot);
         let _ = std::fs::create_dir_all(&inlay_dir);
-        let old_inlay_ids: Vec<String> = inlay::list_inlay_files(&state_worker.save_dir).into_iter().map(|f| f.id).collect();
+        let old_inlay_ids: Vec<String> = inlay::list_inlay_files(&inlay_dir).into_iter().map(|f| f.id).collect();
 
         let mut encrypted_marker = false;
         let mut assets_restored: usize = 0;
@@ -1179,12 +1180,12 @@ pub async fn import_backup_from_source_with_options(
         invalidate_db_cache(&state_worker);
         state_worker.session_lock.revoke_all();
 
-        let staged_inlay_dir = inlay::inlay_dir(&staging_root);
+        let staged_inlay_dir = staging_root.clone();
         if staged_inlay_dir.exists() {
             let prev_files: Vec<(String, PathBuf, Option<String>)> = imported_inlay_ids
                 .iter()
                 .filter_map(|id| {
-                    let path = inlay::resolve_inlay_file_path(&state_worker.save_dir, id)?;
+                    let path = inlay::resolve_inlay_file_path(&inlay_dir, id)?;
                     let old_version = std::fs::metadata(&path).ok().map(|stat| {
                         inlay::inlay_source_version(
                             stat.modified()
@@ -1216,7 +1217,7 @@ pub async fn import_backup_from_source_with_options(
             }
             for (id, prev_path, old_version) in prev_files {
                 if let Some(version) = old_version {
-                    if let Some(thumb) = inlay::inlay_thumb_path(&state_worker.save_dir, &id, &version) {
+                    if let Some(thumb) = inlay::inlay_thumb_path(&inlay_dir, &id, &version) {
                         let _ = std::fs::remove_file(thumb);
                     }
                 }
@@ -1229,7 +1230,7 @@ pub async fn import_backup_from_source_with_options(
         // Drop inlay files the backup did not bring.
         for id in &old_inlay_ids {
             if !imported_inlay_ids.contains(id) {
-                inlay::delete_inlay_file(&state_worker.save_dir, id);
+                inlay::delete_inlay_file(&inlay_dir, id);
             }
         }
         // fail-import-swap-preload.cjs: the swap after the commit can fail.
@@ -1343,6 +1344,7 @@ pub async fn prepare_import_route(State(state): State<Arc<AppState>>, headers: H
         state.import_in_progress.load(std::sync::atomic::Ordering::Acquire)
             || state.inlay_compress.load(std::sync::atomic::Ordering::Acquire)
             || state.server_backup_in_progress.load(std::sync::atomic::Ordering::Acquire)
+            || state.inlay_path_change_in_progress.load(std::sync::atomic::Ordering::Acquire)
     };
     if busy() {
         return (StatusCode::CONFLICT, Json(json!({ "error": "Another import or backup operation is already in progress" }))).into_response();
@@ -1377,7 +1379,17 @@ pub async fn prepare_import_route(State(state): State<Arc<AppState>>, headers: H
     if size > 0 {
         let required = size.saturating_mul(BACKUP_DISK_HEADROOM);
         let save_dir = state.save_dir.clone();
-        match tokio::task::spawn_blocking(move || check_disk_space(&save_dir, required)).await {
+        let inlay_dir = state.inlay_dir();
+        match tokio::task::spawn_blocking(move || {
+            let save_check = check_disk_space(&save_dir, required);
+            if !save_check.0 {
+                return save_check;
+            }
+            if !crate::path_guard::same_filesystem(&save_dir, &inlay_dir) {
+                return check_disk_space(&inlay_dir, required);
+            }
+            save_check
+        }).await {
             Ok((ok, available)) if !ok => {
                 return (
                     StatusCode::INSUFFICIENT_STORAGE,
@@ -1419,6 +1431,7 @@ pub async fn import_route(State(state): State<Arc<AppState>>, headers: HeaderMap
     };
     if state.inlay_compress.load(std::sync::atomic::Ordering::Acquire)
         || state.server_backup_in_progress.load(std::sync::atomic::Ordering::Acquire)
+        || state.inlay_path_change_in_progress.load(std::sync::atomic::Ordering::Acquire)
     {
         return (StatusCode::CONFLICT, Json(json!({ "error": "Another import or backup operation is already in progress" }))).into_response();
     }
@@ -1432,6 +1445,7 @@ pub async fn import_route(State(state): State<Arc<AppState>>, headers: HeaderMap
     let import_flag = ImportFlag(state.clone());
     if state.inlay_compress.load(std::sync::atomic::Ordering::Acquire)
         || state.server_backup_in_progress.load(std::sync::atomic::Ordering::Acquire)
+        || state.inlay_path_change_in_progress.load(std::sync::atomic::Ordering::Acquire)
     {
         return (StatusCode::CONFLICT, Json(json!({ "error": "Another import or backup operation is already in progress" }))).into_response();
     }
@@ -1665,7 +1679,8 @@ mod tests {
         std::fs::create_dir_all(&save_dir).unwrap();
         let db = Arc::new(crate::db::open_db(&save_dir).unwrap());
         let state = AppState::new(db, save_dir.clone(), None);
-        inlay::write_inlay_file(&save_dir, "keep-1", "png", b"live-png", None).unwrap();
+        let inlay_dir = inlay::default_inlay_dir(&save_dir);
+        inlay::write_inlay_file(&inlay_dir, "keep-1", "png", b"live-png", None).unwrap();
 
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
@@ -1688,9 +1703,9 @@ mod tests {
             assert_eq!(err2.code, "BACKUP_TRUNCATED");
         });
 
-        let live = inlay::read_inlay_file(&save_dir, "keep-1").unwrap();
+        let live = inlay::read_inlay_file(&inlay_dir, "keep-1").unwrap();
         assert_eq!(live.buffer, b"live-png");
-        let stray_staging = std::fs::read_dir(inlay::inlay_dir(&save_dir))
+        let stray_staging = std::fs::read_dir(&inlay_dir)
             .unwrap()
             .flatten()
             .any(|e| e.file_name().to_string_lossy().starts_with(".import-staging-"));

@@ -69,7 +69,8 @@ async fn async_main(config: pocketrisu_server::routes::Config) {
     {
         let state_migrate = state.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            pocketrisu_server::inlay::migrate_inlays_to_filesystem(&state_migrate.db, &state_migrate.save_dir);
+            let inlay_dir = state_migrate.inlay_dir();
+            pocketrisu_server::inlay::migrate_inlays_to_filesystem(&state_migrate.db, &inlay_dir);
         })
         .await;
     }
@@ -145,10 +146,14 @@ async fn async_main(config: pocketrisu_server::routes::Config) {
     // server.cjs: give an in-flight backup import up to 10s to land before
     // flushing, and never flush over a half-applied import.
     let import_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while state.import_in_progress.load(std::sync::atomic::Ordering::Acquire) && std::time::Instant::now() < import_deadline {
+    while (state.import_in_progress.load(std::sync::atomic::Ordering::Acquire)
+        || state.inlay_path_change_in_progress.load(std::sync::atomic::Ordering::Acquire))
+        && std::time::Instant::now() < import_deadline
+    {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    let import_still_running = state.import_in_progress.load(std::sync::atomic::Ordering::Acquire);
+    let import_still_running = state.import_in_progress.load(std::sync::atomic::Ordering::Acquire)
+        || state.inlay_path_change_in_progress.load(std::sync::atomic::Ordering::Acquire);
     if import_still_running {
         eprintln!("[Shutdown] backup import still running; skipping pending-db flush");
     }

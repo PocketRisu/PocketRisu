@@ -2631,6 +2631,18 @@ export const languageEnglish = {
     protonImportCharxModuleHint: "The file name ends in .module.charx, so it is a module exported as a .charx.",
     comfyWorkflow: "Workflow (API)",
     comfyWorkflowInvalidJson: "Invalid workflow file. It must be a valid JSON.",
+    inlayPathLabel: "Inlay assets stored at",
+    inlayPathDefault: "Default location",
+    inlayPathChange: "Change",
+    inlayPathReset: "Reset to default",
+    inlayPathDialog: "Change inlay asset location",
+    inlayPathDialogDesc: "Absolute path to the folder where inlay images and media are stored. Moving inlays to another drive frees space on the main save drive.",
+    inlayPathInputLabel: "Absolute path",
+    inlayPathMigrateToggle: "Move existing inlay files to the new folder",
+    inlayPathMigrateToggleDesc: "Copies existing inlay assets to the new folder and removes them from the old folder after verification.",
+    inlayPathSuccess: "Inlay asset location updated.",
+    inlayPathSuccessMigrated: (count: number) => `Inlay asset location updated (${count} files moved).`,
+    inlayPathFailed: "Failed to update inlay asset location",
 } satisfies I18nTranslation;
 
 type I18nTranslationFunction = (...args: any[]) => string;

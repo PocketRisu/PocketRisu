@@ -1622,6 +1622,7 @@ impl RisuAccountImport {
             if app_state.import_in_progress.load(Ordering::Acquire)
                 || app_state.server_backup_in_progress.load(Ordering::Acquire)
                 || app_state.inlay_compress.load(Ordering::Acquire)
+                || app_state.inlay_path_change_in_progress.load(Ordering::Acquire)
             {
                 return Err(AccountError::new("Another import or backup operation is already in progress", "ACCOUNT_IMPORT_BUSY", 409));
             }
@@ -1706,7 +1707,10 @@ impl RisuAccountImport {
         }
 
         let state = self.state.get().unwrap().clone();
-        if state.inlay_compress.load(Ordering::Acquire) || state.server_backup_in_progress.load(Ordering::Acquire) {
+        if state.inlay_compress.load(Ordering::Acquire)
+            || state.server_backup_in_progress.load(Ordering::Acquire)
+            || state.inlay_path_change_in_progress.load(Ordering::Acquire)
+        {
             return Err(AccountError::new("Another import or backup operation is already in progress", "ACCOUNT_IMPORT_BUSY", 409));
         }
         if state
@@ -1717,7 +1721,10 @@ impl RisuAccountImport {
             return Err(AccountError::new("Another import is already in progress", "ACCOUNT_IMPORT_BUSY", 409));
         }
         let _import_flag = AccountImportFlag(state.clone());
-        if state.inlay_compress.load(Ordering::Acquire) || state.server_backup_in_progress.load(Ordering::Acquire) {
+        if state.inlay_compress.load(Ordering::Acquire)
+            || state.server_backup_in_progress.load(Ordering::Acquire)
+            || state.inlay_path_change_in_progress.load(Ordering::Acquire)
+        {
             return Err(AccountError::new("Another import or backup operation is already in progress", "ACCOUNT_IMPORT_BUSY", 409));
         }
         let disk = backups::check_disk_space(&state.save_dir, total_bytes.saturating_mul(backups::BACKUP_DISK_HEADROOM));

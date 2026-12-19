@@ -31,6 +31,7 @@ use crate::manifests::{self, Activate, Descriptor};
 use crate::model_jobs;
 use crate::msgpack;
 use crate::patch::clone_patch_snapshot;
+use crate::path_guard;
 use crate::plugin_storage::{PluginKvOp, PluginStorage};
 use crate::risu_account;
 use crate::risu_save::{
@@ -161,6 +162,8 @@ pub const DB_BLOB_KEY: &str = "database/database.bin";
 pub const DB_BACKUP_PREFIX: &str = "database/dbbackup-";
 const BOOT_REMINDER_KEY: &str = "config/boot-backup-reminder";
 const BACKUP_PATH_CONFIG_KEY: &str = "config/server-backup-path";
+const INLAY_PATH_CONFIG_KEY: &str = "config/inlay-dir-path";
+const INLAY_PATH_MARKER_FILE: &str = "__inlay_path";
 const SNAPSHOT_LIMIT_COUNT_KEY: &str = "config/snapshot-max-count";
 const SNAPSHOT_LIMIT_BYTES_KEY: &str = "config/snapshot-max-bytes";
 const SNAPSHOT_LIMIT_DEFAULT_COUNT: i64 = 20;
@@ -303,8 +306,18 @@ fn import_gate(state: &AppState) -> Option<Response> {
     if state.import_in_progress.load(Ordering::Acquire) {
         return Some(err_json(StatusCode::CONFLICT, "Another import is already in progress"));
     }
-    if state.inlay_compress.load(Ordering::Acquire) || state.server_backup_in_progress.load(Ordering::Acquire) {
+    if state.inlay_compress.load(Ordering::Acquire)
+        || state.server_backup_in_progress.load(Ordering::Acquire)
+        || state.inlay_path_change_in_progress.load(Ordering::Acquire)
+    {
         return Some(err_json(StatusCode::CONFLICT, "Another import or backup operation is already in progress"));
+    }
+    None
+}
+
+fn inlay_path_change_gate(state: &AppState) -> Option<Response> {
+    if state.inlay_path_change_in_progress.load(Ordering::Acquire) {
+        return Some(err_json(StatusCode::CONFLICT, "Inlay storage path change is in progress"));
     }
     None
 }
@@ -317,7 +330,10 @@ impl Drop for RouteImportFlag {
 }
 
 fn try_acquire_import_flag(state: &Arc<AppState>) -> Result<RouteImportFlag, Response> {
-    if state.inlay_compress.load(Ordering::Acquire) || state.server_backup_in_progress.load(Ordering::Acquire) {
+    if state.inlay_compress.load(Ordering::Acquire)
+        || state.server_backup_in_progress.load(Ordering::Acquire)
+        || state.inlay_path_change_in_progress.load(Ordering::Acquire)
+    {
         return Err(err_json(StatusCode::CONFLICT, "Another import or backup operation is already in progress"));
     }
     if state
@@ -327,7 +343,10 @@ fn try_acquire_import_flag(state: &Arc<AppState>) -> Result<RouteImportFlag, Res
     {
         return Err(err_json(StatusCode::CONFLICT, "Another import is already in progress"));
     }
-    if state.inlay_compress.load(Ordering::Acquire) || state.server_backup_in_progress.load(Ordering::Acquire) {
+    if state.inlay_compress.load(Ordering::Acquire)
+        || state.server_backup_in_progress.load(Ordering::Acquire)
+        || state.inlay_path_change_in_progress.load(Ordering::Acquire)
+    {
         state.import_in_progress.store(false, Ordering::Release);
         return Err(err_json(StatusCode::CONFLICT, "Another import or backup operation is already in progress"));
     }
@@ -342,7 +361,10 @@ impl Drop for InlayCompressGuard {
 }
 
 fn try_acquire_inlay_compress(state: &Arc<AppState>) -> Result<InlayCompressGuard, Response> {
-    if state.import_in_progress.load(Ordering::Acquire) || state.server_backup_in_progress.load(Ordering::Acquire) {
+    if state.import_in_progress.load(Ordering::Acquire)
+        || state.server_backup_in_progress.load(Ordering::Acquire)
+        || state.inlay_path_change_in_progress.load(Ordering::Acquire)
+    {
         return Err(err_json(StatusCode::CONFLICT, "Inlay compression, backup, or import is already in progress"));
     }
     if state
@@ -352,11 +374,45 @@ fn try_acquire_inlay_compress(state: &Arc<AppState>) -> Result<InlayCompressGuar
     {
         return Err(err_json(StatusCode::CONFLICT, "Inlay compression or import is already in progress"));
     }
-    if state.import_in_progress.load(Ordering::Acquire) || state.server_backup_in_progress.load(Ordering::Acquire) {
+    if state.import_in_progress.load(Ordering::Acquire)
+        || state.server_backup_in_progress.load(Ordering::Acquire)
+        || state.inlay_path_change_in_progress.load(Ordering::Acquire)
+    {
         state.inlay_compress.store(false, Ordering::Release);
         return Err(err_json(StatusCode::CONFLICT, "Inlay compression, backup, or import is already in progress"));
     }
     Ok(InlayCompressGuard(state.clone()))
+}
+
+struct InlayPathChangeGuard(Arc<AppState>);
+impl Drop for InlayPathChangeGuard {
+    fn drop(&mut self) {
+        self.0.inlay_path_change_in_progress.store(false, Ordering::Release);
+    }
+}
+
+fn try_acquire_inlay_path_change(state: &Arc<AppState>) -> Result<InlayPathChangeGuard, Response> {
+    if state.import_in_progress.load(Ordering::Acquire)
+        || state.inlay_compress.load(Ordering::Acquire)
+        || state.server_backup_in_progress.load(Ordering::Acquire)
+    {
+        return Err(err_json(StatusCode::CONFLICT, "Another import, compression, or backup operation is already in progress"));
+    }
+    if state
+        .inlay_path_change_in_progress
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err(err_json(StatusCode::CONFLICT, "Inlay storage path change is already in progress"));
+    }
+    if state.import_in_progress.load(Ordering::Acquire)
+        || state.inlay_compress.load(Ordering::Acquire)
+        || state.server_backup_in_progress.load(Ordering::Acquire)
+    {
+        state.inlay_path_change_in_progress.store(false, Ordering::Release);
+        return Err(err_json(StatusCode::CONFLICT, "Another import, compression, or backup operation is already in progress"));
+    }
+    Ok(InlayPathChangeGuard(state.clone()))
 }
 
 fn query_param_i64(q: &Value, name: &str) -> Option<i64> {
@@ -806,34 +862,8 @@ fn stat_mtime_ms(path: &std::path::Path) -> Option<f64> {
         .map(|d| d.as_millis() as f64)
 }
 
-fn same_device(a: &std::path::Path, b: &std::path::Path) -> Option<bool> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let ma = std::fs::metadata(a).ok()?;
-        let mb = std::fs::metadata(b).ok()?;
-        Some(ma.dev() == mb.dev())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (a, b);
-        None
-    }
-}
-
 fn sum_inlay_fs_bytes(state: &AppState) -> u64 {
-    let mut total = 0u64;
-    for entry in inlay::list_inlay_files(&state.save_dir) {
-        if let Ok(st) = std::fs::metadata(&entry.file_path) {
-            total = total.saturating_add(st.len());
-        }
-        if let Some(sidecar) = inlay::inlay_sidecar_path(&state.save_dir, &entry.id) {
-            if let Ok(st) = std::fs::metadata(&sidecar) {
-                total = total.saturating_add(st.len());
-            }
-        }
-    }
-    total
+    inlay::directory_inlay_bytes(&state.inlay_dir())
 }
 
 fn estimate_server_backup_size_with(
@@ -1697,9 +1727,12 @@ async fn asset_handler(State(state): State<Arc<AppState>>, headers: HeaderMap, P
     }
     let if_none = headers.get("if-none-match").and_then(|v| v.to_str().ok()).map(str::to_string);
     if let Some(id) = key.strip_prefix("inlay/") {
-        let save_dir = state.save_dir.clone();
+        if let Some(resp) = inlay_path_change_gate(&state) {
+            return resp;
+        }
+        let inlay_dir = state.inlay_dir();
         let id = id.to_string();
-        let file = tokio::task::spawn_blocking(move || inlay::read_inlay_file(&save_dir, &id)).await.ok().flatten();
+        let file = tokio::task::spawn_blocking(move || inlay::read_inlay_file(&inlay_dir, &id)).await.ok().flatten();
         let Some(file) = file else { return none_store() };
         let etag = file.mtime_ms.to_string();
         // Node compares the quoted ETag (server.cjs:4437-4438).
@@ -1717,17 +1750,21 @@ async fn asset_handler(State(state): State<Arc<AppState>>, headers: HeaderMap, P
         return res;
     }
     if let Some(id) = key.strip_prefix("inlay_thumb/") {
+        if let Some(resp) = inlay_path_change_gate(&state) {
+            return resp;
+        }
         let id = id.to_string();
-        let save_dir = state.save_dir.clone();
+        let inlay_dir = state.inlay_dir();
+        let inlay_dir_check = inlay_dir.clone();
         let id_check = id.clone();
         let pre = tokio::task::spawn_blocking(move || {
-            let sidecar = inlay::read_inlay_sidecar(&save_dir, &id_check)?;
+            let sidecar = inlay::read_inlay_sidecar(&inlay_dir_check, &id_check)?;
             if sidecar.r#type != "image"
                 || !matches!(sidecar.ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
             {
                 return None;
             }
-            let path = inlay::resolve_inlay_file_path(&save_dir, &id_check)?;
+            let path = inlay::resolve_inlay_file_path(&inlay_dir_check, &id_check)?;
             Some(format!("thumb-{}", stat_mtime_ms(&path).unwrap_or(0.0) as u64))
         })
         .await
@@ -1740,8 +1777,7 @@ async fn asset_handler(State(state): State<Arc<AppState>>, headers: HeaderMap, P
         let Ok(_thumb_permit) = state.inlay_thumb_semaphore.clone().acquire_owned().await else {
             return err_json(StatusCode::SERVICE_UNAVAILABLE, "Server shutting down");
         };
-        let save_dir = state.save_dir.clone();
-        let built = tokio::task::spawn_blocking(move || inlay::ensure_inlay_thumb(&save_dir, &id, 320))
+        let built = tokio::task::spawn_blocking(move || inlay::ensure_inlay_thumb(&inlay_dir, &id, 320))
             .await
             .ok()
             .flatten();
@@ -1858,13 +1894,20 @@ async fn read_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
             Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
         };
     }
+    if key.starts_with("inlay/") || key.starts_with("inlay_info/") {
+        if let Some(resp) = inlay_path_change_gate(&state) {
+            return resp;
+        }
+    }
     let state2 = state.clone();
     let value = tokio::task::spawn_blocking(move || {
         if key.starts_with("inlay/") {
-            inlay::read_inlay_asset_payload(&state2.db, &state2.save_dir, key.strip_prefix("inlay/").unwrap())
+            let inlay_dir = state2.inlay_dir();
+            inlay::read_inlay_asset_payload(&state2.db, &inlay_dir, key.strip_prefix("inlay/").unwrap())
                 .or_else(|| state2.db.kv_get(&key))
         } else if key.starts_with("inlay_info/") {
-            inlay::read_inlay_info_payload(&state2.db, &state2.save_dir, key.strip_prefix("inlay_info/").unwrap())
+            let inlay_dir = state2.inlay_dir();
+            inlay::read_inlay_info_payload(&state2.db, &inlay_dir, key.strip_prefix("inlay_info/").unwrap())
                 .or_else(|| state2.db.kv_get(&key))
         } else {
             state2.db.kv_get(&key)
@@ -1938,7 +1981,8 @@ async fn write_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
                 "height": parsed.get("height"),
                 "width": parsed.get("width"),
             });
-            if inlay::write_inlay_file(&state2.save_dir, &id, &ext, &buffer, Some(&info)).is_err() {
+            let inlay_dir = state2.inlay_dir();
+            if inlay::write_inlay_file(&inlay_dir, &id, &ext, &buffer, Some(&info)).is_err() {
                 return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Failed to write inlay file");
             }
             let _ = state2.db.kv_del(&key);
@@ -1962,7 +2006,8 @@ async fn write_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
             let Ok(parsed) = serde_json::from_slice::<Value>(&content) else {
                 return err_json(StatusCode::BAD_REQUEST, "Invalid inlay info payload");
             };
-            if inlay::write_inlay_sidecar(&state2.save_dir, &id, &parsed).is_err() {
+            let inlay_dir = state2.inlay_dir();
+            if inlay::write_inlay_sidecar(&inlay_dir, &id, &parsed).is_err() {
                 return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Failed to write inlay metadata");
             }
             let _ = state2.db.kv_del(&key);
@@ -2482,14 +2527,16 @@ async fn remove_route(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
                 invalidate_db_cache(&state2);
             }
             if let Some(id) = key.strip_prefix("inlay/") {
-                inlay::delete_inlay_file(&state2.save_dir, id);
+                let inlay_dir = state2.inlay_dir();
+                inlay::delete_inlay_file(&inlay_dir, id);
                 let _ = state2.db.kv_del(&key);
                 let _ = state2.db.kv_del(&format!("inlay_thumb/{id}"));
                 let _ = state2.db.kv_del(&format!("inlay_info/{id}"));
                 return;
             }
             if let Some(id) = key.strip_prefix("inlay_info/") {
-                if let Some(sidecar) = inlay::inlay_sidecar_path(&state2.save_dir, id) {
+                let inlay_dir = state2.inlay_dir();
+                if let Some(sidecar) = inlay::inlay_sidecar_path(&inlay_dir, id) {
                     let _ = std::fs::remove_file(sidecar);
                 }
             }
@@ -2517,10 +2564,16 @@ async fn list_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         return auth_resp(fail);
     }
     let key_prefix = headers.get("key-prefix").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    if key_prefix == "inlay/" {
+        if let Some(resp) = inlay_path_change_gate(&state) {
+            return resp;
+        }
+    }
     let state2 = state.clone();
     match tokio::task::spawn_blocking(move || {
         if key_prefix == "inlay/" {
-            let mut keys: Vec<String> = inlay::list_inlay_files(&state2.save_dir).into_iter().map(|entry| format!("inlay/{}", entry.id)).collect();
+            let inlay_dir = state2.inlay_dir();
+            let mut keys: Vec<String> = inlay::list_inlay_files(&inlay_dir).into_iter().map(|entry| format!("inlay/{}", entry.id)).collect();
             let mut seen: HashSet<String> = keys.iter().cloned().collect();
             for key in state2.db.kv_list("inlay/").unwrap_or_default() {
                 if seen.insert(key.clone()) {
@@ -3144,12 +3197,18 @@ async fn bulk_read_route(State(state): State<Arc<AppState>>, headers: HeaderMap,
         .iter()
         .filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string))
         .collect();
+    if keys.iter().any(|k| k.starts_with("inlay_info/")) {
+        if let Some(resp) = inlay_path_change_gate(&state) {
+            return resp;
+        }
+    }
     let accepts_binary = headers.get("accept").and_then(|v| v.to_str().ok()).unwrap_or("").contains("application/octet-stream");
     let state2 = state.clone();
     let work = tokio::task::spawn_blocking(move || -> Result<Response, Response> {
+        let inlay_dir = state2.inlay_dir();
         let resolve = |key: &str| -> Option<Vec<u8>> {
             let mut value = if key.starts_with("inlay_info/") {
-                inlay::read_inlay_info_payload(&state2.db, &state2.save_dir, key.strip_prefix("inlay_info/").unwrap())
+                inlay::read_inlay_info_payload(&state2.db, &inlay_dir, key.strip_prefix("inlay_info/").unwrap())
             } else {
                 None
             };
@@ -3417,9 +3476,12 @@ fn compute_asset_sweep(state: &AppState, include_assets: bool, asset_grace_ms: u
     })
 }
 
-async fn db_stats_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+async fn db_stats_route(State(state): State<Arc<AppState>>, remote: httpx::MaybeConnectInfo, headers: HeaderMap) -> Response {
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
+    }
+    if auth::rate_limit(&state, "db-stats", remote.0, 60, 60_000).is_some() {
+        return err_json(StatusCode::TOO_MANY_REQUESTS, "Too many requests");
     }
     let bdir0 = backups_dir(&state).await;
     let state2 = state.clone();
@@ -3496,9 +3558,12 @@ async fn db_stats_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         let disk = json!({ "free": free, "total": total });
         let bdir = bdir0;
         let (bfree, btotal) = disk_free_stat(&bdir);
-        let same_as_save_dir = bdir == state.backups_dir
-            || same_device(dir, &bdir).unwrap_or_else(|| bdir == *dir);
+        let same_as_save_dir = path_guard::same_filesystem(dir, &bdir);
         let backup_disk = json!({ "free": bfree, "total": btotal, "path": bdir.to_string_lossy(), "sameAsSaveDir": same_as_save_dir });
+        let idir = state.inlay_dir();
+        let (ifree, itotal) = disk_free_stat(&idir);
+        let inlay_same_as_save_dir = path_guard::same_filesystem(dir, &idir);
+        let inlay_disk = json!({ "free": ifree, "total": itotal, "path": idir.to_string_lossy(), "sameAsSaveDir": inlay_same_as_save_dir });
         let mut file_backups = json!({ "count": 0, "totalSize": 0, "oldest": null, "newest": null });
         if let Ok(entries) = std::fs::read_dir(&bdir) {
             let mut count = 0;
@@ -3571,6 +3636,7 @@ async fn db_stats_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
             "files": files,
             "disk": disk,
             "backupDisk": backup_disk,
+            "inlayDisk": inlay_disk,
             "sqlite": {
                 "pageSize": page_size,
                 "pageCount": page_count,
@@ -4190,55 +4256,6 @@ async fn backup_server_path_get_route(State(state): State<Arc<AppState>>, header
     Json(json!({ "path": dir.to_string_lossy(), "default": state.backups_dir.to_string_lossy(), "isDefault": dir == state.backups_dir })).into_response()
 }
 
-fn normalize_lexical(path: &std::path::Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            std::path::Component::ParentDir => {
-                if matches!(out.components().next_back(), Some(std::path::Component::Normal(_))) {
-                    out.pop();
-                } else if !path.is_absolute() {
-                    out.push(comp);
-                }
-            }
-            std::path::Component::CurDir => {}
-            _ => out.push(comp),
-        }
-    }
-    out
-}
-
-fn resolve_real_ancestor_path(path: &std::path::Path) -> PathBuf {
-    let normalized = normalize_lexical(path);
-    let mut cur = normalized.as_path();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while !cur.exists() {
-        let Some(name) = cur.file_name() else { break };
-        let Some(parent) = cur.parent() else { break };
-        tail.push(name.to_os_string());
-        cur = parent;
-    }
-    let mut resolved = std::fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
-    for seg in tail.into_iter().rev() {
-        resolved.push(seg);
-    }
-    resolved
-}
-
-pub(crate) fn is_managed_backup_path(cwd: &std::path::Path, target: &std::path::Path) -> bool {
-    let cwd_real = resolve_real_ancestor_path(cwd);
-    let target_real = resolve_real_ancestor_path(target);
-    match target_real.strip_prefix(&cwd_real) {
-        Ok(rel) => {
-            let first = rel.components().next().map(|c| c.as_os_str().to_string_lossy().into_owned());
-            first
-                .map(|f| matches!(f.as_str(), "server" | "dist" | "scripts" | "bin" | "node_modules" | ".update-tmp" | "save"))
-                .unwrap_or(true)
-        }
-        Err(_) => false,
-    }
-}
-
 async fn backup_server_path_put_route(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Json<Value>) -> Response {
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
@@ -4248,6 +4265,9 @@ async fn backup_server_path_put_route(State(state): State<Arc<AppState>>, header
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
+    if let Some(resp) = import_gate(&state) {
+        return resp;
+    }
     let next = body.get("path").and_then(|v| v.as_str()).map(str::trim).unwrap_or("").to_string();
     if next.is_empty() {
         return err_json(StatusCode::BAD_REQUEST, "Path required");
@@ -4257,16 +4277,22 @@ async fn backup_server_path_put_route(State(state): State<Arc<AppState>>, header
     let work = tokio::task::spawn_blocking(move || -> Result<(PathBuf, String), Response> {
         let cwd = std::env::current_dir().unwrap_or_else(|_| state2.save_dir.clone());
         let raw_path = std::path::Path::new(&next);
-        let resolved = normalize_lexical(&if raw_path.is_absolute() {
+        let resolved = path_guard::normalize_lexical(&if raw_path.is_absolute() {
             raw_path.to_path_buf()
         } else {
             cwd.join(raw_path)
         });
         // server.cjs isManagedBackupPath: resolve deepest real ancestors against symlink/.. escapes.
-        if is_managed_backup_path(&cwd, &resolved) {
+        if path_guard::is_managed_backup_path(&cwd, &resolved) {
             return Err(err_json(
                 StatusCode::BAD_REQUEST,
                 "Backup path cannot be inside PocketRisu app files. Choose a separate folder such as data/backups.",
+            ));
+        }
+        if path_guard::paths_overlap(&resolved, &state2.inlay_dir()) {
+            return Err(err_json(
+                StatusCode::BAD_REQUEST,
+                "Backup path cannot overlap with the inlay asset storage directory.",
             ));
         }
         if resolved.exists() {
@@ -4295,6 +4321,206 @@ async fn backup_server_path_put_route(State(state): State<Arc<AppState>>, header
     *state.backups_dir_config.lock().await = Some(resolved_str);
     let dir = backups_dir(&state).await;
     Json(json!({ "path": dir.to_string_lossy(), "previous": previous.to_string_lossy(), "default": state.backups_dir.to_string_lossy(), "isDefault": dir == state.backups_dir })).into_response()
+}
+
+async fn inlay_path_get_route(State(state): State<Arc<AppState>>, remote: httpx::MaybeConnectInfo, headers: HeaderMap) -> Response {
+    if auth::rate_limit(&state, "inlay-path", remote.0, 30, 60_000).is_some() {
+        return err_json(StatusCode::TOO_MANY_REQUESTS, "Too many requests");
+    }
+    if let Err(fail) = auth::check_auth(&state, &headers, false) {
+        return auth_resp(fail);
+    }
+    let dir = state.inlay_dir();
+    let is_default = path_guard::same_real_path(&dir, &state.default_inlay_dir);
+    Json(json!({
+        "path": dir.to_string_lossy(),
+        "default": state.default_inlay_dir.to_string_lossy(),
+        "isDefault": is_default,
+    }))
+    .into_response()
+}
+
+async fn inlay_path_put_route(
+    State(state): State<Arc<AppState>>,
+    remote: httpx::MaybeConnectInfo,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    if auth::rate_limit(&state, "inlay-path", remote.0, 30, 60_000).is_some() {
+        return err_json(StatusCode::TOO_MANY_REQUESTS, "Too many requests");
+    }
+    if let Err(fail) = auth::check_auth(&state, &headers, false) {
+        return auth_resp(fail);
+    }
+    if !auth::is_same_host_browser_request(&headers, headers.get("host").and_then(|v| v.to_str().ok())) {
+        return err_json(StatusCode::FORBIDDEN, "Cross-origin request rejected");
+    }
+    let opts = CheckActiveSessionOpts {
+        allow_expired: false,
+        max_expired_age_ms: None,
+        changes_data: true,
+        allow_during_import: false,
+        replaces_data: false,
+    };
+    let _session_guard = match auth::check_active_session(&state, &headers, opts) {
+        Ok(auth) => auth,
+        Err(fail) => return auth_resp(fail),
+    };
+    let content = match read_body_limited(&headers, body, 64 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(resp) => return resp,
+    };
+    let Ok(parsed) = serde_json::from_slice::<Value>(&content) else {
+        return err_json(StatusCode::BAD_REQUEST, "Invalid JSON body");
+    };
+    let Some(obj) = parsed.as_object() else {
+        return err_json(StatusCode::BAD_REQUEST, "Request body must be a JSON object");
+    };
+    let Some(raw_path_str) = obj.get("path").and_then(|v| v.as_str()) else {
+        return err_json(StatusCode::BAD_REQUEST, "Path must be a non-empty string");
+    };
+    if path_guard::has_unsafe_path_chars(raw_path_str) {
+        return err_json(StatusCode::BAD_REQUEST, "Path contains invalid characters or traversal segments");
+    }
+    let next = raw_path_str.trim().to_string();
+    if next.is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "Path required");
+    }
+    let migrate = match obj.get("migrate") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return err_json(StatusCode::BAD_REQUEST, "migrate must be a boolean"),
+    };
+    let _path_guard = match try_acquire_inlay_path_change(&state) {
+        Ok(guard) => guard,
+        Err(resp) => return resp,
+    };
+    let active_backup_dir = backups_dir(&state).await;
+    let previous = state.inlay_dir();
+    let state2 = state.clone();
+    let previous_bg = previous.clone();
+    let work = tokio::task::spawn_blocking(move || -> Result<(PathBuf, bool, usize, usize), Response> {
+        if path_guard::has_unsafe_path_chars(&next) {
+            return Err(err_json(StatusCode::BAD_REQUEST, "Path contains invalid characters or traversal segments"));
+        }
+        let raw_path = std::path::Path::new(&next);
+        if !raw_path.is_absolute() {
+            return Err(err_json(StatusCode::BAD_REQUEST, "Inlay path must be an absolute path"));
+        }
+        let resolved = path_guard::normalize_lexical(raw_path);
+        if let Ok(meta) = std::fs::symlink_metadata(&resolved) {
+            if meta.file_type().is_symlink() {
+                return Err(err_json(StatusCode::BAD_REQUEST, "Inlay path cannot be a symbolic link"));
+            }
+            if !meta.is_dir() {
+                return Err(err_json(StatusCode::BAD_REQUEST, "Path is not a directory"));
+            }
+        }
+        let cwd = std::env::current_dir().unwrap_or_else(|_| state2.save_dir.clone());
+        let is_default = path_guard::same_real_path(&resolved, &state2.default_inlay_dir);
+        if !is_default && path_guard::is_managed_inlay_path(&cwd, &resolved, &state2.default_inlay_dir) {
+            return Err(err_json(
+                StatusCode::BAD_REQUEST,
+                "Inlay path cannot be inside PocketRisu app files or save/ (except the default save/inlays folder).",
+            ));
+        }
+        if !is_default && path_guard::is_restricted_system_dir(&resolved) {
+            return Err(err_json(
+                StatusCode::BAD_REQUEST,
+                "Inlay path cannot be inside a restricted system directory.",
+            ));
+        }
+        if path_guard::paths_overlap(&resolved, &active_backup_dir) {
+            return Err(err_json(
+                StatusCode::BAD_REQUEST,
+                "Inlay path cannot overlap with the server backup directory.",
+            ));
+        }
+        let same_as_previous = path_guard::same_real_path(&resolved, &previous_bg);
+        if !same_as_previous && path_guard::paths_overlap(&resolved, &previous_bg) {
+            return Err(err_json(
+                StatusCode::BAD_REQUEST,
+                "Inlay path cannot be inside or contain the current inlay storage directory.",
+            ));
+        }
+        if std::fs::create_dir_all(&resolved).is_err() {
+            return Err(err_json(StatusCode::BAD_REQUEST, "Path is not writable"));
+        }
+        let probe = resolved.join(format!(".risu-write-probe-{}-{:x}", now_ms(), rand::random::<u32>()));
+        if std::fs::write(&probe, "").and_then(|_| std::fs::remove_file(&probe)).is_err() {
+            return Err(err_json(StatusCode::BAD_REQUEST, "Path is not writable"));
+        }
+
+        let mut migrated = 0usize;
+        let mut skipped = 0usize;
+        let mut sources_to_cleanup: Vec<PathBuf> = Vec::new();
+        if !same_as_previous && migrate {
+            let needed = inlay::directory_inlay_bytes(&previous_bg);
+            if needed > 0 {
+                let required = needed.saturating_add(needed / 20);
+                let (free, _) = disk_free_stat(&resolved);
+                if free.map(|f| f < 0 || (f as u64) < required).unwrap_or(false) {
+                    return Err(err_json(
+                        StatusCode::INSUFFICIENT_STORAGE,
+                        "Insufficient disk space at the destination inlay directory",
+                    ));
+                }
+            }
+            match inlay::copy_inlay_directory(&previous_bg, &resolved) {
+                Ok((m, s, srcs)) => {
+                    migrated = m;
+                    skipped = s;
+                    sources_to_cleanup = srcs;
+                }
+                Err(err) => {
+                    return Err(err_json(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("Failed to migrate inlay files: {err}"),
+                    ));
+                }
+            }
+        }
+        let _ = std::fs::write(resolved.join(".migrated_to_fs"), format!("{}", now_ms()).as_bytes());
+        let resolved_str = resolved.to_string_lossy().to_string();
+        if is_default {
+            if let Err(err) = state2.db.kv_del(INLAY_PATH_CONFIG_KEY) {
+                return Err(err_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("Failed to clear inlay path config: {err}"),
+                ));
+            }
+            let _ = std::fs::remove_file(state2.save_dir.join(INLAY_PATH_MARKER_FILE));
+        } else {
+            if let Err(err) = state2.db.kv_set(INLAY_PATH_CONFIG_KEY, resolved_str.as_bytes()) {
+                return Err(err_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("Failed to persist inlay path config: {err}"),
+                ));
+            }
+            let _ = std::fs::write(state2.save_dir.join(INLAY_PATH_MARKER_FILE), resolved_str.as_bytes());
+        }
+        *state2.inlay_dir_config.write().unwrap_or_else(|e| e.into_inner()) = resolved.clone();
+        if !same_as_previous && migrate {
+            inlay::cleanup_migrated_inlay_source(&previous_bg, &sources_to_cleanup);
+        }
+        Ok((resolved, is_default, migrated, skipped))
+    })
+    .await;
+
+    let (resolved, is_default, migrated, skipped) = match work {
+        Ok(Ok(res)) => res,
+        Ok(Err(resp)) => return resp,
+        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
+    };
+    Json(json!({
+        "path": resolved.to_string_lossy(),
+        "previous": previous.to_string_lossy(),
+        "default": state.default_inlay_dir.to_string_lossy(),
+        "isDefault": is_default,
+        "migrated": migrated,
+        "skipped": skipped,
+    }))
+    .into_response()
 }
 
 async fn boot_reminder_get_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -4432,7 +4658,7 @@ async fn backup_server_save_route(State(state): State<Arc<AppState>>, headers: H
     }
     // server.cjs: a server backup must not snapshot a library that an inlay
     // compression pass is rewriting.
-    if state.inlay_compress.load(Ordering::Acquire) {
+    if state.inlay_compress.load(Ordering::Acquire) || state.inlay_path_change_in_progress.load(Ordering::Acquire) {
         return err_json(StatusCode::CONFLICT, "Another import or backup operation is already in progress");
     }
     if state
@@ -4443,7 +4669,10 @@ async fn backup_server_save_route(State(state): State<Arc<AppState>>, headers: H
         return err_json(StatusCode::CONFLICT, "Another server backup save is already in progress");
     }
     let server_backup_flag = ServerBackupFlag(state.clone());
-    if state.import_in_progress.load(Ordering::Acquire) || state.inlay_compress.load(Ordering::Acquire) {
+    if state.import_in_progress.load(Ordering::Acquire)
+        || state.inlay_compress.load(Ordering::Acquire)
+        || state.inlay_path_change_in_progress.load(Ordering::Acquire)
+    {
         return err_json(StatusCode::CONFLICT, "Another import or backup operation is already in progress");
     }
     let dir = backups_dir(&state).await;
@@ -4485,7 +4714,9 @@ async fn backup_server_save_route(State(state): State<Arc<AppState>>, headers: H
         let _ = tokio::task::spawn_blocking(move || {
             let _session_guard = session_guard;
             let _patch_guard = state2.patch_lock.blocking_lock();
-            if state2.import_in_progress.load(Ordering::Relaxed) {
+            if state2.import_in_progress.load(Ordering::Relaxed)
+                || state2.inlay_path_change_in_progress.load(Ordering::Relaxed)
+            {
                 let ndjson = |frame: Value| format!("{}\n", serde_json::to_string(&frame).unwrap());
                 let _ = tx.blocking_send(ndjson(json!({ "type": "error", "message": "Another import is already in progress" })));
                 return;
@@ -4908,8 +5139,9 @@ fn scan_hex_files_in_dir(dir: &std::path::Path) -> (usize, i64, bool) {
 
 fn finalize_hex_import(state: &AppState, imported: usize) -> Value {
     state.session_lock.revoke_all();
-    let _ = std::fs::remove_dir_all(inlay::inlay_dir(&state.save_dir));
-    inlay::migrate_inlays_to_filesystem(&state.db, &state.save_dir);
+    let idir = state.inlay_dir();
+    inlay::clear_inlay_directory_contents(&idir);
+    inlay::migrate_inlays_to_filesystem(&state.db, &idir);
     let marker = state.save_dir.join(".migrated_to_sqlite");
     let _ = std::fs::write(&marker, format!("{}", now_ms()));
     invalidate_db_cache(state);
@@ -5356,13 +5588,13 @@ async fn inlays_compress_route(State(state): State<Arc<AppState>>, headers: Head
     tokio::spawn(async move {
         let _session_guard = session_guard;
         let _compress_guard = compress_guard;
-        let save_dir_list = state2.save_dir.clone();
+        let inlay_dir_list = state2.inlay_dir();
         let image_files = tokio::task::spawn_blocking(move || {
-            inlay::list_inlay_files(&save_dir_list)
+            inlay::list_inlay_files(&inlay_dir_list)
                 .into_iter()
                 .filter(|entry| COMPRESS_IMAGE_EXTS.contains(&entry.ext.as_str()))
                 .filter(|entry| {
-                    inlay::read_inlay_sidecar(&save_dir_list, &entry.id)
+                    inlay::read_inlay_sidecar(&inlay_dir_list, &entry.id)
                         .map(|s| s.r#type == "image")
                         .unwrap_or(true)
                 })
@@ -5383,10 +5615,11 @@ async fn inlays_compress_route(State(state): State<Arc<AppState>>, headers: Head
                 if webp.is_empty() || (webp.len() as i64) >= original.len() as i64 {
                     return None;
                 }
-                let info = inlay::read_inlay_sidecar(&state_step.save_dir, &entry.id)
+                let inlay_dir = state_step.inlay_dir();
+                let info = inlay::read_inlay_sidecar(&inlay_dir, &entry.id)
                     .map(|s| json!({ "ext": "webp", "name": s.name, "type": s.r#type, "height": s.height, "width": s.width }))
                     .unwrap_or(json!({ "ext": "webp" }));
-                inlay::write_inlay_file(&state_step.save_dir, &entry.id, "webp", &webp, Some(&info)).ok()?;
+                inlay::write_inlay_file(&inlay_dir, &entry.id, "webp", &webp, Some(&info)).ok()?;
                 let _ = state_step.db.kv_del(&format!("inlay_thumb/{}", entry.id));
                 Some(original.len() as i64 - webp.len() as i64)
             })
@@ -6425,6 +6658,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/plugin-storage/all", routing::get(plugin_storage_all_route))
         .route("/api/inlays/references", routing::get(inlay_references_route))
         .route("/api/inlays/compress", routing::post(inlays_compress_route))
+        .route("/api/inlays/path", routing::get(inlay_path_get_route).put(inlay_path_put_route))
         .route("/api/asset-manifests/stats", routing::get(manifests_stats_route))
         .route("/api/asset-manifests/resolve", routing::post(manifests_resolve_route))
         .route("/api/asset-manifests/owner/{kind}/{owner_id}", routing::get(manifests_owner_get_route).patch(manifests_owner_patch_route))

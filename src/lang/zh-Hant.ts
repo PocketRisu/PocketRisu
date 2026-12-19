@@ -2612,6 +2612,18 @@ export const languageChineseTraditional = {
     "protonImportCharxModuleHint": "檔名以 .module.charx 結尾，這是以 .charx 格式匯出的模組。",
     "comfyWorkflow": "工作流程 (API)",
     "comfyWorkflowInvalidJson": "工作流程檔案無效，必須是有效的 JSON。",
+    "inlayPathLabel": "內嵌資產儲存位置",
+    "inlayPathDefault": "預設位置",
+    "inlayPathChange": "變更",
+    "inlayPathReset": "重設為預設值",
+    "inlayPathDialog": "變更內嵌資產儲存位置",
+    "inlayPathDialogDesc": "指定內嵌圖片與媒體檔案要儲存的資料夾絕對路徑。移至其他磁碟可釋放主儲存磁碟空間。",
+    "inlayPathInputLabel": "絕對路徑",
+    "inlayPathMigrateToggle": "將現有內嵌檔案移至新資料夾",
+    "inlayPathMigrateToggleDesc": "將現有內嵌資產複製並驗證至新資料夾後，從原資料夾清理。",
+    "inlayPathSuccess": "已更新內嵌資產儲存位置。",
+    "inlayPathSuccessMigrated": (count: number) => `已更新內嵌資產儲存位置（已移動 ${count} 個檔案）。`,
+    "inlayPathFailed": "無法更新內嵌資產儲存位置",
 } satisfies I18nTranslation;
 
 type I18nTranslationFunction = (...args: any[]) => string;

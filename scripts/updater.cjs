@@ -46,26 +46,34 @@ function getCurrentVersion() {
 // ROOT (e.g. <ROOT>/data/backups), the server writes the absolute path here so
 // the updater can preserve the top-level segment instead of wiping it.
 // Outside-ROOT paths return null (updater never touches them anyway).
-function getCustomBackupKeepEntry() {
-    const markerPath = path.join(ROOT, 'save', '__backup_path');
+function getCustomKeepEntryForMarker(markerFile, label, rootDir = ROOT) {
+    const markerPath = path.join(rootDir, 'save', markerFile);
     try {
         if (!fs.existsSync(markerPath)) return null;
         const raw = fs.readFileSync(markerPath, 'utf-8').trim();
         if (!raw) return null;
         const abs = path.resolve(raw);
-        const rel = path.relative(ROOT, abs);
+        const rel = path.relative(rootDir, abs);
         if (rel.startsWith('..') || path.isAbsolute(rel)) return null;
         if (!rel) {
-            error('Custom backup directory points at the PocketRisu app root. Move it to a separate folder before updating.');
+            error(`Custom ${label} directory points at the PocketRisu app root. Move it to a separate folder before updating.`);
         }
         const top = rel.split(path.sep)[0];
         if (MANAGED_BACKUP_PATH_ROOTS.has(top)) {
-            error(`Custom backup directory is inside PocketRisu app files (${rel}). Move it to a separate folder such as data/backups before updating.`);
+            error(`Custom ${label} directory is inside PocketRisu app files (${rel}). Move it to a separate folder such as data/${label}s before updating.`);
         }
         return top || null;
     } catch {
         return null;
     }
+}
+
+function getCustomBackupKeepEntry(rootDir = ROOT) {
+    return getCustomKeepEntryForMarker('__backup_path', 'backup', rootDir);
+}
+
+function getCustomInlayKeepEntry(rootDir = ROOT) {
+    return getCustomKeepEntryForMarker('__inlay_path', 'inlay', rootDir);
 }
 
 function readInstalledManifest() {
@@ -395,6 +403,11 @@ async function main() {
     if (customBackupKeep && !keep.has(customBackupKeep)) {
         log(`Preserving custom backup directory: ${customBackupKeep}/`);
         keep.add(customBackupKeep);
+    }
+    const customInlayKeep = getCustomInlayKeepEntry();
+    if (customInlayKeep && !keep.has(customInlayKeep)) {
+        log(`Preserving custom inlay directory: ${customInlayKeep}/`);
+        keep.add(customInlayKeep);
     }
     const newEntries = fs.readdirSync(extractedRoot);
     const oldManifest = readInstalledManifest();
