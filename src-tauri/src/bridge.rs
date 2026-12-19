@@ -326,7 +326,7 @@ fn build_ws_connector(ca_pem: Option<&[u8]>) -> Result<Option<WsConnector>, Stri
                     return Err("Custom CA PEM contains truncated certificate block".to_string());
                 };
                 let end_idx = begin_idx + end_rel + end_marker.len();
-                let cert = native_tls::Certificate::from_pem(pem_str[begin_idx..end_idx].as_bytes())
+                let cert = native_tls::Certificate::from_pem(&pem_str.as_bytes()[begin_idx..end_idx])
                     .map_err(|err| {
                         format!("Failed to parse custom CA certificate for WebSocket TLS: {err}")
                     })?;

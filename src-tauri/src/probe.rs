@@ -131,7 +131,7 @@ pub fn load_custom_ca_bundle(path: &Path) -> Result<CustomCaBundle, String> {
                     ));
                 };
                 let end_idx = begin_idx + end_rel + end_marker.len();
-                native_tls::Certificate::from_pem(pem_str[begin_idx..end_idx].as_bytes()).map_err(|err| {
+                native_tls::Certificate::from_pem(&pem_str.as_bytes()[begin_idx..end_idx]).map_err(|err| {
                     format!(
                         "Failed to parse PEM CA certificate '{}': {err}",
                         path.display()

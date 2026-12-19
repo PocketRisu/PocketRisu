@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount, tick, unmount } from 'svelte'
 import UpdatePopup from './UpdatePopup.svelte'
 import { updatePopupStore, selfUpdateProgressStore, type UpdateInfo } from 'src/ts/update'
@@ -22,11 +22,19 @@ async function mountPopup(info: UpdateInfo) {
     await tick()
 }
 
+beforeEach(() => {
+    vi.useFakeTimers()
+})
+
 afterEach(async () => {
     vi.restoreAllMocks()
     updatePopupStore.set(null)
     selfUpdateProgressStore.set(null)
     await Promise.all(mounted.splice(0).map((component) => unmount(component as never)))
+    // bits-ui's body-scroll-lock schedules a 24ms cleanup setTimeout on unmount;
+    // flush it before happy-dom tears down `document`.
+    await vi.runOnlyPendingTimersAsync()
+    vi.useRealTimers()
     document.body.removeAttribute('style')
     document.body.replaceChildren()
 })
