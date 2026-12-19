@@ -70,7 +70,7 @@
     "fflate": "^0.8.4",
     "highlight.js": "^11.13.0",
     "html-to-image": "^1.11.13",
-    "katex": "^0.16.27",
+    "katex": "^0.19.1",
     "lodash": "^4.18.1",
     "markdown-it": "^14.3.4",
     "mnemonist": "^0.40.3",
