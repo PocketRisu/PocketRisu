@@ -36,8 +36,8 @@ importers:
         specifier: 6.1.13
         version: 6.1.13
       wasm-vips:
-        specifier: 0.0.17
-        version: 0.0.17
+        specifier: 0.0.20
+        version: 0.0.20
       ws:
         specifier: 8.23.3
         version: 8.23.3
@@ -450,9 +450,9 @@ packages:
     resolution: {integrity: sha512-BNGbWLfd0eUPabhkXUVm0j8uuvREyTh5ovRa/dyow/BqAbZJyC+5fU+IzQOzmAKzYqYRAISoRhdQr3eIZ/PXqg==}
     engines: {node: '>= 0.8'}
 
-  wasm-vips@0.0.17:
-    resolution: {integrity: sha512-nhkqUNJDUymImoXGrVfImC4wzIFTb9KfBpAngb7dcEQNPP1gVTx4+WL3VVVDSXQpMsyeacsQDOx0+DM33Rpurg==}
-    engines: {node: '>=16.4.0'}
+  wasm-vips@0.0.20:
+    resolution: {integrity: sha512-d0fjl5JmMcVvSB6viiBalcNbcdiXnfImxUlCobMOqevcAWtoLo4l+KI27JKbR0Exd60HF+9wBBNTlC9AImHvfg==}
+    engines: {node: '>=17.0.0'}
 
   ws@8.23.3:
     resolution: {integrity: sha512-ezVYJPCegmCKBHT601xMRCmEkPIfkpOPwDjbAtrqG2JTYl5BlJgC5EUDoHRCq81oSMoqA0Tr0S4pns1xtL+PSg==}
@@ -908,6 +908,6 @@ snapshots:
 
   vary@1.1.2: {}
 
-  wasm-vips@0.0.17: {}
+  wasm-vips@0.0.20: {}
 
   ws@8.23.3: {}

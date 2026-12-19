@@ -12,7 +12,7 @@
     "fflate": "0.8.4",
     "msgpackr": "1.11.9",
     "node-html-parser": "6.1.13",
-    "wasm-vips": "0.0.17",
+    "wasm-vips": "0.0.20",
     "ws": "8.23.3"
   },
   "pnpm": {
