@@ -648,6 +648,7 @@ fn pinned_client_cache() -> &'static Mutex<PinnedClientCache> {
 }
 
 fn build_fresh_pinned_client(key: &PinnedClientKey) -> Result<reqwest::Client, reqwest::Error> {
+    crate::state::ensure_rustls_crypto_provider();
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .pool_idle_timeout(Some(PINNED_CLIENT_CACHE_TTL))

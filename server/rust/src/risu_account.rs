@@ -699,6 +699,7 @@ impl RisuAccountImport {
     fn http_client(&self) -> reqwest::Client {
         self.http
             .get_or_init(|| {
+                crate::state::ensure_rustls_crypto_provider();
                 reqwest::Client::builder()
                     .redirect(reqwest::redirect::Policy::none())
                     .build()

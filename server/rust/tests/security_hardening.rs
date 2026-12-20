@@ -968,6 +968,7 @@ impl SpawnedBinServer {
         let addr: SocketAddr = addr_str.parse().expect("parse socket addr");
         let base_url = format!("http://127.0.0.1:{}", addr.port());
 
+        pocketrisu_server::state::ensure_rustls_crypto_provider();
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -1683,6 +1684,7 @@ async fn model_jobs_rejects_traversal_ids_and_enforces_rate_limits() {
 
 #[tokio::test]
 async fn termux_notify_enforces_peer_loopback_rejects_forwarded_and_rate_limits() {
+    pocketrisu_server::state::ensure_rustls_crypto_provider();
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()

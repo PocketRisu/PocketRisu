@@ -477,8 +477,21 @@ fn open_model_jobs_conn(save_dir: &std::path::Path) -> Mutex<rusqlite::Connectio
     Mutex::new(conn)
 }
 
+/// Installs the `ring` rustls `CryptoProvider` as the process default if none is
+/// installed yet. Required because `reqwest` uses `rustls-no-provider` to reuse
+/// the existing `ring` dependency instead of pulling in `aws-lc-rs`.
+pub fn ensure_rustls_crypto_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        // rustls 0.23.48 marked ring::default_provider deprecated because ring
+        // lacks post-quantum key exchange; keep ring intentionally to avoid aws-lc-rs.
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+}
+
 impl AppState {
     pub fn new(db: SharedDb, save_dir: PathBuf, dist_dir: Option<PathBuf>) -> Arc<Self> {
+        ensure_rustls_crypto_provider();
         // server.cjs: default backups dir is <cwd>/backups, overridable by the
         // kv config key written by /api/backup/server/path.
         let default_backups_dir = std::env::current_dir().unwrap_or_else(|_| save_dir.clone()).join("backups");
@@ -862,5 +875,49 @@ mod tests {
         assert_eq!(from_time, from_ms);
         let re = regex::Regex::new(r"^\d{4}-\d{2}-\d{2}$").unwrap();
         assert!(re.is_match(&from_time), "unexpected day_key format: {from_time}");
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn reqwest_client_builder_succeeds_with_ring_provider() {
+        ensure_rustls_crypto_provider();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+
+        let default_client = reqwest::Client::builder().build();
+        assert!(default_client.is_ok(), "default reqwest client build failed: {:?}", default_client.err());
+
+        let no_redirect_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build();
+        assert!(
+            no_redirect_client.is_ok(),
+            "no-redirect reqwest client build failed: {:?}",
+            no_redirect_client.err()
+        );
+    }
+
+    #[test]
+    fn app_state_initializes_http_clients_without_panic() {
+        let dir = TempDir::new("prust-state-init");
+        let db = Arc::new(crate::db::open_db(&dir.0).unwrap());
+        let state = AppState::new(db, dir.0.clone(), None);
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+        assert!(state.client.get("https://127.0.0.1/").build().is_ok());
+        assert!(state.proxy_http.get("https://127.0.0.1/").build().is_ok());
     }
 }

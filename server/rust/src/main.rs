@@ -16,6 +16,7 @@ fn main() {
             std::process::exit(2);
         }
     };
+    pocketrisu_server::state::ensure_rustls_crypto_provider();
     if let Some(dist) = &config.dist {
         if let Err(err) = validate_dist_dir(dist) {
             eprintln!("invalid --dist directory: {err}");
