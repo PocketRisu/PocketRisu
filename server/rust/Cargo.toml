@@ -15,7 +15,7 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal
 tokio-stream = "0.1"
 tokio-util = "0.7"
 tower = { version = "0.5", default-features = false, features = ["util"] }
-tower-http = { version = "0.6", features = ["fs", "compression-gzip"] }
+tower-http = { version = "0.7", features = ["fs", "compression-gzip"] }
 futures = "0.3"
 futures-util = "0.3"
 bytes = "1"
