@@ -48,8 +48,8 @@ importers:
         specifier: ^3.8.1
         version: 3.8.1(@types/node@22.20.8)
       '@lucide/svelte':
-        specifier: ^0.562.0
-        version: 0.562.0(svelte@5.61.1)
+        specifier: ^1.89.0
+        version: 1.89.0(svelte@5.61.1)
       '@mlc-ai/web-llm':
         specifier: ^0.2.89
         version: 0.2.89
@@ -740,8 +740,8 @@ packages:
   '@lezer/lr@1.4.7':
     resolution: {integrity: sha512-wNIFWdSUfX9Jc6ePMzxSPVgTVB4EOfDIwLQLWASyiUdHKaMsiilj9bYiGkGQCKVodd0x6bgQCV207PILGFCF9Q==}
 
-  '@lucide/svelte@0.562.0':
-    resolution: {integrity: sha512-wDMULwtTFN2Sc/TFBm6gfuVCNb4Y5P9LDrwxNnUbV52+IEU7NXZmvxwXoz+vrrpad6Xupq+Hw5eUlqIHEGhouw==}
+  '@lucide/svelte@1.89.0':
+    resolution: {integrity: sha512-O1343lq1/N/Iwi8z43ceUpa/7ZatvZYJf7EZNfCgQKlQ4pDXjpsDnEScpQDkDT8zFWCGdCYu+sET1503f/5nAw==}
     peerDependencies:
       svelte: ^5
 
@@ -3205,7 +3205,7 @@ snapshots:
     dependencies:
       '@lezer/common': 1.5.0
 
-  '@lucide/svelte@0.562.0(svelte@5.61.1)':
+  '@lucide/svelte@1.89.0(svelte@5.61.1)':
     dependencies:
       svelte: 5.61.1
 

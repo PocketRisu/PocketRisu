@@ -39,7 +39,7 @@
     "@dqbd/tiktoken": "^1.0.22",
     "@huggingface/jinja": "^0.2.2",
     "@huggingface/transformers": "^3.8.1",
-    "@lucide/svelte": "^0.562.0",
+    "@lucide/svelte": "^1.89.0",
     "@mlc-ai/web-llm": "^0.2.89",
     "@mlc-ai/web-tokenizers": "^0.1.6",
     "@protontech/crypto": "2.2.0",
