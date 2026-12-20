@@ -32,7 +32,7 @@
     "test:rust": "cargo test --locked --manifest-path server/rust/Cargo.toml --workspace"
   },
   "dependencies": {
-    "@adobe/css-tools": "4.4.4",
+    "@adobe/css-tools": "5.0.0",
     "@aws-crypto/sha256-js": "^6.0.0",
     "@breezystack/lamejs": "^1.2.7",
     "@browsermt/bergamot-translator": "^0.4.9",

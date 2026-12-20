@@ -8,7 +8,7 @@ import { isNodeServer } from "src/ts/platform"
 import { getChatVar, setChatVar, getGlobalChatVar } from './chatVar.svelte';
 import { processScriptFull } from '../process/scripts';
 import { get } from 'svelte/store';
-import css, { type CssAtRuleAST } from '@adobe/css-tools'
+import css, { type CssAtRuleAST, type CssDeclarationAST } from '@adobe/css-tools'
 import { selectedCharID } from '../stores.svelte';
 import { calcString } from '../process/infunctions';
 import { findCharacterbyId, getPersonaPrompt, getUserIcon, getUserName, pickHashRand, replaceAsync} from '../util';
@@ -1351,39 +1351,62 @@ function encodeStyle(txt:string){
     })
 }
 
-function decodeStyleRule(rule:CssAtRuleAST){
-    if(rule.type === 'rule'){
-        if(rule.selectors){
-            for(let i=0;i<rule.selectors.length;i++){
-                let slt:string = rule.selectors[i]
-                if(slt){
-
-                    const parser = cssSelectorParser((root) => {
-                        root.walkClasses((classes) => {
-                            if(classes.type === 'class' && !classes.value.startsWith('x-risu-')){
-                                classes.value = 'x-risu-' + classes.value
-                            }
-                        })
+/**
+ * Rewrites class names to `.x-risu-*`, scopes rules under `.chattext`, and
+ * neutralizes `@import` directives recursively (including nested rules/at-rules).
+ */
+function decodeStyleRule(rule: CssAtRuleAST | CssDeclarationAST, nested = false): void {
+    if(rule.type === 'rule' && rule.selectors){
+        for(let i=0;i<rule.selectors.length;i++){
+            let slt:string = rule.selectors[i]
+            if(slt){
+                const parser = cssSelectorParser((root) => {
+                    root.walkClasses((classes) => {
+                        if(classes.type === 'class' && !classes.value.startsWith('x-risu-')){
+                            classes.value = 'x-risu-' + classes.value
+                        }
                     })
+                    if(nested){
+                        for(const selector of root.nodes){
+                            let hasNesting = false
+                            selector.walkNesting(() => {
+                                hasNesting = true
+                            })
+                            if(hasNesting){
+                                // Selectors like `body:has(&)` or `:is(&, body)` can match outside `.chattext`
+                                // unless `.chattext ` is prepended before the non-leading `&`.
+                                const first = selector.nodes.find((n) => n.type !== 'comment')
+                                if(!first || first.type !== 'nesting'){
+                                    selector.prepend(cssSelectorParser.combinator({ value: ' ' }))
+                                    selector.prepend(cssSelectorParser.className({ value: 'chattext' }))
+                                }
+                            }
+                        }
+                    }
+                })
 
-                    slt = parser.processSync(slt)
+                slt = parser.processSync(slt)
 
-                    rule.selectors[i] = ".chattext " + slt
-                }
+                rule.selectors[i] = nested ? slt : ".chattext " + slt
             }
         }
     }
-    const ruleType = (rule as { type?: string }).type
-    if((ruleType === 'media' || ruleType === 'supports' || ruleType === 'document' || ruleType === 'host' || ruleType === 'container' || ruleType === 'layer' || ruleType === 'scope') && Array.isArray((rule as any).rules)){
-        const nestedRules = (rule as any).rules
-        for(let i=0;i<nestedRules.length;i++){
-            nestedRules[i] = decodeStyleRule(nestedRules[i])
+    if((rule.type === 'rule' || rule.type === 'page') && Array.isArray(rule.declarations)){
+        for(let i=0;i<rule.declarations.length;i++){
+            const decl = rule.declarations[i]
+            if(decl && decl.type !== 'declaration' && decl.type !== 'comment'){
+                decodeStyleRule(decl, true)
+            }
+        }
+    }
+    if('rules' in rule && Array.isArray(rule.rules)){
+        for(let i=0;i<rule.rules.length;i++){
+            decodeStyleRule(rule.rules[i], nested)
         }
     }
     if(rule.type === 'import'){
         rule.import = 'data:,'
     }
-    return rule
 }
 
 /**
@@ -1400,7 +1423,7 @@ function decodeStyleContent(hexText:string):{css?:string, fallback?:string}{
         const rules = ast?.stylesheet?.rules
         if(rules){
             for(let i=0;i<rules.length;i++){
-                rules[i] = decodeStyleRule(rules[i])
+                decodeStyleRule(rules[i])
             }
             ast.stylesheet.rules = rules
         }

@@ -198,4 +198,48 @@ describe('trimMarkdown style handling', () => {
         const unclosed = await ParseMarkdown('<style>.b { color: blue; }', null, 'back')
         expect(unclosed).toContain('<style>.chattext .x-risu-b{color:blue;}</style>')
     })
+
+    it('scopes rules inside minified anonymous @layer blocks to .chattext', async () => {
+        const input = `<style>@layer{.box{color:red}}</style><div class="box">x</div>`
+        const out = await ParseMarkdown(input, null, 'back')
+        expect(out).toContain('<style>@layer{.chattext .x-risu-box{color:red;}}</style>')
+    })
+
+    it('scopes rules inside @starting-style and @scope blocks to .chattext', async () => {
+        const input = `<style>@starting-style { .box { opacity: 0; } } @scope (.card) { .box { color: red; } }</style><div class="box">x</div>`
+        const out = await ParseMarkdown(input, null, 'back')
+        expect(out).toContain('@starting-style{.chattext .x-risu-box{opacity:0;}}')
+        expect(out).toContain('@scope (.card){.chattext .x-risu-box{color:red;}}')
+    })
+
+    it('rewrites classes and preserves valid CSS Nesting inside .chattext', async () => {
+        const input = `<style>.box { .inner { color: red; } &:hover { color: blue; } }</style><div class="box"><span class="inner">x</span></div>`
+        const out = await ParseMarkdown(input, null, 'back')
+        expect(out).toContain('.chattext .x-risu-box{')
+        expect(out).toContain('.x-risu-inner{color:red;}')
+        expect(out).toContain('&:hover{color:blue;}')
+    })
+
+    it('scopes nested selectors with non-leading & to .chattext', async () => {
+        const input = `<style>.box { body:has(&) { color: red; } :is(&, body) { color: blue; } }</style><div class="box">x</div>`
+        const out = await ParseMarkdown(input, null, 'back')
+        const body = parse(out)
+        expectScopedStyles(body, 1)
+        expect(out).toContain('.chattext body:has(&){color:red;}')
+        expect(out).toContain('.chattext :is(&, body){color:blue;}')
+    })
+
+    it('neutralizes nested @import rules inside at-rules and style rules', async () => {
+        const input = `<style>@media all { @import url("https://evil.example/media.css"); .box { color: red; } } .wrap { @import url("https://evil.example/nested.css"); color: green; }</style><div class="box">x</div>`
+        const out = await ParseMarkdown(input, null, 'back')
+        expect(out).not.toContain('evil.example')
+        expect(out).toContain('data:,')
+        expect(out).toContain('.chattext .x-risu-box{color:red;}')
+    })
+
+    it('drops malformed CSS with an unclosed bracket', async () => {
+        const input = `<style>a[b{color:red}</style><p>x</p>`
+        const body = parse(await ParseMarkdown(input, null, 'back'))
+        expectScopedStyles(body, 0)
+    })
 })
