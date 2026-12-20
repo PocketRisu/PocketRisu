@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
     ensureChatHydrated: vi.fn(),
     saveChatToServer: vi.fn(async () => {}),
     replacerafterRequest: new Set<(content: string, type: string) => string | Promise<string>>(),
+    risuEscapeThrows: false,
 }))
 
 vi.mock('src/ts/globalApi.svelte', () => ({
@@ -35,7 +36,10 @@ vi.mock('src/ts/plugins/plugins.svelte', () => ({
     pluginV2: { replacerafterRequest: mocks.replacerafterRequest },
 }))
 vi.mock('src/ts/parser/parser.svelte', () => ({
-    risuEscape: (text: string) => text.replace(/[{}()]/g, (f) => ({ '{': '\uE9B8', '}': '\uE9B9', '(': '\uE9BA', ')': '\uE9BB' }[f] ?? f)),
+    risuEscape: (text: string) => {
+        if (mocks.risuEscapeThrows) throw new Error('escape crashed')
+        return text.replace(/[{}()]/g, (f) => ({ '{': '\uE9B8', '}': '\uE9B9', '(': '\uE9BA', ')': '\uE9BB' }[f] ?? f))
+    },
 }))
 
 // Fresh module instances per test: recoverModelJobs is once-guarded, and the
@@ -1057,5 +1061,62 @@ describe('recoverTerminalJob — post-processing parity (#119)', () => {
         expect(chat.message[0].data).toBe('Original response')
         errSpy.mockRestore()
         warnSpy.mockRestore()
+    })
+
+    test('deduplicates concurrent recoverTerminalJob calls for the same job id', async () => {
+        const { recovery } = await loadModules()
+        const chat = makeChat()
+        mocks.db.characters = [makeChar(chat)]
+        const replacer = vi.fn(async (text: string) => {
+            await new Promise((resolve) => setTimeout(resolve, 10))
+            return `${text}!`
+        })
+        mocks.replacerafterRequest.add(replacer)
+        const jsonJournal = JSON.stringify({ choices: [{ message: { content: 'Hello' } }] })
+        setupServer({ journals: { 'job-1': jsonJournal } })
+
+        await Promise.all([
+            recovery.recoverTerminalJob(makeJob({ streaming: false }) as any),
+            recovery.recoverTerminalJob(makeJob({ streaming: false }) as any),
+        ])
+
+        expect(chat.message).toHaveLength(1)
+        expect(chat.message[0].data).toBe('Hello!')
+        expect(replacer).toHaveBeenCalledTimes(1)
+    })
+
+    test('runs afterRequest replacers even if risuEscape throws and preserves intentional empty string', async () => {
+        const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+        const { recovery } = await loadModules()
+        mocks.risuEscapeThrows = true
+        try {
+            const chat = makeChat()
+            mocks.db.characters = [makeChar(chat)]
+            const replacer = vi.fn((text: string) => `${text}-post`)
+            mocks.replacerafterRequest.add(replacer)
+            const jsonJournal = JSON.stringify({ choices: [{ message: { content: 'Raw{text}' } }] })
+            setupServer({ journals: { 'job-1': jsonJournal } })
+
+            await recovery.recoverTerminalJob(makeJob({ streaming: false, escapeOutput: true }) as any)
+            expect(chat.message).toHaveLength(1)
+            expect(chat.message[0].data).toBe('Raw{text}-post')
+            expect(replacer).toHaveBeenCalledTimes(1)
+        } finally {
+            mocks.risuEscapeThrows = false
+        }
+
+        // First replacer throws, second intentionally returns '' — must keep ''
+        const chat2 = makeChat({ id: 'chat-2' })
+        mocks.db.characters = [makeChar(chat2)]
+        mocks.replacerafterRequest.clear()
+        mocks.replacerafterRequest.add(() => { throw new Error('boom') })
+        mocks.replacerafterRequest.add(() => '')
+        const jsonJournal2 = JSON.stringify({ choices: [{ message: { content: 'Hello' } }] })
+        setupServer({ journals: { 'job-2': jsonJournal2 } })
+
+        await recovery.recoverTerminalJob(makeJob({ id: 'job-2', chatId: 'chat-2', generationId: 'gen-2', streaming: false, escapeOutput: false }) as any)
+        expect(chat2.message).toHaveLength(1)
+        expect(chat2.message[0].data).toBe('')
+        errSpy.mockRestore()
     })
 })

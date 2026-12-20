@@ -279,7 +279,7 @@ async function persistRecoveredChat(loc: LocatedChat, job: ModelJobRecord): Prom
 
 async function claimJob(jobId: string): Promise<void> {
     try {
-        await fetch(`/api/model-jobs/${jobId}/claim`, { method: 'POST', headers: await authHeader() })
+        await fetch(`/api/model-jobs/${encodeURIComponent(jobId)}/claim`, { method: 'POST', headers: await authHeader() })
     } catch {
         // Best effort: a missed claim is covered by generationId idempotency
         // on the next discovery pass.
@@ -404,7 +404,7 @@ function recordJobRecoveryLog(
 }
 
 async function readJobResult(job: ModelJobRecord): Promise<{ ok: true, text: string, usage?: AdapterUsage } | { ok: false, error: string }> {
-    const res = await fetch(`/api/model-jobs/${job.id}/stream`, { headers: await authHeader() })
+    const res = await fetch(`/api/model-jobs/${encodeURIComponent(job.id)}/stream`, { headers: await authHeader() })
     if (!res.ok || !res.body) {
         throw new Error(`model job journal unavailable (HTTP ${res.status})`)
     }
@@ -462,9 +462,8 @@ function shouldPostProcessRecoveredJob(job: ModelJobRecord): boolean {
 
 // Mirrors requestChatData's live post-processing for non-streaming and
 // decoupled-streaming responses: optional risuEscape followed by plugin
-// afterRequest replacers. Every step is isolated so a failing plugin never
-// drops the recovered response — on failure the last valid (or raw) text is
-// preserved.
+// afterRequest replacers. Every step is isolated so a failing step never
+// drops the recovered response — on failure the previous valid text is kept.
 async function postProcessRecoveredText(rawText: string, job: ModelJobRecord): Promise<string> {
     if (!shouldPostProcessRecoveredJob(job)) {
         return rawText
@@ -476,10 +475,8 @@ async function postProcessRecoveredText(rawText: string, job: ModelJobRecord): P
             text = risuEscape(text)
         } catch (err) {
             console.error('[ModelJobRecovery] risuEscape failed, preserving raw text', err)
-            return rawText
         }
     }
-    let hadError = false
     try {
         const { pluginV2 } = await import('src/ts/plugins/plugins.svelte')
         if (pluginV2?.replacerafterRequest?.size > 0) {
@@ -489,29 +486,42 @@ async function postProcessRecoveredText(rawText: string, job: ModelJobRecord): P
                     if (typeof replaced === 'string') {
                         text = replaced
                     } else {
-                        hadError = true
                         console.warn('[ModelJobRecovery] afterRequest replacer returned non-string, preserving text')
                     }
                 } catch (err) {
-                    hadError = true
                     console.error('[ModelJobRecovery] afterRequest replacer failed, preserving text', err)
                 }
             }
         }
     } catch (err) {
-        hadError = true
         console.error('[ModelJobRecovery] failed to load afterRequest replacers, preserving text', err)
     }
-    if (hadError && text.trim().length === 0 && rawText.trim().length > 0) {
-        return rawText
-    }
     return text
+}
+
+const recoveringJobs = new Map<string, Promise<void>>()
+
+function findExistingGenerationIndex(loc: LocatedChat, generationId?: string | null): number {
+    return generationId
+        ? loc.chat.message.findIndex((m) => m?.generationInfo?.generationId === generationId
+            || m?.chatId === generationId)
+        : -1
 }
 
 // Slot one terminal job into its chat. Idempotent (design §4 safety rule 2):
 // an existing message with this generationId is never duplicated — it is either
 // left alone or filled in from the journal (see fillPartialMessage).
 export async function recoverTerminalJob(job: ModelJobRecord): Promise<void> {
+    const existing = recoveringJobs.get(job.id)
+    if (existing) return existing
+    const task = recoverTerminalJobInner(job).finally(() => {
+        if (recoveringJobs.get(job.id) === task) recoveringJobs.delete(job.id)
+    })
+    recoveringJobs.set(job.id, task)
+    return task
+}
+
+async function recoverTerminalJobInner(job: ModelJobRecord): Promise<void> {
     // A LIVE send still owns this chat: the job finished server-side while the
     // tab was frozen and its stream is still replaying/reattaching (discovery
     // fires on tab-return mid-send). The live path fills the message, runs the
@@ -531,15 +541,16 @@ export async function recoverTerminalJob(job: ModelJobRecord): Promise<void> {
         await claimJob(job.id)
         return
     }
+    if (get(generationStates).get(chatGenKey(job.chatId))?.kind === 'live') {
+        diag(`recover ${job.id.slice(0, 8)}: live send started during locate -> skipped`)
+        return
+    }
     // Secondary match on the message-level chatId (the live push stamps it
     // with the generationId and it is never rewritten): a continue restamps
     // generationInfo to the NEW generation, which would otherwise orphan an
     // unclaimed job of the ORIGINAL one and insert its full response as a
     // duplicate message.
-    const existingIdx = job.generationId
-        ? loc.chat.message.findIndex((m) => m?.generationInfo?.generationId === job.generationId
-            || m?.chatId === job.generationId)
-        : -1
+    const existingIdx = findExistingGenerationIndex(loc, job.generationId)
     if (job.status === 'failed') {
         // With the live message already in the chat the user saw this failure as
         // it happened; an error block on top would only duplicate it.
@@ -551,30 +562,67 @@ export async function recoverTerminalJob(job: ModelJobRecord): Promise<void> {
     }
     if (job.status !== 'done') return
     const result = await readJobResult(job)
+    if (get(generationStates).get(chatGenKey(job.chatId))?.kind === 'live') {
+        diag(`recover ${job.id.slice(0, 8)}: live send started during read -> skipped`)
+        return
+    }
     // A job recovered at boot never reached the live path's log flush (the tab
     // died mid-request), so record it here. The request body is absent by
     // design — the server never persists it, since it carries the provider
     // credential — so the entry holds the response and the outcome only.
     recordJobRecoveryLog(job, result)
+    let finalText: string | undefined
+    if (result.ok === true) {
+        const preIdx = findExistingGenerationIndex(loc, job.generationId)
+        if (preIdx === -1) {
+            finalText = await postProcessRecoveredText(result.text, job)
+            if (get(generationStates).get(chatGenKey(job.chatId))?.kind === 'live') {
+                diag(`recover ${job.id.slice(0, 8)}: live send started during post-process -> skipped`)
+                return
+            }
+        }
+    }
+    const targetLoc = await locateChat(job.chatId)
+    if (!targetLoc) {
+        console.warn('[ModelJobRecovery] chat vanished during recovery for job', job.id, '- claiming without slot-in')
+        await claimJob(job.id)
+        return
+    }
+    const targetIdx = findExistingGenerationIndex(targetLoc, job.generationId)
     let mutated = false
     if (result.ok === true) {
-        if (existingIdx === -1) {
-            const finalText = await postProcessRecoveredText(result.text, job)
-            insertRecoveredMessage(loc, job, finalText, result.usage)
-            mutated = true
-            diag(`recover ${job.id.slice(0, 8)}: inserted len=${finalText.length}`)
+        if (targetIdx === -1) {
+            const textToInsert = finalText !== undefined
+                ? finalText
+                : await postProcessRecoveredText(result.text, job)
+            if (get(generationStates).get(chatGenKey(job.chatId))?.kind === 'live') {
+                diag(`recover ${job.id.slice(0, 8)}: live send started before insert -> skipped`)
+                return
+            }
+            const finalIdx = findExistingGenerationIndex(targetLoc, job.generationId)
+            if (finalIdx === -1) {
+                insertRecoveredMessage(targetLoc, job, textToInsert, result.usage)
+                mutated = true
+                diag(`recover ${job.id.slice(0, 8)}: inserted len=${textToInsert.length}`)
+            } else {
+                const metadataChanged = mergeRecoveredGenerationInfo(targetLoc.chat.message[finalIdx], job, result.usage)
+                const textChanged = shouldPostProcessRecoveredJob(job)
+                    ? false
+                    : fillPartialMessage(targetLoc, finalIdx, result.text)
+                mutated = metadataChanged || textChanged
+            }
         } else {
-            const before = loc.chat.message[existingIdx]?.data?.length ?? 0
-            const metadataChanged = mergeRecoveredGenerationInfo(loc.chat.message[existingIdx], job, result.usage)
+            const before = targetLoc.chat.message[targetIdx]?.data?.length ?? 0
+            const metadataChanged = mergeRecoveredGenerationInfo(targetLoc.chat.message[targetIdx], job, result.usage)
             // Non-streaming and decoupled-streaming jobs only insert a message
             // after post-processing has already run (either on the live path or
             // on a prior recovery pass whose save failed). Never re-run
             // post-processing or overwrite that message with raw journal text.
             const textChanged = shouldPostProcessRecoveredJob(job)
                 ? false
-                : fillPartialMessage(loc, existingIdx, result.text)
+                : fillPartialMessage(targetLoc, targetIdx, result.text)
             mutated = metadataChanged || textChanged
-            const after = loc.chat.message[existingIdx]?.data?.length ?? 0
+            const after = targetLoc.chat.message[targetIdx]?.data?.length ?? 0
             // Independent read-back through a FRESH proxied lookup: proves the
             // write is visible to the reactive graph, not only to our local
             // reference (the exact failure mode of the raw-object field bug).
@@ -582,16 +630,16 @@ export async function recoverTerminalJob(job: ModelJobRecord): Promise<void> {
             try {
                 for (const c of getDatabase()?.characters ?? []) {
                     const ch = c?.chats?.find((x) => x?.id === job.chatId)
-                    if (ch) { fresh = ch.message?.[existingIdx]?.data?.length ?? -1; break }
+                    if (ch) { fresh = ch.message?.[targetIdx]?.data?.length ?? -1; break }
                 }
             } catch { /* diagnostics only */ }
-            diag(`recover ${job.id.slice(0, 8)}: fill idx=${existingIdx} before=${before} decoded=${result.text.length} after=${after} fresh=${fresh}`)
+            diag(`recover ${job.id.slice(0, 8)}: fill idx=${targetIdx} before=${before} decoded=${result.text.length} after=${after} fresh=${fresh}`)
         }
     } else {
-        diag(`recover ${job.id.slice(0, 8)}: journal decode failed, existingIdx=${existingIdx}`, result.error)
-        if (existingIdx === -1) mutated = insertJobError(loc, job, result.error)
+        diag(`recover ${job.id.slice(0, 8)}: journal decode failed, existingIdx=${targetIdx}`, result.error)
+        if (targetIdx === -1) mutated = insertJobError(targetLoc, job, result.error)
     }
-    if (needsSave(mutated, existingIdx) && !(await persistRecoveredChat(loc, job))) return
+    if (needsSave(mutated, targetIdx) && !(await persistRecoveredChat(targetLoc, job))) return
     await claimJob(job.id)
 }
 
@@ -671,7 +719,7 @@ async function pollRunningJob(
         // (abort must never hang on cleanup); the loop exit below stops the
         // polling.
         void (async () => {
-            await fetch(`/api/model-jobs/${job.id}`, { method: 'DELETE', headers: await authHeader() })
+            await fetch(`/api/model-jobs/${encodeURIComponent(job.id)}`, { method: 'DELETE', headers: await authHeader() })
         })().catch(() => {})
         finish('aborted')
     }, { once: true })
@@ -681,7 +729,7 @@ async function pollRunningJob(
         interval = Math.min(JOB_POLL_MAX_MS, Math.round(interval * 1.5))
         let res: Response
         try {
-            res = await fetch(`/api/model-jobs/${job.id}`, { headers: await authHeader() })
+            res = await fetch(`/api/model-jobs/${encodeURIComponent(job.id)}`, { headers: await authHeader() })
         } catch {
             continue // transient network failure — keep polling
         }

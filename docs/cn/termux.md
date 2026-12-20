@@ -25,7 +25,18 @@
 | **内存**     | 2 GB         | 4 GB 或以上             |
 | **可用存储** | 2 GB         | 4 GB 或以上(含构建产物) |
 
-PocketRisu 不为 Termux 提供预编译的二进制文件,因此由手机自行构建。包括 `better-sqlite3` 等原生模块在内,构建大约需要 **10 至 40 分钟**,具体取决于手机性能。
+GitHub Releases 提供 Android ARM64 预构建包。**Rust 服务器包**无需 Node.js 或编译即可运行；**Node 便携包**跳过前端打包，仅在首次启动时针对 Termux 的 `nodejs-lts` 编译一次 `better-sqlite3`。如选择从源码构建，大约需要 **10 至 40 分钟**，具体取决于手机性能。
+
+### 预构建包（推荐）
+
+从 [Releases 页面](https://github.com/PocketRisu/PocketRisu/releases)下载：
+
+| 包 | 文件名 | 前置依赖 |
+| --- | --- | --- |
+| **Rust 服务器（推荐）** | `pocketrisu-server-vX.X.X-android-arm64.tar.gz` | 无（无需 Node/编译） |
+| **Node 服务器** | `PocketRisu-vX.X.X-android-arm64.tar.gz` | `nodejs-lts`, `python`, `make`, `clang`（首次启动构建 `better-sqlite3`） |
+
+解压后运行 `./start.sh`。Android/Termux 上自动更新与 `scripts/updater.cjs` 已禁用（避免误下载 glibc `linux-*` 包），请通过重新下载并解压新版本包进行手动更新（保留 `save/` 目录）。
 
 
 ---

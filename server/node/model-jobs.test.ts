@@ -1269,4 +1269,61 @@ describe('model-jobs security and WS heartbeat', () => {
             fs.rmSync(dir, { recursive: true, force: true })
         }
     })
+
+    it('includes wsStream: true on 409 conflict responses when WS streaming is enabled', async () => {
+        const express = require('express')
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-jobs-409-ws-'))
+        const upstream = http.createServer((_req, res) => {
+            res.writeHead(200, { 'content-type': 'text/plain' })
+            // Keep open until aborted
+            setTimeout(() => { try { res.end('ok') } catch {} }, 5000)
+        })
+        await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+        const upstreamPort = (upstream.address() as net.AddressInfo).port
+        const store = createModelJobs({
+            saveDir: dir,
+            getAllowedPrivateOrigins: async () => new Set([`http://127.0.0.1:${upstreamPort}`]),
+        })
+        try {
+            const app = express()
+            app.use(express.json())
+            store.registerRoutes(app, { auth: async () => true, wsEnabled: true })
+            const server = http.createServer(app)
+            await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+            try {
+                const port = (server.address() as net.AddressInfo).port
+                const body = JSON.stringify({
+                    targetUrl: `http://127.0.0.1:${upstreamPort}/v1/chat`,
+                    method: 'POST',
+                    chatId: 'chat-ws-409',
+                    generationId: 'gen-1',
+                    adapterKind: 'openai-compatible',
+                    streaming: true,
+                    body: '{}',
+                })
+                const r1 = await fetch(`http://127.0.0.1:${port}/api/model-jobs`, {
+                    method: 'POST', headers: { 'content-type': 'application/json' }, body,
+                })
+                expect(r1.status).toBe(200)
+                const j1 = await r1.json()
+                expect(j1.wsStream).toBe(true)
+
+                const r2 = await fetch(`http://127.0.0.1:${port}/api/model-jobs`, {
+                    method: 'POST', headers: { 'content-type': 'application/json' }, body,
+                })
+                expect(r2.status).toBe(409)
+                const j2 = await r2.json()
+                expect(j2.jobId).toBe(j1.jobId)
+                expect(j2.wsStream).toBe(true)
+
+                await fetch(`http://127.0.0.1:${port}/api/model-jobs/${j1.jobId}`, { method: 'DELETE' })
+            } finally {
+                await new Promise<void>((resolve) => server.close(() => resolve()))
+            }
+        } finally {
+            store.close()
+            await new Promise((r) => upstream.close(r))
+            fs.rmSync(dir, { recursive: true, force: true })
+        }
+    })
 })

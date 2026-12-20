@@ -42,6 +42,10 @@ PocketRisu 有四種安裝方式。
 | macOS (Apple Silicon)    | `PocketRisu-vX.X.X-macos-arm64.tar.gz`    |
 | Linux (x64)              | `PocketRisu-vX.X.X-linux-x64.tar.gz`      |
 | Linux (ARM)              | `PocketRisu-vX.X.X-linux-arm64.tar.gz`    |
+| Android / Termux (ARM64, Rust) | `pocketrisu-server-vX.X.X-android-arm64.tar.gz` |
+| Android / Termux (ARM64, Node) | `PocketRisu-vX.X.X-android-arm64.tar.gz` |
+
+Android ARM64 安裝與手動更新說明（保留 `save/`）請參閱 [Termux 指南](./termux.md)（Android/Termux 上已停用自動更新腳本）。
 
 ### 執行
 

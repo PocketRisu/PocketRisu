@@ -17,9 +17,12 @@ if ! [[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] || [ "$PORT" -gt 65535 ]; then
 fi
 
 # better-sqlite3 uses the V8 C++ API (not N-API), so build it once against the
-# installed Termux nodejs-lts ABI if missing or mismatched.
-if ! node -e "const D = require('better-sqlite3'); new D(':memory:').close();" >/dev/null 2>&1; then
-    echo "[PocketRisu] Building better-sqlite3 native module for this Termux Node.js runtime..."
+# installed Termux nodejs-lts ABI if missing or mismatched (e.g. after pkg upgrade).
+if ! PROBE_ERR="$(node -e "const D = require('better-sqlite3'); new D(':memory:').close();" 2>&1)"; then
+    PROBE_SUMMARY="$(printf '%s\n' "$PROBE_ERR" | head -n 3)"
+    echo "[PocketRisu] better-sqlite3 could not load on this Termux Node.js runtime ($(node -v)):" >&2
+    [ -n "$PROBE_SUMMARY" ] && printf '%s\n' "$PROBE_SUMMARY" >&2
+    echo "[PocketRisu] Rebuilding better-sqlite3 for this Termux Node.js ABI (also required once after a nodejs-lts upgrade)..." >&2
     for cmd in npm python make clang; do
         if ! command -v "$cmd" >/dev/null 2>&1; then
             echo "[PocketRisu] Missing build tool '$cmd'. Run: pkg install -y nodejs-lts python make clang" >&2

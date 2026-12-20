@@ -631,6 +631,7 @@ function createModelJobs(opts = {}) {
         }
         let clientGone = false;
         res.on('close', () => { clientGone = true; });
+        res.on('error', () => { clientGone = true; });
 
         // Wait for the upstream response headers before sending ours, so the
         // client can mirror status/content-type — same as a fetch awaiting
@@ -714,7 +715,7 @@ function createModelJobs(opts = {}) {
         } finally {
             await fh.close();
         }
-        res.end();
+        if (!clientGone && !res.writableEnded) res.end();
     }
 
     const modelJobWsServer = new WebSocketServer({ noServer: true });
@@ -917,13 +918,17 @@ function createModelJobs(opts = {}) {
                 timeoutMs: req.body?.timeoutMs
             });
             if (result.error) {
-                res.status(result.httpStatus).send({
+                const payload = {
                     error: result.error,
                     reason: result.reason,
                     jobId: result.jobId,
                     chatId: result.chatId,
                     generationId: result.generationId,
-                });
+                };
+                if (wsEnabled && result.httpStatus === 409) {
+                    payload.wsStream = true;
+                }
+                res.status(result.httpStatus).send(payload);
                 return;
             }
             res.send(wsEnabled ? { jobId: result.jobId, wsStream: true } : { jobId: result.jobId });

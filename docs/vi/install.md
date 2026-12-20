@@ -42,6 +42,10 @@ Lấy tệp cho OS của bạn từ [trang Releases](https://github.com/PocketRi
 | macOS (Apple Silicon)    | `PocketRisu-vX.X.X-macos-arm64.tar.gz`    |
 | Linux (x64)              | `PocketRisu-vX.X.X-linux-x64.tar.gz`      |
 | Linux (ARM)              | `PocketRisu-vX.X.X-linux-arm64.tar.gz`    |
+| Android / Termux (ARM64, Rust) | `pocketrisu-server-vX.X.X-android-arm64.tar.gz` |
+| Android / Termux (ARM64, Node) | `PocketRisu-vX.X.X-android-arm64.tar.gz` |
+
+Xem [hướng dẫn Termux](./termux.md) để cài đặt Android ARM64 và cập nhật thủ công (giữ nguyên `save/`; các script tự động cập nhật bị vô hiệu hóa trên Android/Termux).
 
 ### Chạy
 

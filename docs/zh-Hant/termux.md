@@ -25,7 +25,18 @@
 | **記憶體**   | 2 GB         | 4 GB 或以上               |
 | **可用空間** | 2 GB         | 4 GB 或以上(含建置產物)   |
 
-PocketRisu 不為 Termux 提供預先編譯的二進位檔,因此由手機自行建置。包括 `better-sqlite3` 等原生模組在內,建置大約需要 **10 至 40 分鐘**,具體取決於手機效能。
+GitHub Releases 提供 Android ARM64 預建構套件。**Rust 伺服器套件**無需 Node.js 或編譯即可執行；**Node 可攜版套件**略過前端打包，僅於首次啟動時針對 Termux 的 `nodejs-lts` 編譯一次 `better-sqlite3`。若選擇從原始碼建置，大約需要 **10 至 40 分鐘**，具體取決於手機效能。
+
+### 預建構套件（建議）
+
+從 [Releases 頁面](https://github.com/PocketRisu/PocketRisu/releases)下載：
+
+| 套件 | 檔名 | 前置需求 |
+| --- | --- | --- |
+| **Rust 伺服器（建議）** | `pocketrisu-server-vX.X.X-android-arm64.tar.gz` | 無（不需 Node／編譯） |
+| **Node 伺服器** | `PocketRisu-vX.X.X-android-arm64.tar.gz` | `nodejs-lts`, `python`, `make`, `clang`（首次啟動建置 `better-sqlite3`） |
+
+解壓縮後執行 `./start.sh`。Android/Termux 上已停用自動更新與 `scripts/updater.cjs`（避免誤下載 glibc `linux-*` 套件），請透過重新下載並解壓縮新版套件進行手動更新（保留 `save/` 目錄）。
 
 
 ---

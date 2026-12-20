@@ -776,4 +776,87 @@ describe('makeJobFetch', () => {
             expect(sockets[1].closeCalls).toBeGreaterThanOrEqual(1)
         })
     })
+
+    describe('abort and pre-header failure parity (#119)', () => {
+        test('already-aborted signal rejects before POST /api/model-jobs', async () => {
+            const { calls } = setupServer({})
+            const ac = new AbortController()
+            ac.abort()
+            await expect(makeJobFetch(makeOpts())('https://provider.example/v1/chat', {
+                method: 'POST',
+                body: '{}',
+                signal: ac.signal,
+            })).rejects.toMatchObject({ name: 'AbortError' })
+            expect(calls).toHaveLength(0)
+        })
+
+        test('abort during POST /api/model-jobs looks up and deletes own active job', async () => {
+            const ac = new AbortController()
+            const calls: string[] = []
+            vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+                const url = String(input)
+                const method = init?.method ?? 'GET'
+                calls.push(`${method} ${url}`)
+                if (url === '/api/model-jobs' && method === 'POST') {
+                    ac.abort()
+                    throw new DOMException('aborted', 'AbortError')
+                }
+                if (url === '/api/model-jobs?active=1' && method === 'GET') {
+                    return new Response(JSON.stringify({
+                        jobs: [{ id: 'job/special', chatId: 'chat-1', generationId: 'gen-1' }],
+                    }), { status: 200 })
+                }
+                if (url === '/api/model-jobs/job%2Fspecial' && method === 'DELETE') {
+                    return new Response('{"success":true}', { status: 200 })
+                }
+                throw new Error(`unexpected: ${method} ${url}`)
+            }))
+
+            await expect(makeJobFetch(makeOpts())('https://provider.example/v1/chat', {
+                method: 'POST',
+                body: '{}',
+                signal: ac.signal,
+            })).rejects.toMatchObject({ name: 'AbortError' })
+            await new Promise((r) => setTimeout(r, 15))
+            expect(calls).toContain('GET /api/model-jobs?active=1')
+            expect(calls).toContain('DELETE /api/model-jobs/job%2Fspecial')
+        })
+
+        test('HTTP pre-header failure with x-model-job-status: failed claims job before throwing', async () => {
+            const { calls } = setupServer({
+                streamHeaders: {
+                    'content-type': 'text/plain',
+                    'x-model-job-id': 'job-1',
+                    'x-model-job-status': 'failed',
+                },
+            })
+            await expect(makeJobFetch(makeOpts())('https://provider.example/v1/chat', {
+                method: 'POST',
+                body: '{}',
+            })).rejects.toThrow(TypeError)
+            await new Promise((r) => setTimeout(r, 15))
+            expect(calls.some((c) => c.url === '/api/model-jobs/job-1/claim' && c.init?.method === 'POST')).toBe(true)
+        })
+
+        test('HTTP stream ending while skipRemaining > 0 triggers reattach instead of claiming done', async () => {
+            const { calls } = setupServer({
+                streamChunksQueue: [
+                    ['hello '],   // first attach: delivers 6 bytes, ends while running
+                    ['hel'],      // second attach: replays only 3 bytes (< skipRemaining=6), ends with done (no bytes field)
+                    ['hello world'], // third attach: replays all 11 bytes, delivers 'world'
+                ],
+                jobQueue: [
+                    { status: 'running' },
+                    { status: 'done' }, // no bytes field; must NOT close while skipRemaining=3
+                    { status: 'done', bytes: 11 },
+                ],
+            })
+            const res = await makeJobFetch(makeOpts({ reconnectBaseDelayMs: 1 }))('https://provider.example/v1/chat', {
+                method: 'POST',
+                body: '{}',
+            })
+            expect(await res.text()).toBe('hello world')
+            expect(calls.filter((c) => c.url === '/api/model-jobs/job-1/stream')).toHaveLength(3)
+        })
+    })
 })

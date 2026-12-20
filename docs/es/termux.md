@@ -25,7 +25,18 @@ Esta guía explica cómo compilar y ejecutar PocketRisu directamente en un telé
 | **RAM**               | 2 GB          | 4 GB o más                             |
 | **Espacio libre**     | 2 GB          | 4 GB o más (incluida la compilación)   |
 
-PocketRisu no proporciona binarios precompilados para Termux, por lo que el teléfono compila todo por sí mismo. Incluyendo módulos nativos como `better-sqlite3`, la compilación tarda aproximadamente **de 10 a 40 minutos**, dependiendo del rendimiento del teléfono.
+En GitHub Releases se publican paquetes precompilados para Android ARM64. El **paquete de servidor Rust** no requiere Node.js ni compilación; el **paquete portable Node** omite el empaquetado del frontend y solo compila `better-sqlite3` una vez al primer arranque para `nodejs-lts` de Termux. Compilar desde el código fuente tarda aproximadamente **de 10 a 40 minutos**, según el teléfono.
+
+### Paquetes precompilados (recomendado)
+
+Descarga uno de los archivos desde la [página de Releases](https://github.com/PocketRisu/PocketRisu/releases):
+
+| Paquete | Archivo | Requisitos |
+| --- | --- | --- |
+| **Servidor Rust (recomendado)** | `pocketrisu-server-vX.X.X-android-arm64.tar.gz` | Ninguno (sin Node ni compilación) |
+| **Servidor Node** | `PocketRisu-vX.X.X-android-arm64.tar.gz` | `nodejs-lts`, `python`, `make`, `clang` (compila `better-sqlite3` al primer inicio) |
+
+Extrae el archivo y ejecuta `./start.sh`. Las actualizaciones automáticas y `scripts/updater.cjs` están desactivadas en Android/Termux (para no descargar paquetes glibc `linux-*`). Actualiza manualmente descargando y extrayendo el nuevo paquete (conservando `save/`).
 
 
 ---

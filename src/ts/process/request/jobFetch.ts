@@ -108,6 +108,20 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
         const url = typeof input === 'string' ? input : input.toString()
         const signal = init?.signal ?? undefined
 
+        const cancelCreatedJobByGenId = () => {
+            if (!opts.generationId) return
+            void (async () => {
+                const listed = await fetch('/api/model-jobs?active=1', { headers: await authHeader() })
+                const { jobs } = await listed.json() as { jobs?: { id: string, chatId?: string, generationId?: string }[] }
+                const own = jobs?.find((job) => job.generationId === opts.generationId && job.chatId === opts.realChatId)
+                if (own) await fetch(`/api/model-jobs/${encodeURIComponent(own.id)}`, { method: 'DELETE', headers: await authHeader() })
+            })().catch(() => {})
+        }
+
+        if (signal?.aborted) {
+            throw new DOMException('The operation was aborted.', 'AbortError')
+        }
+
         // 1. Create the job. Infra failures fall back to the direct path;
         //    409 (chat already generating) must surface, never fall back.
         let created: Response
@@ -138,7 +152,10 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                 signal,
             })
         } catch (err) {
-            if (signal?.aborted) throw err
+            if (signal?.aborted) {
+                cancelCreatedJobByGenId()
+                throw err
+            }
             console.warn('[ModelJob] job creation failed, falling back to direct request path', err)
             return opts.fallbackFetch(input, init)
         }
@@ -171,14 +188,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
             } catch (err) {
                 // Aborted while the create response was read: the job runs,
                 // but its id never arrived. Find it by this generation's id.
-                if (signal?.aborted && opts.generationId) {
-                    void (async () => {
-                        const listed = await fetch('/api/model-jobs?active=1', { headers: await authHeader() })
-                        const { jobs } = await listed.json() as { jobs?: { id: string, chatId?: string, generationId?: string }[] }
-                        const own = jobs?.find((job) => job.generationId === opts.generationId && job.chatId === opts.realChatId)
-                        if (own) await fetch(`/api/model-jobs/${encodeURIComponent(own.id)}`, { method: 'DELETE', headers: await authHeader() })
-                    })().catch(() => {})
-                }
+                if (signal?.aborted) cancelCreatedJobByGenId()
                 throw err
             }
         }
@@ -402,6 +412,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                     wsConn.close()
                     closeActiveTransport = null
                     detach()
+                    claim()
                     throw new TypeError('model job upstream connection failed')
                 }
                 let bytesDelivered = 0
@@ -483,7 +494,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                             }
                             let job: { status?: string, error?: string, bytes?: number, bytesWritten?: number } | null = null
                             try {
-                                const res = await fetch(`/api/model-jobs/${jobId}`, { headers: await authHeader() })
+                                const res = await fetch(`/api/model-jobs/${encodeURIComponent(jobId)}`, { headers: await authHeader() })
                                 if (res.ok) job = await res.json()
                             } catch {}
                             const totalBytes = typeof job?.bytes === 'number'
@@ -552,7 +563,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                 if (attempt > 0) {
                     await sleepAbortable(baseDelay * 2 ** (attempt - 1))
                 }
-                const res = await fetch(`/api/model-jobs/${jobId}/stream`, { headers: await authHeader(), signal })
+                const res = await fetch(`/api/model-jobs/${encodeURIComponent(jobId)}/stream`, { headers: await authHeader(), signal })
                 // Gateway-shaped statuses only (502/503/504, Cloudflare 52x,
                 // 408): a headerless 4xx/500 can also be the server's own
                 // auth/handler error and must stay definitive.
@@ -577,8 +588,12 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
         if (!streamRes.ok || upstreamStatus === null || !streamRes.body) {
             // Upstream never connected (or the stream endpoint failed) —
             // behave like a fetch network failure so the adapters' existing
-            // network-error handling applies unchanged.
+            // network-error handling applies unchanged. Claim a pre-header
+            // failure so recovery doesn't insert a duplicate error later.
             detach()
+            if (streamRes.headers.get('x-model-job-status') === 'failed') {
+                claim()
+            }
             throw new TypeError('model job upstream connection failed')
         }
 
@@ -614,7 +629,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
             for (let attempt = 0; attempt < RECONNECT_MAX_ATTEMPTS; attempt++) {
                 try {
                     await sleepAbortable(baseDelay * 2 ** attempt)
-                    const res = await fetch(`/api/model-jobs/${jobId}/stream`, { headers: await authHeader(), signal })
+                    const res = await fetch(`/api/model-jobs/${encodeURIComponent(jobId)}/stream`, { headers: await authHeader(), signal })
                     if (res.status === 404) return false // job rotated/deleted
                     if (!res.ok || !res.body) continue
                     if (streamRes!.headers.has('x-model-job-id') && res.headers.get('x-model-job-id') !== jobId) {
@@ -672,13 +687,13 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                     }
                     let job: { status?: string, error?: string, bytes?: number } | null = null
                     try {
-                        const res = await fetch(`/api/model-jobs/${jobId}`, { headers: await authHeader() })
+                        const res = await fetch(`/api/model-jobs/${encodeURIComponent(jobId)}`, { headers: await authHeader() })
                         if (res.ok) job = await res.json()
                     } catch {
                         // Status check unreachable — same as a lost tail; the
                         // reattach path below covers it.
                     }
-                    if (job?.status === 'done' && (typeof job.bytes !== 'number' || bytesDelivered >= job.bytes)) {
+                    if (job?.status === 'done' && skipRemaining === 0 && (typeof job.bytes !== 'number' || bytesDelivered >= job.bytes)) {
                         detach()
                         controller.close()
                         // Claim fire-and-forget: marks the job as collected so

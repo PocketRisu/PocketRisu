@@ -25,7 +25,18 @@ Hướng dẫn này giải thích cách xây dựng và chạy PocketRisu trực
 | **RAM**             | 2 GB            | 4 GB trở lên                           |
 | **Dung lượng trống** | 2 GB            | 4 GB trở lên (bao gồm bản build)       |
 
-PocketRisu không cung cấp tệp nhị phân biên dịch sẵn cho Termux, vì vậy điện thoại tự xây dựng mọi thứ. Bao gồm các module gốc như `better-sqlite3`, quá trình xây dựng mất khoảng **10 đến 40 phút**, tùy theo hiệu năng điện thoại.
+Các gói ARM64 dựng sẵn được phát hành trên GitHub Releases. **Gói máy chủ Rust** không cần Node.js hay biên dịch; **gói portable Node** bỏ qua bước build frontend và chỉ biên dịch `better-sqlite3` một lần ở lần chạy đầu cho `nodejs-lts` của Termux. Việc build từ mã nguồn mất khoảng **10 đến 40 phút**, tùy theo hiệu năng điện thoại.
+
+### Gói dựng sẵn (khuyến nghị)
+
+Tải xuống từ [trang Releases](https://github.com/PocketRisu/PocketRisu/releases):
+
+| Gói | Tệp | Yêu cầu |
+| --- | --- | --- |
+| **Máy chủ Rust (khuyến nghị)** | `pocketrisu-server-vX.X.X-android-arm64.tar.gz` | Không (không cần Node/build) |
+| **Máy chủ Node** | `PocketRisu-vX.X.X-android-arm64.tar.gz` | `nodejs-lts`, `python`, `make`, `clang` (build `better-sqlite3` khi chạy lần đầu) |
+
+Giải nén và chạy `./start.sh`. Cập nhật tự động và `scripts/updater.cjs` bị vô hiệu hóa trên Android/Termux (để tránh tải gói glibc `linux-*`). Hãy cập nhật thủ công bằng cách tải và giải nén gói mới (giữ nguyên thư mục `save/`).
 
 
 ---

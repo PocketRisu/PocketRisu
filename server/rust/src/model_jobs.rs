@@ -109,6 +109,13 @@ pub fn open_schema_conn(conn: &rusqlite::Connection) {
             claimed INTEGER NOT NULL DEFAULT 0)",
         [],
     );
+    let _ = conn.execute("ALTER TABLE model_jobs ADD COLUMN character_id TEXT", []);
+    let _ = conn.execute("ALTER TABLE model_jobs ADD COLUMN model TEXT", []);
+    let _ = conn.execute("ALTER TABLE model_jobs ADD COLUMN model_label TEXT", []);
+    let _ = conn.execute("ALTER TABLE model_jobs ADD COLUMN target_origin TEXT", []);
+    let _ = conn.execute("ALTER TABLE model_jobs ADD COLUMN input_tokens INTEGER", []);
+    let _ = conn.execute("ALTER TABLE model_jobs ADD COLUMN output_tokens INTEGER", []);
+    let _ = conn.execute("ALTER TABLE model_jobs ADD COLUMN max_context INTEGER", []);
     let _ = conn.execute("ALTER TABLE model_jobs ADD COLUMN decoupled_streaming INTEGER NOT NULL DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE model_jobs ADD COLUMN escape_output INTEGER NOT NULL DEFAULT 0", []);
     let _ = conn.execute("CREATE INDEX IF NOT EXISTS idx_model_jobs_chat ON model_jobs(chat_id, status)", []);
@@ -1775,5 +1782,45 @@ mod tests {
         assert_eq!(listed_job["decoupledStreaming"], json!(true));
         assert_eq!(listed_job["escapeOutput"], json!(true));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_schema_conn_migrates_minimal_legacy_table() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute(
+            "CREATE TABLE model_jobs (
+                id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, generation_id TEXT,
+                adapter_kind TEXT, kind TEXT NOT NULL DEFAULT 'main', streaming INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL, upstream_status INTEGER, content_type TEXT, error TEXT,
+                created_at INTEGER NOT NULL, ended_at INTEGER, bytes INTEGER NOT NULL DEFAULT 0,
+                claimed INTEGER NOT NULL DEFAULT 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO model_jobs (id, chat_id, status, created_at) VALUES ('old-1', 'chat-old', 'done', 1000)",
+            [],
+        )
+        .unwrap();
+
+        open_schema_conn(&conn);
+
+        conn.query_row(
+            "SELECT character_id, model, model_label, target_origin, input_tokens, output_tokens, max_context, decoupled_streaming, escape_output FROM model_jobs WHERE id = 'old-1'",
+            [],
+            |r| {
+                assert!(r.get::<_, Option<String>>(0)?.is_none());
+                assert!(r.get::<_, Option<String>>(1)?.is_none());
+                assert!(r.get::<_, Option<String>>(2)?.is_none());
+                assert!(r.get::<_, Option<String>>(3)?.is_none());
+                assert!(r.get::<_, Option<i64>>(4)?.is_none());
+                assert!(r.get::<_, Option<i64>>(5)?.is_none());
+                assert!(r.get::<_, Option<i64>>(6)?.is_none());
+                assert_eq!(r.get::<_, i64>(7)?, 0);
+                assert_eq!(r.get::<_, i64>(8)?, 0);
+                Ok(())
+            },
+        )
+        .unwrap();
     }
 }

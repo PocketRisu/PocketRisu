@@ -42,6 +42,10 @@ Holen Sie die Datei für Ihr OS von der [Releases-Seite](https://github.com/Pock
 | macOS (Apple Silicon)   | `PocketRisu-vX.X.X-macos-arm64.tar.gz`    |
 | Linux (x64)             | `PocketRisu-vX.X.X-linux-x64.tar.gz`      |
 | Linux (ARM)             | `PocketRisu-vX.X.X-linux-arm64.tar.gz`    |
+| Android / Termux (ARM64, Rust) | `pocketrisu-server-vX.X.X-android-arm64.tar.gz` |
+| Android / Termux (ARM64, Node) | `PocketRisu-vX.X.X-android-arm64.tar.gz` |
+
+Einrichtungs- und manuelle Update-Anweisungen für Android ARM64 (unter Beibehaltung von `save/`) finden Sie im [Termux-Leitfaden](./termux.md) (automatische Updater-Skripte sind unter Android/Termux deaktiviert).
 
 ### Ausführen
 
