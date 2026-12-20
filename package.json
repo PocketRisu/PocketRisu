@@ -78,7 +78,7 @@
     "monaco-editor": "^0.55.1",
     "msgpackr": "1.11.9",
     "node-html-parser": "^6.1.13",
-    "ollama": "^0.5.18",
+    "ollama": "^0.6.4",
     "pdfjs-dist": "^4.10.38",
     "png-chunk-text": "^1.0.0",
     "postcss-selector-parser": "^7.2.1",
