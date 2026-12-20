@@ -463,6 +463,8 @@ describe('makeJobFetch', () => {
         const specialJobId = 'job/with?special#chars'
         const encoded = encodeURIComponent(specialJobId)
         const calls: { url: string, method: string }[] = []
+        let streamCalls = 0
+        let statusCalls = 0
         vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
             const url = String(input)
             const method = init?.method ?? 'GET'
@@ -470,8 +472,10 @@ describe('makeJobFetch', () => {
             if (url === '/api/model-jobs' && method === 'POST') {
                 return new Response(JSON.stringify({ jobId: specialJobId }), { status: 200 })
             }
-            if (url === `/api/model-jobs/${encoded}/stream`) {
-                return new Response(streamOf('ok'), {
+            if (url === `/api/model-jobs/${encoded}/stream` && method === 'GET') {
+                streamCalls += 1
+                const body = streamCalls === 1 ? streamOf('o') : streamOf('ok')
+                return new Response(body, {
                     status: 200,
                     headers: {
                         'content-type': 'text/plain',
@@ -481,13 +485,21 @@ describe('makeJobFetch', () => {
                 })
             }
             if (url === `/api/model-jobs/${encoded}` && method === 'GET') {
-                return new Response(JSON.stringify({ status: 'done' }), { status: 200 })
+                statusCalls += 1
+                return new Response(JSON.stringify({ status: statusCalls === 1 ? 'running' : 'done' }), { status: 200 })
             }
-            return new Response('{}', { status: 200 })
+            if (url === `/api/model-jobs/${encoded}/claim` && method === 'POST') {
+                return new Response('{"success":true}', { status: 200 })
+            }
+            throw new Error(`unexpected fetch: ${method} ${url}`)
         }))
 
-        const res = await makeJobFetch(makeOpts())('https://provider.example/v1/chat', { method: 'POST', body: '{}' })
+        const res = await makeJobFetch(makeOpts({ reconnectBaseDelayMs: 1 }))('https://provider.example/v1/chat', { method: 'POST', body: '{}' })
         expect(await res.text()).toBe('ok')
+        // Initial /stream + tryReattach /stream
+        expect(calls.filter((c) => c.url === `/api/model-jobs/${encoded}/stream` && c.method === 'GET')).toHaveLength(2)
+        // GET status for both running and done checks
+        expect(calls.filter((c) => c.url === `/api/model-jobs/${encoded}` && c.method === 'GET')).toHaveLength(2)
         await vi.waitFor(() => {
             expect(calls.some((c) => c.url === `/api/model-jobs/${encoded}/claim` && c.method === 'POST')).toBe(true)
         })
@@ -500,7 +512,7 @@ describe('makeJobFetch', () => {
             if (url === '/api/model-jobs' && method === 'POST') {
                 return new Response(JSON.stringify({ jobId: specialJobId }), { status: 200 })
             }
-            if (url === `/api/model-jobs/${encoded}/stream`) {
+            if (url === `/api/model-jobs/${encoded}/stream` && method === 'GET') {
                 return new Response(new ReadableStream({ start() {} }), {
                     status: 200,
                     headers: {
@@ -510,7 +522,10 @@ describe('makeJobFetch', () => {
                     },
                 })
             }
-            return new Response('{}', { status: 200 })
+            if (url === `/api/model-jobs/${encoded}` && method === 'DELETE') {
+                return new Response('{"success":true}', { status: 200 })
+            }
+            throw new Error(`unexpected fetch: ${method} ${url}`)
         })
         vi.stubGlobal('fetch', fetchMock)
 
@@ -523,5 +538,6 @@ describe('makeJobFetch', () => {
         await vi.waitFor(() => {
             expect(calls.some((c) => c.url === `/api/model-jobs/${encoded}` && c.method === 'DELETE')).toBe(true)
         })
+        expect(calls.some((c) => c.url.includes(specialJobId))).toBe(false)
     })
 })

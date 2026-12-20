@@ -591,6 +591,10 @@ export class MCPClient{
                 throw new Error("Failed to get endpoint from MCP server")
             }
 
+            if(typeof endpoint !== 'string' || /[\x00-\x1f\x7f]/.test(endpoint)){
+                throw new Error("Invalid endpoint URL from MCP server")
+            }
+
             const baseUrl = validateMcpHttpUrl(this.url, 'MCP server')
             const resolvedEndpoint = new URL(endpoint, baseUrl)
             if(resolvedEndpoint.protocol !== 'http:' && resolvedEndpoint.protocol !== 'https:'){
@@ -665,10 +669,12 @@ export class MCPClient{
                         client_secret: refreshTokenData.clientSecret
                     })).toString()
                 })
-                if(tokenResponse.status !== 200){
+                if(tokenResponse.status === 200){
                     const tokenData = await tokenResponse.json()
-                    this.accessToken = tokenData.access_token
-                    return
+                    if(typeof tokenData?.access_token === 'string' && tokenData.access_token.length > 0){
+                        this.accessToken = tokenData.access_token
+                        return
+                    }
                 }
             }
         }
@@ -679,7 +685,7 @@ export class MCPClient{
             throw new Error("RisuAI Terms of Service not accepted")
         }
 
-        const OauthDiscovery = new URL(this.url)
+        const OauthDiscovery = validateMcpHttpUrl(this.url, 'MCP server')
         OauthDiscovery.pathname = "/.well-known/oauth-authorization-server"
         const oauthResponse = await fetchNative(OauthDiscovery.toString(), {
             method: "GET",

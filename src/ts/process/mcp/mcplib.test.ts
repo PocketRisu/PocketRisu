@@ -59,6 +59,100 @@ describe('MCPClient hardening', () => {
         }
     })
 
+    test('handshake legacy SSE rejects endpoint events containing ASCII control characters', async () => {
+        for (const sseEvent of [
+            'event: endpoint\ndata: /v1/messages\tfoo\n\n',
+            'event: endpoint\ndata: /v1/messages\x00bar\n\n',
+            'event: endpoint\ndata: /v1/messages\x7fbaz\n\n',
+            'event: endpoint\ndata: /v1/messages\ndata: injected\n\n',
+        ]) {
+            const client = new MCPClient('https://mcp.example.com/v1/sse')
+            const enc = new TextEncoder()
+            const requestedUrls: string[] = []
+
+            fetchNative.mockImplementation(async (url: string, init: RequestInit) => {
+                requestedUrls.push(`${init.method} ${url}`)
+                if (init.method === 'POST' && url === 'https://mcp.example.com/v1/sse') {
+                    return new Response('{}', { status: 404, headers: { 'Content-Type': 'application/json' } })
+                }
+                if (init.method === 'GET' && url === 'https://mcp.example.com/v1/sse') {
+                    const sseBody = new ReadableStream<Uint8Array>({
+                        start(controller) {
+                            controller.enqueue(enc.encode(sseEvent))
+                        },
+                    })
+                    return new Response(sseBody, {
+                        status: 200,
+                        headers: { 'Content-Type': 'text/event-stream' },
+                    })
+                }
+                return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+            })
+
+            await expect(client.handshake()).rejects.toThrow(/Invalid endpoint URL/)
+            expect(requestedUrls).toEqual([
+                'POST https://mcp.example.com/v1/sse',
+                'GET https://mcp.example.com/v1/sse',
+            ])
+            client.destroy()
+        }
+    })
+
+    test('oauthLogin refresh stores access_token only on HTTP 200 with a non-empty string token', async () => {
+        const refreshConfig = async () => ({
+            clientId: 'cid',
+            clientSecret: 'csec',
+            refreshToken: 'rtok',
+            tokenUrl: 'https://auth.example.com/token',
+        })
+
+        // HTTP 200 with valid access_token -> succeeds without fresh OAuth login
+        const okClient = new MCPClient('https://mcp.example.com/rpc')
+        okClient.getRefreshToken = refreshConfig
+        fetchNative.mockResolvedValueOnce(new Response(JSON.stringify({
+            access_token: 'refreshed-token',
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+        await okClient.oauthLogin()
+        expect(okClient.accessToken).toBe('refreshed-token')
+        expect(alertTOS).not.toHaveBeenCalled()
+
+        // HTTP 200 with empty access_token -> does not store token, falls through to fresh login
+        const emptyClient = new MCPClient('https://mcp.example.com/rpc')
+        emptyClient.getRefreshToken = refreshConfig
+        alertTOS.mockResolvedValueOnce(false)
+        fetchNative.mockResolvedValueOnce(new Response(JSON.stringify({
+            access_token: '',
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+        await expect(emptyClient.oauthLogin()).rejects.toThrow(/Terms of Service not accepted/)
+        expect(emptyClient.accessToken).toBeNull()
+        expect(alertTOS).toHaveBeenCalledTimes(1)
+
+        // Non-200 error response -> does not store token, falls through to fresh login
+        const errClient = new MCPClient('https://mcp.example.com/rpc')
+        errClient.getRefreshToken = refreshConfig
+        alertTOS.mockResolvedValueOnce(false)
+        fetchNative.mockResolvedValueOnce(new Response(JSON.stringify({
+            error: 'invalid_grant',
+            access_token: 'should-be-ignored',
+        }), { status: 400, headers: { 'Content-Type': 'application/json' } }))
+        await expect(errClient.oauthLogin()).rejects.toThrow(/Terms of Service not accepted/)
+        expect(errClient.accessToken).toBeNull()
+        expect(alertTOS).toHaveBeenCalledTimes(2)
+    })
+
+    test('oauthLogin validates MCP server URL before OAuth discovery', async () => {
+        for (const [badUrl, expectedError] of [
+            ['javascript:alert(1)', /Disallowed MCP server URL scheme/],
+            ['https://user:pass@mcp.example.com/rpc', /Invalid MCP server URL/],
+            ['https://mcp.example.com/rpc\tfoo', /Invalid MCP server URL/],
+        ] as const) {
+            const client = new MCPClient(badUrl)
+            alertTOS.mockResolvedValueOnce(true)
+            await expect(client.oauthLogin()).rejects.toThrow(expectedError)
+            expect(fetchNative).not.toHaveBeenCalled()
+        }
+    })
+
     test('oauthLogin rejects non-http(s), credentialed, control-char, and port-0 URLs', async () => {
         const client = new MCPClient('https://mcp.example.com/rpc')
         client.getRefreshToken = async () => ({
