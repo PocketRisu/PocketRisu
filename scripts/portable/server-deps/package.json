@@ -11,7 +11,7 @@
     "fast-json-patch": "3.1.4",
     "fflate": "0.8.4",
     "msgpackr": "2.1.4",
-    "node-html-parser": "6.1.13",
+    "node-html-parser": "9.0.22",
     "wasm-vips": "0.0.20",
     "ws": "8.23.3"
   },

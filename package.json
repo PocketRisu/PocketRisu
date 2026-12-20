@@ -76,7 +76,7 @@
     "mobile-drag-drop": "3.0.0-rc.0",
     "monaco-editor": "0.58.0",
     "msgpackr": "2.1.4",
-    "node-html-parser": "^6.1.13",
+    "node-html-parser": "^9.0.20",
     "ollama": "^0.6.4",
     "pdfjs-dist": "^4.10.38",
     "png-chunk-text": "^1.0.0",
