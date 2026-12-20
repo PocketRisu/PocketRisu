@@ -123,11 +123,25 @@ cd PocketRisu-${VERSION}-macos-arm64
 ### 运行
 
 ```bash
-curl -L https://raw.githubusercontent.com/PocketRisu/PocketRisu/main/docker-compose.yml -o docker-compose.yml
+curl -fsSL https://raw.githubusercontent.com/PocketRisu/PocketRisu/main/docker-compose.yml -o docker-compose.yml
 docker compose up -d
 ```
 
 在浏览器中打开 `http://localhost:6001`。
+
+首次启动时，用于设置密码的初始设置代码（15 分钟内有效）会输出到容器日志中：
+
+```bash
+docker compose logs
+```
+
+### 从源码构建
+
+在克隆的仓库中，可以本地构建而不拉取已发布的镜像：
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+```
 
 ### 更新
 
@@ -137,7 +151,7 @@ docker compose pull && docker compose up -d
 
 ### 数据位置
 
-所有数据(聊天、角色等)存储在 Docker 卷 `risuai-save` 中。更新时数据保留。
+主要数据(聊天、角色、设置等)存储在 Docker 卷 `risuai-save` (`/app/save`) 中，服务器备份(`.bin`)存储在 `risuai-backups` (`/app/backups`) 中。更新时两个卷的数据均会保留。
 
 如需隐藏公开使用统计并停止获取数据，请设置服务器环境变量 `RISU_PUBLIC_STATS_CHECK=false` 后重启。更新检查由 `RISU_UPDATE_CHECK` 单独控制。
 

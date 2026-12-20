@@ -384,9 +384,14 @@ jobs:
           SERVER_PID=$!
           OK=0
           for i in $(seq 1 30); do
-            if curl -fsS -o /dev/null http://127.0.0.1:6099/ 2>/dev/null; then OK=1; break; fi
+            BODY="$(curl -fsS http://127.0.0.1:6099/healthz 2>/dev/null || true)"
+            if grep -qF '"status":"ok"' <<<"$BODY"; then OK=1; break; fi
             sleep 1
           done
+          if [ "$OK" = "1" ]; then
+            ROOT_BODY="$(curl -fsS http://127.0.0.1:6099/ 2>/dev/null || true)"
+            grep -qF 'globalThis.__NODE__ = true' <<<"$ROOT_BODY" || OK=0
+          fi
           kill "$SERVER_PID" 2>/dev/null || true
           wait "$SERVER_PID" 2>/dev/null || true
           if [ "$OK" != "1" ]; then
@@ -394,7 +399,7 @@ jobs:
             cat smoke.log
             exit 1
           fi
-          echo "Server booted and served / successfully."
+          echo "Server booted and served /healthz and / successfully."
           # Remove boot side effects so they don't ship in the archive. The
           # server creates backups/ at boot; shipped, older updaters replaced
           # the user's backups/ with it.

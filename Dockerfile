@@ -82,6 +82,6 @@ ENV NODE_ENV=production
 EXPOSE 6001
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD ["node", "-e", "const fs=require('fs'),n=Number(process.env.PORT),p=Number.isInteger(n)&&n>=1&&n<=65535?n:6001,raw=(process.env.HOST||'').trim(),h=raw&&raw!=='0.0.0.0'&&raw!=='::'?raw:'127.0.0.1',ssl=fs.existsSync('server/node/ssl/certificate/server.key')&&fs.existsSync('server/node/ssl/certificate/server.crt');const req=require(ssl?'https':'http').get({host:h,port:p,path:'/healthz',timeout:4000,rejectUnauthorized:false},r=>process.exit(r.statusCode===200?0:1));req.on('timeout',()=>{req.destroy();process.exit(1)});req.on('error',()=>process.exit(1))"]
+  CMD ["node", "-e", "const fs=require('fs'),n=Number(process.env.PORT),p=Number.isInteger(n)&&n>=1&&n<=65535?n:6001,raw=(process.env.HOST||'').trim(),h=!raw||raw==='0.0.0.0'?'127.0.0.1':raw==='::'?'::1':raw,ssl=fs.existsSync('server/node/ssl/certificate/server.key')&&fs.existsSync('server/node/ssl/certificate/server.crt');const go=(s,fb)=>{let d=0;const f=()=>{if(d)return;d=1;fb?go(false,false):process.exit(1)};const r=require(s?'https':'http').get({host:h,port:p,path:'/healthz',timeout:4000,rejectUnauthorized:false},res=>process.exit(res.statusCode===200?0:1));r.on('timeout',()=>{r.destroy();f()});r.on('error',f)};go(ssl,ssl)"]
 
 CMD ["node", "server/node/server.cjs"]

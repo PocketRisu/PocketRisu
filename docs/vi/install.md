@@ -123,11 +123,25 @@ Chạy trên hệ thống có Docker hoặc Docker Desktop được cài đặt.
 ### Chạy
 
 ```bash
-curl -L https://raw.githubusercontent.com/PocketRisu/PocketRisu/main/docker-compose.yml -o docker-compose.yml
+curl -fsSL https://raw.githubusercontent.com/PocketRisu/PocketRisu/main/docker-compose.yml -o docker-compose.yml
 docker compose up -d
 ```
 
 Mở `http://localhost:6001` trong trình duyệt.
+
+Ở lần chạy đầu tiên, mã thiết lập ban đầu (hiệu lực 15 phút) để đặt mật khẩu sẽ được in trong log của container:
+
+```bash
+docker compose logs
+```
+
+### Build từ mã nguồn
+
+Khi làm việc với kho mã đã clone, bạn có thể build cục bộ thay vì tải image đã phát hành:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+```
 
 ### Cập nhật
 
@@ -137,7 +151,7 @@ docker compose pull && docker compose up -d
 
 ### Vị trí dữ liệu
 
-Tất cả dữ liệu (cuộc trò chuyện, nhân vật, v.v.) được lưu trong Docker volume `risuai-save`. Dữ liệu được bảo toàn khi cập nhật.
+Dữ liệu chính (cuộc trò chuyện, nhân vật, cài đặt, v.v.) được lưu trong Docker volume `risuai-save` (`/app/save`), và bản sao lưu máy chủ (`.bin`) được lưu trong `risuai-backups` (`/app/backups`). Cả hai volume đều được bảo toàn khi cập nhật.
 
 Để ẩn và ngừng truy vấn thống kê sử dụng công khai, hãy đặt biến môi trường `RISU_PUBLIC_STATS_CHECK=false` rồi khởi động lại máy chủ. Việc kiểm tra bản cập nhật được điều khiển riêng bằng `RISU_UPDATE_CHECK`.
 

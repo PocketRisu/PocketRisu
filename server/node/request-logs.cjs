@@ -682,7 +682,10 @@ function createRequestLogs(opts = {}) {
         storageStats,
         rotateNow,
         registerRoutes,
-        close: () => db.close(),
+        close: () => {
+            try { db.pragma('wal_checkpoint(TRUNCATE)'); } catch {}
+            try { db.close(); } catch {}
+        },
     };
 }
 

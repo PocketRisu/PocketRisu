@@ -124,7 +124,7 @@ Docker / Docker Desktop이 설치된 환경에서 동작합니다.
 ### 실행
 
 ```bash
-curl -L https://raw.githubusercontent.com/PocketRisu/PocketRisu/main/docker-compose.yml -o docker-compose.yml
+curl -fsSL https://raw.githubusercontent.com/PocketRisu/PocketRisu/main/docker-compose.yml -o docker-compose.yml
 docker compose up -d
 ```
 

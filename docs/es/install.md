@@ -123,11 +123,25 @@ Se ejecuta en un sistema con Docker o Docker Desktop instalado.
 ### Ejecutar
 
 ```bash
-curl -L https://raw.githubusercontent.com/PocketRisu/PocketRisu/main/docker-compose.yml -o docker-compose.yml
+curl -fsSL https://raw.githubusercontent.com/PocketRisu/PocketRisu/main/docker-compose.yml -o docker-compose.yml
 docker compose up -d
 ```
 
 Abre `http://localhost:6001` en tu navegador.
+
+En el primer inicio, se imprime un código de configuración inicial (válido por 15 minutos) en los registros del contenedor para crear la contraseña:
+
+```bash
+docker compose logs
+```
+
+### Compilar desde el código fuente
+
+En un repositorio clonado, puedes compilar localmente en lugar de descargar la imagen publicada:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+```
 
 ### Actualizar
 
@@ -137,7 +151,7 @@ docker compose pull && docker compose up -d
 
 ### Ubicación de los datos
 
-Todos los datos (chats, personajes, etc.) se almacenan en el volumen de Docker `risuai-save`. Los datos se conservan al actualizar.
+Los datos principales (chats, personajes, ajustes, etc.) se almacenan en el volumen de Docker `risuai-save` (`/app/save`), y las copias de seguridad del servidor (`.bin`) en `risuai-backups` (`/app/backups`). Ambos volúmenes se conservan al actualizar.
 
 Para ocultar las estadísticas públicas de uso y dejar de consultarlas, configura la variable de entorno `RISU_PUBLIC_STATS_CHECK=false` y reinicia el servidor. La búsqueda de actualizaciones se controla por separado con `RISU_UPDATE_CHECK`.
 

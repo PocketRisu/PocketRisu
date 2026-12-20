@@ -1,2 +1,13 @@
-# Keep generated server-deps manifest LF-only across platforms to match gen-server-deps.cjs
+# Keep generated server-deps manifests LF-only across platforms to match gen-server-deps.cjs
 scripts/portable/server-deps/package.json text eol=lf
+scripts/portable/server-deps/pnpm-workspace.yaml text eol=lf
+
+# Prevent CRLF from breaking Linux Docker builds, shell scripts, and CI workflows on Windows
+*.sh text eol=lf
+Dockerfile text eol=lf
+Dockerfile.* text eol=lf
+.dockerignore text eol=lf
+*.dockerignore text eol=lf
+docker-compose*.yml text eol=lf
+.github/workflows/*.yml text eol=lf
+*.bat text eol=crlf

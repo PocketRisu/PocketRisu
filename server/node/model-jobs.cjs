@@ -1074,7 +1074,8 @@ function createModelJobs(opts = {}) {
         journalPath,
         close: () => {
             clearInterval(cleanupTimer);
-            db.close();
+            try { db.pragma('wal_checkpoint(TRUNCATE)'); } catch {}
+            try { db.close(); } catch {}
         }
     };
 }

@@ -65,6 +65,9 @@ jobs:
         with:
           context: .
           platforms: ${{ matrix.platform }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
           outputs: type=image,name=${{ env.REGISTRY }}/${{ steps.lower.outputs.image_name }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=${{ steps.slug.outputs.pair }}
           cache-to: type=gha,scope=${{ steps.slug.outputs.pair }},mode=max
@@ -136,6 +139,60 @@ jobs:
             echo "is_tag=false" >> "$GITHUB_OUTPUT"
             echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Download amd64 digest for smoke test
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: /tmp/amd64-digest
+          name: digest-linux-amd64
+
+      - name: Smoke-test amd64 Node image
+        shell: bash
+        env:
+          IMAGE_NAME_LOWER: ${{ steps.lower.outputs.image_name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          digests=(/tmp/amd64-digest/*)
+          if (( ${#digests[@]} != 1 )); then
+            echo "Expected 1 amd64 digest file, found ${#digests[@]}" >&2
+            exit 1
+          fi
+          DIGEST="$(basename "${digests[0]}")"
+          IMAGE="${REGISTRY}/${IMAGE_NAME_LOWER}@sha256:${DIGEST}"
+          CID="pocketrisu-smoke-node"
+          cleanup() { docker rm -f "$CID" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          docker pull "$IMAGE"
+          docker run -d --name "$CID" --init --stop-timeout 30 -p 127.0.0.1:16001:6001 "$IMAGE" >/dev/null
+          OK=0
+          for i in $(seq 1 30); do
+            BODY="$(curl -fsS http://127.0.0.1:16001/healthz 2>/dev/null || true)"
+            if grep -qF '"status":"ok"' <<<"$BODY"; then
+              OK=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$OK" != "1" ]; then
+            echo "Node Docker image failed /healthz check. Logs:" >&2
+            docker logs "$CID" >&2 || true
+            exit 1
+          fi
+          ROOT_BODY="$(curl -fsS http://127.0.0.1:16001/ 2>/dev/null || true)"
+          if ! grep -qF 'globalThis.__NODE__ = true' <<<"$ROOT_BODY"; then
+            echo "Node Docker image failed GET / check. Logs:" >&2
+            docker logs "$CID" >&2 || true
+            exit 1
+          fi
+          docker stop "$CID" >/dev/null
+          EXIT_CODE="$(docker inspect -f '{{.State.ExitCode}}' "$CID")"
+          if [ "$EXIT_CODE" != "0" ]; then
+            echo "Node Docker container exited with code ${EXIT_CODE}. Logs:" >&2
+            docker logs "$CID" >&2 || true
+            exit 1
+          fi
+          echo "Node Docker image smoke test passed."
 
       - name: Create manifest list and push
         working-directory: /tmp/digests
@@ -260,6 +317,9 @@ jobs:
           context: .
           file: ./Dockerfile.rust
           platforms: ${{ matrix.platform }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
           outputs: type=image,name=${{ env.REGISTRY }}/${{ steps.lower.outputs.image_name }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=rust-${{ steps.slug.outputs.pair }}
           cache-to: type=gha,scope=rust-${{ steps.slug.outputs.pair }},mode=max
@@ -331,6 +391,60 @@ jobs:
             echo "is_tag=false" >> "$GITHUB_OUTPUT"
             echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Download amd64 Rust digest for smoke test
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: /tmp/amd64-rust-digest
+          name: rust-digest-linux-amd64
+
+      - name: Smoke-test amd64 Rust image
+        shell: bash
+        env:
+          IMAGE_NAME_LOWER: ${{ steps.lower.outputs.image_name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          digests=(/tmp/amd64-rust-digest/*)
+          if (( ${#digests[@]} != 1 )); then
+            echo "Expected 1 amd64 Rust digest file, found ${#digests[@]}" >&2
+            exit 1
+          fi
+          DIGEST="$(basename "${digests[0]}")"
+          IMAGE="${REGISTRY}/${IMAGE_NAME_LOWER}@sha256:${DIGEST}"
+          CID="pocketrisu-smoke-rust"
+          cleanup() { docker rm -f "$CID" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          docker pull "$IMAGE"
+          docker run -d --name "$CID" --init --stop-timeout 30 -p 127.0.0.1:16002:6001 "$IMAGE" >/dev/null
+          OK=0
+          for i in $(seq 1 30); do
+            BODY="$(curl -fsS http://127.0.0.1:16002/healthz 2>/dev/null || true)"
+            if grep -qF '"status":"ok"' <<<"$BODY"; then
+              OK=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$OK" != "1" ]; then
+            echo "Rust Docker image failed /healthz check. Logs:" >&2
+            docker logs "$CID" >&2 || true
+            exit 1
+          fi
+          ROOT_BODY="$(curl -fsS http://127.0.0.1:16002/ 2>/dev/null || true)"
+          if ! grep -qF 'globalThis.__NODE__ = true' <<<"$ROOT_BODY"; then
+            echo "Rust Docker image failed GET / check. Logs:" >&2
+            docker logs "$CID" >&2 || true
+            exit 1
+          fi
+          docker stop "$CID" >/dev/null
+          EXIT_CODE="$(docker inspect -f '{{.State.ExitCode}}' "$CID")"
+          if [ "$EXIT_CODE" != "0" ]; then
+            echo "Rust Docker container exited with code ${EXIT_CODE}. Logs:" >&2
+            docker logs "$CID" >&2 || true
+            exit 1
+          fi
+          echo "Rust Docker image smoke test passed."
 
       - name: Create Rust manifest list and push
         working-directory: /tmp/rust-digests

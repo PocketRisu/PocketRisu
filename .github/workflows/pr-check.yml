@@ -85,8 +85,21 @@ jobs:
             scripts/termux/start-android-rust.sh \
             update.sh \
             install.sh \
+            server.sh \
             scripts/docker/rust-entrypoint.sh; do
             bash -n "$f"
+          done
+          for f in scripts/docker/rust-entrypoint.sh Dockerfile Dockerfile.rust; do
+            if grep -q $'\r' "$f"; then
+              echo "$f must use LF line endings" >&2
+              exit 1
+            fi
+          done
+          for f in Dockerfile Dockerfile.rust; do
+            if ! head -n 1 "$f" | grep -qx '# syntax=docker/dockerfile:1'; then
+              echo "$f must declare # syntax=docker/dockerfile:1 on line 1" >&2
+              exit 1
+            fi
           done
           for f in \
             scripts/updater.cjs \
