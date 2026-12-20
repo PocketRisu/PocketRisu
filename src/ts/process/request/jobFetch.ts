@@ -176,7 +176,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                         const listed = await fetch('/api/model-jobs?active=1', { headers: await authHeader() })
                         const { jobs } = await listed.json() as { jobs?: { id: string, chatId?: string, generationId?: string }[] }
                         const own = jobs?.find((job) => job.generationId === opts.generationId && job.chatId === opts.realChatId)
-                        if (own) await fetch(`/api/model-jobs/${own.id}`, { method: 'DELETE', headers: await authHeader() })
+                        if (own) await fetch(`/api/model-jobs/${encodeURIComponent(own.id)}`, { method: 'DELETE', headers: await authHeader() })
                     })().catch(() => {})
                 }
                 throw err
@@ -189,7 +189,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
         const abortJob = () => {
             try { closeActiveTransport?.() } catch {}
             void (async () => {
-                await fetch(`/api/model-jobs/${jobId}`, { method: 'DELETE', headers: await authHeader() })
+                await fetch(`/api/model-jobs/${encodeURIComponent(jobId)}`, { method: 'DELETE', headers: await authHeader() })
             })().catch(() => {})
         }
         signal?.addEventListener('abort', abortJob, { once: true })
@@ -213,7 +213,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
 
         const claim = () => {
             void (async () => {
-                await fetch(`/api/model-jobs/${jobId}/claim`, { method: 'POST', headers: await authHeader() })
+                await fetch(`/api/model-jobs/${encodeURIComponent(jobId)}/claim`, { method: 'POST', headers: await authHeader() })
             })().catch(() => {})
         }
 

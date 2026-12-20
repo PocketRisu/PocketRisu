@@ -274,4 +274,19 @@ describe('bodyInterceptor', () => {
         // The polluted prototype should not propagate
         expect(({} as Record<string, unknown>).polluted).toBeUndefined()
     })
+
+    test('stripDangerousKeys removes __proto__, constructor, prototype from object returns', async () => {
+        interceptors.push({
+            id: 'poison-obj',
+            callback: () => JSON.parse('{"model":"x","__proto__":{"pollutedObj":true},"constructor":{"bad":true},"prototype":{"alsoBad":true},"safe":"ok"}'),
+        })
+
+        const out = await applyBodyInterceptorsToObject({ model: 'x' }, 'openai_basic') as Record<string, unknown>
+        expect(out.model).toBe('x')
+        expect(out.safe).toBe('ok')
+        expect(Object.hasOwn(out, '__proto__')).toBe(false)
+        expect(Object.hasOwn(out, 'constructor')).toBe(false)
+        expect(Object.hasOwn(out, 'prototype')).toBe(false)
+        expect(({} as Record<string, unknown>).pollutedObj).toBeUndefined()
+    })
 })

@@ -29,6 +29,14 @@ describe('pluginmcp owner isolation', () => {
         ).rejects.toThrow(/owned by another plugin/)
 
         await expect(unregisterMCPModule('plugin:shared-id', 'PluginB')).rejects.toThrow(/owned by another plugin/)
+        await expect(
+            registerMCPModule(
+                { identifier: 'plugin:shared-id', name: 'Anon', version: '1.0', description: 'Unowned' },
+                listB,
+                callB,
+            )
+        ).rejects.toThrow(/owned by another plugin/)
+        await expect(unregisterMCPModule('plugin:shared-id')).rejects.toThrow(/owned by another plugin/)
         expect(registeredCustomPluginMCPs.has('plugin:shared-id')).toBe(true)
 
         // Same owner can replace and unregister cleanly

@@ -5943,6 +5943,9 @@ app.post('/api/patch', async (req, res, next) => {
                 return ms;
             };
             const decodedKey = Buffer.from(filePath, 'hex').toString('utf-8');
+            if (isInternalReservedKey(decodedKey)) {
+                return res.status(400).json({ error: 'Invalid key prefix' });
+            }
 
             // Load database into memory if not already cached
             // For database.bin, cache holds the STRIPPED version (stubs only)
@@ -6385,6 +6388,7 @@ const BULK_WRITE_RESERVED_PREFIXES = [
     'inlay_info/',
     'inlay_thumb/',
     'config/',
+    '__import_stage/',
     'plugin-storage-snapshot/',
     'plugin-storage-blob/',
 ];
@@ -8037,7 +8041,7 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
             return;
         }
 
-        const MIGRATE_RESERVED_PREFIXES = ['config/', 'plugin-storage-snapshot/', 'plugin-storage-blob/'];
+        const MIGRATE_RESERVED_PREFIXES = ['config/', '__import_stage/', 'plugin-storage-snapshot/', 'plugin-storage-blob/'];
         const entries = [];
         let actualUncompressed = 0;
         for (const [entryPath, data] of Object.entries(unzipped)) {

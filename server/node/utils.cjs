@@ -789,7 +789,16 @@ function resolveRealAncestorWithinRoot(rootDir, targetPath) {
     let cur = anchored;
     const tail = [];
     let hops = 0;
-    while (cur !== resolvedRoot && cur.startsWith(rootPrefix) && !fsSync.existsSync(cur)) {
+    let curStat = null;
+    while (cur !== resolvedRoot && cur.startsWith(rootPrefix)) {
+        try {
+            curStat = fsSync.lstatSync(cur);
+            break;
+        } catch (err) {
+            if (err?.code !== 'ENOENT') {
+                return null;
+            }
+        }
         const parent = path.dirname(cur);
         if (parent === cur || hops >= MAX_REAL_ANCESTOR_HOPS) break;
         tail.unshift(path.basename(cur));
@@ -799,9 +808,18 @@ function resolveRealAncestorWithinRoot(rootDir, targetPath) {
     if (cur === resolvedRoot) {
         cur = resolveRealAncestorPath(resolvedRoot);
     } else if (cur.startsWith(rootPrefix)) {
-        try {
-            cur = fsSync.realpathSync(cur);
-        } catch { /* fall back to resolved path */ }
+        if (curStat?.isSymbolicLink()) {
+            try {
+                cur = fsSync.realpathSync(cur);
+            } catch {
+                // Dangling or unresolvable symlink: fail closed.
+                return null;
+            }
+        } else {
+            try {
+                cur = fsSync.realpathSync(cur);
+            } catch { /* fall back to resolved path */ }
+        }
     } else {
         return null;
     }

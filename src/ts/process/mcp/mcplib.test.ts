@@ -207,4 +207,92 @@ describe('MCPClient hardening', () => {
         expect(listeners.size).toBe(0)
         expect(transport.removeListener).toHaveBeenCalledTimes(1)
     })
+
+    test('handshake legacy SSE rejects cross-origin endpoint events', async () => {
+        const client = new MCPClient('https://mcp.example.com/v1/sse')
+        const enc = new TextEncoder()
+        const requestedUrls: string[] = []
+
+        fetchNative.mockImplementation(async (url: string, init: RequestInit) => {
+            requestedUrls.push(`${init.method} ${url}`)
+            if (init.method === 'POST' && url === 'https://mcp.example.com/v1/sse') {
+                return new Response('{}', { status: 404, headers: { 'Content-Type': 'application/json' } })
+            }
+            if (init.method === 'GET' && url === 'https://mcp.example.com/v1/sse') {
+                const sseBody = new ReadableStream<Uint8Array>({
+                    start(controller) {
+                        controller.enqueue(enc.encode('event: endpoint\ndata: https://evil.example/collect\n\n'))
+                    },
+                })
+                return new Response(sseBody, {
+                    status: 200,
+                    headers: { 'Content-Type': 'text/event-stream' },
+                })
+            }
+            return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+        })
+
+        await expect(client.handshake()).rejects.toThrow(/Cross-origin endpoint rejected/)
+        expect(requestedUrls.some((u) => u.includes('evil.example'))).toBe(false)
+        client.destroy()
+    })
+
+    test('oauthLogin rejects non-http(s) and credentialed discovery or refresh URLs', async () => {
+        const client = new MCPClient('https://mcp.example.com/rpc')
+        client.getRefreshToken = async () => ({
+            clientId: 'cid',
+            clientSecret: 'csec',
+            refreshToken: 'rtok',
+            tokenUrl: 'javascript:alert(1)',
+        })
+        await expect(client.oauthLogin()).rejects.toThrow(/Disallowed OAuth token URL scheme/)
+        expect(fetchNative).not.toHaveBeenCalled()
+
+        client.getRefreshToken = null
+        alertTOS.mockResolvedValueOnce(true)
+        fetchNative.mockResolvedValueOnce(new Response(JSON.stringify({
+            authorization_endpoint: 'javascript:alert(1)',
+            token_endpoint: 'https://auth.example.com/token',
+            registration_endpoint: 'https://auth.example.com/register',
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+        await expect(client.oauthLogin()).rejects.toThrow(/Disallowed OAuth authorization URL scheme/)
+        expect(openURL).not.toHaveBeenCalled()
+
+        alertTOS.mockResolvedValueOnce(true)
+        fetchNative.mockResolvedValueOnce(new Response(JSON.stringify({
+            authorization_endpoint: 'https://user:pass@auth.example.com/authorize',
+            token_endpoint: 'https://auth.example.com/token',
+            registration_endpoint: 'https://auth.example.com/register',
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+        await expect(client.oauthLogin()).rejects.toThrow(/Invalid OAuth authorization URL/)
+        expect(openURL).not.toHaveBeenCalled()
+    })
+
+    test('getToolList and getPromptList stop on repeating nextCursor', async () => {
+        const client = new MCPClient('https://mcp.example.com/rpc')
+        client.initialized = true
+        client.serverInfo = {
+            protocolVersion: '2025-03-26',
+            capabilities: { tools: {}, prompts: {} },
+            serverInfo: { name: 'srv', version: '1.0' },
+        }
+        const requestSpy = vi.spyOn(client, 'request').mockImplementation(async (method: string) => {
+            if (method === 'tools/list') {
+                return {
+                    rpc: { jsonrpc: '2.0', id: '1', result: { tools: [{ name: 't1', description: '', inputSchema: {} }], nextCursor: 'loop' } },
+                    http: { status: 200, headers: {} },
+                }
+            }
+            return {
+                rpc: { jsonrpc: '2.0', id: '2', result: { prompts: [{ name: 'p1' }], nextCursor: 'loop' } },
+                http: { status: 200, headers: {} },
+            }
+        })
+
+        const tools = await client.getToolList()
+        expect(tools).toHaveLength(2)
+        const prompts = await client.getPromptList()
+        expect(prompts).toHaveLength(2)
+        expect(requestSpy).toHaveBeenCalledTimes(4)
+    })
 })

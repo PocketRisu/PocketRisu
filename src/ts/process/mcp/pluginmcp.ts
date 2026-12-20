@@ -50,7 +50,7 @@ export async function registerMCPModule(arg: {
         throw new Error(`MCP module identifier must start with 'plugin:'.`);
     }
     const existing = registeredCustomPluginMCPs.get(arg.identifier);
-    if (existing?.owner && owner && existing.owner !== owner) {
+    if (existing?.owner && existing.owner !== owner) {
         throw new Error(`MCP module '${arg.identifier}' is owned by another plugin.`);
     }
     const client = new CustomPluginMCPClient({
@@ -65,7 +65,7 @@ export async function registerMCPModule(arg: {
 export async function unregisterMCPModule(identifier: string, owner?: string) {
     const existing = registeredCustomPluginMCPs.get(identifier);
     if (!existing) return;
-    if (existing.owner && owner && existing.owner !== owner) {
+    if (existing.owner && existing.owner !== owner) {
         throw new Error(`MCP module '${identifier}' is owned by another plugin.`);
     }
     registeredCustomPluginMCPs.delete(identifier);

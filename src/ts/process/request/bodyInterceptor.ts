@@ -50,7 +50,7 @@ function hasBodyInterceptors(): boolean {
 
 function nextJsonBody(draft: unknown, result: unknown): unknown {
     if (result === undefined || result === null) return draft
-    if (isJsonObjectOrArray(result)) return result
+    if (isJsonObjectOrArray(result)) return stripDangerousKeys(result)
     if (typeof result === 'string') {
         const reparsed = parseJsonObjectOrArray(result)
         return reparsed ?? draft

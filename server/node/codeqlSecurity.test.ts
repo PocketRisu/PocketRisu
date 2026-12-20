@@ -253,6 +253,13 @@ describe('CodeQL security regressions (Node backend)', () => {
         )
         expect(utils.isPathInsideDir(root, path.join(linkPath, 'secret.txt'))).toBe(false)
         expect(() => utils.resolvePathInsideDir(root, 'escape-link', 'secret.txt')).toThrow()
+
+        // Dangling symlink pointing outside root must fail closed
+        const danglingLink = path.join(root, 'dangling-escape')
+        fsSync.symlinkSync(path.join(outside, 'does-not-exist'), danglingLink)
+        expect(utils.resolveRealAncestorWithinRoot(root, danglingLink)).toBeNull()
+        expect(utils.isPathInsideDir(root, danglingLink)).toBe(false)
+        expect(() => utils.resolvePathInsideDir(root, 'dangling-escape')).toThrow()
       }
 
       if (process.platform === 'win32') {
@@ -472,6 +479,34 @@ describe('CodeQL security regressions (Node backend)', () => {
       const within = utils.resolveRealAncestorWithinRoot(root, deep)
       expect(typeof within).toBe('string')
       expect(within?.endsWith(path.join('d298', 'd299'))).toBe(true)
+    })
+
+    it('rejects internal reserved keys (config/ and __import_stage/) on /api/patch and /api/assets/bulk-write', async () => {
+      const srv = await startServer()
+      for (const reservedKey of ['config/server-backup-path', 'config/inlay-dir-path', '__import_stage/pending']) {
+        const patchRes = await fetch(`${srv.baseUrl}/api/patch`, {
+          method: 'POST',
+          headers: {
+            'risu-auth': srv.jwt,
+            'cookie': srv.sessionCookie,
+            'file-path': hex(reservedKey),
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ patch: [], expectedHash: '0' }),
+        })
+        expect(patchRes.status, `patch ${reservedKey}`).toBe(400)
+
+        const bulkRes = await fetch(`${srv.baseUrl}/api/assets/bulk-write`, {
+          method: 'POST',
+          headers: {
+            'risu-auth': srv.jwt,
+            'cookie': srv.sessionCookie,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify([{ key: reservedKey, value: Buffer.from('x').toString('base64') }]),
+        })
+        expect(bulkRes.status, `bulk-write ${reservedKey}`).toBe(400)
+      }
     })
   })
 })

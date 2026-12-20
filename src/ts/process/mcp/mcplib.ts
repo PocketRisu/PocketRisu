@@ -72,6 +72,32 @@ export type RPCToolCallContentResource = {
 
 export type RPCToolCallContent = RPCToolCallTextContent | RPCToolCallImageAudioContent | RPCToolCallContentResource
 
+const MAX_SSE_ID_DONE = 4096
+const MAX_MCP_PAGINATION_PAGES = 1000
+
+function validateMcpHttpUrl(raw: unknown, label: string): URL {
+    if (typeof raw !== 'string' || !raw.trim()) {
+        throw new Error(`Invalid ${label} URL`)
+    }
+    const trimmed = raw.trim()
+    if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+        throw new Error(`Invalid ${label} URL`)
+    }
+    let parsed: URL
+    try {
+        parsed = new URL(trimmed)
+    } catch {
+        throw new Error(`Invalid ${label} URL`)
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error(`Disallowed ${label} URL scheme: ${parsed.protocol}`)
+    }
+    if (!parsed.hostname || parsed.username || parsed.password || parsed.port === '0') {
+        throw new Error(`Invalid ${label} URL`)
+    }
+    return parsed
+}
+
 export abstract class MCPToolHandler {
     abstract getTools(): MCPTool[];
     abstract handle(toolName: string, args: any): Promise<RPCToolCallContent[] | null>;
@@ -175,6 +201,16 @@ export class MCPClient{
         return { promise, cancel: cleanupFn }
     }
 
+    private recordSseIdDone(id: string | number) {
+        if (this.sseIdDone.size >= MAX_SSE_ID_DONE) {
+            const oldest = this.sseIdDone.values().next().value
+            if (oldest !== undefined) {
+                this.sseIdDone.delete(oldest)
+            }
+        }
+        this.sseIdDone.add(id)
+    }
+
     async connectSSE(stream:ReadableStream, abortController?:AbortController){
         const reader = stream.getReader()
         const decoder = new TextDecoder("utf-8")
@@ -246,7 +282,7 @@ export class MCPClient{
                                         initMethod: 'none',
                                         id: jsonData.id
                                     })
-                                    this.sseIdDone.add(jsonData.id)
+                                    this.recordSseIdDone(jsonData.id)
                                     continue
                                 }
 
@@ -257,7 +293,7 @@ export class MCPClient{
                                 document.dispatchEvent(new CustomEvent("mcp-sse", {
                                     detail: sseEventDetail
                                 }))
-                                this.sseIdDone.add(jsonData.id)
+                                this.recordSseIdDone(jsonData.id)
                             } catch (error) {}
                         }
                     }
@@ -626,9 +662,13 @@ export class MCPClient{
                 throw new Error("Failed to get endpoint from MCP server")
             }
 
-            const resolvedEndpoint = new URL(endpoint, this.url)
+            const baseUrl = validateMcpHttpUrl(this.url, 'MCP server')
+            const resolvedEndpoint = new URL(endpoint, baseUrl)
             if(resolvedEndpoint.protocol !== 'http:' && resolvedEndpoint.protocol !== 'https:'){
                 throw new Error("Invalid endpoint protocol from MCP server")
+            }
+            if(resolvedEndpoint.origin !== baseUrl.origin || resolvedEndpoint.username || resolvedEndpoint.password){
+                throw new Error("Cross-origin endpoint rejected from MCP server")
             }
             this.sseEndpoint = resolvedEndpoint.toString()
 
@@ -685,8 +725,9 @@ export class MCPClient{
         if(this.getRefreshToken){
             const refreshTokenData = await this.getRefreshToken()
             if(refreshTokenData){
+                const tokenUrl = validateMcpHttpUrl(refreshTokenData.tokenUrl, 'OAuth token')
                 //get access token using refresh token
-                const tokenResponse = await fetchNative(refreshTokenData.tokenUrl, {
+                const tokenResponse = await fetchNative(tokenUrl.toString(), {
                     method: "POST",
                     headers: {
                         "Content-Type": "application/x-www-form-urlencoded"
@@ -700,7 +741,7 @@ export class MCPClient{
                 })
                 if(tokenResponse.status === 200){
                     const tokenData = await tokenResponse.json()
-                    if(!tokenData?.access_token){
+                    if(typeof tokenData?.access_token !== 'string' || !tokenData.access_token){
                         throw new Error("Failed to refresh OAuth access token: missing access_token")
                     }
                     this.accessToken = tokenData.access_token
@@ -733,12 +774,23 @@ export class MCPClient{
         }
 
         if(oauthResponse.status === 200){
-            discoveryURLS = await oauthResponse.json()
+            const discovered = await oauthResponse.json()
+            if(discovered && typeof discovered === 'object'){
+                discoveryURLS = {
+                    'authorization_endpoint': discovered.authorization_endpoint ?? discoveryURLS.authorization_endpoint,
+                    'token_endpoint': discovered.token_endpoint ?? discoveryURLS.token_endpoint,
+                    'registration_endpoint': discovered.registration_endpoint ?? discoveryURLS.registration_endpoint,
+                }
+            }
         }
+
+        const authorizationEndpoint = validateMcpHttpUrl(discoveryURLS.authorization_endpoint, 'OAuth authorization')
+        const tokenEndpoint = validateMcpHttpUrl(discoveryURLS.token_endpoint, 'OAuth token')
+        const registrationEndpoint = validateMcpHttpUrl(discoveryURLS.registration_endpoint, 'OAuth registration')
 
         const redirectURL = "https://account.sionyw.com/oauthhelper" //Just a placeholder, should be replaced with actual redirect URL
 
-        const registerResponse = await fetchNative(discoveryURLS.registration_endpoint, {
+        const registerResponse = await fetchNative(registrationEndpoint.toString(), {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
@@ -763,7 +815,7 @@ export class MCPClient{
         const sha256 = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(code_verifier))
         const code_challenge = Buffer.from(sha256).toString('base64').replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_")
 
-        const authUrl = new URL(discoveryURLS.authorization_endpoint)
+        const authUrl = new URL(authorizationEndpoint.toString())
         authUrl.searchParams.set("client_id", clientData.client_id)
         authUrl.searchParams.set("response_type", "code")
         authUrl.searchParams.set("redirect_uri", redirectURL)
@@ -793,7 +845,7 @@ export class MCPClient{
 
         const payload = authHelperResponseJson.payload
 
-        const tokenResponse = await fetchNative(discoveryURLS.token_endpoint, {
+        const tokenResponse = await fetchNative(tokenEndpoint.toString(), {
             method: "POST",
             headers: {
                 "Content-Type": "application/x-www-form-urlencoded"
@@ -813,13 +865,16 @@ export class MCPClient{
         }
 
         const tokenData = await tokenResponse.json()
+        if(typeof tokenData?.access_token !== 'string' || !tokenData.access_token){
+            throw new Error("Failed to exchange authorization code for access token: missing access_token")
+        }
 
         if(this.registerRefreshToken){
             this.registerRefreshToken({
                 clientId: clientData.client_id,
                 clientSecret: clientData.client_secret,
                 refreshToken: tokenData.refresh_token,
-                tokenUrl: discoveryURLS.token_endpoint
+                tokenUrl: tokenEndpoint.toString()
             })
         }
         this.accessToken = tokenData.access_token
@@ -836,7 +891,8 @@ export class MCPClient{
         }
         let prompts:MCPPrompt[] = []
         let cursor:string|null = null
-        while(true){
+        const seenCursors = new Set<string>()
+        for(let page = 0; page < MAX_MCP_PAGINATION_PAGES; page++){
             const args = {
                 cursor: cursor
             } as Record<string, any>
@@ -848,8 +904,10 @@ export class MCPClient{
             const response = await this.request("prompts/list", args)
             if(response.rpc.result?.prompts){
                 prompts.push(...response.rpc.result.prompts)
-                if(response.rpc.result.nextCursor){
-                    cursor = response.rpc.result.nextCursor
+                const nextCursor = response.rpc.result.nextCursor
+                if(typeof nextCursor === 'string' && nextCursor && !seenCursors.has(nextCursor)){
+                    seenCursors.add(nextCursor)
+                    cursor = nextCursor
                 }
                 else{
                     break
@@ -875,7 +933,8 @@ export class MCPClient{
         }
         let tools:MCPTool[] = []
         let cursor:string|null = null
-        while(true){
+        const seenCursors = new Set<string>()
+        for(let page = 0; page < MAX_MCP_PAGINATION_PAGES; page++){
             const args = {
                 cursor: cursor
             } as Record<string, any>
@@ -888,8 +947,10 @@ export class MCPClient{
             console.log("MCP Tools List Response", response)
             if(response.rpc.result?.tools){
                 tools.push(...response.rpc.result.tools)
-                if(response.rpc.result.nextCursor){
-                    cursor = response.rpc.result.nextCursor
+                const nextCursor = response.rpc.result.nextCursor
+                if(typeof nextCursor === 'string' && nextCursor && !seenCursors.has(nextCursor)){
+                    seenCursors.add(nextCursor)
+                    cursor = nextCursor
                 }
                 else{
                     break
