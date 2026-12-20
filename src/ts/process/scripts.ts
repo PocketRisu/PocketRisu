@@ -286,18 +286,21 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
                         const v = outScript.split(' ', 2)[1]
                         const target = resolveSendTarget(sendContext)
                         const selchar = target?.char ?? db.characters[get(selectedCharID)]
-                        const chat = target?.chat ?? selchar.chats[selchar.chatPage]
-                        let lastChat = chat.fmIndex === -1 ? selchar.firstMessage : selchar.alternateGreetings[chat.fmIndex]
+                        const chat = target?.chat ?? selchar?.chats?.[selchar?.chatPage]
+                        if(!chat?.message) return
+                        let lastChat = chat.fmIndex === -1 ? selchar?.firstMessage : selchar?.alternateGreetings?.[chat.fmIndex]
+                        const atChat = chat.message[chatID]
+                        if(!atChat) return
                         let pointer = chatID - 1
                         while(pointer >= 0){
-                            if(chat.message[pointer].role === chat.message[chatID].role){
+                            if(chat.message[pointer]?.role === atChat.role){
                                 lastChat = chat.message[pointer].data
                                 break
                             }
                             pointer--
                         }
 
-                        const r = await boundedRegex<RegExpMatchArray | null>('match', input, flag, lastChat)
+                        const r = await boundedRegex<RegExpMatchArray | null>('match', input, flag, lastChat ?? '')
                         if (!r) return
                         if(!v){
                             data = data + r[0]

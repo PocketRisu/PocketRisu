@@ -1325,7 +1325,11 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                     pass = da.toLowerCase().includes(val.toLowerCase())
                 }
                 else if(condition.type2 === 'regex'){
-                    pass = new RegExp(val).test(da)
+                    try {
+                        pass = new RegExp(val).test(da)
+                    } catch {
+                        pass = false
+                    }
                 }
             }
             if(!pass){
@@ -1541,10 +1545,12 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                     const effectValue = risuChatParser(effect.value,{chara:char})
                     const regex = new RegExp(effect.regex, effect.flags)
                     const regexResult = regex.exec(effectValue)
-                    const result = effect.result.replace(/\$[0-9]+/g, (match) => {
-                        const index = Number(match.slice(1))
-                        return regexResult[index]
-                    }).replace(/\$&/g, regexResult[0]).replace(/\$\$/g, '$')
+                    const result = regexResult !== null
+                        ? effect.result.replace(/\$[0-9]+/g, (match) => {
+                            const index = Number(match.slice(1))
+                            return regexResult[index] || ''
+                        }).replace(/\$&/g, regexResult[0] || '').replace(/\$\$/g, '$')
+                        : effect.result.replace(/\$[0-9]+/g, '').replace(/\$&/g, '').replace(/\$\$/g, '$')
 
                     setVar(effect.inputVar, result)
                     break
@@ -2003,9 +2009,9 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                     const target = effect.targetType === 'value' ? risuChatParser(effect.target,{chara:char}) : getVar(risuChatParser(effect.target,{chara:char}))
                     const value = effect.valueType === 'value' ? risuChatParser(effect.value,{chara:char}) : getVar(risuChatParser(effect.value,{chara:char}))
 
-                    const index = char.globalLore.findIndex((v) => v[0] === target)
+                    const index = char.globalLore.findIndex((v) => v.comment === target)
                     if(index !== -1){
-                        char.globalLore[index][1] = value
+                        char.globalLore[index].content = value
                     }
 
                     const live = resolveTargetCharAndChat()
@@ -2017,8 +2023,8 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                 case 'v2GetLorebook':{
                     char.globalLore = char.globalLore ?? []
                     const target = effect.targetType === 'value' ? risuChatParser(effect.target,{chara:char}) : getVar(risuChatParser(effect.target,{chara:char}))
-                    const index = char.globalLore.findIndex((v) => v[0] === target)
-                    setVar(risuChatParser(effect.outputVar, {chara:char}), index === -1 ? 'null' : char.globalLore[index][1])
+                    const index = char.globalLore.findIndex((v) => v.comment === target)
+                    setVar(risuChatParser(effect.outputVar, {chara:char}), index === -1 ? 'null' : char.globalLore[index].content)
                     break
                 }
                 case 'v2GetLorebookCount':{
@@ -2032,14 +2038,17 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                     if(Number.isNaN(index)){
                         index = 0
                     }
-                    setVar(risuChatParser(effect.outputVar, {chara:char}), char.globalLore[index]?.[1] ?? 'null')
+                    setVar(risuChatParser(effect.outputVar, {chara:char}), char.globalLore[index]?.content ?? 'null')
                     break
                 }
                 case 'v2SetLorebookActivation':{
                     char.globalLore = char.globalLore ?? []
                     let index = effect.indexType === 'value' ? Number(risuChatParser(effect.index,{chara:char})) : Number(getVar(risuChatParser(effect.index,{chara:char})))
                     let value = effect.value
-                    char.globalLore[index][2] = value
+                    if(Number.isNaN(index) || index < 0 || index >= char.globalLore.length || !char.globalLore[index]){
+                        break
+                    }
+                    char.globalLore[index].alwaysActive = value === true || (value as unknown) === 'true'
 
                     const live = resolveTargetCharAndChat()
                     if(live.char){
@@ -2051,7 +2060,7 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                 case 'v2GetLorebookIndexViaName':{
                     char.globalLore = char.globalLore ?? []
                     let name = effect.nameType === 'value' ? risuChatParser(effect.name,{chara:char}) : getVar(risuChatParser(effect.name,{chara:char}))
-                    let index = char.globalLore.findIndex((v) => v[0] === name)
+                    let index = char.globalLore.findIndex((v) => v.comment === name)
                     setVar(risuChatParser(effect.outputVar, {chara:char}), index.toString())
                     break
                 }
@@ -2483,7 +2492,11 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                         pass = da.toLowerCase().includes(value.toLowerCase())
                     }
                     else if(condition === 'regex'){
-                        pass = new RegExp(value).test(da)
+                        try {
+                            pass = new RegExp(value).test(da)
+                        } catch {
+                            pass = false
+                        }
                     }
                     setVar(risuChatParser(effect.outputVar, {chara:char}), pass ? '1' : '0')
                     break

@@ -217,12 +217,17 @@ export class HypaProcesser{
     }
 
     async testText(text:string){
-        const cached = await getPersistedHypaVector(text)
+        // The cache key carries the model (like addText) so switching the
+        // embedding model never serves a vector computed with the old one.
+        const db = getDatabase()
+        const suffix = (this.model === 'custom' && db.hypaCustomSettings?.model?.trim()) ? `-${db.hypaCustomSettings.model.trim()}` : ""
+        const cacheKey = text + '|' + this.model + suffix
+        const cached = await getPersistedHypaVector(cacheKey)
         if(cached){
             return cached.embedding
         }
         const vec = (await this.embedDocuments([text]))[0]
-        await setPersistedHypaVector(text, { content: text, embedding: vec as number[] })
+        await setPersistedHypaVector(cacheKey, { content: text, embedding: vec as number[] })
         return vec
     }
     
@@ -285,7 +290,7 @@ export class HypaProcesser{
                     similarity: similarity(query, vector.embedding),
                     index,
                 }))
-                .sort((a, b) => (a.similarity > b.similarity ? -1 : 0))
+                .sort((a, b) => b.similarity - a.similarity)
       
           const result: [string, number][] = searches.map((search) => [
               memoryVectors[search.index].content,
