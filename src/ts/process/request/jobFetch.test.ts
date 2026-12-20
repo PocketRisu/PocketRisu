@@ -458,4 +458,70 @@ describe('makeJobFetch', () => {
         })).rejects.toThrow('aborted')
         expect(opts.fallbackFetch).not.toHaveBeenCalled()
     })
+
+    test('encodes jobId in DELETE and /claim URLs', async () => {
+        const specialJobId = 'job/with?special#chars'
+        const encoded = encodeURIComponent(specialJobId)
+        const calls: { url: string, method: string }[] = []
+        vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = String(input)
+            const method = init?.method ?? 'GET'
+            calls.push({ url, method })
+            if (url === '/api/model-jobs' && method === 'POST') {
+                return new Response(JSON.stringify({ jobId: specialJobId }), { status: 200 })
+            }
+            if (url === `/api/model-jobs/${specialJobId}/stream`) {
+                return new Response(streamOf('ok'), {
+                    status: 200,
+                    headers: {
+                        'content-type': 'text/plain',
+                        'x-model-job-id': specialJobId,
+                        'x-model-job-upstream-status': '200',
+                    },
+                })
+            }
+            if (url === `/api/model-jobs/${specialJobId}` && method === 'GET') {
+                return new Response(JSON.stringify({ status: 'done' }), { status: 200 })
+            }
+            return new Response('{}', { status: 200 })
+        }))
+
+        const res = await makeJobFetch(makeOpts())('https://provider.example/v1/chat', { method: 'POST', body: '{}' })
+        expect(await res.text()).toBe('ok')
+        await vi.waitFor(() => {
+            expect(calls.some((c) => c.url === `/api/model-jobs/${encoded}/claim` && c.method === 'POST')).toBe(true)
+        })
+
+        const controller = new AbortController()
+        const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = String(input)
+            const method = init?.method ?? 'GET'
+            calls.push({ url, method })
+            if (url === '/api/model-jobs' && method === 'POST') {
+                return new Response(JSON.stringify({ jobId: specialJobId }), { status: 200 })
+            }
+            if (url === `/api/model-jobs/${specialJobId}/stream`) {
+                return new Response(new ReadableStream({ start() {} }), {
+                    status: 200,
+                    headers: {
+                        'content-type': 'text/plain',
+                        'x-model-job-id': specialJobId,
+                        'x-model-job-upstream-status': '200',
+                    },
+                })
+            }
+            return new Response('{}', { status: 200 })
+        })
+        vi.stubGlobal('fetch', fetchMock)
+
+        await makeJobFetch(makeOpts())('https://provider.example/v1/chat', {
+            method: 'POST',
+            body: '{}',
+            signal: controller.signal,
+        })
+        controller.abort()
+        await vi.waitFor(() => {
+            expect(calls.some((c) => c.url === `/api/model-jobs/${encoded}` && c.method === 'DELETE')).toBe(true)
+        })
+    })
 })
