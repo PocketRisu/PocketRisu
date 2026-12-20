@@ -258,7 +258,14 @@ pub fn sanitize_target_url(raw: &str) -> Option<String> {
 }
 
 pub fn normalize_target_host(hostname: &str) -> String {
-    hostname.to_lowercase().trim_matches(|c| c == '[' || c == ']').split('%').next().unwrap().to_string()
+    hostname
+        .to_lowercase()
+        .trim_matches(|c| c == '[' || c == ']')
+        .split('%')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_string()
 }
 
 pub fn is_blocked_proxy_metadata_host(hostname: &str) -> bool {
@@ -348,6 +355,10 @@ fn embedded_ipv4(v6: &Ipv6Addr) -> Option<[u8; 4]> {
     }
     if g[0] == 0x2002 {
         return Some([(g[1] >> 8) as u8, (g[1] & 0xff) as u8, (g[2] >> 8) as u8, (g[2] & 0xff) as u8]); // 2002::/16
+    }
+    if g[0] == 0x2001 && g[1] == 0x0000 {
+        // Teredo (2001:0000::/32): client IPv4 is bitwise-inverted in the last 32 bits.
+        return Some([!(g[6] >> 8) as u8, !(g[6] & 0xff) as u8, !(g[7] >> 8) as u8, !(g[7] & 0xff) as u8]);
     }
     None
 }
@@ -2339,6 +2350,12 @@ mod tests {
         assert!(sanitize_target_url("http://192.168.1.2:1234/x").is_some());
         assert!(sanitize_target_url("https://example.com").is_none());
         assert!(is_blocked_proxy_metadata_host("169.254.169.254"));
+        assert!(is_blocked_proxy_metadata_host("169.254.169.254."));
+        assert!(is_blocked_proxy_metadata_host("metadata.google.internal."));
+        let teredo_meta: IpAddr = "2001:0000:4136:e378:8000:63bf:5601:5601".parse().unwrap(); // ~5601 = 169.254
+        assert!(is_always_blocked_metadata_or_link_local_ip(teredo_meta));
+        let teredo_loopback: IpAddr = "2001:0000:4136:e378:8000:63bf:80ff:fffe".parse().unwrap(); // ~80ff:fffe = 127.0.0.1
+        assert!(is_private_or_loopback_ip(teredo_loopback));
         assert!(is_allowed_server_register_host("a.risuai.xyz"));
         assert!(is_self_server_target_url(16177, &url::Url::parse("http://localhost:16177").unwrap()));
     }

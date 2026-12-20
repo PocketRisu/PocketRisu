@@ -54,9 +54,9 @@ RUN set -eu \
     && curl -fsSL "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-${TARGETARCH}" \
        -o /usr/local/bin/cloudflared \
     && echo "${CLOUDFLARED_SHA256}  /usr/local/bin/cloudflared" | sha256sum -c - \
-    && chmod +x /usr/local/bin/cloudflared \
+    && chmod 0755 /usr/local/bin/cloudflared \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 10001 --create-home pocketrisu
+    && useradd --system --uid 10001 --create-home --shell /usr/sbin/nologin pocketrisu
 
 COPY package.json .
 COPY --from=frontend /app/dist ./dist
@@ -65,8 +65,9 @@ COPY --from=rust-builder /out/pocketrisu-backup /app/pocketrisu-backup
 COPY scripts/docker/rust-entrypoint.sh /app/docker-entrypoint.sh
 
 RUN mkdir -p /app/save /app/backups \
-    && chown -R pocketrisu:pocketrisu /app/save /app/backups \
-    && chmod +x /app/docker-entrypoint.sh
+    && chown -hPR pocketrisu:pocketrisu /app/save /app/backups \
+    && chmod 0700 /app/save /app/backups \
+    && chmod 0755 /app/docker-entrypoint.sh
 
 ENV HOST=0.0.0.0
 ENV PORT=6001
@@ -77,7 +78,7 @@ ENV SQLITE_TMPDIR=/app/save
 
 EXPOSE 6001
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 CMD ["sh", "-c", "curl -fsS \"http://127.0.0.1:${PORT:-6001}/healthz\" || curl -fsSk \"https://127.0.0.1:${PORT:-6001}/healthz\""]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 CMD ["sh", "-c", "p=\"${PORT:-6001}\"; case \"$p\" in [1-9]|[1-9][0-9]|[1-9][0-9][0-9]|[1-9][0-9][0-9][0-9]|[1-9][0-9][0-9][0-9][0-9]) [ \"$p\" -le 65535 ] || p=6001 ;; *) p=6001 ;; esac; curl -fsS --max-time 4 --noproxy 127.0.0.1 --proto '=http' \"http://127.0.0.1:${p}/healthz\" || curl -fsSk --max-time 4 --noproxy 127.0.0.1 --proto '=https' \"https://127.0.0.1:${p}/healthz\""]
 
 ENTRYPOINT ["/app/docker-entrypoint.sh"]
 CMD ["/app/pocketrisu-server", "--dist", "/app/dist", "--save", "/app/save"]

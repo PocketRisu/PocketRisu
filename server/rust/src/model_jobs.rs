@@ -676,6 +676,7 @@ fn job_headers(_state: &AppState, job: &Value, extra_status: Option<i64>) -> Hea
     let mut headers = HeaderMap::new();
     let content_type = job.get("contentType").and_then(|v| v.as_str()).unwrap_or("application/octet-stream");
     headers.insert("content-type", HeaderValue::from_str(content_type).unwrap_or(HeaderValue::from_static("application/octet-stream")));
+    headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     headers.insert("cache-control", HeaderValue::from_static("no-cache, no-transform"));
     headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
     if let Some(id) = job.get("id").and_then(|v| v.as_str()) {

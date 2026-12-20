@@ -3,7 +3,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-cd "$SCRIPT_DIR"
+cd "$SCRIPT_DIR" || exit 1
 
 if ! command -v node >/dev/null 2>&1; then
     echo "[PocketRisu] Node.js is not installed. Run: pkg install -y nodejs-lts" >&2
@@ -11,7 +11,7 @@ if ! command -v node >/dev/null 2>&1; then
 fi
 
 PORT="${PORT:-6001}"
-if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+if ! [[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] || [ "$PORT" -gt 65535 ]; then
     echo "[PocketRisu] Invalid PORT '$PORT' (expected 1..65535); using 6001." >&2
     PORT=6001
 fi

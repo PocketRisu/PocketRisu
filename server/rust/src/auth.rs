@@ -364,7 +364,7 @@ pub fn is_same_host_browser_request(headers: &HeaderMap, host: Option<&str>) -> 
         return false;
     };
     if origin.is_empty() {
-        return true;
+        return false;
     }
     let req_host_raw = match host {
         Some(h) => h,
@@ -470,7 +470,7 @@ mod tests {
         assert!(is_same_host_browser_request(&h, Some("[::1]:16177")));
         assert!(!is_same_host_browser_request(&h, Some("[::1]:16178")));
 
-        for bad in ["ftp://example.com", "ws://127.0.0.1:16177", "null"] {
+        for bad in ["ftp://example.com", "ws://127.0.0.1:16177", "null", "", "   "] {
             h.insert("origin", HeaderValue::from_static(bad));
             assert!(!is_same_host_browser_request(&h, Some("example.com")), "should reject {bad}");
             assert!(!is_same_host_browser_request(&h, Some("127.0.0.1:16177")), "should reject {bad}");

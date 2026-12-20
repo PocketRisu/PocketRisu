@@ -3,8 +3,17 @@
 # Usage (from PocketRisu repo root): bash scripts/termux/build-rust.sh
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+cd "$REPO_ROOT" || exit 1
+
 if [ ! -f package.json ] || [ ! -d server/rust ]; then
-    echo "Run from the PocketRisu repo root."
+    echo "Run from the PocketRisu repo root." >&2
+    exit 1
+fi
+
+if ! command -v pkg >/dev/null 2>&1; then
+    echo "Termux 'pkg' command not found. This script must run inside Termux." >&2
     exit 1
 fi
 
@@ -12,6 +21,12 @@ echo "[1/5] Installing Termux packages..."
 pkg install -y rust nodejs-lts python make clang pkg-config binutils tar curl
 
 echo "[2/5] Enabling pnpm via corepack..."
+for cmd in cargo node corepack; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "Missing required build tool '$cmd'." >&2
+        exit 1
+    fi
+done
 corepack enable
 corepack install --global pnpm@10
 

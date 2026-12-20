@@ -62,10 +62,10 @@ pub async fn read_body(req: Request, path: &str) -> Result<BodyKind, (StatusCode
             Some(Ok(frame)) => {
                 let data = frame.data_ref();
                 if let Some(data) = data {
+                    if collected.len().saturating_add(data.len()) > limit {
+                        return Err((StatusCode::PAYLOAD_TOO_LARGE, serde_json::json!({ "error": "request entity too large" })));
+                    }
                     collected.extend_from_slice(data);
-                }
-                if collected.len() > limit {
-                    return Err((StatusCode::PAYLOAD_TOO_LARGE, serde_json::json!({ "error": "request entity too large" })));
                 }
             }
             Some(Err(_)) => return Err((StatusCode::BAD_REQUEST, serde_json::json!({ "error": "bad request" }))),

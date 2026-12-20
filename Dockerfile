@@ -16,7 +16,7 @@ RUN corepack install --global pnpm@10.34.10
 
 FROM base AS deps
 # better-sqlite3 requires native build tools on Node 24
-RUN apt-get update && apt-get install -y python3 make g++ && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ && rm -rf /var/lib/apt/lists/*
 # dist/ is prebuilt in the builder stage, so the runtime image only needs the
 # server's runtime dependency closure (~40MB) — not the full prod
 # node_modules (~1GB). The dependency list and its lockfile are committed at
@@ -63,7 +63,7 @@ RUN set -eu \
     && curl -fsSL "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-${TARGETARCH}" \
        -o /usr/local/bin/cloudflared \
     && echo "${CLOUDFLARED_SHA256}  /usr/local/bin/cloudflared" | sha256sum -c - \
-    && chmod +x /usr/local/bin/cloudflared \
+    && chmod 0755 /usr/local/bin/cloudflared \
     && apt-get purge -y curl \
     && apt-get autoremove -y \
     && rm -rf /var/lib/apt/lists/*

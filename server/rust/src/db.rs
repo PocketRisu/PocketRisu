@@ -349,8 +349,10 @@ pub fn ensure_private_file(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if path.exists() {
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            }
         }
     }
     #[cfg(not(unix))]
@@ -367,8 +369,16 @@ pub fn ensure_private_sqlite_files(db_path: &Path) {
     }
 }
 
-/// Create (or truncate) an owner-only empty file.
+/// Create (or truncate) an owner-only empty file, refusing symlinks.
 pub fn create_private_file(path: &Path) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to open symlink or non-regular file",
+            ));
+        }
+    }
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -460,8 +470,8 @@ fn migrate_from_save_dir(save_dir: &Path, conn: &mut Connection) -> rusqlite::Re
             continue;
         }
         let path = entry.path();
-        let Ok(metadata) = entry.metadata() else { continue };
-        if !metadata.is_file() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() || !ft.is_file() {
             continue;
         }
         let stem = name.strip_suffix(".local.bin").unwrap_or(&name).to_string();
