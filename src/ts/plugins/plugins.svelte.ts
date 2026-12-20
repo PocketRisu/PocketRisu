@@ -357,6 +357,7 @@ export async function importPlugin(code:string|null = null, argu:{
                 jsFile = await pluginCodeTranspiler(jsFile)                
             } catch (error) {
                 showError('Failed to transpile TypeScript code: ' + error.message)
+                return
             }
         }
 
@@ -910,8 +911,16 @@ export async function loadV2Plugin(plugins: RisuPlugin[]) {
 
     if (pluginV2.loaded) {
         for (const unload of pluginV2.unload) {
-            await unload()
+            try {
+                await unload()
+            } catch (error) {
+                console.error('Error unloading V2 plugin:', error)
+            }
         }
+        pluginV2.unload.clear()
+        pluginV2.replacerbeforeRequest.clear()
+        pluginV2.replacerafterRequest.clear()
+        pluginV2.providerOptions.clear()
 
         pluginV2.providers.clear()
         pluginV2.editdisplay.clear()

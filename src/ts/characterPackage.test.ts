@@ -16,7 +16,10 @@ vi.mock('fflate', async (orig) => {
         },
     }
 })
-vi.mock('./util', () => ({ selectSingleFile: async () => ({ name: 'package.zip', data: packageZip }) }))
+vi.mock('./util', () => ({
+    selectSingleFile: async () => ({ name: 'package.zip', data: packageZip }),
+    asBuffer: (data: Uint8Array) => data.slice(),
+}))
 vi.mock('./alert', () => ({
     alertConfirm: async () => true,
     alertError: (e: unknown) => alertError(e),
@@ -50,7 +53,7 @@ vi.mock('./process/files/inlays', () => ({
 vi.mock('./process/files/inlayMeta', () => ({ getInlayMeta: vi.fn(), setInlayMeta: vi.fn() }))
 vi.mock('./pngChunk', () => ({ PngChunk: {} }))
 
-const { importCharacterPackage } = await import('./characterPackage')
+const { importCharacterPackage, scanCharacterInlayIds } = await import('./characterPackage')
 
 const json = (value: unknown) => new TextEncoder().encode(JSON.stringify(value))
 
@@ -103,5 +106,19 @@ describe('importCharacterPackage', () => {
         expect(db.characters[0].chats.map((c: { name: string }) => c.name)).toEqual(['My chat'])
         expect(db.characters[1].chats.map((c: { name: string }) => c.name)).toEqual(['Package chat'])
         expect(notifySuccess).toHaveBeenCalled()
+    })
+
+    it('scans inlay references in swipes and chat scriptstate as well as msg.data', () => {
+        const ids = scanCharacterInlayIds({
+            chats: [{
+                scriptstate: { $img: '{{inlay::var-img}}' },
+                message: [{
+                    role: 'char',
+                    data: 'shown {{inlay::data-img}}',
+                    swipes: ['alt {{inlayed::swipe-img}}'],
+                }],
+            }],
+        } as any)
+        expect([...ids].sort()).toEqual(['data-img', 'swipe-img', 'var-img'])
     })
 })

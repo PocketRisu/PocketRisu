@@ -63,7 +63,10 @@ export function createPluginPermissionGate(deps: PluginPermissionGateDeps) {
             // the removed 3-day reconfirm are dropped on the next write.
             if (typeof value === 'boolean') decisions.set(key, value)
         }
-    })()
+    })().catch((err) => {
+        loaded = null
+        throw err
+    })
 
     // Writes run in order and each sends the map as it is when it runs, so the
     // last write always carries every decision.
