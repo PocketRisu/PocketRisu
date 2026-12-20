@@ -1,0 +1,7 @@
+# Build from local source instead of pulling the published ghcr image:
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+# Separate tag so a local build never shadows ghcr.io/pocketrisu/pocketrisu:latest.
+services:
+  risuai:
+    image: pocketrisu:local
+    build: .

@@ -130,6 +130,20 @@ docker compose up -d
 
 브라우저에서 `http://localhost:6001`로 접속됩니다.
 
+최초 실행 시 비밀번호 설정을 위한 초기 설정 코드(15분간 유효)가 컨테이너 로그에 출력됩니다:
+
+```bash
+docker compose logs
+```
+
+### 소스에서 직접 빌드
+
+저장소를 클론한 환경에서는 배포 이미지 대신 로컬 소스로 빌드할 수 있습니다:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+```
+
 ### 업데이트
 
 ```bash
@@ -138,7 +152,7 @@ docker compose pull && docker compose up -d
 
 ### 데이터 위치
 
-채팅·캐릭터 등 모든 데이터는 Docker 볼륨(`risuai-save`)에 저장됩니다. 업데이트해도 데이터는 유지됩니다.
+채팅·캐릭터·설정 등 주요 데이터는 Docker 볼륨 `risuai-save`(`/app/save`)에, 서버 백업(`.bin`)은 `risuai-backups`(`/app/backups`)에 저장됩니다. 업데이트해도 두 볼륨의 데이터는 유지됩니다.
 
 공개 이용 통계를 표시하거나 조회하지 않으려면 서버 환경 변수에 `RISU_PUBLIC_STATS_CHECK=false`를 설정하고 재시작하세요. 업데이트 확인은 `RISU_UPDATE_CHECK`로 따로 설정합니다.
 

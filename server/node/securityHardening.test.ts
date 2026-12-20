@@ -489,4 +489,12 @@ describe('security and durability hardening regressions', () => {
     })
     expect(evilFlush.status).toBe(403)
   })
+
+  it('serves unauthenticated /healthz liveness probe with no-store', async () => {
+    const srv = await startServer()
+    const res = await fetch(`${srv.baseUrl}/healthz`)
+    expect(res.status).toBe(200)
+    expect(res.headers.get('cache-control') || '').toContain('no-store')
+    expect(await res.json()).toEqual({ status: 'ok' })
+  })
 })

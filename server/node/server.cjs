@@ -29,7 +29,7 @@ const { kvGet, kvSet, kvDel, kvList,
         gcChunks, reclaimableChunkBytes, isDbBlobChunked, snapshotFootprint, db: sqliteDb } = require('./db.cjs');
 const {
     addLogBatch, queryLogs, clearLogs, countLogs,
-    logger, installProcessHandlers, expressErrorMiddleware,
+    logger, installProcessHandlers, expressErrorMiddleware, closeLogs,
 } = require('./logs.cjs');
 const { createRequestLogs } = require('./request-logs.cjs');
 const { applyPatch } = require('fast-json-patch');
@@ -1483,6 +1483,13 @@ function shouldCompress(req, res) {
 app.use(compression({
     filter: shouldCompress,
 }));
+// Unauthenticated liveness probe (parity with server/rust /healthz) — mounted
+// before static middleware and globalRouteLimiter so container healthchecks
+// never get shadowed or consume rate quota.
+app.get('/healthz', (req, res) => {
+    res.setHeader('cache-control', 'no-store');
+    res.status(200).json({ status: 'ok' });
+});
 // Vite 산출물은 해시 파일명이므로 /assets는 장기 캐시 안전
 app.use('/assets', express.static(path.join(process.cwd(), 'dist/assets'), {
     maxAge: '1y',
@@ -11064,6 +11071,7 @@ for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
         try { sqliteDb.close(); } catch { /* non-fatal */ }
         try { modelJobs.close(); } catch { /* non-fatal */ }
         try { requestLogs.close(); } catch { /* non-fatal */ }
+        try { closeLogs(); } catch { /* non-fatal */ }
         process.exit(0);
     });
 }

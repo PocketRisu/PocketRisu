@@ -130,6 +130,20 @@ docker compose up -d
 
 Open `http://localhost:6001` in your browser.
 
+On first run, an initial setup code (valid for 15 minutes) is printed to the container logs for setting the password:
+
+```bash
+docker compose logs
+```
+
+### Build from Source
+
+When working from a cloned repository, you can build locally instead of pulling the published image:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+```
+
 ### Update
 
 ```bash
@@ -138,7 +152,7 @@ docker compose pull && docker compose up -d
 
 ### Data Location
 
-All data (chats, characters, etc.) is stored in the Docker volume `risuai-save`. Data is preserved across updates.
+Primary data (chats, characters, settings, etc.) is stored in the Docker volume `risuai-save` (`/app/save`), and server-side backups (`.bin`) are stored in `risuai-backups` (`/app/backups`). Both volumes are preserved across updates.
 
 To hide public usage statistics and stop fetching them, set the server environment variable `RISU_PUBLIC_STATS_CHECK=false` and restart. Update checks are controlled separately by `RISU_UPDATE_CHECK`.
 

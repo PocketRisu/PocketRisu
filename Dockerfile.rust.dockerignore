@@ -13,3 +13,8 @@ server/rust/backups
 server/hono
 *.log
 test/fixtures
+server/node/ssl/certificate
+.env
+.env.*
+bin
+.vscode

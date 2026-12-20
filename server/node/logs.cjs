@@ -405,6 +405,11 @@ function expressErrorMiddleware(err, req, res, next) {
     next(err);
 }
 
+function closeLogs() {
+    try { db.pragma('wal_checkpoint(TRUNCATE)'); } catch {}
+    try { db.close(); } catch {}
+}
+
 module.exports = {
     addLog,
     addLogBatch,
@@ -415,4 +420,5 @@ module.exports = {
     installProcessHandlers,
     expressErrorMiddleware,
     maskSensitive,
+    closeLogs,
 };

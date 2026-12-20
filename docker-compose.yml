@@ -10,6 +10,7 @@ services:
     image: ghcr.io/pocketrisu/pocketrisu:latest
     init: true
     restart: always
+    stop_grace_period: 30s
     ports:
       - 6001:6001
     volumes:

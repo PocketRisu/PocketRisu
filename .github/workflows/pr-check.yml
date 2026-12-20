@@ -105,6 +105,22 @@ jobs:
             echo "Dockerfile.rust must copy patches before pnpm install" >&2
             exit 1
           fi
+          if ! grep -Eq '^COPY[[:space:]]+patches([[:space:]]|$)' Dockerfile; then
+            echo "Dockerfile must copy patches before pnpm install" >&2
+            exit 1
+          fi
+          for f in .dockerignore Dockerfile.rust.dockerignore; do
+            if ! grep -Eq '^[[:space:]]*server/node/ssl/certificate/?[[:space:]]*$' "$f"; then
+              echo "$f must ignore server/node/ssl/certificate" >&2
+              exit 1
+            fi
+            if ! grep -Eq '^[[:space:]]*\.env[[:space:]]*$' "$f"; then
+              echo "$f must ignore .env" >&2
+              exit 1
+            fi
+          done
+          docker compose config -q
+          docker compose -f docker-compose.yml -f docker-compose.build.yml config -q
 
       - name: Run svelte-check
         run: pnpm check
