@@ -254,7 +254,7 @@ export const languageChineseTraditional = {
         "v2UnshiftArrayVar": "將值加入陣列開頭",
         "v2UnshiftArrayVarDesc": "將 {{value}} 加到陣列變數 {{var}} 的第一個位置",
         "v2SpliceArrayVar": "在陣列指定位置插入值",
-        "v2SpliceArrayVarDesc": "將 {{value}} 插入陣列變數 {{var}} 的索引 {{start}}",
+        "v2SpliceArrayVarDesc": "將 {{item}} 插入陣列變數 {{var}} 的索引 {{start}}",
         "v2SliceArrayVar": "擷取陣列片段",
         "v2SliceArrayVarDesc": "擷取陣列變數 {{var}} 從 {{start}} 到 {{end}} 的片段 => {{outputVar}}",
         "v2GetIndexOfValueInArrayVar": "取得陣列中指定值的索引",
