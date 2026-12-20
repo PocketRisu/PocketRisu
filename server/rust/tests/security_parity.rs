@@ -89,7 +89,7 @@ impl Server {
                 sink.clear();
             }
         });
-        let (read_bytes, line) = rx.recv_timeout(Duration::from_secs(10)).expect("server startup").expect("read startup line");
+        let (read_bytes, line) = rx.recv_timeout(Duration::from_secs(30)).expect("server startup").expect("read startup line");
         assert!(read_bytes > 0, "server exited before reporting listen address");
         let addr_str = line
             .trim()

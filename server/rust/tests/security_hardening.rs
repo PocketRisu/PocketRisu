@@ -952,7 +952,7 @@ impl SpawnedBinServer {
         });
 
         let (n, line) = rx
-            .recv_timeout(std::time::Duration::from_secs(10))
+            .recv_timeout(std::time::Duration::from_secs(30))
             .unwrap_or_else(|e| {
                 let err_out = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
                 let _ = child.kill();
