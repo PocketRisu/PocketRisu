@@ -22,7 +22,7 @@ describe('randomUnbiasedInt', () => {
         // must be rejected and resampled.
         const samples = [0xffffffff, 4294967200, 0, 42949672, 4294967199]
         let idx = 0
-        const getRandomValuesSpy = vi.spyOn(crypto, 'getRandomValues').mockImplementation((arr: ArrayBufferView) => {
+        const getRandomValuesSpy = vi.spyOn(crypto, 'getRandomValues').mockImplementation((arr) => {
             const view = arr as Uint32Array
             view[0] = samples[idx++]
             return arr

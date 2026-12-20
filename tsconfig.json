@@ -12,11 +12,12 @@
     "verbatimModuleSyntax": true,
 
     /* Module Resolution */
-    "baseUrl": ".",
     "paths": {
       "$lib": ["./src/lib"],
-      "$lib/*": ["./src/lib/*"]
+      "$lib/*": ["./src/lib/*"],
+      "src/*": ["./src/*"]
     },
+    "types": ["node", "wicg-file-system-access"],
     "resolveJsonModule": true,
     "esModuleInterop": true,
 
