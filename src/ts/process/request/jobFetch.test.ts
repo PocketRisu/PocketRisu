@@ -42,7 +42,7 @@ interface ServerBehavior {
      *  x-model-job-* headers) before serving — for gateway-timeout tests. */
     streamIntermediaryTimes?: number
     /** GET /api/model-jobs/:id after the stream ends. */
-    job?: { status: string, error?: string }
+    job?: { status: string, error?: string, bytes?: number }
     /** Successive GET /api/model-jobs/:id responses (last repeats). Overrides job. */
     jobQueue?: { status: string, error?: string }[]
     jobReject?: Error
@@ -457,5 +457,41 @@ describe('makeJobFetch', () => {
             signal: controller.signal,
         })).rejects.toThrow('aborted')
         expect(opts.fallbackFetch).not.toHaveBeenCalled()
+    })
+
+    test('pre-header failed job claims the job before throwing TypeError', async () => {
+        const { calls } = setupServer({
+            streamHeaders: { 'content-type': 'text/plain', 'x-model-job-status': 'failed' },
+        })
+        await expect(makeJobFetch(makeOpts())('https://provider.example/v1/chat', { method: 'POST', body: '{}' }))
+            .rejects.toThrow(TypeError)
+        await new Promise((r) => setTimeout(r, 10))
+        expect(callsFor(calls, '/api/model-jobs/job-1/claim', 'POST')).toHaveLength(1)
+    })
+
+    test('truncated done stream is not claimed and errors with ModelJobConnectionLostError', async () => {
+        const { calls } = setupServer({
+            streamChunks: ['short'],
+            job: { status: 'done', bytes: 500 },
+        })
+        const res = await makeJobFetch(makeOpts({ reconnectBaseDelayMs: 1 }))('https://provider.example/v1/chat', { method: 'POST', body: '{}' })
+        await expect(drain(res)).rejects.toThrow(ModelJobConnectionLostError)
+        expect(callsFor(calls, '/api/model-jobs/job-1/claim', 'POST')).toHaveLength(0)
+    })
+
+    test('forwards escapeOutput and decoupledStreaming on job creation', async () => {
+        const { calls } = setupServer({
+            streamChunks: ['ok'],
+            job: { status: 'done' },
+        })
+        const res = await makeJobFetch(makeOpts({ escapeOutput: true, decoupledStreaming: true }))('https://provider.example/v1/chat', {
+            method: 'POST',
+            body: '{}',
+        })
+        await drain(res)
+        const createCall = callsFor(calls, '/api/model-jobs', 'POST')[0]
+        const body = JSON.parse(String(createCall.init?.body))
+        expect(body.escapeOutput).toBe(true)
+        expect(body.decoupledStreaming).toBe(true)
     })
 })

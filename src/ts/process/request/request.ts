@@ -783,6 +783,8 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
             maxContext: arg.generationInfo?.maxContext,
             jobKind: arg.realChatId ? 'main' : 'aux',
             streaming: resolvePresetStreaming(preset, arg),
+            escapeOutput: arg.escape === true,
+            decoupledStreaming: preset.decoupledStreaming === true,
             timeoutMs: (getDatabase().localNetworkTimeoutSec ?? 600) * 1000,
             fallbackFetch: proxiedFetch,
         })

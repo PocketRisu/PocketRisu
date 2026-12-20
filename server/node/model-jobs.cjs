@@ -179,6 +179,8 @@ function createModelJobs(opts = {}) {
             target_origin TEXT,
             kind TEXT NOT NULL DEFAULT 'main',
             streaming INTEGER NOT NULL DEFAULT 0,
+            escape_output INTEGER,
+            decoupled_streaming INTEGER,
             input_tokens INTEGER,
             output_tokens INTEGER,
             max_context INTEGER,
@@ -220,6 +222,12 @@ function createModelJobs(opts = {}) {
     try {
         db.exec(`ALTER TABLE model_jobs ADD COLUMN max_context INTEGER`);
     } catch { /* column already present */ }
+    try {
+        db.exec(`ALTER TABLE model_jobs ADD COLUMN escape_output INTEGER`);
+    } catch { /* column already present */ }
+    try {
+        db.exec(`ALTER TABLE model_jobs ADD COLUMN decoupled_streaming INTEGER`);
+    } catch { /* column already present */ }
 
     // Resumable sends: one tombstone per chat marking "a send was started here
     // and has not concluded". Holds NO pipeline state — the send's durable
@@ -236,8 +244,8 @@ function createModelJobs(opts = {}) {
     `);
 
     const stmtInsert = db.prepare(`
-        INSERT INTO model_jobs (id, chat_id, generation_id, adapter_kind, model, model_label, target_origin, kind, streaming, input_tokens, output_tokens, max_context, status, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)
+        INSERT INTO model_jobs (id, chat_id, generation_id, adapter_kind, model, model_label, target_origin, kind, streaming, escape_output, decoupled_streaming, input_tokens, output_tokens, max_context, status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)
     `);
     const stmtGet = db.prepare(`SELECT * FROM model_jobs WHERE id = ?`);
     const stmtRunningForChat = db.prepare(`SELECT id, generation_id FROM model_jobs WHERE chat_id = ? AND status = 'running' AND kind = 'main' LIMIT 1`);
@@ -337,6 +345,8 @@ function createModelJobs(opts = {}) {
             targetOrigin: row.target_origin ?? undefined,
             kind: row.kind,
             streaming: !!row.streaming,
+            escapeOutput: row.escape_output == null ? undefined : !!row.escape_output,
+            decoupledStreaming: row.decoupled_streaming == null ? undefined : !!row.decoupled_streaming,
             status: row.status,
             upstreamStatus: row.upstream_status,
             contentType: row.content_type,
@@ -540,6 +550,8 @@ function createModelJobs(opts = {}) {
             parsedTarget.origin + parsedTarget.pathname,
             kind,
             arg.streaming ? 1 : 0,
+            arg.escapeOutput == null ? null : (arg.escapeOutput ? 1 : 0),
+            arg.decoupledStreaming == null ? null : (arg.decoupledStreaming ? 1 : 0),
             Number.isFinite(arg.inputTokens) ? Math.max(0, Math.round(arg.inputTokens)) : null,
             Number.isFinite(arg.outputTokens) ? Math.max(0, Math.round(arg.outputTokens)) : null,
             Number.isFinite(arg.maxContext) ? Math.max(0, Math.round(arg.maxContext)) : null,
@@ -600,15 +612,35 @@ function createModelJobs(opts = {}) {
         }
         let clientGone = false;
         res.on('close', () => { clientGone = true; });
+        res.on('error', () => { clientGone = true; });
+
+        function waitForDrainOrClose(res) {
+            return new Promise((resolve) => {
+                if (res.destroyed || res.writableEnded) { resolve(); return; }
+                const onDone = () => {
+                    res.off('drain', onDone);
+                    res.off('close', onDone);
+                    res.off('error', onDone);
+                    resolve();
+                };
+                res.once('drain', onDone);
+                res.once('close', onDone);
+                res.once('error', onDone);
+            });
+        }
 
         // Wait for the upstream response headers before sending ours, so the
         // client can mirror status/content-type — same as a fetch awaiting
         // headers. Bounded: the job goes terminal on upstream failure/timeout.
-        while (!clientGone && row.status === 'running' && row.upstream_status == null && activeJobs.has(jobId)) {
+        while (!clientGone && row && row.status === 'running' && row.upstream_status == null && activeJobs.has(jobId)) {
             await sleep(25);
             row = stmtGet.get(jobId);
         }
         if (clientGone) return;
+        if (!row) {
+            res.status(404).send({ error: 'Job not found' });
+            return;
+        }
         res.status(200);
         res.set('content-type', row.content_type || 'application/octet-stream');
         // no-transform keeps the compression middleware (and any proxy) from
@@ -645,9 +677,10 @@ function createModelJobs(opts = {}) {
                     offset += bytesRead;
                     const ok = res.write(buf.subarray(0, bytesRead));
                     if (!ok && !clientGone) {
-                        // 'drain' never fires if the client disconnects mid-wait
-                        // — race against 'close' so the loop can exit.
-                        await Promise.race([once(res, 'drain'), once(res, 'close')]);
+                        // 'drain' never fires if the client disconnects mid-wait;
+                        // clean up all listeners on settlement so repeated
+                        // backpressure cycles never leak close/error handlers.
+                        await waitForDrainOrClose(res);
                     }
                     continue;
                 }
@@ -665,13 +698,21 @@ function createModelJobs(opts = {}) {
         } finally {
             await fh.close();
         }
-        res.end();
+        if (!clientGone && !res.writableEnded) res.end();
     }
 
     // Express wiring. `auth(req, res)` must behave like server.cjs
     // checkProxyAuth: send its own error response and return false on failure.
     function registerRoutes(app, { auth }) {
-        app.post('/api/model-jobs', async (req, res) => {
+        // Express 4 does not catch rejected promises returned by async handlers.
+        const wrap = (fn) => (req, res, next) => {
+            Promise.resolve(fn(req, res, next)).catch((err) => {
+                if (!res.headersSent) next(err);
+                else if (!res.destroyed) res.destroy(err);
+            });
+        };
+
+        app.post('/api/model-jobs', wrap(async (req, res) => {
             if (!await auth(req, res)) return;
             const result = createJob({
                 targetUrl: req.body?.targetUrl,
@@ -688,6 +729,8 @@ function createModelJobs(opts = {}) {
                 maxContext: req.body?.maxContext,
                 kind: req.body?.kind,
                 streaming: !!req.body?.streaming,
+                escapeOutput: typeof req.body?.escapeOutput === 'boolean' ? req.body.escapeOutput : null,
+                decoupledStreaming: typeof req.body?.decoupledStreaming === 'boolean' ? req.body.decoupledStreaming : null,
                 timeoutMs: req.body?.timeoutMs
             });
             if (result.error) {
@@ -695,9 +738,9 @@ function createModelJobs(opts = {}) {
                 return;
             }
             res.send({ jobId: result.jobId });
-        });
+        }));
 
-        app.get('/api/model-jobs', async (req, res) => {
+        app.get('/api/model-jobs', wrap(async (req, res) => {
             if (!await auth(req, res)) return;
             const filter = req.query.active ? 'active' : req.query.unclaimed ? 'unclaimed' : null;
             const jobs = listJobs(filter);
@@ -706,14 +749,14 @@ function createModelJobs(opts = {}) {
                 return;
             }
             res.send({ jobs });
-        });
+        }));
 
-        app.get('/api/model-jobs/:id/stream', async (req, res) => {
+        app.get('/api/model-jobs/:id/stream', wrap(async (req, res) => {
             if (!await auth(req, res)) return;
             await streamJob(req.params.id, res);
-        });
+        }));
 
-        app.get('/api/model-jobs/:id', async (req, res) => {
+        app.get('/api/model-jobs/:id', wrap(async (req, res) => {
             if (!await auth(req, res)) return;
             const job = getJob(req.params.id);
             if (!job) {
@@ -721,9 +764,9 @@ function createModelJobs(opts = {}) {
                 return;
             }
             res.send(job);
-        });
+        }));
 
-        app.post('/api/model-jobs/:id/claim', async (req, res) => {
+        app.post('/api/model-jobs/:id/claim', wrap(async (req, res) => {
             if (!await auth(req, res)) return;
             const result = claimJob(req.params.id);
             if (result.error) {
@@ -731,9 +774,9 @@ function createModelJobs(opts = {}) {
                 return;
             }
             res.send(result);
-        });
+        }));
 
-        app.delete('/api/model-jobs/:id', async (req, res) => {
+        app.delete('/api/model-jobs/:id', wrap(async (req, res) => {
             if (!await auth(req, res)) return;
             const result = deleteJob(req.params.id);
             if (result.error) {
@@ -741,9 +784,9 @@ function createModelJobs(opts = {}) {
                 return;
             }
             res.send(result);
-        });
+        }));
 
-        app.post('/api/pending-sends', async (req, res) => {
+        app.post('/api/pending-sends', wrap(async (req, res) => {
             if (!await auth(req, res)) return;
             const result = registerPendingSend({
                 chatId: req.body?.chatId,
@@ -754,22 +797,22 @@ function createModelJobs(opts = {}) {
                 return;
             }
             res.send(result);
-        });
+        }));
 
-        app.get('/api/pending-sends', async (req, res) => {
+        app.get('/api/pending-sends', wrap(async (req, res) => {
             if (!await auth(req, res)) return;
             res.send({ pendingSends: listPendingSends() });
-        });
+        }));
 
-        app.delete('/api/pending-sends/:chatId', async (req, res) => {
+        app.delete('/api/pending-sends/:chatId', wrap(async (req, res) => {
             if (!await auth(req, res)) return;
             res.send(clearPendingSend(req.params.chatId));
-        });
+        }));
 
-        app.post('/api/pending-sends/:chatId/claim', async (req, res) => {
+        app.post('/api/pending-sends/:chatId/claim', wrap(async (req, res) => {
             if (!await auth(req, res)) return;
             res.send(claimPendingSend(req.params.chatId));
-        });
+        }));
     }
 
     // Boot: fail any jobs left 'running' by a previous process.

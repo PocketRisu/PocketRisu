@@ -8,6 +8,8 @@ import { recordRequestLog } from 'src/ts/requestLog'
 import { language } from 'src/lang'
 import { chatGenKey, endGeneration, generationStates, registerAbort, startGeneration } from 'src/ts/process/generationState'
 import { getGenerationModelString } from 'src/ts/process/models/modelString'
+import { risuEscape } from 'src/ts/parser/parser.svelte'
+import { pluginV2 } from 'src/ts/plugins/plugins.svelte'
 import { clearStatus, endStatus, startStatus } from 'src/ts/status/requestStatus'
 import { authHeader } from './jobFetch'
 import { clearPendingSend, listPendingSends, markResumable, resumableSends, type PendingSendRecord } from './pendingSends'
@@ -38,11 +40,13 @@ import type { AdapterChatStreamDelta, AdapterUsage } from 'src/ts/preset/adapter
 // rendering without transport changes — but rebuilding the live write loop
 // (index.svelte.ts) out-of-band is deliberately out of scope here.
 //
-// Recovered text is the RAW model output (reasoning-prefixed exactly like a
-// live run would have saved). Live-generation extras — editoutput scripts,
-// triggers, emotion detection, translate, TTS, auto-continue — are not
-// replayed: they are live-pipeline behavior, and re-running them out of band
-// could fire side effects on a chat the user is not even looking at.
+// Recovered text applies the same request-layer hooks as the live path's
+// `type === 'success'` branch (risuEscape when escapeOutput was snapshotted,
+// then pluginV2.replacerafterRequest for non-streaming and decoupled-streaming
+// jobs). Live-generation chat-pipeline extras — editoutput scripts, triggers,
+// emotion detection, translate, TTS, auto-continue — are not replayed: they
+// are live-pipeline behavior, and re-running them out of band could fire side
+// effects on a chat the user is not even looking at.
 
 export interface ModelJobRecord {
     id: string
@@ -61,6 +65,8 @@ export interface ModelJobRecord {
     createdAt?: number
     endedAt?: number
     streaming?: boolean
+    escapeOutput?: boolean
+    decoupledStreaming?: boolean
     status: 'running' | 'done' | 'failed' | 'aborted'
     upstreamStatus?: number | null
     error?: string
@@ -453,10 +459,60 @@ function fillPartialMessage(loc: LocatedChat, index: number, text: string): bool
     return true
 }
 
+const recoveringJobs = new Map<string, Promise<void>>()
+
+function findExistingGenerationIndex(loc: LocatedChat, generationId?: string): number {
+    return generationId
+        ? loc.chat.message.findIndex((m) => m?.generationInfo?.generationId === generationId
+            || m?.chatId === generationId)
+        : -1
+}
+
 // Slot one terminal job into its chat. Idempotent (design §4 safety rule 2):
 // an existing message with this generationId is never duplicated — it is either
 // left alone or filled in from the journal (see fillPartialMessage).
 export async function recoverTerminalJob(job: ModelJobRecord): Promise<void> {
+    const existing = recoveringJobs.get(job.id)
+    if (existing) return existing
+    const task = recoverTerminalJobInner(job).finally(() => {
+        if (recoveringJobs.get(job.id) === task) recoveringJobs.delete(job.id)
+    })
+    recoveringJobs.set(job.id, task)
+    return task
+}
+
+async function applyRecoveredPostProcessing(
+    job: ModelJobRecord,
+    rawText: string,
+    shouldEscape: boolean,
+    shouldRunAfterRequest: boolean,
+): Promise<string> {
+    let text = rawText
+    if (shouldEscape) {
+        try {
+            text = risuEscape(text)
+        } catch (err) {
+            console.warn('[ModelJobRecovery] risuEscape failed, keeping raw text', job.id, err)
+        }
+    }
+    if (shouldRunAfterRequest && pluginV2.replacerafterRequest.size > 0) {
+        for (const replacer of pluginV2.replacerafterRequest) {
+            try {
+                const next = await replacer(text, 'model')
+                if (typeof next === 'string') {
+                    text = next
+                } else {
+                    console.warn('[ModelJobRecovery] afterRequest replacer returned non-string, keeping previous text', job.id)
+                }
+            } catch (err) {
+                console.warn('[ModelJobRecovery] afterRequest replacer failed, keeping previous text', job.id, err)
+            }
+        }
+    }
+    return text
+}
+
+async function recoverTerminalJobInner(job: ModelJobRecord): Promise<void> {
     // A LIVE send still owns this chat: the job finished server-side while the
     // tab was frozen and its stream is still replaying/reattaching (discovery
     // fires on tab-return mid-send). The live path fills the message, runs the
@@ -476,18 +532,10 @@ export async function recoverTerminalJob(job: ModelJobRecord): Promise<void> {
         await claimJob(job.id)
         return
     }
-    // Secondary match on the message-level chatId (the live push stamps it
-    // with the generationId and it is never rewritten): a continue restamps
-    // generationInfo to the NEW generation, which would otherwise orphan an
-    // unclaimed job of the ORIGINAL one and insert its full response as a
-    // duplicate message.
-    const existingIdx = job.generationId
-        ? loc.chat.message.findIndex((m) => m?.generationInfo?.generationId === job.generationId
-            || m?.chatId === job.generationId)
-        : -1
     if (job.status === 'failed') {
         // With the live message already in the chat the user saw this failure as
         // it happened; an error block on top would only duplicate it.
+        const existingIdx = findExistingGenerationIndex(loc, job.generationId)
         diag(`recover ${job.id.slice(0, 8)}: failed job, existingIdx=${existingIdx}`)
         const mutated = existingIdx === -1 && insertJobError(loc, job, job.error ?? 'Model request failed')
         if (needsSave(mutated, existingIdx) && !(await persistRecoveredChat(loc, job))) return
@@ -496,23 +544,74 @@ export async function recoverTerminalJob(job: ModelJobRecord): Promise<void> {
     }
     if (job.status !== 'done') return
     const result = await readJobResult(job)
+    // A live send may have started or a rebase may have replaced DBState.db
+    // while readJobResult was in flight — re-resolve before mutating/saving.
+    if (get(generationStates).get(chatGenKey(job.chatId))?.kind === 'live') {
+        diag(`recover ${job.id.slice(0, 8)}: live send owns chat after read -> skipped`)
+        return
+    }
+    const liveLoc = await locateChat(job.chatId)
+    if (!liveLoc) {
+        console.warn('[ModelJobRecovery] chat missing after read for job', job.id, '- claiming without slot-in')
+        diag(`recover ${job.id.slice(0, 8)}: chat missing after read -> claim only`, `chatId=${job.chatId}`)
+        await claimJob(job.id)
+        return
+    }
+    const existingIdx = findExistingGenerationIndex(liveLoc, job.generationId)
     // A job recovered at boot never reached the live path's log flush (the tab
     // died mid-request), so record it here. The request body is absent by
     // design — the server never persists it, since it carries the provider
     // credential — so the entry holds the response and the outcome only.
     recordJobRecoveryLog(job, result)
+    let targetLoc = liveLoc
+    let targetExistingIdx = existingIdx
     let mutated = false
     if (result.ok === true) {
-        if (existingIdx === -1) {
-            insertRecoveredMessage(loc, job, result.text, result.usage)
-            mutated = true
-            diag(`recover ${job.id.slice(0, 8)}: inserted len=${result.text.length}`)
+        const shouldRunAfterRequest = !job.streaming || job.decoupledStreaming === true
+        if (targetExistingIdx === -1) {
+            const shouldEscape = job.escapeOutput !== undefined
+                ? job.escapeOutput
+                : (!job.streaming && targetLoc.char.type === 'character' && targetLoc.char.escapeOutput === true)
+            const finalText = await applyRecoveredPostProcessing(job, result.text, shouldEscape, shouldRunAfterRequest)
+            // Re-check live ownership and slot after async plugin replacers.
+            if (get(generationStates).get(chatGenKey(job.chatId))?.kind === 'live') {
+                diag(`recover ${job.id.slice(0, 8)}: live send owns chat after post-process -> skipped`)
+                return
+            }
+            const postLoc = await locateChat(job.chatId)
+            if (!postLoc) {
+                console.warn('[ModelJobRecovery] chat missing after post-process for job', job.id, '- claiming without slot-in')
+                diag(`recover ${job.id.slice(0, 8)}: chat missing after post-process -> claim only`, `chatId=${job.chatId}`)
+                await claimJob(job.id)
+                return
+            }
+            targetLoc = postLoc
+            targetExistingIdx = findExistingGenerationIndex(targetLoc, job.generationId)
+            if (targetExistingIdx === -1) {
+                insertRecoveredMessage(targetLoc, job, finalText, result.usage)
+                mutated = true
+                diag(`recover ${job.id.slice(0, 8)}: inserted len=${finalText.length}`)
+            } else if (shouldRunAfterRequest) {
+                mutated = mergeRecoveredGenerationInfo(targetLoc.chat.message[targetExistingIdx], job, result.usage)
+                diag(`recover ${job.id.slice(0, 8)}: post-process raced live/existing idx=${targetExistingIdx} -> skipped fill`)
+            } else {
+                const metadataChanged = mergeRecoveredGenerationInfo(targetLoc.chat.message[targetExistingIdx], job, result.usage)
+                const textChanged = fillPartialMessage(targetLoc, targetExistingIdx, result.text)
+                mutated = metadataChanged || textChanged
+                diag(`recover ${job.id.slice(0, 8)}: post-process raced streaming idx=${targetExistingIdx}`)
+            }
+        } else if (shouldRunAfterRequest) {
+            // Non-streaming and decoupled-streaming live sends only push after
+            // request-layer post-processing completes, so an existing message
+            // is already complete and must not be re-processed or overwritten.
+            mutated = mergeRecoveredGenerationInfo(targetLoc.chat.message[targetExistingIdx], job, result.usage)
+            diag(`recover ${job.id.slice(0, 8)}: existing complete idx=${targetExistingIdx} -> skipped post-process/fill`)
         } else {
-            const before = loc.chat.message[existingIdx]?.data?.length ?? 0
-            const metadataChanged = mergeRecoveredGenerationInfo(loc.chat.message[existingIdx], job, result.usage)
-            const textChanged = fillPartialMessage(loc, existingIdx, result.text)
+            const before = targetLoc.chat.message[targetExistingIdx]?.data?.length ?? 0
+            const metadataChanged = mergeRecoveredGenerationInfo(targetLoc.chat.message[targetExistingIdx], job, result.usage)
+            const textChanged = fillPartialMessage(targetLoc, targetExistingIdx, result.text)
             mutated = metadataChanged || textChanged
-            const after = loc.chat.message[existingIdx]?.data?.length ?? 0
+            const after = targetLoc.chat.message[targetExistingIdx]?.data?.length ?? 0
             // Independent read-back through a FRESH proxied lookup: proves the
             // write is visible to the reactive graph, not only to our local
             // reference (the exact failure mode of the raw-object field bug).
@@ -520,16 +619,16 @@ export async function recoverTerminalJob(job: ModelJobRecord): Promise<void> {
             try {
                 for (const c of getDatabase()?.characters ?? []) {
                     const ch = c?.chats?.find((x) => x?.id === job.chatId)
-                    if (ch) { fresh = ch.message?.[existingIdx]?.data?.length ?? -1; break }
+                    if (ch) { fresh = ch.message?.[targetExistingIdx]?.data?.length ?? -1; break }
                 }
             } catch { /* diagnostics only */ }
-            diag(`recover ${job.id.slice(0, 8)}: fill idx=${existingIdx} before=${before} decoded=${result.text.length} after=${after} fresh=${fresh}`)
+            diag(`recover ${job.id.slice(0, 8)}: fill idx=${targetExistingIdx} before=${before} decoded=${result.text.length} after=${after} fresh=${fresh}`)
         }
     } else {
-        diag(`recover ${job.id.slice(0, 8)}: journal decode failed, existingIdx=${existingIdx}`, result.error)
-        if (existingIdx === -1) mutated = insertJobError(loc, job, result.error)
+        diag(`recover ${job.id.slice(0, 8)}: journal decode failed, existingIdx=${targetExistingIdx}`, result.error)
+        if (targetExistingIdx === -1) mutated = insertJobError(targetLoc, job, result.error)
     }
-    if (needsSave(mutated, existingIdx) && !(await persistRecoveredChat(loc, job))) return
+    if (needsSave(mutated, targetExistingIdx) && !(await persistRecoveredChat(targetLoc, job))) return
     await claimJob(job.id)
 }
 

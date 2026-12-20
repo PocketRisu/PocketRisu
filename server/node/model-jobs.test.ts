@@ -736,3 +736,163 @@ describe('model-jobs upstream socket', () => {
         }
     })
 })
+
+describe('model-jobs streamJob backpressure and safety', () => {
+    it('does not leak close/error listeners across repeated backpressure cycles', async () => {
+        const { EventEmitter } = await import('node:events')
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mj-bp-'))
+        const s = createModelJobs({ saveDir: dir })
+        const bigBody = Buffer.alloc(256 * 1024, 0x41)
+        const server = http.createServer((_req, res) => {
+            res.writeHead(200, { 'content-type': 'text/plain' })
+            res.end(bigBody)
+        })
+        const port = await listen(server)
+        try {
+            const created = s.createJob({
+                targetUrl: `http://127.0.0.1:${port}/`,
+                method: 'POST',
+                body: '{}',
+                headers: {},
+                chatId: 'bp-chat',
+                generationId: 'bp-gen',
+                streaming: true,
+                timeoutMs: 5_000,
+            })
+            expect(created.error).toBeUndefined()
+            const jobId = created.jobId as string
+            // Wait until the full journal is written so streamJob reads multiple 64KB chunks.
+            for (let i = 0; i < 100 && s.getJob(jobId)?.status === 'running'; i++) await sleep(20)
+
+            let maxCloseListeners = 0
+            let maxErrorListeners = 0
+            let total = 0
+            const fakeRes: any = Object.assign(new EventEmitter(), {
+                destroyed: false,
+                writableEnded: false,
+                status() { return this },
+                set() { return this },
+                send() { return this },
+                flushHeaders() {},
+                write(chunk: Buffer) {
+                    total += chunk.length
+                    maxCloseListeners = Math.max(maxCloseListeners, this.listenerCount('close'))
+                    maxErrorListeners = Math.max(maxErrorListeners, this.listenerCount('error'))
+                    setImmediate(() => this.emit('drain'))
+                    return false
+                },
+                end() {
+                    this.writableEnded = true
+                    this.emit('close')
+                },
+            })
+            await s.streamJob(jobId, fakeRes)
+            expect(total).toBe(bigBody.length)
+            expect(maxCloseListeners).toBeLessThanOrEqual(2)
+            expect(maxErrorListeners).toBeLessThanOrEqual(2)
+            expect(fakeRes.listenerCount('drain')).toBe(0)
+            expect(fakeRes.listenerCount('error')).toBe(1)
+
+            // Emitting 'error' during backpressure stops streaming cleanly after chunk 1.
+            let writeCalls = 0
+            const errRes: any = Object.assign(new EventEmitter(), {
+                destroyed: false,
+                writableEnded: false,
+                status() { return this },
+                set() { return this },
+                send() { return this },
+                flushHeaders() {},
+                write() {
+                    writeCalls++
+                    setImmediate(() => {
+                        this.destroyed = true
+                        this.emit('error', new Error('ECONNRESET'))
+                    })
+                    return false
+                },
+                end() { this.writableEnded = true },
+            })
+            await expect(s.streamJob(jobId, errRes)).resolves.toBeUndefined()
+            expect(writeCalls).toBe(1)
+
+            // Missing/evicted job returns 404 cleanly instead of throwing.
+            let missingStatus = 0
+            const missingRes: any = Object.assign(new EventEmitter(), {
+                status(code: number) { missingStatus = code; return this },
+                send() { return this },
+            })
+            await expect(s.streamJob('nonexistent-job', missingRes)).resolves.toBeUndefined()
+            expect(missingStatus).toBe(404)
+        } finally {
+            s.close()
+            await new Promise((r) => server.close(r))
+            fs.rmSync(dir, { recursive: true, force: true })
+        }
+    })
+
+    it('persists escapeOutput and decoupledStreaming and migrates pre-existing DBs', async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-jobs-hooks-'))
+        const raw = require('better-sqlite3')
+        const legacyDb = new raw(path.join(dir, 'model-jobs.db'))
+        legacyDb.exec(`
+            CREATE TABLE model_jobs (
+                id TEXT PRIMARY KEY,
+                chat_id TEXT NOT NULL,
+                generation_id TEXT,
+                adapter_kind TEXT,
+                model TEXT,
+                model_label TEXT,
+                target_origin TEXT,
+                kind TEXT NOT NULL DEFAULT 'main',
+                streaming INTEGER NOT NULL DEFAULT 0,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                max_context INTEGER,
+                status TEXT NOT NULL,
+                upstream_status INTEGER,
+                content_type TEXT,
+                error TEXT,
+                created_at INTEGER NOT NULL,
+                ended_at INTEGER,
+                bytes INTEGER NOT NULL DEFAULT 0,
+                claimed INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO model_jobs (id, chat_id, kind, streaming, status, created_at, ended_at, bytes, claimed)
+            VALUES ('legacy-1', 'chat-legacy', 'main', 0, 'done', 1000, 2000, 0, 0);
+        `)
+        legacyDb.close()
+
+        const store = createModelJobs({ saveDir: dir })
+        const server = http.createServer((_req, res) => {
+            res.writeHead(200, { 'content-type': 'text/plain' })
+            res.end('ok')
+        })
+        const port = await listen(server)
+        try {
+            const legacy = store.getJob('legacy-1')
+            expect(legacy?.escapeOutput).toBeUndefined()
+            expect(legacy?.decoupledStreaming).toBeUndefined()
+
+            const created = store.createJob({
+                targetUrl: `http://127.0.0.1:${port}/v1/chat`,
+                method: 'POST',
+                headers: {},
+                body: '{}',
+                chatId: 'chat-new',
+                generationId: 'gen-new',
+                streaming: true,
+                escapeOutput: true,
+                decoupledStreaming: true,
+            })
+            expect(created.error).toBeUndefined()
+            const meta = store.getJob(created.jobId)
+            expect(meta?.escapeOutput).toBe(true)
+            expect(meta?.decoupledStreaming).toBe(true)
+            await created.runPromise
+        } finally {
+            store.close()
+            await new Promise((r) => server.close(r))
+            fs.rmSync(dir, { recursive: true, force: true })
+        }
+    })
+})
