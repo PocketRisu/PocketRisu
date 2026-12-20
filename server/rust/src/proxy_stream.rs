@@ -648,15 +648,16 @@ fn pinned_client_cache() -> &'static Mutex<PinnedClientCache> {
 }
 
 fn build_fresh_pinned_client(key: &PinnedClientKey) -> Result<reqwest::Client, reqwest::Error> {
-    crate::state::ensure_rustls_crypto_provider();
-    let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .pool_idle_timeout(Some(PINNED_CLIENT_CACHE_TTL))
-        .pool_max_idle_per_host(PINNED_CLIENT_POOL_MAX_IDLE_PER_HOST)
-        .dns_resolver(Arc::new(PinnedDnsResolver {
-            expected_host: key.normalized_host.clone(),
-            addrs: key.addrs.clone(),
-        }));
+    let mut builder = crate::state::configure_outbound_tls(
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_idle_timeout(Some(PINNED_CLIENT_CACHE_TTL))
+            .pool_max_idle_per_host(PINNED_CLIENT_POOL_MAX_IDLE_PER_HOST)
+            .dns_resolver(Arc::new(PinnedDnsResolver {
+                expected_host: key.normalized_host.clone(),
+                addrs: key.addrs.clone(),
+            })),
+    );
     if let Some(rt) = key.read_timeout {
         builder = builder.read_timeout(rt);
     }

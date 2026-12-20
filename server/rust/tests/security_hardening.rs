@@ -1237,6 +1237,20 @@ async fn backup_path_confinement_allowed_roots_and_symlink_guards() {
         panic!("POSIX directory symlink failed");
     }
 
+    #[cfg(unix)]
+    {
+        let dangling_escape_link = srv.root().join("dangling-dir-link");
+        std::os::unix::fs::symlink(outside.0.join("does-not-exist"), &dangling_escape_link)
+            .expect("POSIX dangling symlink failed");
+        bad_paths.push(dangling_escape_link.to_string_lossy().into_owned());
+        bad_paths.push(
+            dangling_escape_link
+                .join("backups")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+
     for bad in &bad_paths {
         let res = client
             .put(format!("{}/api/backup/server/path", srv.base_url))
@@ -1863,6 +1877,24 @@ async fn inlay_path_allowlist_enforcement_and_symlink_rejection() {
     } else {
         #[cfg(unix)]
         panic!("POSIX directory symlink failed");
+    }
+
+    // Dangling symlink inside allowed_root pointing outside -> 400 (#78 parity)
+    #[cfg(unix)]
+    {
+        let dangling_link = allowed_root.0.join("dangling-evil-link");
+        std::os::unix::fs::symlink(outside.0.join("does-not-exist"), &dangling_link)
+            .expect("POSIX dangling symlink failed");
+        let res = client
+            .put(format!("{}/api/inlays/path", srv.base_url))
+            .header("risu-auth", &srv.jwt)
+            .header("cookie", &srv.session_cookie)
+            .header("x-session-id", "primary-session")
+            .json(&json!({ "path": dangling_link.to_string_lossy(), "migrate": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "dangling symlink escape should be 400");
     }
 
     // Reset to default -> 200

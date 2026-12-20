@@ -699,11 +699,12 @@ impl RisuAccountImport {
     fn http_client(&self) -> reqwest::Client {
         self.http
             .get_or_init(|| {
-                crate::state::ensure_rustls_crypto_provider();
-                reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .unwrap_or_else(|_| reqwest::Client::new())
+                crate::state::configure_outbound_tls(
+                    reqwest::Client::builder()
+                        .redirect(reqwest::redirect::Policy::none()),
+                )
+                .build()
+                .expect("failed to build risu account reqwest client")
             })
             .clone()
     }

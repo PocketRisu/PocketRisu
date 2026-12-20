@@ -209,7 +209,17 @@ pub fn resolve_real_ancestor_path(target: &Path) -> std::io::Result<PathBuf> {
                     symlink_hops += 1;
                     let link_target = std::fs::read_link(&cur)?;
                     let parent = cur.parent().unwrap_or_else(|| Path::new(""));
-                    cur = lexical_resolve(parent, &link_target);
+                    // Canonicalize parent first so a relative broken symlink (e.g. `../missing`)
+                    // inside a symlinked ancestor resolves relative to the real parent directory
+                    // rather than collapsing lexically back inside an allowed root.
+                    let resolved_parent = if parent.as_os_str().is_empty() {
+                        parent.to_path_buf()
+                    } else {
+                        std::fs::canonicalize(parent)
+                            .map(strip_windows_verbatim)
+                            .unwrap_or_else(|_| parent.to_path_buf())
+                    };
+                    cur = lexical_resolve(&resolved_parent, &link_target);
                     continue;
                 }
                 let canon = std::fs::canonicalize(&cur)?;
@@ -931,6 +941,36 @@ mod tests {
         } else {
             #[cfg(unix)]
             panic!("POSIX symlink creation unexpectedly failed");
+        }
+
+        // Dangling symlinks pointing to non-existent paths outside root must fail closed (#78 parity).
+        #[cfg(unix)]
+        {
+            let dangling_abs = root.0.join("dangling-escape");
+            std::os::unix::fs::symlink(outside.0.join("does-not-exist"), &dangling_abs).unwrap();
+            assert!(!is_path_inside_dir(&root.0, &dangling_abs, false, true));
+            assert!(!is_path_inside_dir(&root.0, &dangling_abs.join("secret.txt"), false, true));
+            assert!(resolve_path_inside_dir(&root.0, "dangling-escape").is_err());
+
+            let dangling_rel = root.0.join("dangling-rel-escape");
+            std::os::unix::fs::symlink("../does-not-exist-outside", &dangling_rel).unwrap();
+            assert!(!is_path_inside_dir(&root.0, &dangling_rel, false, true));
+            assert!(resolve_path_inside_dir(&root.0, "dangling-rel-escape").is_err());
+
+            // Relative broken symlink inside a symlinked ancestor must resolve against
+            // the canonical parent rather than lexically popping back into `root`.
+            let outside_nested = outside.0.join("nested");
+            std::fs::create_dir_all(&outside_nested).unwrap();
+            let sub_escape = root.0.join("sub-escape");
+            std::os::unix::fs::symlink(&outside_nested, &sub_escape).unwrap();
+            let nested_dangling = outside_nested.join("broken-parent");
+            std::os::unix::fs::symlink("../outside-missing", &nested_dangling).unwrap();
+            assert!(!is_path_inside_dir(
+                &root.0,
+                &sub_escape.join("broken-parent"),
+                false,
+                true
+            ));
         }
     }
 

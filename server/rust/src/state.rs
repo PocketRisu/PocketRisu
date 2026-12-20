@@ -489,6 +489,48 @@ pub fn ensure_rustls_crypto_provider() {
     }
 }
 
+/// Builds a `rustls::ClientConfig` backed by the `ring` crypto provider and
+/// bundled Mozilla (`webpki-roots`) root CAs, advertising HTTP/1.1 ALPN
+/// (matching our `reqwest` feature set, which omits `http2`).
+///
+/// Used on `target_os = "android"` (e.g. standalone Termux `pocketrisu-server`),
+/// where `reqwest 0.13`'s default `rustls-platform-verifier` panics without JVM
+/// initialization.
+pub fn build_webpki_rustls_client_config() -> rustls::ClientConfig {
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    // rustls 0.23.48 marked ring::default_provider deprecated because ring
+    // lacks post-quantum key exchange; keep ring intentionally to avoid aws-lc-rs.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .expect("failed to configure rustls protocol versions")
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config
+}
+
+/// Applies process-wide rustls provider setup and platform-appropriate outbound
+/// TLS configuration to a `reqwest::ClientBuilder`.
+///
+/// On Android (standalone Termux binary with no JVM), preconfigures `rustls`
+/// with `webpki-roots` so `reqwest 0.13` never invokes `rustls-platform-verifier`'s
+/// JNI-dependent Android verifier. On non-Android targets, leaves `builder`
+/// unchanged so desktop OS trust stores continue to be used.
+pub fn configure_outbound_tls(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    ensure_rustls_crypto_provider();
+    #[cfg(target_os = "android")]
+    {
+        builder.tls_backend_preconfigured(build_webpki_rustls_client_config())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        builder
+    }
+}
+
 impl AppState {
     pub fn new(db: SharedDb, save_dir: PathBuf, dist_dir: Option<PathBuf>) -> Arc<Self> {
         ensure_rustls_crypto_provider();
@@ -650,12 +692,14 @@ impl AppState {
             },
             log_level: AtomicU8::new(2),
             started_at_ms: now_ms(),
-            client: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(std::time::Duration::from_secs(15))
-                .timeout(std::time::Duration::from_secs(60))
-                .build()
-                .expect("failed to build reqwest client"),
+            client: configure_outbound_tls(
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(std::time::Duration::from_secs(15))
+                    .timeout(std::time::Duration::from_secs(60)),
+            )
+            .build()
+            .expect("failed to build reqwest client"),
             tunnel_child: TokioMutex::new(None),
             tunnel_url: TokioMutex::new(None),
             patch_lock: Arc::new(TokioMutex::new(())),
@@ -671,10 +715,12 @@ impl AppState {
             server_backup_in_progress: AtomicBool::new(false),
             inlay_path_change_in_progress: AtomicBool::new(false),
             supporters_cache: TokioMutex::new((0, None)),
-            proxy_http: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap(),
+            proxy_http: configure_outbound_tls(
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none()),
+            )
+            .build()
+            .expect("failed to build proxy reqwest client"),
             log_store: Arc::new(
                 crate::logs::LogStore::open(&save_dir).unwrap_or_else(|_| {
                     let dir = save_dir.join("logs");
@@ -898,17 +944,36 @@ mod tests {
         ensure_rustls_crypto_provider();
         assert!(rustls::crypto::CryptoProvider::get_default().is_some());
 
-        let default_client = reqwest::Client::builder().build();
+        let default_client = configure_outbound_tls(reqwest::Client::builder()).build();
         assert!(default_client.is_ok(), "default reqwest client build failed: {:?}", default_client.err());
 
-        let no_redirect_client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build();
+        let no_redirect_client = configure_outbound_tls(
+            reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()),
+        )
+        .build();
         assert!(
             no_redirect_client.is_ok(),
             "no-redirect reqwest client build failed: {:?}",
             no_redirect_client.err()
         );
+    }
+
+    #[test]
+    fn preconfigured_webpki_rustls_client_builds_cleanly() {
+        let tls_config = build_webpki_rustls_client_config();
+        assert_eq!(tls_config.alpn_protocols, vec![b"http/1.1".to_vec()]);
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .tls_backend_preconfigured(tls_config)
+            .build();
+        assert!(
+            client.is_ok(),
+            "preconfigured webpki rustls reqwest client build failed: {:?}",
+            client.err()
+        );
+        let client = client.unwrap();
+        assert!(client.get("https://127.0.0.1/").build().is_ok());
     }
 
     #[test]
