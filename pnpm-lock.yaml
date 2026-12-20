@@ -228,8 +228,8 @@ importers:
         specifier: ^11.0.0
         version: 11.0.0
       web-streams-polyfill:
-        specifier: ^3.3.3
-        version: 3.3.3
+        specifier: ^4.5.1
+        version: 4.5.1
       ws:
         specifier: ^8.23.2
         version: 8.23.3
@@ -2845,8 +2845,8 @@ packages:
     engines: {node: '>=8'}
     hasBin: true
 
-  web-streams-polyfill@3.3.3:
-    resolution: {integrity: sha512-d2JWLCivmZYTSIoge9MsgFCZrt571BikcWGYkjC1khllbTeDlGqZ2D8vD8E/lJa8WGWbb7Plm8/XJYV7IJHZZw==}
+  web-streams-polyfill@4.5.1:
+    resolution: {integrity: sha512-pFmV/G8K9uKW3I3xx3vqpKYLBer7K1wZej5uU66zhtjzG1bfE6e+OHNxhmGb9UsXe+geX4/lndxJDgs7wbYO9g==}
     engines: {node: '>= 8'}
 
   whatwg-fetch@3.6.20:
@@ -5098,7 +5098,7 @@ snapshots:
 
   wavefile@11.0.0: {}
 
-  web-streams-polyfill@3.3.3: {}
+  web-streams-polyfill@4.5.1: {}
 
   whatwg-fetch@3.6.20: {}
 

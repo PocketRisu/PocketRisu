@@ -99,7 +99,7 @@
     "wasm-vips": "^0.0.20",
     "wasmoon": "^1.16.0",
     "wavefile": "^11.0.0",
-    "web-streams-polyfill": "^3.3.3",
+    "web-streams-polyfill": "^4.5.1",
     "ws": "^8.23.2"
   },
   "devDependencies": {
