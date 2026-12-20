@@ -24,9 +24,9 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order", "raw_value"] }
 indexmap = "2"
-sha2 = "0.10"
-hmac = "0.12"
-md-5 = "0.10"
+sha2 = "0.11"
+hmac = "0.13"
+md-5 = "0.11"
 ring = "0.17"
 base64 = "0.23"
 uuid = { version = "1", features = ["v4"] }

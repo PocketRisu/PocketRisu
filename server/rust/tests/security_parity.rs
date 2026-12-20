@@ -268,7 +268,7 @@ fn session_cookie(server: &Server, token: &str) -> String {
 /// HS256 JWT with a caller-chosen `exp`, signed with the server's own secret.
 fn make_jwt(secret: &str, exp_secs: i64) -> String {
     use base64::Engine;
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     let b64 = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
     let header = b64(br#"{"typ":"JWT","alg":"HS256"}"#);
     let payload = b64(format!("{{\"exp\":{exp_secs},\"iat\":{},\"token\":\"parity-test\"}}", exp_secs - 86_400).as_bytes());
