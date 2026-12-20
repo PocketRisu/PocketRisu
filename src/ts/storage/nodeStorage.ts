@@ -512,7 +512,7 @@ export class NodeStorage{
             ?? new DOMException('The operation was aborted.', 'AbortError')
     }
 
-    private async authFetch(input: RequestInfo | URL, init: RequestInit = {}, retry = true) {
+    async authFetch(input: RequestInfo | URL, init: RequestInit = {}, retry = true, transientRetry = true) {
         const retryOptions = this.getAuthFetchRetryOptions()
         let transientRetries = 0
 
@@ -523,7 +523,7 @@ export class NodeStorage{
 
             try {
                 const response = await this.authFetchOnce(input, init, retry)
-                if (!this.isTransientStatus(response.status) || transientRetries >= retryOptions.maxRetries) {
+                if (!transientRetry || !this.isTransientStatus(response.status) || transientRetries >= retryOptions.maxRetries) {
                     return response
                 }
 
@@ -536,7 +536,7 @@ export class NodeStorage{
                 }
                 // Only genuine network failures retry — fetch rejects those as
                 // TypeError. Auth/login errors and bugs must surface at once.
-                if (!(error instanceof TypeError)) {
+                if (!transientRetry || !(error instanceof TypeError)) {
                     throw error
                 }
                 if (transientRetries >= retryOptions.maxRetries) {

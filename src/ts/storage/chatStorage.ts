@@ -210,16 +210,42 @@ export async function ensureChatHydrated(
                 return currentSlot
             }
 
-            // Yield one frame so loading overlay dismissal paints before heavy DOM work
-            await new Promise<void>(r => requestAnimationFrame(() => r()))
+            // Yield one frame so loading overlay dismissal paints before heavy DOM work.
+            // Race against a short timer so background tabs (where rAF pauses) never hang.
+            if (typeof requestAnimationFrame === 'function') {
+                await new Promise<void>(r => {
+                    let done = false
+                    const finish = () => {
+                        if (done) return
+                        done = true
+                        clearTimeout(timer)
+                        r()
+                    }
+                    const timer = setTimeout(finish, 50)
+                    requestAnimationFrame(finish)
+                })
+            }
+
+            // Re-resolve after the yield in case chats were inserted, deleted, or reordered.
+            const applyIndex = chats.findIndex(chat => chat?.id === chatId)
+            if (applyIndex === -1) {
+                console.warn(`[chatStorage] hydrate skipped: chat removed during yield (${key})`)
+                return null
+            }
+            const applySlot = chats[applyIndex]
+            if (!applySlot?._placeholder) {
+                return applySlot
+            }
 
             // Apply to memory — mark JustApplied to suppress the reactive write-back
             hydrationJustApplied.add(key)
-            chats[currentIndex] = full
-
-            // Wait one tick so Svelte reactivity settles before allowing dirty tracking
-            await tick()
-            hydrationJustApplied.delete(key)
+            try {
+                chats[applyIndex] = full
+                // Wait one tick so Svelte reactivity settles before allowing dirty tracking
+                await tick()
+            } finally {
+                hydrationJustApplied.delete(key)
+            }
 
             return full
         } finally {

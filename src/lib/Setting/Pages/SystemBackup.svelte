@@ -119,9 +119,8 @@
         const when = snap.timestamp ? new Date(snap.timestamp).toLocaleString() : snap.key
         if (!(await alertConfirm(language.backupSnapshotDeleteConfirm(when)))) return
         try {
-            const auth = await forageStorage.createAuth()
             const url = '/api/db/snapshots?key=' + encodeURIComponent(snap.key)
-            const res = await fetch(url, { method: 'DELETE', headers: { 'risu-auth': auth } })
+            const res = await forageStorage.authFetch(url, { method: 'DELETE' }, true, false)
             if (!res.ok) {
                 const json = await res.json().catch(() => ({}))
                 throw new Error(json?.error || `HTTP ${res.status}`)
@@ -142,12 +141,11 @@
             // invalidates caches, rebuilds chat store. Avoids the race where
             // a client-side setDatabase + reload could lose data because the
             // debounced save hadn't flushed yet.
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/db/snapshots/restore', {
+            const res = await forageStorage.authFetch('/api/db/snapshots/restore', {
                 method: 'POST',
-                headers: { 'risu-auth': auth, 'content-type': 'application/json' },
+                headers: { 'content-type': 'application/json' },
                 body: JSON.stringify({ key: snap.key }),
-            })
+            }, true, false)
             const json = await res.json().catch(() => ({}))
             if (!res.ok) throw new Error(json?.error || `HTTP ${res.status}`)
             notifySuccess('Loaded backup')

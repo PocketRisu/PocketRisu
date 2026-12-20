@@ -78,6 +78,9 @@ export function mergeServerDbWithTrackedLocalChanges(
     if (toSave.modules) {
         mergedDb.modules = clone(localDb.modules)
     }
+    if (toSave.plugins) {
+        mergedDb.plugins = clone(localDb.plugins)
+    }
 
     // Deactivation records are the server's: a device that deactivated a
     // character wrote the stub there, and copying this client's (possibly

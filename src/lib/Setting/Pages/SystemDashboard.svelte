@@ -181,11 +181,9 @@
         optimizeMessage = language.storageOrphanPurging
         optimizeOpen = true
         try {
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/db/archive/purge-orphans', {
+            const res = await forageStorage.authFetch('/api/db/archive/purge-orphans', {
                 method: 'POST',
-                headers: { 'risu-auth': auth },
-            })
+            }, true, false)
             const json = await res.json().catch(() => ({}))
             if (!res.ok) {
                 notifyError(language.storageOrphanFailed + ': ' + (json?.error || `HTTP ${res.status}`))
@@ -209,11 +207,9 @@
         optimizeMessage = language.storageOrphanPurging
         optimizeOpen = true
         try {
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/db/assets/purge-orphans', {
+            const res = await forageStorage.authFetch('/api/db/assets/purge-orphans', {
                 method: 'POST',
-                headers: { 'risu-auth': auth },
-            })
+            }, true, false)
             const json = await res.json().catch(() => ({}))
             if (!res.ok) {
                 notifyError(language.storageOrphanFailed + ': ' + (json?.error || `HTTP ${res.status}`))
