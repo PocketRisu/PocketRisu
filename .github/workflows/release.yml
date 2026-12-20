@@ -65,7 +65,6 @@ jobs:
             package.json
             pnpm-lock.yaml
             pnpm-workspace.yaml
-            update.sh
           retention-days: 1
 
   portable:
@@ -135,6 +134,7 @@ jobs:
             diff server-deps-check/pnpm-workspace.yaml scripts/portable/server-deps/pnpm-workspace.yaml || true
             exit 1
           fi
+          rm -f portable/pnpm-lock.yaml portable/pnpm-workspace.yaml
           mkdir server-deps
           cp scripts/portable/server-deps/package.json scripts/portable/server-deps/pnpm-lock.yaml scripts/portable/server-deps/pnpm-workspace.yaml server-deps/
           cd server-deps
@@ -488,12 +488,13 @@ jobs:
             echo "scripts/portable/server-deps/ is stale — server dependencies or pnpm config changed."
             exit 1
           fi
+          rm -f portable/pnpm-lock.yaml portable/pnpm-workspace.yaml
           mkdir server-deps
           cp scripts/portable/server-deps/package.json scripts/portable/server-deps/pnpm-lock.yaml scripts/portable/server-deps/pnpm-workspace.yaml server-deps/
           cd server-deps
           echo "nodeLinker: hoisted" >> pnpm-workspace.yaml
           pnpm install --prod --frozen-lockfile --ignore-scripts
-          rm -rf node_modules/@msgpackr-extract/msgpackr-extract-linux-*
+          rm -rf node_modules/@msgpackr-extract/msgpackr-extract-linux-* node_modules/better-sqlite3/prebuilds
           # Refuse any glibc-linked .node/ELF binaries inside the Android bundle
           while IFS= read -r -d '' bin; do
             if file "$bin" | grep -q 'ELF'; then

@@ -18,7 +18,7 @@ fi
 
 # better-sqlite3 uses the V8 C++ API (not N-API), so build it once against the
 # installed Termux nodejs-lts ABI if missing or mismatched.
-if ! node -e "require('better-sqlite3')" >/dev/null 2>&1; then
+if ! node -e "const D = require('better-sqlite3'); new D(':memory:').close();" >/dev/null 2>&1; then
     echo "[PocketRisu] Building better-sqlite3 native module for this Termux Node.js runtime..."
     for cmd in npm python make clang; do
         if ! command -v "$cmd" >/dev/null 2>&1; then

@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 # ------------------------------------------------------------------------------------------
 
 FROM node:24-slim AS frontend
@@ -45,14 +46,15 @@ ARG CLOUDFLARED_SHA256_ARM64=4dcab96c353485a9b7f3919c2762f2875560553469460c821a6
 WORKDIR /app
 
 RUN set -eu \
-    && case "${TARGETARCH:-}" in \
+    && ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
+    && case "${ARCH}" in \
         amd64) CLOUDFLARED_SHA256="${CLOUDFLARED_SHA256_AMD64}" ;; \
         arm64) CLOUDFLARED_SHA256="${CLOUDFLARED_SHA256_ARM64}" ;; \
-        *) echo "Unsupported TARGETARCH: ${TARGETARCH:-}" >&2; exit 1 ;; \
+        *) echo "Unsupported ARCH: ${ARCH}" >&2; exit 1 ;; \
        esac \
     && apt-get update \
     && apt-get install -y --no-install-recommends curl ca-certificates \
-    && curl -fsSL "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-${TARGETARCH}" \
+    && curl -fsSL "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-${ARCH}" \
        -o /usr/local/bin/cloudflared \
     && echo "${CLOUDFLARED_SHA256}  /usr/local/bin/cloudflared" | sha256sum -c - \
     && chmod 0755 /usr/local/bin/cloudflared \

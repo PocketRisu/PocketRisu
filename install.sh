@@ -31,7 +31,7 @@ fi
 
 if ! command -v pnpm >/dev/null 2>&1; then
     info "Installing pnpm..."
-    npm install -g pnpm@10.34.1
+    npm install -g pnpm@12.29.0
 fi
 
 command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || error "curl or wget is required."

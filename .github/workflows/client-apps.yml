@@ -167,7 +167,7 @@ jobs:
         run: |
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$sdkmanager" --licenses >/dev/null || true
-          "$sdkmanager" "ndk;28.2.13676358" "platforms;android-37.0" "build-tools;36.0.0"
+          "$sdkmanager" "ndk;28.2.13676358" "platforms;android-37.0" "build-tools;37.0.0"
           echo "NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
 
