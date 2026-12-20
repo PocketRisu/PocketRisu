@@ -103,6 +103,9 @@ class FirefoxBacking extends TranslatorBacking {
         const res = await fetch(url, {
             credentials: 'omit',
         });
+        if (!res.ok) {
+            throw new Error(`Failed to fetch Bergamot model: HTTP ${res.status}`);
+        }
         // Decompress GZip
         const buffer = await res.arrayBuffer();
         const decomp = await decompressGZip(buffer);
@@ -130,9 +133,9 @@ export async function bergamotTranslate(text:string, from:string, to:string, htm
     const result = await (translateTask = translate());
     return result.target.text;
 
-    // Wait for previous tasks...
+    // Wait for previous tasks without letting one failure poison the queue.
     async function translate() {
-        await translateTask;
+        await translateTask?.catch(() => {});
         return translator.translate({
             from: from, to: to,
             text: text, html: html,

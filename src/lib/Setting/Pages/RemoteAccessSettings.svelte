@@ -17,6 +17,7 @@
     let copied = $state(false);
     let platform = $state<string | null>(null);
     let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let destroyed = false;
 
     async function authHeaders() {
         const auth = await forageStorage.createAuth();
@@ -26,8 +27,10 @@
     async function fetchStatus() {
         try {
             const res = await fetch('/api/tunnel/status', { headers: await authHeaders() });
+            if (destroyed) return;
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const data = await res.json();
+            if (destroyed) return;
 
             platform = data.platform ?? null;
             if (data.disabled) {
@@ -38,7 +41,9 @@
                 tunnelError = data.error;
 
                 if (data.status === 'running' && data.url) {
-                    qrDataUrl = await QRCode.toDataURL(data.url, { width: 200, margin: 2 });
+                    const url = await QRCode.toDataURL(data.url, { width: 200, margin: 2 });
+                    if (destroyed) return;
+                    qrDataUrl = url;
                 }
 
                 if ((data.status === 'starting' || data.status === 'downloading') && !pollTimer) {
@@ -49,6 +54,7 @@
                 }
             }
         } catch {
+            if (destroyed) return;
             if (status === 'loading') status = 'error';
             tunnelError = 'Failed to connect to server';
             if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
@@ -63,15 +69,18 @@
                 method: 'POST',
                 headers: await authHeaders(),
             });
+            if (destroyed) return;
             if (!res.ok) {
                 const data = await res.json().catch(() => ({ error: 'Unknown error' }));
                 throw new Error(data.error);
             }
             const data = await res.json();
+            if (destroyed) return;
             if (data.status === 'downloading') status = 'downloading';
             if (pollTimer) clearInterval(pollTimer);
             pollTimer = setInterval(fetchStatus, 2000);
         } catch (e: any) {
+            if (destroyed) return;
             status = 'error';
             tunnelError = e.message;
         }
@@ -102,8 +111,10 @@
     }
 
     $effect(() => {
+        destroyed = false;
         fetchStatus();
         return () => {
+            destroyed = true;
             if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
         };
     });

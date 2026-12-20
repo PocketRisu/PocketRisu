@@ -85,6 +85,20 @@ export async function executeSelfUpdate(): Promise<void> {
         const reader = res.body!.getReader()
         const decoder = new TextDecoder()
         let buf = ''
+        let lastStep: SelfUpdateProgress['step'] | null = null
+
+        const processLine = (line: string) => {
+            if (!line) return
+            try {
+                const progress: SelfUpdateProgress = JSON.parse(line)
+                lastStep = progress.step
+                set(progress)
+                if (progress.step === 'error') throw new Error(progress.message)
+            } catch (e) {
+                if (e instanceof SyntaxError) return
+                throw e
+            }
+        }
 
         while (true) {
             const { done, value } = await reader.read()
@@ -93,17 +107,18 @@ export async function executeSelfUpdate(): Promise<void> {
             const lines = buf.split('\n')
             buf = lines.pop()! // keep incomplete line in buffer
             for (const line of lines) {
-                if (!line) continue
-                try {
-                    const progress: SelfUpdateProgress = JSON.parse(line)
-                    set(progress)
-                    if (progress.step === 'error') throw new Error(progress.message)
-                } catch (e) {
-                    if (e instanceof SyntaxError) continue
-                    throw e
-                }
+                processLine(line)
             }
         }
+        buf += decoder.decode()
+        if (buf.trim()) {
+            for (const line of buf.split('\n')) {
+                processLine(line)
+            }
+        }
+
+        // Server answered "Already up to date." without restarting.
+        if (lastStep === 'done') return
 
         // Server is restarting — poll until the new version is actually running
         set({ step: 'reconnecting', progress: null, message: 'Waiting for server to restart...' })

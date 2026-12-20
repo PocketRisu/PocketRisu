@@ -132,6 +132,7 @@ export async function SavePartialLocalBackup(){
         alertError('Failed')
         return
     }
+    try {
 
     const db = getDatabase()
     const assetMap = new Map<string, { charName: string, assetName: string }>()
@@ -296,6 +297,11 @@ export async function SavePartialLocalBackup(){
     } else {
         notifySuccess('Success')
     }
+    } catch (error) {
+        console.error(error)
+        try { await writer.writer?.abort(error) } catch {}
+        alertError(error instanceof Error ? error.message : 'Partial backup failed')
+    }
 }
 
 export function LoadLocalBackup(){
@@ -358,28 +364,33 @@ export async function ImportFromSaveZip() {
         input.type = 'file'
         input.accept = '.zip'
         input.onchange = async () => {
-            if (!input.files || input.files.length === 0) {
+            try {
+                if (!input.files || input.files.length === 0) {
+                    input.remove()
+                    return
+                }
+                const file = input.files[0]
                 input.remove()
-                return
+
+                if (!(await alertConfirm(language.importSaveFolderConfirmZip(file.name, formatBytes(file.size))))) return
+                if (!(await alertConfirm(language.backupLoadConfirm2))) return
+
+                alertWait(`Uploading ${file.name}...`)
+                const result = await forageStorage.uploadSaveFolderZip(file, (loaded, total) => {
+                    const progress = total > 0 ? ((loaded / total) * 100).toFixed(2) : '0.00'
+                    alertWait(`Uploading ${file.name}... (${progress}%)`)
+                })
+
+                alertStore.set({
+                    type: "wait",
+                    msg: `${language.importSaveFolderSuccess} (${result.imported} files). Refreshing...`
+                })
+                location.search = ''
+                location.reload()
+            } catch (error) {
+                console.error(error)
+                alertError(error instanceof Error ? error.message : 'Import failed')
             }
-            const file = input.files[0]
-            input.remove()
-
-            if (!(await alertConfirm(language.importSaveFolderConfirmZip(file.name, formatBytes(file.size))))) return
-            if (!(await alertConfirm(language.backupLoadConfirm2))) return
-
-            alertWait(`Uploading ${file.name}...`)
-            const result = await forageStorage.uploadSaveFolderZip(file, (loaded, total) => {
-                const progress = total > 0 ? ((loaded / total) * 100).toFixed(2) : '0.00'
-                alertWait(`Uploading ${file.name}... (${progress}%)`)
-            })
-
-            alertStore.set({
-                type: "wait",
-                msg: `${language.importSaveFolderSuccess} (${result.imported} files). Refreshing...`
-            })
-            location.search = ''
-            location.reload()
         }
 
         input.click()

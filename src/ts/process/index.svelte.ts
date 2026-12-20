@@ -946,8 +946,13 @@ async function runSendChat(chatProcessIndex = -1,arg:{
 
     const triggerResult = await runTrigger(currentChar, 'start', {chat: currentChat})
     if(triggerResult){
-        currentChat = triggerResult.chat
-        setCurrentChat(currentChat)
+        if (triggerResult.chat) {
+            currentChat = normalizeChat(triggerResult.chat)
+            const targetChar = DBState.db.characters[selectedChar]
+            if (targetChar?.chats?.[selectedChat]) {
+                targetChar.chats[selectedChat] = currentChat
+            }
+        }
         ms = makeMs(currentChat)
         currentTokens += triggerResult.tokens
         if(triggerResult.stopSending){
@@ -1956,13 +1961,19 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     // Stop can land while the output triggers above were still running.
     if(igp && !abortSignal.aborted){
         const igpFormated = parseChatML(igp)
-        const rq = await requestChatData({
-            formated: igpFormated,
-            bias: {}
-        },'emotion', abortSignal)
+        if(igpFormated){
+            const rq = await requestChatData({
+                formated: igpFormated,
+                bias: {},
+                useStreaming: false
+            },'emotion', abortSignal)
 
-        if(!abortSignal.aborted){
-            DBState.db.characters[selectedChar].chats[selectedChat].message[DBState.db.characters[selectedChar].chats[selectedChat].message.length - 1].data += rq
+            if(!abortSignal.aborted && rq.type === 'success'){
+                const targetChat = DBState.db.characters[selectedChar]?.chats?.[selectedChat]
+                if (targetChat && targetChat.message.length > 0) {
+                    targetChat.message[targetChat.message.length - 1].data += rq.result
+                }
+            }
         }
     }
 

@@ -107,12 +107,14 @@ export async function importCharacterProcess<T extends boolean = false>(f:{
         if(importer.moduleData){
             // Asked once from the card after assets are saved; asking here gets hidden by the asset progress alert
             const md = await readModule(Buffer.from(importer.moduleData), {confirmLowLevelAccess: false})
-            card.data.extensions ??= {}
-            card.data.extensions.risuai ??= {}
-            card.data.extensions.risuai.triggerscript = md.trigger ?? []
-            card.data.extensions.risuai.customScripts = md.regex ?? []
-            if(md.lorebook){
-                lorebook = md.lorebook
+            if(md){
+                card.data.extensions ??= {}
+                card.data.extensions.risuai ??= {}
+                card.data.extensions.risuai.triggerscript = md.trigger ?? []
+                card.data.extensions.risuai.customScripts = md.regex ?? []
+                if(md.lorebook){
+                    lorebook = md.lorebook
+                }
             }
         }
         await importer.done()
@@ -529,6 +531,9 @@ export async function characterURLImport() {
         }
         const module = new Uint8Array(await data.arrayBuffer())
         const md = await readModule(Buffer.from(module))
+        if (!md) {
+            return
+        }
         md.id = v4()
         const db = getDatabase()
         db.modules.push(md)

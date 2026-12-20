@@ -53,18 +53,30 @@
     let listEle: HTMLDivElement = $state()
     let sorted = $state(0)
     let opened = 0
+    let destroyed = false
+
+    const destroyStb = () => {
+        if (folderStb) {
+            try { folderStb.destroy() } catch {}
+            folderStb = null
+        }
+        for (const stb of chatsStb) {
+            try { stb.destroy() } catch {}
+        }
+        chatsStb = []
+    }
 
     const createStb = () => {
+        if (destroyed || !listEle || !folderEles) return
+        destroyStb()
         for (let chat of listEle.querySelectorAll('.risu-chat')) {
             chatsStb.push(new Sortable(chat, {
                 group: 'chats',
                 onEnd: async (event) => {
                     const currentChatPage = chara.chatPage
+                    const activeChatObj = chara.chats[currentChatPage]
                     const newChats: Chat[] = []
 
-                    // const chats: HTMLElement = event.to
-                    // chats.querySelectorAll()
-                    
                     listEle.querySelectorAll('[data-risu-chat-folder-idx]').forEach(folder => {
                         const folderIdx = parseInt(folder.getAttribute('data-risu-chat-folder-idx'))
                         folder.querySelectorAll('[data-risu-chat-idx]').forEach(chatInFolder => {
@@ -85,12 +97,11 @@
                         }
                     })
 
-                    changeChatTo(newChats.indexOf(chara.chats[currentChatPage]))
+                    const nextIdx = Math.max(0, newChats.indexOf(activeChatObj))
                     chara.chats = newChats
+                    changeChatTo(nextIdx)
 
-                    try {
-                        this.destroy()
-                    } catch (e) {}
+                    destroyStb()
                     sorted += 1
                     await sleep(1)
                     createStb()
@@ -106,6 +117,7 @@
                 const folders: HTMLElement[] = Array.from<HTMLElement>(event.to.children)
 
                 const currentChatPage = chara.chatPage
+                const activeChatObj = chara.chats[currentChatPage]
 
                 folders.forEach(folder => {
                     const folderIdx = parseInt(folder.getAttribute('data-risu-chat-folder-idx'))
@@ -125,11 +137,10 @@
                 })
                 
                 chara.chatFolders = newFolders
-                changeChatTo(newChats.indexOf(chara.chats[currentChatPage]))
+                const nextIdx = Math.max(0, newChats.indexOf(activeChatObj))
                 chara.chats = newChats
-                try {
-                    folderStb.destroy()
-                } catch (e) {}
+                changeChatTo(nextIdx)
+                destroyStb()
                 sorted += 1
                 await sleep(1)
                 createStb()
@@ -141,16 +152,8 @@
     onMount(createStb)
 
     onDestroy(() => {
-        if (folderStb) {
-            try {
-                folderStb.destroy()
-            } catch (error) {}
-        }
-        chatsStb.map(stb => {
-            try {
-                stb.destroy()
-            } catch (error) {}
-        })
+        destroyed = true
+        destroyStb()
     })
 </script>
 <div class="flex flex-col w-full">
@@ -327,11 +330,11 @@
                                 }
                                 const d = await alertConfirm(`${language.removeConfirm}${chat.name}`)
                                 if(d){
-                                    changeChatTo(0)
-                                    $ReloadGUIPointer += 1
                                     let chats = chara.chats
                                     chats.splice(chara.chats.indexOf(chat), 1)
                                     chara.chats = chats
+                                    changeChatTo(0)
+                                    $ReloadGUIPointer += 1
                                     void requestImmediateSave()
                                 }
                             }}>
@@ -420,11 +423,11 @@
                         }
                         const d = await alertConfirm(`${language.removeConfirm}${chat.name}`)
                         if(d){
-                            changeChatTo(0)
-                            $ReloadGUIPointer += 1
                             let chats = chara.chats
                             chats.splice(i, 1)
                             chara.chats = chats
+                            changeChatTo(0)
+                            $ReloadGUIPointer += 1
                             void requestImmediateSave()
                         }
                     }}>

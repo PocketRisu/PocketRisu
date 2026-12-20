@@ -312,7 +312,10 @@ export async function importModule(){
         try {
             const buf = Buffer.from(fileData)
             const module = await readModule(buf)
-            db.modules.push(module)
+            if (!module) {
+                return
+            }
+            getDatabase().modules.push(module)
             notifySuccess(language.successImport)
         } catch (error) {
             console.error(error)
