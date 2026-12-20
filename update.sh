@@ -84,7 +84,7 @@ verify_tarball() {
         [ -n "$line" ] || continue
         mode="${line:0:1}"
         case "$mode" in
-            -|d) ;;
+            -|d|g|x) ;;
             *)
                 error "Unsafe archive entry type ($mode): $line"
                 ;;
@@ -162,21 +162,23 @@ resolve_custom_keep_entry() {
     fi
 
     # Both canonical real path and lexical path must stay strictly inside SCRIPT_DIR
+    # (accept either the logical SCRIPT_DIR prefix or canonical root_real prefix in case
+    # SCRIPT_DIR itself contains a symlink such as /tmp -> /private/tmp on macOS).
     local prefix="${root_real%/}/"
     local lex_prefix="${SCRIPT_DIR%/}/"
     case "$target_real" in
         "$prefix"*) ;;
         *) return 0 ;;
     esac
-    case "$raw" in
-        "$lex_prefix"*) ;;
-        *) return 0 ;;
-    esac
 
-    local rel top top_lower lex_rel lex_top lex_top_lower
+    local rel top top_lower lex_rel="" lex_top lex_top_lower
     rel="${target_real#"$prefix"}"
     top="${rel%%/*}"
-    lex_rel="${raw#"$lex_prefix"}"
+    case "$raw" in
+        "$lex_prefix"*) lex_rel="${raw#"$lex_prefix"}" ;;
+        "$prefix"*) lex_rel="${raw#"$prefix"}" ;;
+        *) return 0 ;;
+    esac
     lex_top="${lex_rel%%/*}"
     [ -n "$top" ] && [ "$top" = "$lex_top" ] || return 0
 
@@ -215,9 +217,13 @@ tar -xzf "$TMP_DIR/release.tar.gz" -C "$TMP_DIR"
 # in case an older script encounters a redirected source archive.
 # Use find rather than ls: ls exits non-zero when one branch has no match,
 # which `set -euo pipefail` would propagate and abort the script.
-EXTRACTED_DIR=$(find "$TMP_DIR" -maxdepth 1 -type d \
-    \( -name 'PocketRisu-*' -o -name 'Risuai-NodeOnly-*' \) \
-    -print -quit)
+EXTRACTED_DIR=""
+for candidate in "$TMP_DIR"/PocketRisu-* "$TMP_DIR"/Risuai-NodeOnly-*; do
+    if [ -d "$candidate" ]; then
+        EXTRACTED_DIR="$candidate"
+        break
+    fi
+done
 [ -d "$EXTRACTED_DIR" ] || error "Extraction failed."
 
 # Keep the SSL certificate folder OUTSIDE TMP_DIR so a failure before mv does
