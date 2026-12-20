@@ -60,8 +60,8 @@ importers:
         specifier: 2.2.0
         version: 2.2.0(patch_hash=618e06298d530afbd6f519eaad7d2cd99832f6d08f327eedf69f233727b7899c)(@types/node@22.20.8)(typescript@5.9.3)
       '@protontech/drive-sdk':
-        specifier: 0.23.0
-        version: 0.23.0(@protontech/crypto@2.2.0(patch_hash=618e06298d530afbd6f519eaad7d2cd99832f6d08f327eedf69f233727b7899c)(@types/node@22.20.8)(typescript@5.9.3))
+        specifier: 0.25.0
+        version: 0.25.0(@protontech/crypto@2.2.0(patch_hash=618e06298d530afbd6f519eaad7d2cd99832f6d08f327eedf69f233727b7899c)(@types/node@22.20.8)(typescript@5.9.3))
       '@risuai/ccardlib':
         specifier: ^0.4.2
         version: 0.4.2
@@ -335,8 +335,8 @@ packages:
     resolution: {integrity: sha512-wzWC2Nrt859ABk6UCAVY/WYEbAd7FjkdrQL6m24+tfmWYDNRByTJ9uOgU/kw9zqLCAwb//CPvrJdhqjTznWXAg==}
     engines: {node: '>=18.0.0'}
 
-  '@boltffi/runtime@0.31.0':
-    resolution: {integrity: sha512-nxht21tsG0KLzkdN2gHqSAZv7Ainht5v/Q6ZGVT8xXAmJKdewk4PwwryLeQR4xrejwDOtuWRD7p7OGkKGw8JIQ==}
+  '@boltffi/runtime@0.32.1':
+    resolution: {integrity: sha512-qVBsJf2exxcWe/Ewcunh9dPkMjdq2RBThIfQfVN9kbCQDzlB95pl57EfV5pEyP5FWd4Zt8MayUfLNmfDarTEBw==}
 
   '@breezystack/lamejs@1.2.7':
     resolution: {integrity: sha512-6wc7ck65ctA75Hq7FYHTtTvGnYs6msgdxiSUICQ+A01nVOWg6rqouZB8IdyteRlfpYYiFovkf67dIeOgWIUzTA==}
@@ -865,10 +865,6 @@ packages:
     resolution: {integrity: sha512-hOkywnrkdFdVpsuaNsZWfEY7kc96eROV2DuMTTvGF15AZfwobzdG2w0eDlU5UBx3Lg/XlWUnqVT5zLUWyo5h6A==}
     engines: {node: '>= 10'}
 
-  '@noble/hashes@1.8.0':
-    resolution: {integrity: sha512-jCs9ldd7NwzpgXDIf6P3+NrHh9/sD6CQdxHyjQI+h/6rDNo88ypBxxz45UDuZHz9r3tNz7N/VInSVoVdtXEI4A==}
-    engines: {node: ^14.21.3 || >=16}
-
   '@noble/hashes@2.4.0':
     resolution: {integrity: sha512-X5XaVWZIBCT7HHZGm5I7ZQXDwLG+bGXuSrMQAW+7Zvl87h1kmc1ZB1VSRJcpUfoUrGQp4Fkoxm5kZ+Ms+aW+eA==}
     engines: {node: '>= 20.19.0'}
@@ -921,10 +917,10 @@ packages:
   '@protontech/crypto@2.2.0':
     resolution: {integrity: sha512-WjoNBMn07LxnYE6QLgniEnNfP0Apmvqgi8P48udFtvAxhSnVwiHqmXxMaVHJxBRaJev/DlOKJ67OGYj+3yGYPA==}
 
-  '@protontech/drive-sdk@0.23.0':
-    resolution: {integrity: sha512-64oDsEBwjRiuQCxVi/ogoiked8Whm+I3DorUkD4n4esaqREBQ1qHTobzwkKFR+4h8kkc7K5KcjPMPDfZiD8lHw==}
+  '@protontech/drive-sdk@0.25.0':
+    resolution: {integrity: sha512-K79w055Hu51SPc+vdAiWDjPa3QJ5wOwLCbGfTuFVnWsmL8wi0/f+1Wf1xo3xa2pwQEqqOZmXiFef75OKqGomxQ==}
     peerDependencies:
-      '@protontech/crypto': ^2.0.0
+      '@protontech/crypto': ^2.2.0
 
   '@protontech/openpgp@6.3.1':
     resolution: {integrity: sha512-+NUfnF0rbw553xwT09YROb3TBmitumSSgOEx3eQh8LOx7CAKQzo2CLfsbBQz7KFc3+d9iMIMOKLrLzerYCtLIw==}
@@ -2903,7 +2899,7 @@ snapshots:
       '@smithy/types': 4.11.0
       tslib: 2.9.1
 
-  '@boltffi/runtime@0.31.0': {}
+  '@boltffi/runtime@0.32.1': {}
 
   '@breezystack/lamejs@1.2.7': {}
 
@@ -3294,8 +3290,6 @@ snapshots:
       '@napi-rs/canvas-win32-x64-msvc': 0.1.86
     optional: true
 
-  '@noble/hashes@1.8.0': {}
-
   '@noble/hashes@2.4.0': {}
 
   '@openpgp/web-stream-tools@0.3.1(@types/node@22.20.8)(typescript@5.9.3)':
@@ -3339,10 +3333,10 @@ snapshots:
       - '@types/node'
       - typescript
 
-  '@protontech/drive-sdk@0.23.0(@protontech/crypto@2.2.0(patch_hash=618e06298d530afbd6f519eaad7d2cd99832f6d08f327eedf69f233727b7899c)(@types/node@22.20.8)(typescript@5.9.3))':
+  '@protontech/drive-sdk@0.25.0(@protontech/crypto@2.2.0(patch_hash=618e06298d530afbd6f519eaad7d2cd99832f6d08f327eedf69f233727b7899c)(@types/node@22.20.8)(typescript@5.9.3))':
     dependencies:
-      '@boltffi/runtime': 0.31.0
-      '@noble/hashes': 1.8.0
+      '@boltffi/runtime': 0.32.1
+      '@noble/hashes': 2.4.0
       '@protontech/crypto': 2.2.0(patch_hash=618e06298d530afbd6f519eaad7d2cd99832f6d08f327eedf69f233727b7899c)(@types/node@22.20.8)(typescript@5.9.3)
       comlink: 4.4.2
       ttag: 1.8.12
