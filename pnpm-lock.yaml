@@ -195,8 +195,8 @@ importers:
         specifier: ^3.35.1
         version: 3.35.1
       sv:
-        specifier: ^0.11.0
-        version: 0.11.0
+        specifier: ^1.10.0
+        version: 1.11.0
       svelte-awesome-color-picker:
         specifier: ^4.1.0
         version: 4.1.0(svelte@5.61.1)
@@ -1107,6 +1107,9 @@ packages:
   '@sveltejs/load-config@0.2.4':
     resolution: {integrity: sha512-7DhNT+Yc8xTaWsMpTRokkpr1WBuI/LGK2EI+s5m2f/5YkfP2IhRP6e6fzf3Q5CeuwFmBD64rNWxPPVdtCpcybQ==}
     engines: {node: '>= 18.0.0'}
+
+  '@sveltejs/sv-utils@1.3.0':
+    resolution: {integrity: sha512-SsENw67By1uLCXh8hmuM/0wjzW3GiVlRMtEqAlmWrYyVWV+v3gA30rTzSMyJlgQbSlHBnSRW+Jarjh0PHnMAcA==}
 
   '@sveltejs/vite-plugin-svelte@7.3.3':
     resolution: {integrity: sha512-DRlbdAR4JPByiz+9MIUCS101Mx5xLHRAdj85qc0QJurwjsaS+0wt+pyDPqi7iN957mo+LqVqgKeN/F9iv7vqeQ==}
@@ -2566,8 +2569,8 @@ packages:
     engines: {node: '>=16 || 14 >=14.17'}
     hasBin: true
 
-  sv@0.11.0:
-    resolution: {integrity: sha512-yhtuIXX2VGn3Tmuc0FR0yMr5wjOUAY9QH8fv+EiORX2SEud5jqKFrEbmFthpFiC6J69m7zI5+HRptT3yjMOTFQ==}
+  sv@1.11.0:
+    resolution: {integrity: sha512-/rh4ODeY00tjECRICFuHXjnfSLnJf6QiQ+OY1ayFtFEvWWvwpM4txzjZwIteU3UC3e9rH6VIQZw+IDIVW0fTKQ==}
     hasBin: true
 
   svelte-awesome-color-picker@4.1.0:
@@ -3473,6 +3476,8 @@ snapshots:
       acorn: 8.19.2
 
   '@sveltejs/load-config@0.2.4': {}
+
+  '@sveltejs/sv-utils@1.3.0': {}
 
   '@sveltejs/vite-plugin-svelte@7.3.3(svelte@5.61.1)(vite@8.4.4(@types/node@22.20.8)(esbuild@0.27.2)(jiti@2.7.0))':
     dependencies:
@@ -4868,7 +4873,9 @@ snapshots:
       tinyglobby: 0.2.15
       ts-interface-checker: 0.1.13
 
-  sv@0.11.0: {}
+  sv@1.11.0:
+    dependencies:
+      '@sveltejs/sv-utils': 1.3.0
 
   svelte-awesome-color-picker@4.1.0(svelte@5.61.1):
     dependencies:

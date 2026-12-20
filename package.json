@@ -88,7 +88,7 @@
     "sortablejs": "^1.15.7",
     "streamsaver": "^2.0.6",
     "sucrase": "^3.35.1",
-    "sv": "^0.11.0",
+    "sv": "^1.10.0",
     "svelte-awesome-color-picker": "^4.1.0",
     "svelte-sonner": "^1.2.3",
     "tailwind-merge": "^3.7.3",
