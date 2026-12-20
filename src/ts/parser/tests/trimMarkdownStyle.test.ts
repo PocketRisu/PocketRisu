@@ -4,6 +4,8 @@ import { ParseMarkdown } from '../parser.svelte'
 
 //#region module mocks
 
+vi.unmock('katex')
+
 vi.mock(
   import('../../storage/database.svelte'),
   () =>
@@ -61,6 +63,21 @@ const expectScopedStyles = (body: HTMLElement, count: number) => {
         }
     }
 }
+
+describe('Markdown rendering', () => {
+    it('renders Korean text, line breaks, math and fenced code through the app pipeline', async () => {
+        const input = '안녕하세요\n두 번째 줄 https://example.com\n\n$$x^2$$\n\n```js\nconst greeting = "한글";\n```'
+        const body = parse(await ParseMarkdown(input))
+        const untrimmed = await ParseMarkdown(input, null, 'notrim')
+
+        expect(body.querySelector('p')?.textContent).toContain('안녕하세요\n두 번째 줄 https://example.com')
+        expect(body.querySelector('p br')).not.toBeNull()
+        expect(body.querySelector('a')).toBeNull()
+        expect(untrimmed).toContain('<msup><mi>x</mi><mn>2</mn></msup>')
+        expect(body.querySelector('.x-risu-katex')).not.toBeNull()
+        expect(body.querySelector('pre.hljs code')?.textContent).toContain('const greeting = "한글";')
+    })
+})
 
 describe('trimMarkdown style handling', () => {
     it('decodes <style> into a scoped style tag', async () => {
