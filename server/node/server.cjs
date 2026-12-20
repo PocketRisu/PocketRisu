@@ -7148,44 +7148,105 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
 
         const fflate = require('fflate');
         const maxUnzippedBytes = BACKUP_IMPORT_MAX_BYTES > 0 ? BACKUP_IMPORT_MAX_BYTES : 0;
-        let estimatedUnzipped = 0;
-        let zipTooLarge = false;
-        let unzipped;
-        try {
-            unzipped = fflate.unzipSync(new Uint8Array(zipBuffer), maxUnzippedBytes > 0 ? {
-                filter(file) {
-                    const size = Number.isFinite(file.originalSize) ? file.originalSize : 0;
-                    estimatedUnzipped += size;
-                    if (estimatedUnzipped > maxUnzippedBytes) {
-                        zipTooLarge = true;
-                        return false;
-                    }
-                    return true;
-                },
-            } : undefined);
-        } catch {
+
+        let hasZipEocd = false;
+        if (zipBuffer.length >= 22) {
+            const minOffset = Math.max(0, zipBuffer.length - 65558);
+            for (let i = zipBuffer.length - 22; i >= minOffset; i--) {
+                if (zipBuffer.readUInt32LE(i) === 0x06054b50) {
+                    hasZipEocd = true;
+                    break;
+                }
+            }
+        }
+        if (!hasZipEocd) {
             res.status(400).json({ error: 'Invalid or corrupted zip file' });
             return;
+        }
+
+        const unzippedEntries = new Map();
+        let estimatedUnzipped = 0;
+        let actualUnzipped = 0;
+        let zipTooLarge = false;
+        let zipError = null;
+
+        const unzipper = new fflate.Unzip((file) => {
+            if (zipTooLarge || zipError) return;
+            const origSize = Number.isFinite(file.originalSize) ? file.originalSize : 0;
+            const storedSize = file.compression === 0 && Number.isFinite(file.size) ? file.size : 0;
+            const declaredSize = Math.max(origSize, storedSize);
+            if (maxUnzippedBytes > 0) {
+                estimatedUnzipped += declaredSize;
+                if (declaredSize > maxUnzippedBytes || estimatedUnzipped > maxUnzippedBytes) {
+                    zipTooLarge = true;
+                    unzippedEntries.clear();
+                    return;
+                }
+            }
+
+            const basename = path.basename(file.name);
+            const isHexEntry = hexRegex.test(basename);
+            const fileChunks = isHexEntry ? [] : null;
+            let fileBytes = 0;
+
+            file.ondata = (err, data, final) => {
+                if (zipTooLarge || zipError) return;
+                if (err) {
+                    zipError = err;
+                    return;
+                }
+                if (data && data.length > 0) {
+                    actualUnzipped += data.length;
+                    if (maxUnzippedBytes > 0 && actualUnzipped > maxUnzippedBytes) {
+                        zipTooLarge = true;
+                        if (fileChunks) fileChunks.length = 0;
+                        unzippedEntries.clear();
+                        file.terminate();
+                        return;
+                    }
+                    if (fileChunks) {
+                        fileChunks.push(Buffer.from(data));
+                        fileBytes += data.length;
+                    }
+                }
+                if (final && fileChunks && fileBytes > 0) {
+                    unzippedEntries.set(file.name, Buffer.concat(fileChunks, fileBytes));
+                }
+            };
+            file.start();
+        });
+        unzipper.register(fflate.UnzipPassThrough);
+        unzipper.register(fflate.UnzipInflate);
+
+        const zipBytes = new Uint8Array(zipBuffer.buffer, zipBuffer.byteOffset, zipBuffer.byteLength);
+        const unzipChunkBytes = maxUnzippedBytes > 0
+            ? Math.max(128, Math.min(4096, Math.floor(maxUnzippedBytes / 512)))
+            : 65536;
+        try {
+            for (let offset = 0; offset < zipBytes.length; offset += unzipChunkBytes) {
+                const end = Math.min(offset + unzipChunkBytes, zipBytes.length);
+                unzipper.push(zipBytes.subarray(offset, end), end === zipBytes.length);
+                if (zipTooLarge || zipError) break;
+            }
+        } catch (err) {
+            if (!zipTooLarge) zipError = err;
         }
         if (zipTooLarge) {
             res.status(413).json({ error: `Uncompressed zip exceeds max allowed size (${maxUnzippedBytes} bytes)` });
             return;
         }
+        if (zipError) {
+            res.status(400).json({ error: 'Invalid or corrupted zip file' });
+            return;
+        }
 
         const entries = [];
-        let actualUnzipped = 0;
-        for (const [entryPath, data] of Object.entries(unzipped)) {
-            if (data.length === 0) continue;
-            actualUnzipped += data.length;
-            if (maxUnzippedBytes > 0 && actualUnzipped > maxUnzippedBytes) {
-                res.status(413).json({ error: `Uncompressed zip exceeds max allowed size (${maxUnzippedBytes} bytes)` });
-                return;
-            }
+        for (const [entryPath, data] of unzippedEntries.entries()) {
             const basename = path.basename(entryPath);
             if (!hexRegex.test(basename)) continue;
             try {
                 const key = Buffer.from(basename, 'hex').toString('utf-8');
-                entries.push({ key, value: Buffer.from(data) });
+                entries.push({ key, value: data });
             } catch { /* invalid hex filename */ }
         }
 
@@ -9212,7 +9273,7 @@ app.post('/api/inlays/compress', sessionAuthMiddleware, async (req, res) => {
 
         for (let i = 0; i < imageFiles.length; i++) {
             if (importInProgress) {
-                send({ type: 'error', error: 'Compression stopped because an import started' });
+                send({ type: 'error', message: 'Compression stopped because an import started' });
                 res.end();
                 return;
             }
