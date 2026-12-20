@@ -717,9 +717,11 @@ pub fn now_ms() -> u64 {
 
 /// Lowercase hex of `bytes` random bytes (crypto.randomBytes(n).toString('hex')).
 pub fn random_hex(bytes: usize) -> String {
-    use rand::RngCore;
+    use rand::TryRng;
     let mut buf = vec![0u8; bytes];
-    rand::rngs::OsRng.fill_bytes(&mut buf);
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut buf)
+        .expect("OS CSPRNG unavailable");
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
