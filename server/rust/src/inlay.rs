@@ -509,8 +509,12 @@ pub fn migrate_inlays_to_filesystem(db: &crate::db::Db, dir: &Path) {
         let _ = db.kv_del(&format!("inlay_info/{id}"));
     }
     if !any_write_err {
-        let _ = std::fs::write(marker, chrono::Local::now().to_rfc3339());
+        let _ = std::fs::write(marker, format_local_rfc3339(&jiff::Zoned::now()));
     }
+}
+
+fn format_local_rfc3339(now: &jiff::Zoned) -> String {
+    now.timestamp().display_with_offset(now.offset()).to_string()
 }
 
 fn sha256_file(path: &Path) -> std::io::Result<[u8; 32]> {
@@ -790,5 +794,23 @@ mod tests {
         assert!(read_inlay_file(&dst, "pic").is_none());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dst);
+    }
+    #[test]
+    fn format_local_rfc3339_preserves_offset_without_zone_suffix() {
+        let ts: jiff::Timestamp = "2026-12-19T11:38:11.123456Z".parse().unwrap();
+
+        let kst = ts.to_zoned(jiff::tz::TimeZone::fixed(jiff::tz::offset(9)));
+        assert_eq!(format_local_rfc3339(&kst), "2026-12-19T20:38:11.123456+09:00");
+
+        let utc = ts.to_zoned(jiff::tz::TimeZone::UTC);
+        assert_eq!(format_local_rfc3339(&utc), "2026-12-19T11:38:11.123456+00:00");
+
+        let est = ts.to_zoned(jiff::tz::TimeZone::fixed(jiff::tz::offset(-5)));
+        assert_eq!(format_local_rfc3339(&est), "2026-12-19T06:38:11.123456-05:00");
+
+        let live = format_local_rfc3339(&jiff::Zoned::now());
+        let re = regex::Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?[+-]\d{2}:\d{2}$").unwrap();
+        assert!(re.is_match(&live), "unexpected RFC 3339 timestamp format: {live}");
+        assert!(live.parse::<jiff::Timestamp>().is_ok(), "failed to parse RFC 3339 timestamp: {live}");
     }
 }

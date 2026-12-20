@@ -750,8 +750,12 @@ pub fn elapsed_ms(since: Instant) -> u64 {
 
 pub fn day_key(now: SystemTime) -> String {
     // Local-time YYYY-MM-DD like the Node backend's localDayKey.
-    let local = chrono::DateTime::<chrono::Local>::from(now);
-    local.format("%Y-%m-%d").to_string()
+    let ts = jiff::Timestamp::try_from(now).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+    day_key_in_tz(ts, jiff::tz::TimeZone::system())
+}
+
+fn day_key_in_tz(ts: jiff::Timestamp, tz: jiff::tz::TimeZone) -> String {
+    ts.to_zoned(tz).strftime("%Y-%m-%d").to_string()
 }
 
 pub fn day_key_ms(ms: u64) -> String {
@@ -821,5 +825,40 @@ pub fn parse_bool(v: &Value) -> bool {
         Value::String(s) => s == "true" || s == "1",
         Value::Number(n) => n.as_f64().unwrap_or(0.0) != 0.0,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn day_key_in_tz_respects_local_offset_boundaries() {
+        // 2026-12-19T15:30:00Z -> +09:00 is 2026-12-20, UTC is 2026-12-19
+        let ts: jiff::Timestamp = "2026-12-19T15:30:00Z".parse().unwrap();
+        let kst = jiff::tz::TimeZone::fixed(jiff::tz::offset(9));
+        let utc = jiff::tz::TimeZone::UTC;
+        assert_eq!(day_key_in_tz(ts, kst), "2026-12-20");
+        assert_eq!(day_key_in_tz(ts, utc.clone()), "2026-12-19");
+
+        // 2026-12-19T02:30:00Z -> -05:00 is 2026-12-18
+        let early: jiff::Timestamp = "2026-12-19T02:30:00Z".parse().unwrap();
+        let est = jiff::tz::TimeZone::fixed(jiff::tz::offset(-5));
+        assert_eq!(day_key_in_tz(early, est), "2026-12-18");
+
+        // Leap day formatting
+        let leap: jiff::Timestamp = "2024-02-29T12:00:00Z".parse().unwrap();
+        assert_eq!(day_key_in_tz(leap, utc), "2024-02-29");
+    }
+
+    #[test]
+    fn day_key_and_day_key_ms_format_yyyy_mm_dd() {
+        let now = SystemTime::now();
+        let ms = now.duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        let from_time = day_key(now);
+        let from_ms = day_key_ms(ms);
+        assert_eq!(from_time, from_ms);
+        let re = regex::Regex::new(r"^\d{4}-\d{2}-\d{2}$").unwrap();
+        assert!(re.is_match(&from_time), "unexpected day_key format: {from_time}");
     }
 }

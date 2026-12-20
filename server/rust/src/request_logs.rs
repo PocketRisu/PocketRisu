@@ -105,11 +105,8 @@ fn to_int(value: Option<&Value>) -> Option<i64> {
         .map(|f| f.round().clamp(-MAX_STAT_INT, MAX_STAT_INT) as i64)
 }
 
-fn day_key(timestamp: i64) -> String {
-    let dt = chrono::DateTime::from_timestamp_millis(timestamp)
-        .unwrap_or_else(chrono::Utc::now)
-        .with_timezone(&chrono::Local);
-    dt.format("%Y-%m-%d").to_string()
+fn day_key(timestamp: u64) -> String {
+    crate::state::day_key_ms(timestamp)
 }
 
 pub struct NormalizedEntry {
@@ -214,7 +211,7 @@ fn normalize_entry(entry: &Value) -> NormalizedEntry {
     ];
     let usage = vec![
         (timestamp).into(),
-        day_key(timestamp.max(0)).into(),
+        day_key(timestamp.max(0) as u64).into(),
         category.to_string().into(),
         source.to_string().into(),
         str_value(entry.get("model"), Some(128)).map(Into::into).unwrap_or(rusqlite::types::Value::Null),
@@ -1016,5 +1013,14 @@ mod tests {
         });
         assert!(!leaked, "startup URL re-masking failed: {rows}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn day_key_matches_state_local_date_format() {
+        let ts = 1_766_145_000_000u64;
+        let key = day_key(ts);
+        assert_eq!(key, crate::state::day_key_ms(ts));
+        let re = regex::Regex::new(r"^\d{4}-\d{2}-\d{2}$").unwrap();
+        assert!(re.is_match(&key), "unexpected request_logs day_key format: {key}");
     }
 }

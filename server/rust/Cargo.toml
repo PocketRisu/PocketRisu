@@ -44,5 +44,5 @@ fs4 = "1.1"
 hyper = { version = "1", default-features = false, features = ["server", "http1"] }
 hyper-util = { version = "0.1", default-features = false, features = ["service", "tokio"] }
 if-addrs = "0.14"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+jiff = { version = "0.2.46", default-features = false, features = ["std", "tz-system", "tz-fat", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 rand = "0.8"
