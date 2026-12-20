@@ -14,15 +14,5 @@
     "node-html-parser": "9.0.22",
     "wasm-vips": "0.0.20",
     "ws": "8.23.3"
-  },
-  "pnpm": {
-    "onlyBuiltDependencies": [
-      "@swc/core",
-      "better-sqlite3",
-      "core-js",
-      "esbuild",
-      "msgpackr-extract",
-      "protobufjs"
-    ]
   }
 }

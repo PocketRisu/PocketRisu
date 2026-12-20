@@ -20,15 +20,14 @@ fi
 echo "[1/5] Installing Termux packages..."
 pkg install -y rust nodejs-lts python make clang pkg-config binutils tar curl
 
-echo "[2/5] Enabling pnpm via corepack..."
-for cmd in cargo node corepack; do
+echo "[2/5] Installing pnpm..."
+for cmd in cargo node npm; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         echo "Missing required build tool '$cmd'." >&2
         exit 1
     fi
 done
-corepack enable
-corepack install --global pnpm@10
+npm install -g pnpm@12.29.0
 
 echo "[3/5] Termux wake lock (best effort)..."
 trap 'termux-wake-unlock 2>/dev/null || true' EXIT

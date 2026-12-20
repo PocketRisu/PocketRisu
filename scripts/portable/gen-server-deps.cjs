@@ -13,13 +13,13 @@
  * the walk loudly rather than silently shipping a broken package.
  *
  * Usage: node gen-server-deps.cjs <appRoot> <outDir>
- *   appRoot — directory containing server/, pnpm-lock.yaml, package.json
+ *   appRoot — directory containing server/, pnpm-lock.yaml, pnpm-workspace.yaml
  *             (scripts/updater.cjs is included as an entry when present)
- *   outDir  — created if missing; package.json is written there
+ *   outDir  — created if missing; package.json and pnpm-workspace.yaml are written there
  *
  * The canonical output lives at scripts/portable/server-deps/ (package.json +
- * pnpm-lock.yaml, both committed). CI regenerates and compares against the
- * committed package.json, then installs with --frozen-lockfile, so builds stay
+ * pnpm-workspace.yaml + pnpm-lock.yaml, all committed). CI regenerates and compares
+ * against the committed files, then installs with --frozen-lockfile, so builds stay
  * fully reproducible down to transitive versions. When server dependencies
  * change, regenerate from the repo root:
  *
@@ -98,8 +98,10 @@ function collectExternals(entryFiles) {
 }
 
 // Extract exact resolved versions of the root importer's dependencies from
-// pnpm-lock.yaml (lockfile v9 layout). Line-based on purpose: no YAML parser
-// available here, and the importers section layout is stable.
+// pnpm-lock.yaml (lockfile v9 layout, including pnpm v11/v12 multi-document
+// lockfiles where an env lockfile document precedes the main document).
+// Line-based on purpose: no YAML parser available here, and the importers
+// section layout is stable.
 function readLockedVersions(lockfilePath) {
     const lines = fs.readFileSync(lockfilePath, 'utf-8').split('\n');
     const versions = {};
@@ -107,12 +109,17 @@ function readLockedVersions(lockfilePath) {
     let inDependencies = false;
     let currentDep = null;
     for (const line of lines) {
-        if (/^importers:/.test(line)) { inRootImporter = false; continue; }
-        if (/^ {2}\.:/.test(line)) { inRootImporter = true; continue; }
-        if (/^ {2}\S/.test(line)) { inRootImporter = false; continue; }
+        if (/^---/.test(line) || /^importers:/.test(line) || /^\S/.test(line)) {
+            inRootImporter = false;
+            inDependencies = false;
+            currentDep = null;
+            continue;
+        }
+        if (/^ {2}\.:/.test(line)) { inRootImporter = true; inDependencies = false; currentDep = null; continue; }
+        if (/^ {2}\S/.test(line)) { inRootImporter = false; inDependencies = false; currentDep = null; continue; }
         if (!inRootImporter) continue;
-        if (/^ {4}dependencies:/.test(line)) { inDependencies = true; continue; }
-        if (/^ {4}\S/.test(line)) { inDependencies = false; continue; }
+        if (/^ {4}dependencies:/.test(line)) { inDependencies = true; currentDep = null; continue; }
+        if (/^ {4}\S/.test(line)) { inDependencies = false; currentDep = null; continue; }
         if (!inDependencies) continue;
         const depMatch = line.match(/^ {6}(?:'([^']+)'|([^\s':][^':]*)):/);
         if (depMatch) { currentDep = depMatch[1] ?? depMatch[2]; continue; }
@@ -123,6 +130,49 @@ function readLockedVersions(lockfilePath) {
         }
     }
     return versions;
+}
+
+// Extract allowBuilds and patchedDependencies from pnpm-workspace.yaml.
+// Line-based on purpose (same zero-dependency constraint as readLockedVersions).
+function readWorkspaceConfig(workspacePath) {
+    if (!fs.existsSync(workspacePath)) {
+        console.error(`Missing ${workspacePath}; pnpm v11/v12 requires pnpm-workspace.yaml for allowBuilds and patchedDependencies.`);
+        process.exit(1);
+    }
+    const lines = fs.readFileSync(workspacePath, 'utf-8').split(/\r?\n/);
+    const allowBuilds = {};
+    const patchedDependencies = {};
+    let section = null;
+    for (const line of lines) {
+        if (/^\s*(?:#.*)?$/.test(line)) continue;
+        if (/^allowBuilds:\s*$/.test(line)) { section = 'allowBuilds'; continue; }
+        if (/^patchedDependencies:\s*$/.test(line)) { section = 'patchedDependencies'; continue; }
+        if (/^\S/.test(line)) { section = null; continue; }
+        if (!section) continue;
+        const entryMatch = line.match(/^ {2}(?:'([^']+)'|"([^"]+)"|([^\s'":][^'":]*)):\s*(.+?)\s*$/);
+        if (!entryMatch) continue;
+        const key = entryMatch[1] ?? entryMatch[2] ?? entryMatch[3];
+        const rawVal = entryMatch[4];
+        if (section === 'allowBuilds') {
+            if (rawVal === 'true' || rawVal === 'false') {
+                allowBuilds[key] = rawVal === 'true';
+            } else {
+                console.error(`Invalid allowBuilds value for '${key}' in ${workspacePath}: ${rawVal}`);
+                process.exit(1);
+            }
+        } else if (section === 'patchedDependencies') {
+            patchedDependencies[key] = rawVal.replace(/^['"]|['"]$/g, '');
+        }
+    }
+    if (Object.keys(allowBuilds).length === 0) {
+        console.error(`No allowBuilds entries found in ${workspacePath}.`);
+        process.exit(1);
+    }
+    return { allowBuilds, patchedDependencies };
+}
+
+function formatYamlKey(key) {
+    return /^[A-Za-z0-9_.-]+$/.test(key) ? key : `'${key.replace(/'/g, "''")}'`;
 }
 
 const entryFiles = [];
@@ -137,7 +187,7 @@ if (entryFiles.length === 0) {
 
 const externals = collectExternals(entryFiles);
 const locked = readLockedVersions(path.join(appRoot, 'pnpm-lock.yaml'));
-const appPkg = JSON.parse(fs.readFileSync(path.join(appRoot, 'package.json'), 'utf-8'));
+const workspaceConfig = readWorkspaceConfig(path.join(appRoot, 'pnpm-workspace.yaml'));
 
 const dependencies = {};
 for (const name of [...externals].sort()) {
@@ -152,12 +202,16 @@ for (const name of [...externals].sort()) {
 // The app's patchedDependencies patch frontend packages, and the patch files
 // are not shipped next to this manifest. A patch on a server dependency would
 // have to ship too, so that fails loudly instead of installing it unpatched.
-const patched = Object.keys(appPkg.pnpm?.patchedDependencies ?? {});
+const patched = Object.keys(workspaceConfig.patchedDependencies);
 const patchedServerDeps = patched.filter((spec) => dependencies[spec.replace(/@[^@]*$/, '')]);
 if (patchedServerDeps.length > 0) {
     console.error(`Server dependencies are patched (${patchedServerDeps.join(', ')}), which this manifest cannot carry.`);
     process.exit(1);
 }
+
+const allowBuildsLines = Object.keys(workspaceConfig.allowBuilds)
+    .sort()
+    .map((key) => `  ${formatYamlKey(key)}: ${workspaceConfig.allowBuilds[key]}`);
 
 fs.mkdirSync(outDir, { recursive: true });
 fs.writeFileSync(
@@ -169,10 +223,19 @@ fs.writeFileSync(
         version: '0.0.0',
         private: true,
         dependencies,
-        // Without this, pnpm 10 blocks dependency build scripts and
-        // better-sqlite3's native addon never gets built.
-        pnpm: { onlyBuiltDependencies: appPkg.pnpm?.onlyBuiltDependencies },
     }, null, 2) + '\n',
+);
+// Without allowBuilds in pnpm-workspace.yaml, pnpm 11/12 fails with
+// ERR_PNPM_IGNORED_BUILDS and better-sqlite3's native addon never gets built.
+fs.writeFileSync(
+    path.join(outDir, 'pnpm-workspace.yaml'),
+    [
+        '# Generated by scripts/portable/gen-server-deps.cjs — do not edit by hand.',
+        'allowBuilds:',
+        ...allowBuildsLines,
+        'sideEffectsCache: false',
+        '',
+    ].join('\n'),
 );
 
 console.log(`Server runtime dependencies (${Object.keys(dependencies).length}):`);

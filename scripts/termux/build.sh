@@ -11,9 +11,8 @@ fi
 echo "[1/5] Installing Termux packages..."
 pkg install -y nodejs-lts python make clang pkg-config tar curl
 
-echo "[2/5] Enabling pnpm via corepack..."
-corepack enable
-corepack install --global pnpm@10
+echo "[2/5] Installing pnpm..."
+npm install -g pnpm@12.29.0
 
 echo "[3/5] Termux wake lock (best effort)..."
 trap 'termux-wake-unlock 2>/dev/null || true' EXIT

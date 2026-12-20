@@ -65,10 +65,11 @@ jobs:
         run: |
           node scripts/portable/gen-server-deps.cjs . /tmp/server-deps-check
           diff -u --strip-trailing-cr /tmp/server-deps-check/package.json scripts/portable/server-deps/package.json
+          diff -u --strip-trailing-cr /tmp/server-deps-check/pnpm-workspace.yaml scripts/portable/server-deps/pnpm-workspace.yaml
           LOCK_CHECK_DIR="${RUNNER_TEMP:-/tmp}/server-deps-lock-check"
           rm -rf "$LOCK_CHECK_DIR"
           mkdir -p "$LOCK_CHECK_DIR"
-          cp scripts/portable/server-deps/package.json scripts/portable/server-deps/pnpm-lock.yaml "$LOCK_CHECK_DIR/"
+          cp scripts/portable/server-deps/package.json scripts/portable/server-deps/pnpm-lock.yaml scripts/portable/server-deps/pnpm-workspace.yaml "$LOCK_CHECK_DIR/"
           pnpm --dir "$LOCK_CHECK_DIR" install --prod --frozen-lockfile --lockfile-only
           rm -rf "$LOCK_CHECK_DIR"
 

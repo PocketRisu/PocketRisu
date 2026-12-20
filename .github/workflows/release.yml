@@ -64,6 +64,8 @@ jobs:
             !server/node/*.test.ts
             package.json
             pnpm-lock.yaml
+            pnpm-workspace.yaml
+            update.sh
           retention-days: 1
 
   portable:
@@ -125,16 +127,18 @@ jobs:
           cp scripts/updater.cjs portable/scripts/updater.cjs
           node scripts/portable/gen-server-deps.cjs portable server-deps-check
           # --strip-trailing-cr: the Windows runner checks the committed file out with CRLF
-          if ! diff -q --strip-trailing-cr server-deps-check/package.json scripts/portable/server-deps/package.json >/dev/null; then
-            echo "scripts/portable/server-deps/ is stale — server dependencies changed."
+          if ! diff -q --strip-trailing-cr server-deps-check/package.json scripts/portable/server-deps/package.json >/dev/null \
+            || ! diff -q --strip-trailing-cr server-deps-check/pnpm-workspace.yaml scripts/portable/server-deps/pnpm-workspace.yaml >/dev/null; then
+            echo "scripts/portable/server-deps/ is stale — server dependencies or pnpm config changed."
             echo "Regenerate it (see the header of scripts/portable/gen-server-deps.cjs)."
             diff server-deps-check/package.json scripts/portable/server-deps/package.json || true
+            diff server-deps-check/pnpm-workspace.yaml scripts/portable/server-deps/pnpm-workspace.yaml || true
             exit 1
           fi
           mkdir server-deps
-          cp scripts/portable/server-deps/package.json scripts/portable/server-deps/pnpm-lock.yaml server-deps/
+          cp scripts/portable/server-deps/package.json scripts/portable/server-deps/pnpm-lock.yaml scripts/portable/server-deps/pnpm-workspace.yaml server-deps/
           cd server-deps
-          echo "node-linker=hoisted" > .npmrc
+          echo "nodeLinker: hoisted" >> pnpm-workspace.yaml
           pnpm install --prod --frozen-lockfile
           mv node_modules ../portable/node_modules
 
@@ -479,14 +483,15 @@ jobs:
           mkdir -p portable/scripts
           cp scripts/updater.cjs portable/scripts/updater.cjs
           node scripts/portable/gen-server-deps.cjs portable server-deps-check
-          if ! diff -q --strip-trailing-cr server-deps-check/package.json scripts/portable/server-deps/package.json >/dev/null; then
-            echo "scripts/portable/server-deps/ is stale — server dependencies changed."
+          if ! diff -q --strip-trailing-cr server-deps-check/package.json scripts/portable/server-deps/package.json >/dev/null \
+            || ! diff -q --strip-trailing-cr server-deps-check/pnpm-workspace.yaml scripts/portable/server-deps/pnpm-workspace.yaml >/dev/null; then
+            echo "scripts/portable/server-deps/ is stale — server dependencies or pnpm config changed."
             exit 1
           fi
           mkdir server-deps
-          cp scripts/portable/server-deps/package.json scripts/portable/server-deps/pnpm-lock.yaml server-deps/
+          cp scripts/portable/server-deps/package.json scripts/portable/server-deps/pnpm-lock.yaml scripts/portable/server-deps/pnpm-workspace.yaml server-deps/
           cd server-deps
-          echo "node-linker=hoisted" > .npmrc
+          echo "nodeLinker: hoisted" >> pnpm-workspace.yaml
           pnpm install --prod --frozen-lockfile --ignore-scripts
           rm -rf node_modules/@msgpackr-extract/msgpackr-extract-linux-*
           # Refuse any glibc-linked .node/ELF binaries inside the Android bundle

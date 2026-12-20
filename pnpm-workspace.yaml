@@ -1,0 +1,35 @@
+allowBuilds:
+  '@swc/core': true
+  better-sqlite3: true
+  core-js: true
+  esbuild: true
+  exifreader: false
+  msgpackr-extract: true
+  onnxruntime-node: false
+  protobufjs: true
+  sharp: false
+
+patchedDependencies:
+  '@protontech/crypto@2.2.0': patches/@protontech__crypto@2.2.0.patch
+
+overrides:
+  '@protobufjs/utf8': ^1.1.1
+  colord: ^2.9.4
+  dompurify: ^3.5.1
+  picomatch: ^4.0.4
+  postcss-selector-parser@6.0.10: ^6.1.5
+  protobufjs: ^7.6.6
+  rollup: ^4.59.0
+  semver: '>=7.8.6'
+  sharp: ^0.35.6
+  tar: ^8.0.2
+  yaml: '>=2.8.3'
+
+minimumReleaseAgeExclude:
+  - baseline-browser-mapping@2.11.45
+  - electron-to-chromium@1.5.513
+  - fast-json-patch@3.1.4
+  - node-releases@2.0.70
+
+sideEffectsCache: false
+verifyDepsBeforeRun: false
