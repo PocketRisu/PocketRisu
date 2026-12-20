@@ -122,7 +122,7 @@
     "fast-check": "^4.11.0",
     "happy-dom": "^20.1.0",
     "postcss": "^8.5.35",
-    "source-map": "^0.7.6",
+    "source-map": "^0.8.0",
     "svelte": "^5.60.2",
     "svelte-check": "^4.7.9",
     "tailwindcss": "^4.3.5",
