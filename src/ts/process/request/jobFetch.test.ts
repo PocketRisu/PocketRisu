@@ -459,7 +459,7 @@ describe('makeJobFetch', () => {
         expect(opts.fallbackFetch).not.toHaveBeenCalled()
     })
 
-    test('encodes jobId in DELETE and /claim URLs', async () => {
+    test('encodes jobId in all model-job URLs', async () => {
         const specialJobId = 'job/with?special#chars'
         const encoded = encodeURIComponent(specialJobId)
         const calls: { url: string, method: string }[] = []
@@ -470,7 +470,7 @@ describe('makeJobFetch', () => {
             if (url === '/api/model-jobs' && method === 'POST') {
                 return new Response(JSON.stringify({ jobId: specialJobId }), { status: 200 })
             }
-            if (url === `/api/model-jobs/${specialJobId}/stream`) {
+            if (url === `/api/model-jobs/${encoded}/stream`) {
                 return new Response(streamOf('ok'), {
                     status: 200,
                     headers: {
@@ -480,7 +480,7 @@ describe('makeJobFetch', () => {
                     },
                 })
             }
-            if (url === `/api/model-jobs/${specialJobId}` && method === 'GET') {
+            if (url === `/api/model-jobs/${encoded}` && method === 'GET') {
                 return new Response(JSON.stringify({ status: 'done' }), { status: 200 })
             }
             return new Response('{}', { status: 200 })
@@ -500,7 +500,7 @@ describe('makeJobFetch', () => {
             if (url === '/api/model-jobs' && method === 'POST') {
                 return new Response(JSON.stringify({ jobId: specialJobId }), { status: 200 })
             }
-            if (url === `/api/model-jobs/${specialJobId}/stream`) {
+            if (url === `/api/model-jobs/${encoded}/stream`) {
                 return new Response(new ReadableStream({ start() {} }), {
                     status: 200,
                     headers: {

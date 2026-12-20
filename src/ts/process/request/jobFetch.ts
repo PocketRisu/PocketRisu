@@ -211,7 +211,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                 if (attempt > 0) {
                     await sleepAbortable(baseDelay * 2 ** (attempt - 1))
                 }
-                const res = await fetch(`/api/model-jobs/${jobId}/stream`, { headers: await authHeader(), signal })
+                const res = await fetch(`/api/model-jobs/${encodeURIComponent(jobId)}/stream`, { headers: await authHeader(), signal })
                 // Gateway-shaped statuses only (502/503/504, Cloudflare 52x,
                 // 408): a headerless 4xx/500 can also be the server's own
                 // auth/handler error and must stay definitive.
@@ -272,7 +272,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
             for (let attempt = 0; attempt < RECONNECT_MAX_ATTEMPTS; attempt++) {
                 try {
                     await sleepAbortable(baseDelay * 2 ** attempt)
-                    const res = await fetch(`/api/model-jobs/${jobId}/stream`, { headers: await authHeader(), signal })
+                    const res = await fetch(`/api/model-jobs/${encodeURIComponent(jobId)}/stream`, { headers: await authHeader(), signal })
                     if (res.status === 404) return false // job rotated/deleted
                     if (!res.ok || !res.body) continue
                     reader = res.body.getReader()
@@ -331,7 +331,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                     }
                     let job: { status?: string, error?: string } | null = null
                     try {
-                        const res = await fetch(`/api/model-jobs/${jobId}`, { headers: await authHeader() })
+                        const res = await fetch(`/api/model-jobs/${encodeURIComponent(jobId)}`, { headers: await authHeader() })
                         if (res.ok) job = await res.json()
                     } catch {
                         // Status check unreachable — same as a lost tail; the

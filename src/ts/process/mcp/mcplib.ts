@@ -165,11 +165,12 @@ export class MCPClient{
         }
     }
 
-    private recordSseIdDone(id: string | number) {
+    private recordSseIdDone(id: string | number | undefined) {
+        if (id === undefined || id === null || this.sseIdDone.has(id)) return
         if (this.sseIdDone.size >= MAX_SSE_ID_DONE) {
-            const oldest = this.sseIdDone.values().next().value
-            if (oldest !== undefined) {
-                this.sseIdDone.delete(oldest)
+            const first = this.sseIdDone.values().next()
+            if (!first.done) {
+                this.sseIdDone.delete(first.value)
             }
         }
         this.sseIdDone.add(id)
@@ -231,7 +232,7 @@ export class MCPClient{
                     else{
                         try {
                             const jsonData = JSON.parse(data) as JsonRPC|JsonPing
-                            if(this.sseIdDone.has(jsonData.id)){
+                            if(jsonData.id !== undefined && this.sseIdDone.has(jsonData.id)){
                                 continue
                             }
 

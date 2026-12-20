@@ -163,10 +163,11 @@ describe('MCPClient hardening', () => {
         expect(requestSpy).toHaveBeenCalledTimes(4)
     })
 
-    test('connectSSE bounds sseIdDone to 4096 entries', async () => {
+    test('connectSSE bounds sseIdDone to 4096 entries and ignores notifications without id', async () => {
         const client = new MCPClient('https://mcp.example.com/v1/sse')
         const enc = new TextEncoder()
-        const payload = Array.from({ length: 4097 }, (_, i) => `data: {"jsonrpc":"2.0","id":${i},"result":{}}\n\n`).join('')
+        const notification = `data: {"jsonrpc":"2.0","method":"notifications/progress","params":{}}\n\n`
+        const payload = notification + Array.from({ length: 4097 }, (_, i) => `data: {"jsonrpc":"2.0","id":${i},"result":{}}\n\n`).join('')
         const stream = new ReadableStream<Uint8Array>({
             start(controller) {
                 controller.enqueue(enc.encode(payload))
@@ -176,6 +177,7 @@ describe('MCPClient hardening', () => {
 
         await client.connectSSE(stream)
         expect(client.sseIdDone.size).toBe(4096)
+        expect(client.sseIdDone.has(undefined as any)).toBe(false)
         expect(client.sseIdDone.has(0)).toBe(false)
         expect(client.sseIdDone.has(4096)).toBe(true)
         client.destroy()
