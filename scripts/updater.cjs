@@ -11,7 +11,7 @@ const http = require('http');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { execSync } = require('child_process');
+const { execFileSync } = require('child_process');
 
 const REPO = 'PocketRisu/PocketRisu';
 const ROOT = path.resolve(__dirname, '..');
@@ -81,15 +81,28 @@ function readInstalledManifest() {
 
 const MAX_REDIRECTS = 10;
 
+function resolveRedirectUrl(location, baseUrl) {
+    const nextUrl = new URL(location, baseUrl);
+    if (baseUrl.startsWith('https:') && nextUrl.protocol !== 'https:') {
+        throw new Error(`Refusing insecure redirect from HTTPS to ${nextUrl.protocol}`);
+    }
+    return nextUrl.toString();
+}
+
 function httpsGet(url, redirectCount = 0) {
     return new Promise((resolve, reject) => {
         if (redirectCount > MAX_REDIRECTS) return reject(new Error('Too many redirects'));
         const get = url.startsWith('https') ? https.get : http.get;
         get(url, { headers: { 'User-Agent': 'PocketRisu-Updater' } }, (res) => {
             if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-                return httpsGet(res.headers.location, redirectCount + 1).then(resolve, reject);
+                res.resume();
+                let nextUrl;
+                try { nextUrl = resolveRedirectUrl(res.headers.location, url); }
+                catch (err) { return reject(err); }
+                return httpsGet(nextUrl, redirectCount + 1).then(resolve, reject);
             }
             if (res.statusCode !== 200) {
+                res.resume();
                 return reject(new Error(`HTTP ${res.statusCode}`));
             }
             const chunks = [];
@@ -103,18 +116,35 @@ function httpsGet(url, redirectCount = 0) {
 function downloadToFile(url, dest, redirectCount = 0) {
     return new Promise((resolve, reject) => {
         if (redirectCount > MAX_REDIRECTS) return reject(new Error('Too many redirects'));
-        const file = fs.createWriteStream(dest);
         const get = url.startsWith('https') ? https.get : http.get;
         get(url, { headers: { 'User-Agent': 'PocketRisu-Updater' } }, (res) => {
             if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-                file.close();
-                fs.unlinkSync(dest);
-                return downloadToFile(res.headers.location, dest, redirectCount + 1).then(resolve, reject);
+                res.resume();
+                let nextUrl;
+                try { nextUrl = resolveRedirectUrl(res.headers.location, url); }
+                catch (err) { return reject(err); }
+                return downloadToFile(nextUrl, dest, redirectCount + 1).then(resolve, reject);
             }
             if (res.statusCode !== 200) {
-                file.close();
+                res.resume();
                 return reject(new Error(`HTTP ${res.statusCode}`));
             }
+            const file = fs.createWriteStream(dest);
+            let settled = false;
+            const fail = (err) => {
+                if (settled) return;
+                settled = true;
+                const cleanup = () => {
+                    try { fs.rmSync(dest, { force: true }); } catch {}
+                    reject(err);
+                };
+                if (file.closed) {
+                    cleanup();
+                } else {
+                    file.once('close', cleanup);
+                    file.destroy();
+                }
+            };
             const total = parseInt(res.headers['content-length'] || '0', 10);
             let downloaded = 0;
             res.on('data', (chunk) => {
@@ -124,9 +154,17 @@ function downloadToFile(url, dest, redirectCount = 0) {
                     process.stdout.write(`\r[updater] Downloading... ${pct}%  `);
                 }
             });
+            res.on('error', fail);
+            res.on('aborted', () => fail(new Error('Download aborted')));
+            file.on('error', fail);
+            file.on('finish', () => { file.close(); });
+            file.on('close', () => {
+                if (settled) return;
+                settled = true;
+                process.stdout.write('\n');
+                resolve();
+            });
             res.pipe(file);
-            file.on('finish', () => { file.close(); process.stdout.write('\n'); resolve(); });
-            file.on('error', reject);
         }).on('error', reject);
     });
 }
@@ -245,13 +283,17 @@ async function main() {
     }
 
     const tmpDir = path.join(ROOT, '.update-tmp');
+    const inProgressMarker = path.join(tmpDir, 'in-progress');
     if (fs.existsSync(tmpDir)) {
         const prevBackup = path.join(tmpDir, 'backup');
-        if (fs.existsSync(prevBackup)) {
+        // Mirror server.cjs: only restore when the in-progress marker is still
+        // present, because a leftover locked backup/PocketRisu.exe can survive
+        // cleanup after a successful Windows update.
+        if (fs.existsSync(inProgressMarker) && fs.existsSync(prevBackup)) {
             log('Restoring files from previous interrupted update...');
             restoreBackupIntoRoot(prevBackup, true);
         }
-        fs.rmSync(tmpDir, { recursive: true });
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* locked leftovers tolerated */ }
     }
     fs.mkdirSync(tmpDir, { recursive: true });
 
@@ -263,9 +305,17 @@ async function main() {
     const extractedPath = path.join(tmpDir, 'extracted');
     fs.mkdirSync(extractedPath, { recursive: true });
     if (asset.name.endsWith('.zip')) {
-        execSync(`powershell -Command "Expand-Archive -Path '${downloadPath}' -DestinationPath '${extractedPath}' -Force"`, { stdio: 'inherit' });
+        try {
+            execFileSync('tar', ['-xf', downloadPath, '-C', extractedPath], { stdio: 'inherit' });
+        } catch {
+            execFileSync(
+                'powershell',
+                ['-NoProfile', '-Command', 'Expand-Archive -LiteralPath $env:PR_ZIP -DestinationPath $env:PR_DEST -Force'],
+                { stdio: 'inherit', env: { ...process.env, PR_ZIP: downloadPath, PR_DEST: extractedPath } },
+            );
+        }
     } else {
-        execSync(`tar -xzf "${downloadPath}" -C "${extractedPath}"`, { stdio: 'inherit' });
+        execFileSync('tar', ['-xzf', downloadPath, '-C', extractedPath], { stdio: 'inherit' });
     }
 
     const extractedDir = path.join(tmpDir, 'extracted');
@@ -304,6 +354,7 @@ async function main() {
     const managed = new Set([...newEntries, ...oldManifest.entries]);
     const backupDir = path.join(tmpDir, 'backup');
     fs.mkdirSync(backupDir, { recursive: true });
+    fs.writeFileSync(inProgressMarker, new Date().toISOString());
 
     // A user file whose name collides with an entry the new release introduces
     // would be overwritten in Phase 2 — evacuate it to backups/ instead of
@@ -394,6 +445,7 @@ async function main() {
     // Record what this release shipped, so the next update knows which entries
     // are app-managed and can leave everything else (user files) alone.
     fs.writeFileSync(path.join(ROOT, MANIFEST_NAME), newEntries.join('\n') + '\n');
+    try { fs.rmSync(inProgressMarker, { force: true }); } catch { /* noop */ }
 
     // Phase 4 (Windows): stage bin/ update for update.bat post-step
     if (isWin) {

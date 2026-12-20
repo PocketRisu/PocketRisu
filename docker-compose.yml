@@ -9,10 +9,12 @@ services:
     container_name: risuai-nodeonly
     image: ghcr.io/pocketrisu/pocketrisu:latest
     restart: always
+    init: true
     ports:
       - 6001:6001
     volumes:
       - risuai-save:/app/save
+      - risuai-backups:/app/backups
 
 volumes:
   risuai-save:
@@ -20,3 +22,5 @@ volumes:
     # Without this, the new project name 'pocketrisu' would prefix the volume as
     # 'pocketrisu_risuai-save', creating an empty save folder for existing users.
     name: risuai-nodeonly_risuai-save
+  risuai-backups:
+    name: risuai-nodeonly_risuai-backups

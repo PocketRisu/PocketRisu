@@ -25,22 +25,34 @@ export interface ServerHandle {
   cleanup: () => Promise<void>
 }
 
+// WHATWG Fetch bad ports >= 1024 that undici fetch() rejects with "bad port".
+const FETCH_BAD_PORTS = new Set([
+  1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061,
+  6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+])
+
 /** Find a free port by binding to 0 and immediately closing. */
 async function getFreePort(): Promise<number> {
   const { createServer } = await import('node:net')
-  return new Promise((resolve, reject) => {
-    const srv = createServer()
-    srv.listen(0, () => {
-      const addr = srv.address()
-      if (addr && typeof addr === 'object') {
-        const port = addr.port
-        srv.close(() => resolve(port))
-      } else {
-        srv.close(() => reject(new Error('Unable to determine port')))
-      }
-    })
-    srv.on('error', reject)
-  })
+  const held: import('node:net').Server[] = []
+  try {
+    for (let i = 0; i < 16; i++) {
+      const srv = createServer()
+      const port = await new Promise<number>((resolve, reject) => {
+        srv.once('error', reject)
+        srv.listen(0, () => {
+          const addr = srv.address()
+          if (addr && typeof addr === 'object') resolve(addr.port)
+          else reject(new Error('Unable to determine port'))
+        })
+      })
+      held.push(srv)
+      if (port >= 1024 && !FETCH_BAD_PORTS.has(port)) return port
+    }
+    throw new Error('Unable to find a fetch-safe ephemeral port')
+  } finally {
+    await Promise.all(held.map((srv) => new Promise<void>((resolve) => srv.close(() => resolve()))))
+  }
 }
 
 export interface SpawnServerOptions {
