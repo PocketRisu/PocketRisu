@@ -28,7 +28,7 @@ sha2 = "0.10"
 hmac = "0.12"
 md-5 = "0.10"
 ring = "0.17"
-base64 = "0.22"
+base64 = "0.23"
 uuid = { version = "1", features = ["v4"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend", "zlib"] }
 regex = "1"
