@@ -539,3 +539,32 @@ describe('routes', () => {
         expect((await (await get('/api/request-logs/usage')).json()).total.requests).toBe(0)
     })
 })
+
+describe('auto_vacuum and query-string masking', () => {
+    it('initializes request-logs.db with incremental auto_vacuum enabled', async () => {
+        const Database = (await import('better-sqlite3')).default
+        const db = new Database(path.join(tmpDir, 'request-logs.db'), { readonly: true })
+        try {
+            expect(db.pragma('auto_vacuum', { simple: true })).toBe(2)
+        } finally {
+            db.close()
+        }
+    })
+
+    it('masks opaque query-string credentials while keeping other query params', () => {
+        logs.addRequestLogBatch([
+            entry({
+                url: 'https://proxy.example.com/v1/chat?key=opaque-secret-123&model=test&token=tok456&access_token=acc789&ok=1',
+            }),
+        ])
+        const [row] = logs.queryRequestLogs({})
+        expect(row.url).not.toContain('opaque-secret-123')
+        expect(row.url).not.toContain('tok456')
+        expect(row.url).not.toContain('acc789')
+        expect(row.url).toContain('key=[REDACTED_API_KEY]')
+        expect(row.url).toContain('token=[REDACTED_API_KEY]')
+        expect(row.url).toContain('access_token=[REDACTED_API_KEY]')
+        expect(row.url).toContain('model=test')
+        expect(row.url).toContain('ok=1')
+    })
+})
