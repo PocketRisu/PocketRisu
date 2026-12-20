@@ -128,7 +128,7 @@ function setupServer(behavior: ServerBehavior) {
         }
         const streamMatch = url.match(/^\/api\/model-jobs\/([^/]+)\/stream$/)
         if (streamMatch) {
-            const id = streamMatch[1]
+            const id = decodeURIComponent(streamMatch[1])
             const status = behavior.streamStatus?.[id] ?? 200
             if (status !== 200) return new Response('down', { status })
             return new Response(sseStream(behavior.journals?.[id] ?? ''), {
@@ -146,7 +146,8 @@ function setupServer(behavior: ServerBehavior) {
         }
         if (jobMatch && method === 'GET') {
             if (behavior.jobStatusUnreachable) throw new TypeError('Failed to fetch')
-            const states = behavior.jobStates?.[jobMatch[1]]
+            const id = decodeURIComponent(jobMatch[1])
+            const states = behavior.jobStates?.[id]
             if (!states || states.length === 0) return new Response('{"error":"Job not found"}', { status: 404 })
             const next = states.length > 1 ? states.shift() : states[0]
             return new Response(JSON.stringify(next), { status: 200 })
@@ -1067,5 +1068,34 @@ describe('recoverTerminalJob concurrency and rebase safety', () => {
         expect(chat.message[0].data).toBe('ab')
         expect(after).toHaveBeenCalledTimes(1)
         expect(claims()).toEqual(['/api/model-jobs/job-1/claim'])
+    })
+
+    test('URL-encodes job.id with special path characters in stream, claim, poll GET, and abort DELETE', async () => {
+        const specialId = 'job/1?a=b#c'
+        const encoded = encodeURIComponent(specialId)
+        const { recovery, genState } = await loadModules()
+        const chat = makeChat()
+        mocks.db.characters = [makeChar(chat)]
+        const { calls, claims } = setupServer({
+            journals: { [specialId]: OPENAI_SSE },
+        })
+
+        await recovery.recoverTerminalJob(makeJob({ id: specialId }) as any)
+        expect(calls).toContainEqual({ url: `/api/model-jobs/${encoded}/stream`, method: 'GET' })
+        expect(claims()).toEqual([`/api/model-jobs/${encoded}/claim`])
+
+        vi.useFakeTimers()
+        const pollId = 'job/2?x=1#y'
+        const encodedPollId = encodeURIComponent(pollId)
+        const pollServer = setupServer({
+            jobStates: { [pollId]: [{ id: pollId, status: 'running' }] },
+        })
+        recovery.attachRunningJob(makeJob({ id: pollId, status: 'running', generationId: 'gen-poll' }) as any)
+        await vi.advanceTimersByTimeAsync(recovery.JOB_POLL_INITIAL_MS)
+        expect(pollServer.calls).toContainEqual({ url: `/api/model-jobs/${encodedPollId}`, method: 'GET' })
+
+        genState.abortGeneration(genState.chatGenKey('chat-1'))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(pollServer.calls).toContainEqual({ url: `/api/model-jobs/${encodedPollId}`, method: 'DELETE' })
     })
 })
