@@ -80,6 +80,12 @@ beforeAll(async () => {
 
     upstream = http.createServer((req, res) => {
         lastUpstreamHeaders = req.headers
+        if (req.url === '/body') {
+            const chunks: Buffer[] = []
+            req.on('data', (chunk: Buffer) => chunks.push(chunk))
+            req.on('end', () => res.end(Buffer.concat(chunks)))
+            return
+        }
         if (req.url === '/no-content') {
             res.writeHead(204)
             res.end()
@@ -372,6 +378,24 @@ describe('auth, proxy, and backup import validation', () => {
                 })
                 expect(badUrlRes.status).toBe(400)
             }
+        }
+    })
+
+    it('forwards JSON, text, and raw binary through /proxy2', async () => {
+        const authToken = await ensureToken()
+        await writeDbConfig({ localNetworkMode: true, forceReplaceUrl: `${upstreamBase}/v1` })
+        for (const [contentType, body] of [
+            ['application/json', Buffer.from('{"message":"hello"}')],
+            ['text/plain', Buffer.from('hello')],
+            ['application/octet-stream', Buffer.from([0, 255, 1, 128])],
+        ] as const) {
+            const res = await fetch(`${base}/proxy2`, {
+                method: 'POST',
+                headers: { 'risu-auth': authToken, 'risu-url': encodeURIComponent(`${upstreamBase}/body`), 'content-type': contentType },
+                body,
+            })
+            expect(res.status).toBe(200)
+            expect(Buffer.from(await res.arrayBuffer())).toEqual(body)
         }
     })
 

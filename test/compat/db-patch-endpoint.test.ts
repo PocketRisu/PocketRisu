@@ -41,6 +41,12 @@ function sendPatch(patch: unknown[], expectedHash: string) {
 }
 
 describe('/api/patch endpoint', () => {
+  test('rejects a request with no body', async () => {
+    const res = await client.fetch('/api/patch', { method: 'POST', headers: { 'file-path': DB_KEY_HEX } })
+    expect(res.status).toBe(400)
+    expect(await res.json()).toEqual({ error: 'File path, patch, and expected hash required' })
+  })
+
   test('applies a nested op, persists it, and rejects a stale hash afterwards', async () => {
     const before = await readDb()
     const res = await sendPatch([{ op: 'replace', path: '/characters/0/name', value: 'patched' }], before.hash)

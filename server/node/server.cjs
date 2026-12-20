@@ -2997,6 +2997,15 @@ const refreshRouteLimiter = rateLimit({
     validate: { xForwardedForHeader: false }
 });
 
+const hubProxyRouteLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 300,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many hub proxy requests. Please wait and try again later.' },
+    validate: { xForwardedForHeader: false }
+});
+
 // Hex `file-path` headers are case-insensitive to decode but dbCache is keyed
 // by the raw string, so an upper-case header would get its own cache entry
 // and dodge every check that reads the canonical (lower-case) key.
@@ -4785,7 +4794,7 @@ async function hubProxyFunc(req, res) {
 
 app.get('/proxy', asyncRoute(reverseProxyFunc));
 app.get('/proxy2', asyncRoute(reverseProxyFunc));
-app.get('/hub-proxy/*', asyncRoute(hubProxyFunc));
+app.get('/hub-proxy/{*path}', hubProxyRouteLimiter, asyncRoute(hubProxyFunc));
 
 app.post('/proxy', asyncRoute(reverseProxyFunc));
 app.post('/proxy2', asyncRoute(reverseProxyFunc));
@@ -4795,7 +4804,7 @@ app.patch('/proxy', asyncRoute(reverseProxyFunc));
 app.patch('/proxy2', asyncRoute(reverseProxyFunc));
 app.delete('/proxy', asyncRoute(reverseProxyFunc));
 app.delete('/proxy2', asyncRoute(reverseProxyFunc));
-app.post('/hub-proxy/*', asyncRoute(hubProxyFunc));
+app.post('/hub-proxy/{*path}', hubProxyRouteLimiter, asyncRoute(hubProxyFunc));
 
 // --- Proxy Stream Job endpoints ---
 app.post('/proxy-stream-jobs', asyncRoute(async (req, res) => {
@@ -5906,8 +5915,8 @@ app.post('/api/patch', async (req, res, next) => {
         return res.status(409).json({ error: storageBusyMessage() });
     }
     const filePath = normalizeFilePathHeader(req.headers['file-path']);
-    let patch = req.body.patch;
-    const expectedHash = req.body.expectedHash;
+    let patch = req.body?.patch;
+    const expectedHash = req.body?.expectedHash;
 
     if (!filePath || !patch || !expectedHash) {
         res.status(400).send({ error: 'File path, patch, and expected hash required' });

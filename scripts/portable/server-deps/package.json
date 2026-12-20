@@ -6,7 +6,7 @@
     "better-sqlite3": "13.2.0",
     "compression": "1.8.2",
     "compression-streams-polyfill": "0.1.7",
-    "express": "4.22.3",
+    "express": "5.3.0",
     "express-rate-limit": "8.7.6",
     "fast-json-patch": "3.1.4",
     "fflate": "0.8.4",
