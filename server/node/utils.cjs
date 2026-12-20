@@ -292,7 +292,12 @@ class RisuSaveDecoder {
                     case RisuSaveType.ROOT: {
                         const rootData = JSON.parse(this.blocks[key].content);
                         for (const rootKey in rootData) {
-                            if (!db[rootKey] && !rootKey.startsWith('__')) {
+                            if (Object.hasOwn(rootData, rootKey)
+                                && !db[rootKey]
+                                && !rootKey.startsWith('__')
+                                && rootKey !== '__proto__'
+                                && rootKey !== 'constructor'
+                                && rootKey !== 'prototype') {
                                 db[rootKey] = rootData[rootKey];
                             }
                         }

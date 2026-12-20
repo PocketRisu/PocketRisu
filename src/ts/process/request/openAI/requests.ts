@@ -33,6 +33,19 @@ import { applyAdditionalParameters, applyParameters, getAdditionalParameters } f
 
 import type { Contents, OpenAIChatExtra, OpenAIChatFull, ResponseInputItem, ResponseItem, ResponseOutputItem, ToolCall } from './types'
 
+const DEEPSEEK_THINK_END_TAG = '</think>'
+
+function splitDeepSeekThink(text: string): { content: string; reasoning: string } {
+    const endIdx = text.lastIndexOf(DEEPSEEK_THINK_END_TAG)
+    if (endIdx === -1) {
+        return { content: text, reasoning: '' }
+    }
+    return {
+        reasoning: text.slice(0, endIdx).replace(/<think>/g, ''),
+        content: text.slice(endIdx + DEEPSEEK_THINK_END_TAG.length),
+    }
+}
+
 export async function requestOpenAI(arg:RequestDataArgumentExtended):Promise<requestDataResponse>{
     let formatedChat:OpenAIChatExtra[] = []
     const formated = arg.formated
@@ -659,14 +672,11 @@ async function requestHTTPOpenAI(replacerURL:string,body:any, headers:Record<str
         let result = msg.content ?? ''
         if(arg.modelInfo.flags.includes(LLMFlags.deepSeekThinkingOutput)){
             console.log("Checking for reasoning content")
-            let reasoningContent = ""
-            result = result.replace(/(.*)\<\/think\>/gms, (m, p1) => {
-                reasoningContent = p1
-                return ""
-            })
+            const split = splitDeepSeekThink(result)
+            result = split.content
+            const reasoningContent = split.reasoning
             console.log(`Reasoning Content: ${reasoningContent}`)
             if(reasoningContent){
-                reasoningContent = reasoningContent.replace(/\<think\>/gms, '')
                 result = `<Thoughts>\n${reasoningContent}\n</Thoughts>\n${result}`
             }
         }
@@ -1150,13 +1160,16 @@ function getTranStream(arg:RequestDataArgumentExtended):TransformStream<Uint8Arr
                             const rawChunk = data.replace("data: ", "")
                             if(rawChunk === "[DONE]"){
                                 if(arg.modelInfo.flags.includes(LLMFlags.deepSeekThinkingOutput)){
-                                    readed["0"] = readed["0"].replace(/(.*)\<\/think\>/gms, (m, p1) => {
-                                        reasoningContent = p1
-                                        return ""
-                                    })
-                
+                                    if(readed["0"]){
+                                        const split = splitDeepSeekThink(readed["0"])
+                                        readed["0"] = split.content
+                                        if(split.reasoning){
+                                            reasoningContent = split.reasoning
+                                        }
+                                    }
+
                                     if(reasoningContent){
-                                        reasoningContent = reasoningContent.replace(/\<think\>/gm, '')
+                                        reasoningContent = reasoningContent.replace(/<think>/g, '')
                                     }
                                 }                
                                 if(arg.extractJson && (db.jsonSchemaEnabled || arg.schema)){
@@ -1242,13 +1255,16 @@ function getTranStream(arg:RequestDataArgumentExtended):TransformStream<Uint8Arr
                 }
                 
                 if(arg.modelInfo.flags.includes(LLMFlags.deepSeekThinkingOutput)){
-                    readed["0"] = readed["0"].replace(/(.*)\<\/think\>/gms, (m, p1) => {
-                        reasoningContent = p1
-                        return ""
-                    })
+                    if(readed["0"]){
+                        const split = splitDeepSeekThink(readed["0"])
+                        readed["0"] = split.content
+                        if(split.reasoning){
+                            reasoningContent = split.reasoning
+                        }
+                    }
 
                     if(reasoningContent){
-                        reasoningContent = reasoningContent.replace(/\<think\>/gm, '')
+                        reasoningContent = reasoningContent.replace(/<think>/g, '')
                     }
                 }
                 if(arg.extractJson && (db.jsonSchemaEnabled || arg.schema)){
