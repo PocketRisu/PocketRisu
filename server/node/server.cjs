@@ -366,13 +366,12 @@ function createBackupAndRotate({ force = false } = {}) {
 // The flush that took the persist timer, while it is still writing.
 let dbFlushInFlight = null;
 
-async function flushPendingDb() {
-    // /api/read and export flush outside the storage queue. A flush that
-    // finds the timer already taken must wait for that write: a cold load
-    // right after would otherwise read the disk from before it.
+async function flushPendingDb(source = 'flush') {
+    // A flush that finds the timer already taken must wait for that write so
+    // a cold load or export right after never reads stale bytes from disk.
     while (dbFlushInFlight) await dbFlushInFlight.catch(() => {});
     if (!saveTimers[DB_HEX_KEY]) return;
-    const flush = writePendingDb();
+    const flush = writePendingDb(source);
     dbFlushInFlight = flush;
     try {
         await flush;
@@ -381,30 +380,48 @@ async function flushPendingDb() {
     }
 }
 
-async function writePendingDb() {
+async function writePendingDb(source = 'flush') {
     clearTimeout(saveTimers[DB_HEX_KEY]);
     delete saveTimers[DB_HEX_KEY];
     const cold = !dbCache[DB_HEX_KEY];
+    let didPersist = false;
     try {
         if (dbCache[DB_HEX_KEY]) {
             await persistDbCacheWithChats(DB_HEX_KEY, 'database/database.bin');
+            didPersist = true;
         } else if (fullChatStore && fullChatStore.size > 0) {
             // No stripped cache but chat store has data — merge and persist directly
             const raw = kvGet('database/database.bin');
             if (raw) {
                 const dbObj = normalizeJSON(await decodeRisuSave(raw));
                 const fullDb = hydrateDatabaseForDisk(stripDatabaseForClient(dbObj, { reconcileManifests: true }));
-                kvSet('database/database.bin', Buffer.from(encodeRisuSaveLegacy(fullDb)));
-                clearPersistFailure();
+                const encoded = Buffer.from(encodeRisuSaveLegacy(fullDb));
+                try {
+                    kvSet('database/database.bin', encoded);
+                } catch (err) {
+                    if (err && typeof err === 'object') {
+                        try { err.attemptedSize = encoded.length; } catch {}
+                    }
+                    throw err;
+                }
+                didPersist = true;
             }
         }
+        // Clear only when bytes were actually written so a no-op after a
+        // guard dropped dbCache never hides the recorded failure.
+        if (didPersist) clearPersistFailure();
     } catch (error) {
+        recordPersistFailure(error, source);
         // The timer was the only record that memory is ahead of disk.
-        if (cold) retryColdPersistLater('flush');
-        else retryDatabasePersistLater('flush');
+        if (cold) retryColdPersistLater(source);
+        else retryDatabasePersistLater(source);
         throw error;
     }
-    createBackupAndRotate();
+    try {
+        createBackupAndRotate();
+    } catch (backupErr) {
+        logger.warn(`[${source}] Backup rotation failed:`, backupErr);
+    }
 }
 
 // A failed persist used to drop its timer, so nothing wrote the pending
@@ -1216,20 +1233,7 @@ function scheduleDatabasePersist(source = 'database', delay = SAVE_INTERVAL) {
     const timer = setTimeout(() => {
         queueStorageOperation(async () => {
             if (saveTimers[DB_HEX_KEY] !== timer) return;
-            let failed = false;
-            try {
-                await persistDbCacheWithChats(DB_HEX_KEY, 'database/database.bin');
-                clearPersistFailure();
-                try { createBackupAndRotate(); }
-                catch (backupError) { logger.warn(`[${source}] Backup rotation failed:`, backupError); }
-            } catch (error) {
-                logger.error(`[${source}] Error saving database.bin:`, error);
-                recordPersistFailure(error, source);
-                failed = true;
-            } finally {
-                if (saveTimers[DB_HEX_KEY] === timer) delete saveTimers[DB_HEX_KEY];
-            }
-            if (failed) retryDatabasePersistLater(source);
+            await flushPendingDb(source);
         }).catch((error) => logger.error(`[${source}] Storage queue failed:`, error));
     }, delay);
     saveTimers[DB_HEX_KEY] = timer;
@@ -3000,6 +3004,9 @@ function parseBackupChunk(buffer, onEntry) {
     let offset = 0;
     while (offset + 4 <= buffer.length) {
         const nameLength = buffer.readUInt32LE(offset);
+        if (nameLength === 0 || nameLength > BACKUP_ENTRY_NAME_MAX_BYTES) {
+            throw backupImportError(`Invalid backup entry name length: ${nameLength}`, 'BACKUP_CORRUPT');
+        }
         if (offset + 4 + nameLength > buffer.length) {
             break;
         }
@@ -3150,15 +3157,35 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
         writeFileSync(stagingSidecarPath(id), JSON.stringify(sidecar));
     }
 
-    await flushPendingDb();
+    await queueStorageOperation(async () => {
+        await flushPendingDb();
+    });
     // Always snapshot the live database right before it is replaced. The
     // default cooldown could skip this when an autosave snapshot landed
     // within the last few minutes, leaving no pre-import copy to restore.
     preImportSnapshotKey = createBackupAndRotate({ force: true }) ?? null;
 
-    sqliteDb.pragma('synchronous = OFF');
-
-    sqliteDb.exec('BEGIN');
+    // Never hold an open SQLite BEGIN across `for await` or drop synchronous
+    // mode: buffer incoming KV writes and commit them in synchronous batches so
+    // concurrent requests cannot be swallowed into an uncommitted transaction.
+    const BATCH_BYTES_LIMIT = 16 * 1024 * 1024;
+    let pendingKvBatch = [];
+    let pendingKvBatchBytes = 0;
+    const applyPendingKvBatch = () => {
+        if (pendingKvBatch.length === 0) return;
+        const batch = pendingKvBatch;
+        pendingKvBatch = [];
+        pendingKvBatchBytes = 0;
+        for (const item of batch) {
+            if (kvGetUpdatedAt(item.key) === null) createdKeys.add(item.key);
+            kvSet(item.key, item.value);
+            importedKeys.add(item.key);
+        }
+    };
+    const flushKvBatch = () => {
+        if (pendingKvBatch.length === 0) return;
+        sqliteDb.transaction(applyPendingKvBatch)();
+    };
 
     try {
         for await (const chunk of dataSource) {
@@ -3275,17 +3302,16 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
                                 parseColdStorageJsonBuffer(data, name, { allowPlainJson: true }).coldData
                             )
                             : data;
-                        if (kvGetUpdatedAt(storageKey) === null) createdKeys.add(storageKey);
-                        kvSet(storageKey, storageValue);
-                        importedKeys.add(storageKey);
+                        // Copy out of the chunk slice so the upload buffer can be GC'd.
+                        pendingKvBatch.push({ key: storageKey, value: Buffer.from(storageValue) });
+                        pendingKvBatchBytes += storageValue.length;
                         assetsRestored += 1;
                     }
                 }
 
                 batchCount++;
-                if (batchCount >= BATCH_SIZE) {
-                    sqliteDb.exec('COMMIT');
-                    sqliteDb.exec('BEGIN');
+                if (batchCount >= BATCH_SIZE || pendingKvBatchBytes >= BATCH_BYTES_LIMIT) {
+                    flushKvBatch();
                     batchCount = 0;
                 }
             });
@@ -3299,6 +3325,9 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
                     nextEntryThreshold = 8;
                 } else {
                     const nameLen = remaining.readUInt32LE(0);
+                    if (nameLen === 0 || nameLen > BACKUP_ENTRY_NAME_MAX_BYTES) {
+                        throw backupImportError(`Invalid backup entry name length: ${nameLen}`, 'BACKUP_CORRUPT');
+                    }
                     const headerEnd = 4 + nameLen + 4;
                     if (remaining.length < headerEnd) {
                         nextEntryThreshold = headerEnd;
@@ -3325,44 +3354,39 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
         // left /api/read failing with 500 on every boot — infinite loading
         // with no way back from the UI.
         await assertBackupDatabaseDecodable(pendingDatabase);
-        kvSet('database/database.bin', pendingDatabase);
         for (const [id, info] of legacyInlayInfoMap.entries()) {
             if (importedInlayIds.has(id) && !importedSidecarIds.has(id)) {
                 writeStagingSidecarSync(id, info);
             }
         }
-        // Backup = full replace, same as assets/. The .bin carries plugin
-        // storage inside database.risudat (export reassembles it there, never
-        // as kv entries), so decodeDatabaseWithPersistentChatIds below
-        // re-splits it. Cleared only in the FINAL transaction, after the
-        // stream validated: entries are committed in BATCH_SIZE batches, so a
-        // delete in the first batch would survive a later truncation failure
-        // and leave the old database.bin with its plugin rows gone. Dropping
-        // the marker with the prefix makes the re-split a first migration
-        // (DB-wins), which is what a full replace means.
-        kvDelPrefix(pluginStorage.PREFIX);
-        // See REPLACED_PREFIXES. archive/ and archive-meta/ rows are
-        // deliberately NOT wiped: the imported database is inlined and
-        // references none of them, and the pre-import snapshot may still.
-        // They become orphan rows for the dashboard purge. Composer drafts are
-        // session/device-local and not carried in the backup, so stale ones
-        // go and an old snapshot's chats don't resurrect later drafts. Stale
-        // remote payloads go for the same reason as in clearExistingData
-        // (save-folder import): .bin backups never carry REMOTE blocks today,
-        // but keeping the two import paths consistent avoids a contamination
-        // regression if that ever changes.
-        for (const prefix of REPLACED_PREFIXES) {
-            for (const key of kvList(prefix)) {
-                if (!importedKeys.has(key)) kvDel(key);
-            }
-        }
-        // Allow remote-block migration to re-evaluate against the new
-        // database.bin — a fresh import is a clear "data changed" signal.
-        kvDel(REMOTE_MIGRATION_MARKER_KEY);
-        clearEntities();
-        sqliteDb.exec('COMMIT');
+        await queueStorageOperation(async () => {
+            sqliteDb.transaction(() => {
+                applyPendingKvBatch();
+                kvSet('database/database.bin', pendingDatabase);
+                // Backup = full replace, same as assets/. The .bin carries plugin
+                // storage inside database.risudat (export reassembles it there, never
+                // as kv entries), so decodeDatabaseWithPersistentChatIds below
+                // re-splits it. Cleared only in the FINAL transaction, after the
+                // stream validated: entries are committed in BATCH_SIZE batches, so a
+                // delete in the first batch would survive a later truncation failure
+                // and leave the old database.bin with its plugin rows gone. Dropping
+                // the marker with the prefix makes the re-split a first migration
+                // (DB-wins), which is what a full replace means.
+                kvDelPrefix(pluginStorage.PREFIX);
+                for (const prefix of REPLACED_PREFIXES) {
+                    for (const key of kvList(prefix)) {
+                        if (!importedKeys.has(key)) kvDel(key);
+                    }
+                }
+                kvDel(REMOTE_MIGRATION_MARKER_KEY);
+                clearEntities();
+                assetManifestStore.clearAll();
+            })();
+            // The new database is committed: drop what describes the old one now.
+            invalidateDbCache();
+            sessionLock.revokeAll();
+        });
     } catch (error) {
-        try { sqliteDb.exec('ROLLBACK'); } catch (_) {}
         // Earlier batches are committed already: take back the rows they added.
         if (createdKeys.size > 0) {
             try {
@@ -3376,14 +3400,7 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
         await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
         await fs.rm(backupInlayDir, { recursive: true, force: true }).catch(() => {});
         throw error;
-    } finally {
-        sqliteDb.pragma('synchronous = NORMAL');
     }
-
-    // The new database is committed: drop what describes the old one now. A
-    // failure in the inlay swap below throws past the rest of this function,
-    // and a store left behind would be flushed back over the import.
-    invalidateDbCache();
 
     await ensureInlayDir();
     try {
@@ -4419,9 +4436,10 @@ app.get('/api/read', async (req, res, next) => {
     }
     try {
         const key = Buffer.from(filePath, 'hex').toString('utf-8');
-        // Flush pending patches before reading database.bin
-        if (key === 'database/database.bin') {
-            await flushPendingDb();
+        // Flush pending patches before reading database.bin (only enter the
+        // storage queue when a persist timer or flush is actually active).
+        if (key === 'database/database.bin' && (saveTimers[DB_HEX_KEY] || dbFlushInFlight)) {
+            await queueStorageOperation(() => flushPendingDb());
         }
         let value = null;
         if (key.startsWith('inlay/')) {
@@ -4729,6 +4747,10 @@ app.post('/api/write', async (req, res, next) => {
                     // eslint-disable-next-line no-var
                     var persistedView;
                     const incomingDb = await decodeRisuSave(fileContent);
+                    if (!incomingDb || typeof incomingDb !== 'object' || Array.isArray(incomingDb)) {
+                        res.status(400).send({ error: 'Invalid database payload' });
+                        return;
+                    }
                     const archiveConflict = findArchiveConflicts(dbCache[DB_HEX_KEY], incomingDb, null);
                     if (archiveConflict) {
                         logger.warn(`[Write] Rejected: ${archiveConflict}`);
@@ -5112,8 +5134,8 @@ app.post('/api/patch', async (req, res, next) => {
             try {
                 result = applyPatch(snapshot, patch, true);
             } catch (patchErr) {
-                // Invalidate corrupted cache entry to force reload on next request
-                delete dbCache[filePath];
+                // applyPatch mutates `snapshot` (a clone), never dbCache[filePath],
+                // so keep the live cache intact to preserve earlier unflushed edits.
                 throw patchErr;
             }
             // Root-level ops (path "") replace the document instead of mutating
@@ -5182,44 +5204,36 @@ app.post('/api/patch', async (req, res, next) => {
             applyPluginKvOps();
 
             // Schedule save to KV (debounced) — merge full chats back for database.bin
-            if (saveTimers[filePath]) {
-                clearTimeout(saveTimers[filePath]);
-            }
-            saveTimers[filePath] = setTimeout(async () => {
-                let failed = false;
-                try {
-                    if (decodedKey === 'database/database.bin') {
-                        await persistDbCacheWithChats(filePath, decodedKey);
-                    } else {
-                        const data = Buffer.from(encodeRisuSaveLegacy(dbCache[filePath]));
-                        try {
-                            kvSet(decodedKey, data);
-                        } catch (err) {
-                            if (err && typeof err === 'object') {
-                                try { err.attemptedSize = data.length; } catch {}
-                            }
-                            throw err;
-                        }
-                    }
-                    // Persist succeeded — clear before backup so a backup-only
-                    // failure isn't attributed to data loss.
-                    clearPersistFailure();
-                    if (decodedKey === 'database/database.bin') {
-                        try {
-                            createBackupAndRotate();
-                        } catch (backupErr) {
-                            logger.warn(`[Patch] Backup rotation failed for ${decodedKey}:`, backupErr);
-                        }
-                    }
-                } catch (error) {
-                    logger.error(`[Patch] Error saving ${decodedKey}:`, error);
-                    recordPersistFailure(error, `patch:${decodedKey}`);
-                    failed = true;
-                } finally {
-                    delete saveTimers[filePath];
+            if (decodedKey === 'database/database.bin') {
+                scheduleDatabasePersist('patch');
+            } else {
+                if (saveTimers[filePath]) {
+                    clearTimeout(saveTimers[filePath]);
                 }
-                if (failed && decodedKey === 'database/database.bin') retryDatabasePersistLater('patch');
-            }, SAVE_INTERVAL);
+                const timer = setTimeout(() => {
+                    queueStorageOperation(async () => {
+                        if (saveTimers[filePath] !== timer) return;
+                        try {
+                            const data = Buffer.from(encodeRisuSaveLegacy(dbCache[filePath]));
+                            try {
+                                kvSet(decodedKey, data);
+                            } catch (err) {
+                                if (err && typeof err === 'object') {
+                                    try { err.attemptedSize = data.length; } catch {}
+                                }
+                                throw err;
+                            }
+                            clearPersistFailure();
+                        } catch (error) {
+                            logger.error(`[Patch] Error saving ${decodedKey}:`, error);
+                            recordPersistFailure(error, `patch:${decodedKey}`);
+                        } finally {
+                            if (saveTimers[filePath] === timer) delete saveTimers[filePath];
+                        }
+                    }).catch((error) => logger.error(`[Patch] Storage queue failed for ${decodedKey}:`, error));
+                }, SAVE_INTERVAL);
+                saveTimers[filePath] = timer;
+            }
 
             timings.applyMs = lap();
 
@@ -5616,7 +5630,7 @@ async function buildFullExportDbValue() {
 app.get('/api/backup/export/settings-estimate', async (req, res, next) => {
     if (!await checkAuth(req, res)) { return; }
     try {
-        await flushPendingDb();
+        await queueStorageOperation(() => flushPendingDb());
         const plan = await buildSettingsOnlyPlan({ includeModuleAssets: true });
         if (!plan) {
             res.status(500).json({ error: 'database.bin missing' });
@@ -5643,7 +5657,7 @@ app.get('/api/backup/export', async (req, res, next) => {
         const settingsOnly = req.query.mode === 'settings';
         const includeModuleAssets = req.query.moduleAssets !== '0';
         // Flush any pending patches to ensure export includes latest data
-        await flushPendingDb();
+        await queueStorageOperation(() => flushPendingDb());
 
         // Settings-only re-encodes a trimmed DB up front: its byte length is
         // needed for content-length, and the trimmed object drives the asset
@@ -6047,7 +6061,7 @@ app.post('/api/backup/server/save', async (req, res, next) => {
     if (!await checkAuth(req, res)) { return; }
     if (!checkActiveSession(req, res, { changesData: false })) return;
     try {
-        await flushPendingDb();
+        await queueStorageOperation(() => flushPendingDb());
 
         // Pre-flight disk check — bail before streaming if the target dir
         // can't fit the backup. Avoids wasted minutes + half-written tmp files.
@@ -6109,6 +6123,20 @@ app.post('/api/backup/server/save', async (req, res, next) => {
         res.once('close', () => { closed = true; });
 
         try {
+            const waitForDrain = () => new Promise((resolve, reject) => {
+                if (writeStream.destroyed) { reject(new Error('Backup write stream closed')); return; }
+                const cleanup = () => {
+                    writeStream.off('drain', onDrain);
+                    writeStream.off('close', onClose);
+                    writeStream.off('error', onError);
+                };
+                const onDrain = () => { cleanup(); resolve(); };
+                const onClose = () => { cleanup(); reject(new Error('Backup write stream closed')); };
+                const onError = (err) => { cleanup(); reject(err); };
+                writeStream.once('drain', onDrain);
+                writeStream.once('close', onClose);
+                writeStream.once('error', onError);
+            });
             await new Promise((resolve, reject) => {
                 writeStream.on('error', reject);
 
@@ -6124,7 +6152,7 @@ app.post('/api/backup/server/save', async (req, res, next) => {
                                 : await fs.readFile(entry.sourcePath);
                         if (value) {
                             const ok = writeStream.write(encodeBackupEntry(entry.backupName, value));
-                            if (!ok) await new Promise(r => writeStream.once('drain', r));
+                            if (!ok) await waitForDrain();
                             bytesWritten += value.length;
                         }
                         written++;
@@ -6138,7 +6166,7 @@ app.post('/api/backup/server/save', async (req, res, next) => {
                     const dbValue = await buildFullExportDbValue();
                     if (dbValue) {
                         const ok = writeStream.write(encodeBackupEntry('database.risudat', dbValue));
-                        if (!ok) await new Promise(r => writeStream.once('drain', r));
+                        if (!ok) await waitForDrain();
                         bytesWritten += dbValue.length;
                     }
                     res.write(JSON.stringify({ type: 'progress', current: totalEntries, total: totalEntries, bytes: bytesWritten, totalBytes }) + '\n');
@@ -6155,8 +6183,13 @@ app.post('/api/backup/server/save', async (req, res, next) => {
             res.write(JSON.stringify({ type: 'done', ok: true, filename, size: stat.size, dir: backupsDir }) + '\n');
             res.end();
         } catch (innerError) {
-            // Clean up incomplete temp file
+            // Destroy handle and wait for close before unlinking so Windows doesn't fail with EBUSY.
             if (!writeComplete) {
+                if (!writeStream.closed) {
+                    const closedPromise = new Promise((r) => writeStream.once('close', r));
+                    writeStream.destroy();
+                    await Promise.race([closedPromise, new Promise((r) => setTimeout(r, 1000))]);
+                }
                 await fs.unlink(tmpPath).catch(() => {});
             }
             throw innerError;
@@ -6318,7 +6351,11 @@ app.get('/api/backup/server/download/:filename', async (req, res, next) => {
         res.setHeader('content-disposition', `attachment; filename="${filename}"`);
         res.setHeader('content-length', stat.size);
         const { createReadStream } = require('fs');
-        createReadStream(filePath).pipe(res);
+        try {
+            await pipeline(createReadStream(filePath), res);
+        } catch (streamErr) {
+            if (streamErr?.code !== 'ERR_STREAM_PREMATURE_CLOSE') throw streamErr;
+        }
     } catch (error) {
         next(error);
     }
@@ -6660,52 +6697,8 @@ app.post('/api/chat-content/:chaId/:chatIndex', async (req, res, next) => {
             fullChatStore.get(chaId).set(expectedChatId, chatData);
             recordChatPost(chaId, expectedChatId);
 
-            // Schedule debounced persist (reuses existing timer mechanism)
-            if (saveTimers[DB_HEX_KEY]) {
-                clearTimeout(saveTimers[DB_HEX_KEY]);
-            }
-            saveTimers[DB_HEX_KEY] = setTimeout(async () => {
-                let failed = false;
-                const cold = !dbCache[DB_HEX_KEY];
-                try {
-                    // If dbCache has stripped DB, persist with merged chats
-                    if (dbCache[DB_HEX_KEY]) {
-                        await persistDbCacheWithChats(DB_HEX_KEY, 'database/database.bin');
-                    } else {
-                        // No stripped cache — load, merge, save
-                        const raw = kvGet('database/database.bin');
-                        if (raw) {
-                            const dbObj = normalizeJSON(await decodeRisuSave(raw));
-                            const fullDb = hydrateDatabaseForDisk(stripDatabaseForClient(dbObj, { reconcileManifests: true }));
-                            const encoded = Buffer.from(encodeRisuSaveLegacy(fullDb));
-                            try {
-                                kvSet('database/database.bin', encoded);
-                            } catch (err) {
-                                if (err && typeof err === 'object') {
-                                    try { err.attemptedSize = encoded.length; } catch {}
-                                }
-                                throw err;
-                            }
-                        }
-                    }
-                    // Persist succeeded — clear before backup so a backup-only
-                    // failure isn't attributed to data loss.
-                    clearPersistFailure();
-                    try {
-                        createBackupAndRotate();
-                    } catch (backupErr) {
-                        logger.warn('[ChatContent] Backup rotation failed:', backupErr);
-                    }
-                } catch (error) {
-                    logger.error('[ChatContent] Error persisting chat:', error);
-                    recordPersistFailure(error, 'chat-content');
-                    failed = true;
-                } finally {
-                    delete saveTimers[DB_HEX_KEY];
-                }
-                if (failed && cold) retryColdPersistLater('chat-content');
-                else if (failed) retryDatabasePersistLater('chat-content');
-            }, SAVE_INTERVAL);
+            // Schedule debounced persist through the unified storage-queued timer.
+            scheduleDatabasePersist('chat-content');
 
             res.json({ success: true });
         });
@@ -8764,11 +8757,13 @@ app.post('/api/db/snapshots/restore', async (req, res, next) => {
             sqliteDb.transaction(() => {
                 kvCopyValue(key, DB_BLOB_KEY);
                 pluginStorage.restoreFrom(snapshotPluginId(key));
+                assetManifestStore.clearAll();
             })();
             // The flush above may have left one snapshot over the limits
             // while the restored one was protected.
             trimSnapshotsToLimits();
             invalidateDbCache();
+            sessionLock.revokeAll();
             // Snapshot may pre-date the remote-block migration. Clear the marker
             // so migrateRemoteBlocksIfNeeded re-evaluates against the restored
             // bytes instead of skipping based on the prior post-migration state.
@@ -9315,7 +9310,7 @@ app.post('/api/self-update', async (req, res) => {
         setTimeout(async () => {
             try {
             console.log(`[Update] Self-update to v${targetVersion} complete. Restarting...`);
-            try { await flushPendingDb(); } catch {}
+            try { await queueStorageOperation(() => flushPendingDb('self-update')); } catch {}
             try { checkpointWal('TRUNCATE'); } catch {}
 
             const port = process.env.PORT || 6001;
@@ -9630,11 +9625,14 @@ async function startServer() {
 // Graceful shutdown: flush pending patches and checkpoint WAL before exit.
 // SIGHUP comes when the window or terminal closes (Windows console, Termux
 // session); without a listener Node dies on it at once, even under nohup.
+let shuttingDown = false;
 for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
     process.on(sig, async () => {
+        if (shuttingDown) return;
+        shuttingDown = true;
         console.log(`[Server] Received ${sig}, flushing pending data...`);
         stopTunnel();
-        try { await flushPendingDb(); } catch (e) { logger.error('[Server] Flush error:', e); }
+        try { await queueStorageOperation(() => flushPendingDb()); } catch (e) { logger.error('[Server] Flush error:', e); }
         try { checkpointWal('TRUNCATE'); } catch { /* non-fatal */ }
         process.exit(0);
     });
