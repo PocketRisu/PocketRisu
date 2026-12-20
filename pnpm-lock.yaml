@@ -283,8 +283,8 @@ importers:
         specifier: ^4.11.0
         version: 4.11.1
       happy-dom:
-        specifier: ^20.1.0
-        version: 20.1.0
+        specifier: ^21.0.4
+        version: 21.0.4
       postcss:
         specifier: ^8.5.35
         version: 8.5.35
@@ -314,7 +314,7 @@ importers:
         version: 3.6.0(vite@8.4.4(@types/node@22.20.8)(esbuild@0.27.2)(jiti@2.7.0))
       vitest:
         specifier: ^4.1.12
-        version: 4.1.12(@types/node@22.20.8)(happy-dom@20.1.0)(vite@8.4.4(@types/node@22.20.8)(esbuild@0.27.2)(jiti@2.7.0))
+        version: 4.1.12(@types/node@22.20.8)(happy-dom@21.0.4)(vite@8.4.4(@types/node@22.20.8)(esbuild@0.27.2)(jiti@2.7.0))
 
 packages:
 
@@ -1410,9 +1410,6 @@ packages:
   '@types/lodash@4.17.28':
     resolution: {integrity: sha512-2iP9dTMtHQOGZq086o7CyIVz5h3hCS7xqG1dZg3hfbxqcB5/ZaFD+vOp9ebR8YlbCQr84OQjBiv/qgITjHSrYA==}
 
-  '@types/node@20.19.27':
-    resolution: {integrity: sha512-N2clP5pJhB2YnZJ3PIHFk5RkygRX5WO/5f0WC08tp0wd+sv0rsJk3MqWn3CbNmT2J505a5336jaQj4ph1AdMug==}
-
   '@types/node@22.20.8':
     resolution: {integrity: sha512-HIbu2jGjtyPQptTmB/D/rtGXwdz5ZRxQ9AkMJCT/t7jNNg/+91X+pOBGV9/PC1Qt78QXrnptUfkssoDQyWgsAA==}
 
@@ -1577,6 +1574,10 @@ packages:
     resolution: {integrity: sha512-CmVVIQ3RVc5HxYEc9X84GvxK/C8C1wH8TlKAiO7uTxF8PDwt7r8t9Qk3J9NkMOVzX5O/HbLv3yzxZg9HPrnI9w==}
     engines: {node: ^6 || ^7 || ^8 || ^9 || ^10 || ^11 || ^12 || >=13.7}
     hasBin: true
+
+  buffer-image-size@0.6.4:
+    resolution: {integrity: sha512-nEh+kZOPY1w+gcCMobZ6ETUp9WfibndnosbpwB1iJk/8Gt5ZF2bhS6+B6bPYz424KtwsR6Rflc3tCz1/ghX2dQ==}
+    engines: {node: '>=4.0'}
 
   buffer@6.0.3:
     resolution: {integrity: sha512-FTiCpNxtwiZZHEZbcbTIcZjERVICn9yq/pDFkTl95/AxzD1naBctN7YO68riM/gLSDY7sdrMby8hofADYuuqOA==}
@@ -1799,6 +1800,10 @@ packages:
     resolution: {integrity: sha512-2NjfiEb9rnQdwYRribMsOKy+XV7pCs4tMw3Irqmdfw6re4dHxGdTkrbdXH54kdkOy2SOPN191ORPDpWN4K9zQQ==}
     engines: {node: '>=10.13.0'}
 
+  entities@7.0.1:
+    resolution: {integrity: sha512-TWrgLOFUQTH994YUyl1yT4uyavY5nNB5muff+RtWaqNVCAK408b5ZnnbNAUEWLTCpum9w6arT70i1XdQ4UeOPA==}
+    engines: {node: '>=0.12'}
+
   entities@8.1.0:
     resolution: {integrity: sha512-kxL7msIffSuh9aaFAMD7rxAIuTRMAHMeBtgHW2yUdWw732ZNh4MehkF2gdjvtdmikkaIP9bFDDJOPlsvm7avrA==}
     engines: {node: '>=20.19.0'}
@@ -1956,8 +1961,8 @@ packages:
   guid-typescript@1.0.9:
     resolution: {integrity: sha512-Y8T4vYhEfwJOTbouREvG+3XDsjr8E3kIr7uf+JZ0BYloFsttiHU0WfvANVsR7TxNUJa/WpCnw/Ino/p+DeBhBQ==}
 
-  happy-dom@20.1.0:
-    resolution: {integrity: sha512-ebvqjBqzenBk2LjzNEAzoj7yhw7rW/R2/wVevMu6Mrq3MXtcI/RUz4+ozpcOcqVLEWPqLfg2v9EAU7fFXZUUJw==}
+  happy-dom@21.0.4:
+    resolution: {integrity: sha512-tFm+GaLBgo6o0awHnvHaNoraVo27qJ+2tZEtZ+cIa08hXbeitrxAJajLI05hsUy/2/YTKcUjQYzHe5mCcraLBw==}
     engines: {node: '>=20.0.0'}
 
   has-property-descriptors@1.0.2:
@@ -3658,10 +3663,6 @@ snapshots:
 
   '@types/lodash@4.17.28': {}
 
-  '@types/node@20.19.27':
-    dependencies:
-      undici-types: 6.21.0
-
   '@types/node@22.20.8':
     dependencies:
       undici-types: 6.21.0
@@ -3833,6 +3834,10 @@ snapshots:
       electron-to-chromium: 1.5.513
       node-releases: 2.0.70
       update-browserslist-db: 1.4.0(browserslist@4.29.6)
+
+  buffer-image-size@0.6.4:
+    dependencies:
+      '@types/node': 22.20.8
 
   buffer@6.0.3:
     dependencies:
@@ -4022,6 +4027,8 @@ snapshots:
     dependencies:
       graceful-fs: 4.2.11
       tapable: 2.3.6
+
+  entities@7.0.1: {}
 
   entities@8.1.0: {}
 
@@ -4214,11 +4221,13 @@ snapshots:
 
   guid-typescript@1.0.9: {}
 
-  happy-dom@20.1.0:
+  happy-dom@21.0.4:
     dependencies:
-      '@types/node': 20.19.27
+      '@types/node': 22.20.8
       '@types/whatwg-mimetype': 3.0.2
       '@types/ws': 8.18.1
+      buffer-image-size: 0.6.4
+      entities: 7.0.1
       whatwg-mimetype: 3.0.0
       ws: 8.23.3
     transitivePeerDependencies:
@@ -4972,7 +4981,7 @@ snapshots:
     optionalDependencies:
       vite: 8.4.4(@types/node@22.20.8)(esbuild@0.27.2)(jiti@2.7.0)
 
-  vitest@4.1.12(@types/node@22.20.8)(happy-dom@20.1.0)(vite@8.4.4(@types/node@22.20.8)(esbuild@0.27.2)(jiti@2.7.0)):
+  vitest@4.1.12(@types/node@22.20.8)(happy-dom@21.0.4)(vite@8.4.4(@types/node@22.20.8)(esbuild@0.27.2)(jiti@2.7.0)):
     dependencies:
       '@vitest/expect': 4.1.12
       '@vitest/mocker': 4.1.12(vite@8.4.4(@types/node@22.20.8)(esbuild@0.27.2)(jiti@2.7.0))
@@ -4996,7 +5005,7 @@ snapshots:
       why-is-node-running: 2.3.0
     optionalDependencies:
       '@types/node': 22.20.8
-      happy-dom: 20.1.0
+      happy-dom: 21.0.4
     transitivePeerDependencies:
       - msw
 
