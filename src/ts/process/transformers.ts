@@ -1,4 +1,5 @@
-import type { SummarizationOutput, TextToAudioPipeline, FeatureExtractionPipeline, TextGenerationConfig, TextGenerationOutput, ImageToTextOutput } from '@huggingface/transformers';
+import type { SummarizationOutput, TextToAudioPipeline, FeatureExtractionPipeline, TextGenerationPipeline, TextGenerationOutput, ImageToTextOutput } from '@huggingface/transformers';
+type TextGenerationConfig = NonNullable<Parameters<TextGenerationPipeline>[1]>;
 import { unzip } from 'fflate';
 import { loadAsset, saveAsset } from 'src/ts/globalApi.svelte';
 import { selectSingleFile, asBuffer  } from 'src/ts/util';
