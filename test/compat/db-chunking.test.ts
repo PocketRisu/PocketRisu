@@ -195,9 +195,16 @@ describe('chunking lifecycle (real server, low threshold)', () => {
   })
 
   test('optimize reclaims orphan chunks left by re-imports', async () => {
-    const { client } = await boot() // default cooldown → 2nd import takes no snapshot
+    const { client } = await boot()
     await uploadZip(client, bigDbBlob('AAA')) // v1 chunked
-    await uploadZip(client, bigDbBlob('BBB')) // v2 chunked; v1's chunks now unreferenced
+    await uploadZip(client, bigDbBlob('BBB')) // v2 chunked; forced pre-import snapshot retains v1
+
+    // Remove the pre-import snapshot so v1's chunks become unreferenced orphans.
+    const snaps = (await (await client.fetch('/api/db/snapshots')).json()).snapshots as Array<{ key: string }>
+    for (const snap of snaps) {
+      const del = await client.fetch(`/api/db/snapshots?key=${encodeURIComponent(snap.key)}`, { method: 'DELETE' })
+      expect(del.status).toBe(200)
+    }
 
     const before = await getStats(client)
     expect(before.chunks.orphanBytes).toBeGreaterThan(0)

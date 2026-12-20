@@ -135,8 +135,48 @@ describe('inlay references', () => {
 
     // Stored, so the next scan does not decode the payload again.
     const updated = archiveMetaRow(path.join(second.cwd, 'save')).meta
-    expect(updated.inlayRefsVersion).toBe(2)
+    expect(updated.inlayRefsVersion).toBe(3)
     expect(updated.inlayRefs['a-swipe']).toBeGreaterThan(0)
     expect(updated.chatIds).toEqual(meta.chatIds)
+  })
+
+  test('counts inlay tokens inside unopened cold-storage chats', async () => {
+    const srv = await spawnServer()
+    servers.push(srv)
+    const c = await createClient(srv.port, srv.password)
+    const coldKey = 'cold-inlay-test-key'
+    const database = {
+      characters: [{
+        chaId: 'cold-char', type: 'character', name: 'cold-char', desc: '', firstMessage: 'hi', image: '',
+        chats: [{
+          id: 'cold-chat', name: 'cold-chat', lastDate: 1, localLore: [], note: '',
+          message: [{ role: 'char', data: `\uEF01COLDSTORAGE\uEF01${coldKey}` }],
+        }],
+        chatPage: 0, lastInteraction: 1,
+      }],
+      characterOrder: ['cold-char'],
+      apiType: 'openai', mainPrompt: '', jailbreak: '', globalNote: '',
+      temperature: 80, maxContext: 4000, maxResponse: 300, frequencyPenalty: 70, PresensePenalty: 70,
+      personas: [{ name: 'Default', icon: '', personaPrompt: '' }],
+      botPresets: [], botPresetsId: 0, moduleIntergration: [], selectedCharacter: 0,
+    }
+    const coldPayload = Buffer.from(JSON.stringify({
+      message: [{
+        role: 'char',
+        data: 'hello {{inlay::cold-data}}',
+        swipes: ['alt {{inlay::cold-swipe}}'],
+      }],
+      scriptstate: { $img: '{{inlay::cold-var}}' },
+    }), 'utf-8')
+    const backup = encodeBackup([
+      { name: `coldstorage/${coldKey}`, data: coldPayload },
+      { name: 'database.risudat', data: encodeDb(database) },
+    ])
+    expect((await c.importBackup(backup)).ok).toBe(true)
+
+    const { refCounts } = await scan(c)
+    for (const id of ['cold-data', 'cold-swipe', 'cold-var']) {
+      expect(refCounts[id]).toBeGreaterThan(0)
+    }
   })
 })

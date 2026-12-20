@@ -1825,7 +1825,8 @@ async function resolveInlayFilePath(id) {
         const match = entries.find((entry) => (
             entry.isFile() &&
             entry.name.startsWith(`${id}.`) &&
-            entry.name !== `${id}.meta.json`
+            entry.name !== `${id}.meta.json` &&
+            !entry.name.endsWith('.tmp')
         ));
         return match ? path.join(inlayDir, match.name) : null;
     } catch {
@@ -1848,7 +1849,8 @@ function resolveInlayFilePathSync(id) {
         const match = entries.find((entry) => (
             entry.isFile() &&
             entry.name.startsWith(`${id}.`) &&
-            entry.name !== `${id}.meta.json`
+            entry.name !== `${id}.meta.json` &&
+            !entry.name.endsWith('.tmp')
         ));
         return match ? path.join(inlayDir, match.name) : null;
     } catch {
@@ -1871,6 +1873,11 @@ async function readInlayFile(id) {
     };
 }
 
+let inlayTmpSeq = 0;
+function makeInlayTmpPath(targetPath) {
+    return `${targetPath}.${process.pid}.${Date.now()}.${++inlayTmpSeq}.tmp`;
+}
+
 async function writeInlaySidecar(id, info) {
     await ensureInlayDir();
     const sidecar = {
@@ -1880,7 +1887,15 @@ async function writeInlaySidecar(id, info) {
         height: typeof info?.height === 'number' ? info.height : undefined,
         width: typeof info?.width === 'number' ? info.width : undefined,
     };
-    await fs.writeFile(getInlaySidecarPath(id), JSON.stringify(sidecar));
+    const sidecarPath = getInlaySidecarPath(id);
+    const tmpPath = makeInlayTmpPath(sidecarPath);
+    try {
+        await fs.writeFile(tmpPath, JSON.stringify(sidecar));
+        await fs.rename(tmpPath, sidecarPath);
+    } catch (err) {
+        await fs.rm(tmpPath, { force: true }).catch(() => {});
+        throw err;
+    }
 }
 
 function writeInlaySidecarSync(id, info) {
@@ -1892,29 +1907,66 @@ function writeInlaySidecarSync(id, info) {
         height: typeof info?.height === 'number' ? info.height : undefined,
         width: typeof info?.width === 'number' ? info.width : undefined,
     };
-    writeFileSync(getInlaySidecarPath(id), JSON.stringify(sidecar));
+    const sidecarPath = getInlaySidecarPath(id);
+    const tmpPath = makeInlayTmpPath(sidecarPath);
+    try {
+        writeFileSync(tmpPath, JSON.stringify(sidecar));
+        require('fs').renameSync(tmpPath, sidecarPath);
+    } catch (err) {
+        try { unlinkSync(tmpPath); } catch {}
+        throw err;
+    }
 }
 
 async function writeInlayFile(id, ext, buffer, info = null) {
     await ensureInlayDir();
-    await deleteInlayRawFile(id);
+    const oldPath = await resolveInlayFilePath(id);
+    const oldStat = oldPath ? await fs.stat(oldPath).catch(() => null) : null;
     const normalizedExt = normalizeInlayExt(ext);
-    await fs.writeFile(getInlayFilePath(id, normalizedExt), Buffer.from(buffer));
+    const dest = getInlayFilePath(id, normalizedExt);
+    const tmpPath = makeInlayTmpPath(dest);
+    try {
+        await fs.writeFile(tmpPath, Buffer.from(buffer));
+        await fs.rename(tmpPath, dest);
+    } catch (err) {
+        await fs.rm(tmpPath, { force: true }).catch(() => {});
+        throw err;
+    }
     await writeInlaySidecar(id, {
         ...(info || {}),
         ext: normalizedExt,
     });
+    if (oldStat) await fs.unlink(getInlayThumbPath(id, inlaySourceVersion(oldStat))).catch(() => {});
+    if (oldPath && oldPath !== dest) await fs.unlink(oldPath).catch(() => {});
 }
 
 function writeInlayFileSync(id, ext, buffer, info = null) {
     ensureInlayDirSync();
-    deleteInlayRawFileSync(id);
+    const oldPath = resolveInlayFilePathSync(id);
+    let oldStat = null;
+    if (oldPath) {
+        try { oldStat = statSync(oldPath); } catch {}
+    }
     const normalizedExt = normalizeInlayExt(ext);
-    writeFileSync(getInlayFilePath(id, normalizedExt), Buffer.from(buffer));
+    const dest = getInlayFilePath(id, normalizedExt);
+    const tmpPath = makeInlayTmpPath(dest);
+    try {
+        writeFileSync(tmpPath, Buffer.from(buffer));
+        require('fs').renameSync(tmpPath, dest);
+    } catch (err) {
+        try { unlinkSync(tmpPath); } catch {}
+        throw err;
+    }
     writeInlaySidecarSync(id, {
         ...(info || {}),
         ext: normalizedExt,
     });
+    if (oldStat) {
+        try { unlinkSync(getInlayThumbPath(id, inlaySourceVersion(oldStat))); } catch {}
+    }
+    if (oldPath && oldPath !== dest) {
+        try { unlinkSync(oldPath); } catch {}
+    }
 }
 
 async function deleteInlayRawFile(id) {
@@ -1961,7 +2013,8 @@ async function listInlayFiles() {
         .filter((entry) => (
             entry.isFile() &&
             entry.name !== '.migrated_to_fs' &&
-            !entry.name.endsWith('.meta.json')
+            !entry.name.endsWith('.meta.json') &&
+            !entry.name.endsWith('.tmp')
         ))
         .map((entry) => {
             const ext = normalizeInlayExt(path.extname(entry.name).slice(1));
@@ -6874,14 +6927,17 @@ function scanHexFilesInDir(dirPath) {
     } catch {
         return { hexFiles: [], count: 0, totalSize: 0, hasDatabase: false };
     }
-    const hexFiles = files.filter(f => hexRegex.test(f));
+    const hexFiles = [];
     let totalSize = 0;
     let hasDatabase = false;
-    for (const f of hexFiles) {
+    for (const f of files) {
+        if (!hexRegex.test(f)) continue;
         try {
             const stat = require('fs').statSync(path.join(dirPath, f));
+            if (!stat.isFile()) continue;
+            hexFiles.push(f);
             totalSize += stat.size;
-        } catch { /* skip unreadable files */ }
+        } catch { continue; /* skip unreadable files */ }
         try {
             if (Buffer.from(f, 'hex').toString('utf-8') === 'database/database.bin') hasDatabase = true;
         } catch { /* invalid hex */ }
@@ -6923,6 +6979,58 @@ function clearExistingData() {
     // to re-evaluate against the new contents on the next ensureChatStore.
     kvDel(REMOTE_MIGRATION_MARKER_KEY);
     clearEntities();
+    assetManifestStore.clearAll();
+}
+
+async function replaceWithHexImport(dbValue, writeRows) {
+    await assertBackupDatabaseDecodable(dbValue);
+    let imported = 0;
+    try {
+        await queueStorageOperation(async () => {
+            await flushPendingDb();
+            preImportSnapshotKey = createBackupAndRotate({ force: true }) ?? null;
+
+            const insert = sqliteDb.prepare(
+                `INSERT OR REPLACE INTO kv (key, value, updated_at) VALUES (?, ?, ?)`
+            );
+            const now = Date.now();
+            sqliteDb.transaction(() => {
+                clearExistingData();
+                imported = writeRows(insert, now);
+            })();
+
+            // Invalidate caches and revoke stale sessions right after the DB
+            // commit so a filesystem error below can never leave old state live.
+            invalidateDbCache();
+            sessionLock.revokeAll();
+
+            // Re-sync filesystem inlay storage before releasing the queue so
+            // concurrent requests never observe missing inlays.
+            await fs.rm(inlayDir, { recursive: true, force: true });
+            await fs.rm(inlayMigrationMarker, { force: true }).catch(() => {});
+            await migrateInlaysToFilesystem();
+        });
+    } finally {
+        preImportSnapshotKey = null;
+    }
+
+    writeFileSync(migrationMarkerPath, new Date().toISOString(), 'utf-8');
+    return { imported };
+}
+
+async function importHexEntries(entries) {
+    const filtered = entries.filter((e) => !e.key.startsWith('config/'));
+    if (filtered.length === 0) return { imported: 0 };
+    const dbEntry = filtered.find((e) => e.key === DB_BLOB_KEY);
+    if (!dbEntry) throw new Error('Data does not contain database/database.bin');
+
+    return replaceWithHexImport(dbEntry.value, (insert, now) => {
+        for (const { key, value } of filtered) {
+            if (key === DB_BLOB_KEY) { kvSet(key, value); continue; }
+            insert.run(key, value, now);
+        }
+        return filtered.length;
+    });
 }
 
 async function importHexFilesFromDir(dirPath) {
@@ -6930,59 +7038,28 @@ async function importHexFilesFromDir(dirPath) {
     if (hexFiles.length === 0) return { imported: 0 };
     if (!hasDatabase) throw new Error('Save folder does not contain database/database.bin');
 
-    await flushPendingDb();
-    createBackupAndRotate();
-    invalidateDbCache();
+    const dbHexFile = hexFiles.find((f) => Buffer.from(f, 'hex').toString('utf-8') === DB_BLOB_KEY);
+    if (!dbHexFile) throw new Error('Save folder does not contain database/database.bin');
+    const dbValue = readFileSync(path.join(dirPath, dbHexFile));
 
-    const insert = sqliteDb.prepare(
-        `INSERT OR REPLACE INTO kv (key, value, updated_at) VALUES (?, ?, ?)`
-    );
-    const now = Date.now();
-
-    const run = sqliteDb.transaction(() => {
-        clearExistingData();
+    // Stream one hex file at a time inside the transaction instead of buffering
+    // multi-GB save folders into RAM.
+    return replaceWithHexImport(dbValue, (insert, now) => {
+        let count = 0;
         for (const hexFile of hexFiles) {
             const key = Buffer.from(hexFile, 'hex').toString('utf-8');
-            const value = readFileSync(path.join(dirPath, hexFile));
-            // Chunk the DB blob so an oversized database.bin imports instead of
-            // failing the BLOB bind limit; other keys keep the bulk fast path.
-            if (key === DB_BLOB_KEY) { kvSet(key, value); continue; }
-            insert.run(key, value, now);
+            if (key.startsWith('config/')) continue;
+            const fullPath = path.join(dirPath, hexFile);
+            let stat;
+            try { stat = require('fs').statSync(fullPath); } catch { continue; }
+            if (!stat.isFile()) continue;
+            const value = key === DB_BLOB_KEY ? dbValue : readFileSync(fullPath);
+            if (key === DB_BLOB_KEY) { kvSet(key, value); }
+            else { insert.run(key, value, now); }
+            count += 1;
         }
+        return count;
     });
-    run();
-
-    writeFileSync(migrationMarkerPath, new Date().toISOString(), 'utf-8');
-    return { imported: hexFiles.length };
-}
-
-async function importHexEntries(entries) {
-    if (entries.length === 0) return { imported: 0 };
-    const hasDb = entries.some(e => e.key === 'database/database.bin');
-    if (!hasDb) throw new Error('Data does not contain database/database.bin');
-
-    await flushPendingDb();
-    createBackupAndRotate();
-    invalidateDbCache();
-
-    const insert = sqliteDb.prepare(
-        `INSERT OR REPLACE INTO kv (key, value, updated_at) VALUES (?, ?, ?)`
-    );
-    const now = Date.now();
-
-    const run = sqliteDb.transaction(() => {
-        clearExistingData();
-        for (const { key, value } of entries) {
-            // Chunk the DB blob so an oversized database.bin imports instead of
-            // failing the BLOB bind limit; other keys keep the bulk fast path.
-            if (key === DB_BLOB_KEY) { kvSet(key, value); continue; }
-            insert.run(key, value, now);
-        }
-    });
-    run();
-
-    writeFileSync(migrationMarkerPath, new Date().toISOString(), 'utf-8');
-    return { imported: entries.length };
 }
 
 app.post('/api/migrate/save-folder/scan', async (req, res, next) => {
@@ -7070,17 +7147,40 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
         const zipBuffer = Buffer.concat(chunks);
 
         const fflate = require('fflate');
+        const maxUnzippedBytes = BACKUP_IMPORT_MAX_BYTES > 0 ? BACKUP_IMPORT_MAX_BYTES : 0;
+        let estimatedUnzipped = 0;
+        let zipTooLarge = false;
         let unzipped;
         try {
-            unzipped = fflate.unzipSync(new Uint8Array(zipBuffer));
+            unzipped = fflate.unzipSync(new Uint8Array(zipBuffer), maxUnzippedBytes > 0 ? {
+                filter(file) {
+                    const size = Number.isFinite(file.originalSize) ? file.originalSize : 0;
+                    estimatedUnzipped += size;
+                    if (estimatedUnzipped > maxUnzippedBytes) {
+                        zipTooLarge = true;
+                        return false;
+                    }
+                    return true;
+                },
+            } : undefined);
         } catch {
             res.status(400).json({ error: 'Invalid or corrupted zip file' });
             return;
         }
+        if (zipTooLarge) {
+            res.status(413).json({ error: `Uncompressed zip exceeds max allowed size (${maxUnzippedBytes} bytes)` });
+            return;
+        }
 
         const entries = [];
+        let actualUnzipped = 0;
         for (const [entryPath, data] of Object.entries(unzipped)) {
             if (data.length === 0) continue;
+            actualUnzipped += data.length;
+            if (maxUnzippedBytes > 0 && actualUnzipped > maxUnzippedBytes) {
+                res.status(413).json({ error: `Uncompressed zip exceeds max allowed size (${maxUnzippedBytes} bytes)` });
+                return;
+            }
             const basename = path.basename(entryPath);
             if (!hexRegex.test(basename)) continue;
             try {
@@ -7536,12 +7636,13 @@ const INLAY_REF_RE = /\{\{(?:inlay|inlayed|inlayeddata)::(.+?)\}\}/g;
 
 // Bump when addInlayRefCounts reads more fields: archive index rows counted
 // by an older version are counted again from their payload.
-const INLAY_REFS_VERSION = 2;
+const INLAY_REFS_VERSION = 3;
 
 // Counts every place a chat keeps an inlay token: each message's text and its
 // other swipes, and the chat's script variables (image-generation triggers
-// store the token there). Mirrors scanLocalInlayReferences in inlays.ts.
-function addInlayRefCounts(refCounts, chats) {
+// store the token there), including unopened cold-storage chats. Mirrors
+// scanLocalInlayReferences in inlays.ts.
+function addInlayRefCounts(refCounts, chats, { failOnMissingCold = false } = {}) {
     let messages = 0;
     const scan = (text) => {
         if (typeof text !== 'string') return;
@@ -7551,12 +7652,9 @@ function addInlayRefCounts(refCounts, chats) {
             refCounts[m[1]] = (refCounts[m[1]] ?? 0) + 1;
         }
     };
-    for (const chat of Array.isArray(chats) ? chats : []) {
-        if (chat?.scriptstate && typeof chat.scriptstate === 'object') {
-            for (const value of Object.values(chat.scriptstate)) scan(value);
-        }
-        if (!Array.isArray(chat?.message)) continue;
-        for (const msg of chat.message) {
+    const scanMessages = (list) => {
+        if (!Array.isArray(list)) return;
+        for (const msg of list) {
             if (typeof msg?.data !== 'string') continue;
             messages++;
             scan(msg.data);
@@ -7564,6 +7662,38 @@ function addInlayRefCounts(refCounts, chats) {
                 for (const swipe of msg.swipes) scan(swipe);
             }
         }
+    };
+    for (const chat of Array.isArray(chats) ? chats : []) {
+        if (chat?.scriptstate && typeof chat.scriptstate === 'object') {
+            for (const value of Object.values(chat.scriptstate)) scan(value);
+        }
+        if (isColdStorageChat(chat)) {
+            const key = chat.message[0].data.slice(COLD_STORAGE_HEADER.length);
+            let entry;
+            try {
+                entry = readColdStorageJsonEntry(key, { allowPlainJsonFallback: true });
+            } catch (err) {
+                if (failOnMissingCold) throw new Error(`cold-storage chat unreadable: ${key} (${err?.message || err})`);
+                logger.warn(`[Inlay] cold-storage chat unreadable: ${key}: ${err?.message || err}`);
+                continue;
+            }
+            if (!entry) {
+                if (failOnMissingCold) throw new Error(`cold-storage chat missing: ${key}`);
+                logger.warn(`[Inlay] cold-storage chat missing: ${key}`);
+                continue;
+            }
+            const coldData = entry.coldData;
+            if (Array.isArray(coldData)) {
+                scanMessages(coldData);
+            } else {
+                if (coldData?.scriptstate && typeof coldData.scriptstate === 'object') {
+                    for (const value of Object.values(coldData.scriptstate)) scan(value);
+                }
+                scanMessages(coldData?.message);
+            }
+            continue;
+        }
+        scanMessages(chat?.message);
     }
     return messages;
 }
@@ -7586,7 +7716,7 @@ app.get('/api/inlays/references', async (req, res, next) => {
             for (const charChats of fullChatStore.values()) {
                 const list = Array.from(charChats.values());
                 chats += list.length;
-                totalMessages += addInlayRefCounts(refCounts, list);
+                totalMessages += addInlayRefCounts(refCounts, list, { failOnMissingCold: true });
             }
             let archived = 0;
             for (const meta of listArchiveMetas()) {
@@ -7598,15 +7728,16 @@ app.get('/api/inlays/references', async (req, res, next) => {
                     throw new Error(`archive index lacks inlay references: ${archiveRowId(meta.chaId, meta.archivedAt)}`);
                 }
                 if (meta.inlayRefsVersion !== INLAY_REFS_VERSION) {
-                    // Counted by an older scanner that missed swipes and script
-                    // variables: count again from the payload, once. An
+                    // Counted by an older scanner that missed swipes, script
+                    // variables or cold-storage chats: count again once. An
                     // unreadable payload keeps its old counts, as before.
                     try {
                         const decoded = await decodeArchivePayload(meta.chaId, meta.archivedAt);
                         if (decoded) {
-                            refs = Object.create(null);
-                            addInlayRefCounts(refs, decoded.payload.character.chats);
-                            kvSet(archiveMetaKey(meta.chaId, meta.archivedAt), Buffer.from(JSON.stringify({ ...meta, inlayRefs: refs, inlayRefsVersion: INLAY_REFS_VERSION }), 'utf-8'));
+                            const rescanned = Object.create(null);
+                            addInlayRefCounts(rescanned, decoded.payload.character.chats, { failOnMissingCold: true });
+                            kvSet(archiveMetaKey(meta.chaId, meta.archivedAt), Buffer.from(JSON.stringify({ ...meta, inlayRefs: rescanned, inlayRefsVersion: INLAY_REFS_VERSION }), 'utf-8'));
+                            refs = rescanned;
                         }
                     } catch (err) {
                         logger.warn(`[Inlay] archive ${archiveRowId(meta.chaId, meta.archivedAt)} kept its old inlay counts: ${err?.message || err}`);
@@ -8035,6 +8166,9 @@ function buildUncleanableSet(dbObj, { includeModuleAssets = true } = {}) {
     };
     if (!dbObj) return set;
     add(dbObj.customBackground);
+    if (Array.isArray(dbObj.themePresets)) {
+        for (const preset of dbObj.themePresets) add(preset?.customBackground);
+    }
     add(dbObj.userIcon);
     // Notification sounds. Bundled-preset values (e.g. "bell") are not asset
     // paths and just add a basename that matches no stored asset.
@@ -9039,7 +9173,14 @@ const COMPRESS_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'bmp']);
 
 app.post('/api/inlays/compress', sessionAuthMiddleware, async (req, res) => {
     if (!checkActiveSession(req, res)) return;
-    const quality = typeof req.body?.quality === 'number' ? req.body.quality : 85;
+    if (importInProgress) {
+        res.status(409).json({ error: 'Cannot compress inlays while an import is in progress' });
+        return;
+    }
+    const rawQuality = req.body?.quality;
+    const quality = typeof rawQuality === 'number' && Number.isFinite(rawQuality)
+        ? Math.min(100, Math.max(1, Math.round(rawQuality)))
+        : 85;
 
     res.writeHead(200, {
         'Content-Type': 'text/event-stream',
@@ -9070,6 +9211,11 @@ app.post('/api/inlays/compress', sessionAuthMiddleware, async (req, res) => {
         const vips = await getVips()
 
         for (let i = 0; i < imageFiles.length; i++) {
+            if (importInProgress) {
+                send({ type: 'error', error: 'Compression stopped because an import started' });
+                res.end();
+                return;
+            }
             const entry = imageFiles[i];
             try {
                 const original = await fs.readFile(entry.filePath);
