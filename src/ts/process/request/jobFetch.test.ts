@@ -698,6 +698,80 @@ describe('makeJobFetch', () => {
             expect(urls[1]).toContain('offset=6')
         })
 
+        test('malformed and unknown WS text frames do not refresh the idle timer', async () => {
+            const { calls } = setupServer({
+                create: { status: 200, body: { jobId: 'job-1', wsStream: true } },
+                job: { status: 'running' },
+            })
+            const urls: string[] = []
+            let noiseTimer: ReturnType<typeof setInterval> | null = null
+            const stopNoise = () => {
+                if (noiseTimer) {
+                    clearInterval(noiseTimer)
+                    noiseTimer = null
+                }
+            }
+            installWsEnv((url, ws) => {
+                urls.push(url)
+                ws.sendText({ type: 'headers', jobId: 'job-1', status: 'running', upstreamStatus: 200, contentType: 'text/plain' })
+                if (urls.length === 1) {
+                    ws.sendBytes('part1 ')
+                    noiseTimer = setInterval(() => {
+                        ws.onmessage?.({ data: '{not-json' } as MessageEvent)
+                        ws.sendText({ type: 'noise' })
+                    }, 10)
+                } else {
+                    stopNoise()
+                    ws.sendBytes('part2')
+                    ws.sendText({ type: 'end', status: 'done' })
+                }
+            })
+            const started = Date.now()
+            try {
+                const res = await makeJobFetch(makeOpts({
+                    reconnectBaseDelayMs: 1,
+                    wsIdleTimeoutMs: 60,
+                }))('https://provider.example/v1/chat', {
+                    method: 'POST',
+                    body: '{}',
+                })
+                expect(await res.text()).toBe('part1 part2')
+                expect(urls).toHaveLength(2)
+                expect(urls[1]).toContain('offset=6')
+                // Continuous garbage frames every 10ms must not keep the first
+                // socket alive past the 60ms idle timeout.
+                expect(Date.now() - started).toBeLessThan(400)
+                expect(callsFor(calls, '/api/model-jobs/job-1/stream')).toHaveLength(0)
+            } finally {
+                stopNoise()
+            }
+        })
+
+        test('WS end before headers rejects immediately, claims failed jobs, and skips HTTP fallback', async () => {
+            const { calls } = setupServer({
+                create: { status: 200, body: { jobId: 'job-1', wsStream: true } },
+                streamChunks: ['http-fallback-chunk'],
+                job: { status: 'done' },
+            })
+            const sockets: FakeWebSocket[] = []
+            installWsEnv((_url, ws) => {
+                sockets.push(ws)
+                ws.sendText({ type: 'end', status: 'failed', error: 'Job not found' })
+            })
+            const opts = makeOpts({ reconnectBaseDelayMs: 1 })
+            await expect(makeJobFetch(opts)('https://provider.example/v1/chat', {
+                method: 'POST',
+                body: '{}',
+            })).rejects.toThrow('Job not found')
+            expect(sockets).toHaveLength(1)
+            expect(sockets[0].closeCalls).toBeGreaterThanOrEqual(1)
+            expect(callsFor(calls, '/api/model-jobs/job-1/stream')).toHaveLength(0)
+            expect(opts.fallbackFetch).not.toHaveBeenCalled()
+            await vi.waitFor(() => {
+                expect(callsFor(calls, '/api/model-jobs/job-1/claim', 'POST')).toHaveLength(1)
+            })
+        })
+
         test('reattaches at offset when WS drops while server job is done with unread tail bytes', async () => {
             setupServer({
                 create: { status: 200, body: { jobId: 'job-1', wsStream: true } },

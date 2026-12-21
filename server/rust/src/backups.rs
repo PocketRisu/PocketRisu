@@ -879,6 +879,10 @@ fn upload_stall_ms() -> u64 {
 // would leave the import waiting for ever, and as a write the cap never
 // releases it would hold every page boot back. Bytes that keep arriving reset
 // the timer; a silent upload is cut off.
+fn upload_drain_ceiling(max_bytes: u64) -> u64 {
+    max_bytes.saturating_mul(3).clamp(1024 * 1024, 3 * crate::httpx::JSON_LIMIT as u64)
+}
+
 pub async fn read_upload(mut body: Body, max_bytes: u64) -> Result<bytes::Bytes, ImportError> {
     let stall_ms = upload_stall_ms();
     let mut chunks: Vec<bytes::Bytes> = Vec::new();
@@ -889,6 +893,7 @@ pub async fn read_upload(mut body: Body, max_bytes: u64) -> Result<bytes::Bytes,
                 if let Some(data) = frame.data_ref().cloned() {
                     total += data.len() as u64;
                     if max_bytes > 0 && total > max_bytes {
+                        crate::routes::drain_bounded(body, upload_drain_ceiling(max_bytes)).await;
                         return Err(ImportError {
                             status: StatusCode::PAYLOAD_TOO_LARGE,
                             message: format!("Backup exceeds max allowed size ({max_bytes} bytes)"),
@@ -1325,6 +1330,9 @@ pub async fn import_backup_from_source_with_options(
     }
 
     if let Some(err) = stream_err {
+        if !matches!(err.code.as_str(), "UPLOAD_STALLED" | "UPLOAD_ABORTED") {
+            crate::routes::drain_bounded(body, upload_drain_ceiling(max_bytes)).await;
+        }
         drop(tx);
         // Wait for worker rollback cleanup while preserving any encrypted/entry error if worker errored earlier.
         let worker_res = worker.await;
@@ -1474,7 +1482,10 @@ pub async fn import_route(State(state): State<Arc<AppState>>, headers: HeaderMap
     let content_length: u64 = headers.get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(0);
     let max_bytes = backup_import_max_bytes();
     if max_bytes > 0 && content_length > max_bytes {
-        return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": format!("Backup exceeds max allowed size ({max_bytes} bytes)") }))).into_response();
+        crate::routes::drain_bounded(body, upload_drain_ceiling(max_bytes)).await;
+        let mut res = (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": format!("Backup exceeds max allowed size ({max_bytes} bytes)") }))).into_response();
+        res.headers_mut().insert(axum::http::header::CONNECTION, HeaderValue::from_static("close"));
+        return res;
     }
     let accept = headers.get("accept").and_then(|v| v.to_str().ok()).unwrap_or("");
     if accept.contains("application/x-ndjson") {
@@ -1539,11 +1550,8 @@ pub async fn import_route(State(state): State<Arc<AppState>>, headers: HeaderMap
     let summary = match import_backup_from_source_with_options(&state, body, max_bytes, expected, None).await {
         Ok(summary) => summary,
         Err(err) => {
-            let close_conn = matches!(err.code.as_str(), "UPLOAD_STALLED" | "UPLOAD_ABORTED" | "BACKUP_MAX");
             let mut res: Response = err.into();
-            if close_conn {
-                res.headers_mut().insert(axum::http::header::CONNECTION, HeaderValue::from_static("close"));
-            }
+            res.headers_mut().insert(axum::http::header::CONNECTION, HeaderValue::from_static("close"));
             return res;
         }
     };

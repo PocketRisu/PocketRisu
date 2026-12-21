@@ -1258,20 +1258,28 @@ async fn stream_job_ws(state: Arc<AppState>, job_id: String, start_offset: u64, 
         }
     }
     let final_row = get_job(&state, &job_id);
+    let status = final_row
+        .as_ref()
+        .and_then(|r| r.get("status"))
+        .cloned()
+        .unwrap_or_else(|| Value::String("done".into()));
+    let error = final_row.as_ref().and_then(|r| r.get("error")).cloned();
     let _ = ws_send(
         &mut sink,
-        axum::extract::ws::Message::Text(
-            serde_json::to_string(&json!({
-                "type": "end",
-                "status": final_row.as_ref().and_then(|r| r.get("status")).unwrap_or(&json!("done")),
-                "error": final_row.as_ref().and_then(|r| r.get("error")).unwrap_or(&Value::Null),
-            }))
-            .unwrap()
-            .into(),
-        ),
+        axum::extract::ws::Message::Text(ws_end_payload(status, error).into()),
     )
     .await;
     close_ws_cleanly(sink, stream).await;
+}
+
+fn ws_end_payload(status: Value, error: Option<Value>) -> String {
+    let mut payload = serde_json::Map::new();
+    payload.insert("type".to_string(), Value::String("end".to_string()));
+    payload.insert("status".to_string(), status);
+    if let Some(error) = error.filter(|value| !value.is_null()) {
+        payload.insert("error".to_string(), error);
+    }
+    Value::Object(payload).to_string()
 }
 
 // ── Pending sends ────────────────────────────────────────────────────────────
@@ -1698,6 +1706,24 @@ mod tests {
         let local = with_pending_send_limit(&state, crate::httpx::MaybeConnectInfo(None), || StatusCode::BAD_REQUEST.into_response());
         assert_eq!(local.status(), StatusCode::BAD_REQUEST, "forged XFF must not open the remote's bucket");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ws_end_payload_omits_missing_or_null_error() {
+        let without_error: Value = serde_json::from_str(&ws_end_payload(Value::String("done".into()), None)).unwrap();
+        assert_eq!(without_error, json!({ "type": "end", "status": "done" }));
+        assert!(without_error.get("error").is_none());
+
+        let null_error: Value = serde_json::from_str(&ws_end_payload(Value::String("done".into()), Some(Value::Null))).unwrap();
+        assert_eq!(null_error, json!({ "type": "end", "status": "done" }));
+        assert!(null_error.get("error").is_none());
+
+        let with_error: Value = serde_json::from_str(&ws_end_payload(
+            Value::String("failed".into()),
+            Some(Value::String("upstream timeout".into())),
+        ))
+        .unwrap();
+        assert_eq!(with_error, json!({ "type": "end", "status": "failed", "error": "upstream timeout" }));
     }
 
     #[test]

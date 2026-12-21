@@ -14,30 +14,115 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  typecheck:
-    name: Linux / Test
+  pick-runner:
+    name: Select Runner
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - name: Pick main-pc isolated runner when available (fallback to ubuntu-latest)
+        id: pick
+        env:
+          GH_TOKEN: ${{ secrets.RUNNER_CHECK_TOKEN }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          EVENT_NAME: ${{ github.event_name }}
+          ACTOR: ${{ github.actor }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "$REPO_OWNER" != "vaporlocomotive-dev" ] || [ "$ACTOR" = "dependabot[bot]" ] || [ "$PR_AUTHOR" = "dependabot[bot]" ]; then
+            echo 'runner="ubuntu-latest"' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$HEAD_REPO" != "$BASE_REPO" ]; then
+            echo 'runner="ubuntu-latest"' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$GH_TOKEN" ]; then
+            echo "RUNNER_CHECK_TOKEN not set; falling back to ubuntu-latest"
+            echo 'runner="ubuntu-latest"' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          online="$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/orgs/vaporlocomotive-dev/actions/runners?per_page=100" \
+            | jq '[.runners[] | select(.status == "online" and ((.labels | map(.name)) | (index("main-pc") != null and index("isolated") != null)))] | length' 2>/dev/null || echo 0)"
+          echo "main-pc isolated online runners: ${online:-0}"
+          if [ "${online:-0}" -gt 0 ]; then
+            echo 'runner=["self-hosted","main-pc","isolated"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'runner="ubuntu-latest"' >> "$GITHUB_OUTPUT"
+          fi
+
+  typecheck:
+    name: Linux / Test
+    needs: pick-runner
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner) }}
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: '4'
+      UV_THREADPOOL_SIZE: '2'
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: install pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - name: Configure temp and Cargo target outside small tmpfs
+        run: |
+          tmp_avail_kb="$(df -Pk "${TMPDIR:-/tmp}" 2>/dev/null | awk 'NR==2 {print $4}')"
+          if [ -n "$tmp_avail_kb" ] && [ "$tmp_avail_kb" -lt 8388608 ] && [ -w "$HOME" ]; then
+            ci_tmp="$HOME/.cache/pocketrisu-ci/tmp-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}"
+            ci_target="$HOME/.cache/pocketrisu-ci/target"
+            mkdir -p "$ci_tmp" "$ci_target"
+            echo "TMPDIR=$ci_tmp" >> "$GITHUB_ENV"
+            echo "POCKETRISU_CI_TMP=$ci_tmp" >> "$GITHUB_ENV"
+            echo "CARGO_TARGET_DIR=$ci_target" >> "$GITHUB_ENV"
+            echo "POCKETRISU_LOCAL_CARGO_TARGET=1" >> "$GITHUB_ENV"
+            echo "POCKETRISU_RUST_BIN=$ci_target/debug/pocketrisu-server" >> "$GITHUB_ENV"
+            echo "POCKETRISU_RUST_BACKUP_BIN=$ci_target/debug/pocketrisu-backup" >> "$GITHUB_ENV"
+            echo "Using $HOME/.cache/pocketrisu-ci for TMPDIR and CARGO_TARGET_DIR (/tmp avail=${tmp_avail_kb}KB)"
+          else
+            echo "POCKETRISU_RUST_BIN=${GITHUB_WORKSPACE}/server/rust/target/debug/pocketrisu-server" >> "$GITHUB_ENV"
+            echo "POCKETRISU_RUST_BACKUP_BIN=${GITHUB_WORKSPACE}/server/rust/target/debug/pocketrisu-backup" >> "$GITHUB_ENV"
+          fi
 
       - name: setup node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-          cache: pnpm
+
+      - name: install pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Check preinstalled Rust toolchain
+        id: rust-check
+        run: |
+          if [ -d "$HOME/.cargo/bin" ]; then
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          if command -v cargo >/dev/null 2>&1 && command -v rustc >/dev/null 2>&1; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+            echo "CARGO_TERM_COLOR=always" >> "$GITHUB_ENV"
+            rustc --version
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Setup Rust toolchain
+        if: steps.rust-check.outputs.ready != 'true'
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Cache Rust server dependencies
+        if: env.POCKETRISU_LOCAL_CARGO_TARGET != '1'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: server/rust -> target
@@ -63,9 +148,12 @@ jobs:
 
       - name: Verify server-deps sync
         run: |
-          node scripts/portable/gen-server-deps.cjs . /tmp/server-deps-check
-          diff -u --strip-trailing-cr /tmp/server-deps-check/package.json scripts/portable/server-deps/package.json
-          diff -u --strip-trailing-cr /tmp/server-deps-check/pnpm-workspace.yaml scripts/portable/server-deps/pnpm-workspace.yaml
+          CHECK_DIR="${RUNNER_TEMP:-/tmp}/server-deps-check"
+          rm -rf "$CHECK_DIR"
+          node scripts/portable/gen-server-deps.cjs . "$CHECK_DIR"
+          diff -u --strip-trailing-cr "$CHECK_DIR/package.json" scripts/portable/server-deps/package.json
+          diff -u --strip-trailing-cr "$CHECK_DIR/pnpm-workspace.yaml" scripts/portable/server-deps/pnpm-workspace.yaml
+          rm -rf "$CHECK_DIR"
           LOCK_CHECK_DIR="${RUNNER_TEMP:-/tmp}/server-deps-lock-check"
           rm -rf "$LOCK_CHECK_DIR"
           mkdir -p "$LOCK_CHECK_DIR"
@@ -109,7 +197,16 @@ jobs:
             scripts/verify-asset-manifest-migration.cjs; do
             node --check "$f"
           done
-          ruby -ryaml -e 'Dir[".github/workflows/*.yml"].sort.each { |f| YAML.safe_load(File.read(f), aliases: true) }'
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -ryaml -e 'Dir[".github/workflows/*.yml"].sort.each { |f| YAML.safe_load(File.read(f), aliases: true) }'
+          elif command -v yq >/dev/null 2>&1; then
+            for f in .github/workflows/*.yml; do
+              yq eval '.' "$f" >/dev/null
+            done
+          else
+            echo "Neither ruby nor yq is available to validate workflow YAML" >&2
+            exit 1
+          fi
           test -f Dockerfile.rust.dockerignore
           if grep -Eq '^[[:space:]]*server/rust/?[[:space:]]*$' Dockerfile.rust.dockerignore; then
             echo "Dockerfile.rust.dockerignore must not ignore server/rust" >&2
@@ -146,12 +243,117 @@ jobs:
         run: pnpm test
 
       - name: Run compatibility tests
-        env:
-          POCKETRISU_RUST_BACKUP_BIN: ${{ github.workspace }}/server/rust/target/debug/pocketrisu-backup
-        run: pnpm test:compat
+        run: pnpm exec vitest run --config vitest.config.compat.ts --maxWorkers=2
+
+      - name: Clean self-hosted temp directory
+        if: always() && env.POCKETRISU_CI_TMP != ''
+        run: rm -rf "$POCKETRISU_CI_TMP"
 
   rust-checks:
     name: Linux / Rust & Parity
+    needs: pick-runner
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner) }}
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: '4'
+      UV_THREADPOOL_SIZE: '2'
+      TOKIO_WORKER_THREADS: '2'
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configure temp and Cargo target outside small tmpfs
+        run: |
+          tmp_avail_kb="$(df -Pk "${TMPDIR:-/tmp}" 2>/dev/null | awk 'NR==2 {print $4}')"
+          if [ -n "$tmp_avail_kb" ] && [ "$tmp_avail_kb" -lt 8388608 ] && [ -w "$HOME" ]; then
+            ci_tmp="$HOME/.cache/pocketrisu-ci/tmp-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}"
+            ci_target="$HOME/.cache/pocketrisu-ci/target"
+            mkdir -p "$ci_tmp" "$ci_target"
+            echo "TMPDIR=$ci_tmp" >> "$GITHUB_ENV"
+            echo "POCKETRISU_CI_TMP=$ci_tmp" >> "$GITHUB_ENV"
+            echo "CARGO_TARGET_DIR=$ci_target" >> "$GITHUB_ENV"
+            echo "POCKETRISU_LOCAL_CARGO_TARGET=1" >> "$GITHUB_ENV"
+            echo "POCKETRISU_RUST_BIN=$ci_target/debug/pocketrisu-server" >> "$GITHUB_ENV"
+            echo "POCKETRISU_RUST_BACKUP_BIN=$ci_target/debug/pocketrisu-backup" >> "$GITHUB_ENV"
+            echo "Using $HOME/.cache/pocketrisu-ci for TMPDIR and CARGO_TARGET_DIR (/tmp avail=${tmp_avail_kb}KB)"
+          else
+            echo "POCKETRISU_RUST_BIN=${GITHUB_WORKSPACE}/server/rust/target/debug/pocketrisu-server" >> "$GITHUB_ENV"
+            echo "POCKETRISU_RUST_BACKUP_BIN=${GITHUB_WORKSPACE}/server/rust/target/debug/pocketrisu-backup" >> "$GITHUB_ENV"
+          fi
+
+      - name: setup node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: install pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: install pnpm dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check preinstalled Rust toolchain
+        id: rust-check
+        run: |
+          if [ -d "$HOME/.cargo/bin" ]; then
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          if command -v cargo >/dev/null 2>&1 && command -v rustc >/dev/null 2>&1 && cargo clippy --version >/dev/null 2>&1; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+            echo "CARGO_TERM_COLOR=always" >> "$GITHUB_ENV"
+            rustc --version
+            cargo clippy --version
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: setup rust
+        if: steps.rust-check.outputs.ready != 'true'
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+
+      - name: Cache Rust dependencies
+        if: env.POCKETRISU_LOCAL_CARGO_TARGET != '1'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            server/rust -> target
+            src-tauri -> target
+
+      - name: Test Rust server workspace
+        run: cargo test --locked --manifest-path server/rust/Cargo.toml --workspace -- --test-threads=2
+
+      - name: Clippy Rust server workspace
+        run: cargo clippy --locked --manifest-path server/rust/Cargo.toml --workspace --all-targets -- -D warnings
+
+      - name: Build Rust server workspace and run Rust compat suite
+        env:
+          POCKETRISU_RUST_SERVER: '1'
+        run: |
+          cargo build --locked --manifest-path server/rust/Cargo.toml --workspace
+          pnpm exec vitest run --config vitest.config.compat.ts --maxWorkers=2
+
+      - name: Run Node <-> Rust backup interop gate
+        run: pnpm exec vitest run --config vitest.config.compat.ts --maxWorkers=1 test/compat/rust-backup-interop.test.ts
+
+      - name: Test Tauri desktop crate (headless)
+        run: cargo test --locked --no-default-features --manifest-path src-tauri/Cargo.toml -- --test-threads=2
+
+      - name: Clippy Tauri desktop crate (headless)
+        run: cargo clippy --locked --no-default-features --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Clean self-hosted temp directory
+        if: always() && env.POCKETRISU_CI_TMP != ''
+        run: rm -rf "$POCKETRISU_CI_TMP"
+
+  tauri-linux-desktop:
+    name: Linux / Tauri Desktop
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -161,18 +363,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: install pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-
-      - name: setup node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          cache: pnpm
-
-      - name: install pnpm dependencies
-        run: pnpm install --frozen-lockfile
-
       - name: setup rust
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -181,9 +371,7 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: |
-            server/rust -> target
-            src-tauri -> target
+          workspaces: src-tauri -> target
 
       - name: install linux desktop system libraries
         run: |
@@ -197,34 +385,11 @@ jobs:
             libssl-dev \
             patchelf
 
-      - name: Test Rust server workspace
-        run: cargo test --locked --manifest-path server/rust/Cargo.toml --workspace
+      - name: Test Tauri desktop crate (desktop)
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
 
-      - name: Clippy Rust server workspace
-        run: cargo clippy --locked --manifest-path server/rust/Cargo.toml --workspace --all-targets -- -D warnings
-
-      - name: Build Rust server workspace and run Rust compat suite
-        env:
-          POCKETRISU_RUST_SERVER: '1'
-          POCKETRISU_RUST_BACKUP_BIN: ${{ github.workspace }}/server/rust/target/debug/pocketrisu-backup
-        run: |
-          cargo build --locked --manifest-path server/rust/Cargo.toml --workspace
-          pnpm test:compat
-
-      - name: Run Node <-> Rust backup interop gate
-        env:
-          POCKETRISU_RUST_BACKUP_BIN: ${{ github.workspace }}/server/rust/target/debug/pocketrisu-backup
-        run: pnpm exec vitest run --config vitest.config.compat.ts test/compat/rust-backup-interop.test.ts
-
-      - name: Test Tauri desktop crate (headless and desktop)
-        run: |
-          cargo test --locked --no-default-features --manifest-path src-tauri/Cargo.toml
-          cargo test --locked --manifest-path src-tauri/Cargo.toml
-
-      - name: Clippy Tauri desktop crate
-        run: |
-          cargo clippy --locked --no-default-features --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - name: Clippy Tauri desktop crate (desktop)
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 
   rust-windows:
     name: Windows / Rust Server

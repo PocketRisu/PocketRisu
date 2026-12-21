@@ -301,7 +301,6 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
             }
 
             ws.onmessage = (ev: MessageEvent) => {
-                resetIdleTimer()
                 msgChain = msgChain.then(async () => {
                     if (typeof ev.data === 'string') {
                         try {
@@ -313,15 +312,18 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                                 error?: string
                             }
                             if (parsed?.type === 'ping') {
+                                resetIdleTimer()
                                 return
                             }
                             if (parsed?.type === 'headers') {
+                                resetIdleTimer()
                                 push({
                                     type: 'headers',
                                     upstreamStatus: parsed.upstreamStatus ?? null,
                                     contentType: parsed.contentType || 'application/octet-stream',
                                 })
                             } else if (parsed?.type === 'end') {
+                                resetIdleTimer()
                                 push({
                                     type: 'end',
                                     status: parsed.status ?? 'done',
@@ -332,6 +334,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                     } else {
                         const bytes = await normalizeWsBinary(ev.data)
                         if (bytes && bytes.length > 0) {
+                            resetIdleTimer()
                             push({ type: 'chunk', bytes })
                         }
                     }
@@ -532,6 +535,12 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                     status: Number(initialEvent.upstreamStatus),
                     headers: { 'content-type': initialEvent.contentType },
                 })
+            } else if (initialEvent.type === 'end') {
+                wsConn.close()
+                closeActiveTransport = null
+                detach()
+                if (initialEvent.status === 'failed') claim()
+                throw new Error(initialEvent.error ?? `model job ${initialEvent.status}`)
             }
             // WS failed before 'headers' arrived: fall through to HTTP /stream.
             wsConn.close()

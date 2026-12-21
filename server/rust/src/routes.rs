@@ -5712,20 +5712,22 @@ async fn migrate_upload_route(State(state): State<Arc<AppState>>, headers: Heade
         Err(resp) => return resp,
     };
     let max_bytes = backups::backup_import_max_bytes();
+    let drain_ceiling = max_bytes.saturating_mul(3).clamp(1024 * 1024, 3 * httpx::JSON_LIMIT as u64);
     let content_length: u64 = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(0);
     if max_bytes > 0 && content_length > max_bytes {
-        return err_json(StatusCode::PAYLOAD_TOO_LARGE, "Zip file exceeds max allowed size");
+        drain_bounded(body, drain_ceiling).await;
+        return with_connection_close(err_json(StatusCode::PAYLOAD_TOO_LARGE, "Zip file exceeds max allowed size"));
     }
     let zip_bytes = match backups::read_upload(body, max_bytes).await {
         Ok(bytes) => bytes,
         Err(err) if err.status == StatusCode::PAYLOAD_TOO_LARGE => {
-            return err_json(StatusCode::PAYLOAD_TOO_LARGE, "Zip file exceeds max allowed size");
+            return with_connection_close(err_json(StatusCode::PAYLOAD_TOO_LARGE, "Zip file exceeds max allowed size"));
         }
-        Err(err) => return err_json_with(err.status, &err.message, json!({ "code": err.code })),
+        Err(err) => return with_connection_close(err_json_with(err.status, &err.message, json!({ "code": err.code }))),
     };
     let state2 = state.clone();
     let res = tokio::task::spawn_blocking(move || {
@@ -6886,13 +6888,16 @@ async fn body_limit_middleware(State(state): State<Arc<AppState>>, req: Request,
     next.run(axum::extract::Request::from_parts(parts, Body::from(buf))).await
 }
 
-fn payload_too_large_response() -> Response {
-    let mut res = err_json(StatusCode::PAYLOAD_TOO_LARGE, "request entity too large");
+fn with_connection_close(mut res: Response) -> Response {
     res.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
     res
 }
 
-async fn drain_bounded(body: Body, ceiling: u64) {
+fn payload_too_large_response() -> Response {
+    with_connection_close(err_json(StatusCode::PAYLOAD_TOO_LARGE, "request entity too large"))
+}
+
+pub(crate) async fn drain_bounded(body: Body, ceiling: u64) {
     use http_body_util::BodyExt;
     use std::time::{Duration, Instant};
     const IDLE_TIMEOUT: Duration = Duration::from_millis(50);

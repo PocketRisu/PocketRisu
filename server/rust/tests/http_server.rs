@@ -911,6 +911,7 @@ fn http_exchange(
 ) -> RawResponse {
     let mut stream = TcpStream::connect_timeout(addr, Duration::from_secs(5)).expect("connect");
     stream.set_read_timeout(Some(Duration::from_secs(20))).expect("read timeout");
+    stream.set_write_timeout(Some(Duration::from_secs(10))).expect("write timeout");
     let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n", body.len());
     for (name, value) in headers {
         request.push_str(&format!("{name}: {value}\r\n"));
@@ -918,13 +919,20 @@ fn http_exchange(
     request.push_str("Connection: close\r\n\r\n");
     let mut full_request = request.into_bytes();
     full_request.extend_from_slice(body);
-    stream.write_all(&full_request).expect("write request");
-    let mut raw = Vec::new();
-    match stream.read_to_end(&mut raw) {
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset && !raw.is_empty() => {}
-        Err(err) => panic!("read response: {err:?}"),
-    }
+    let mut reader = stream.try_clone().expect("clone stream");
+    let reader_thread = thread::spawn(move || {
+        let mut raw = Vec::new();
+        match reader.read_to_end(&mut raw) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset && !raw.is_empty() => {}
+            Err(err) => panic!("read response: {err:?}"),
+        }
+        raw
+    });
+    let _ = stream.write_all(&full_request);
+    let _ = stream.flush();
+    let raw = reader_thread.join().expect("reader thread");
+    assert!(!raw.is_empty(), "empty HTTP response before headers");
     RawResponse::parse(&raw)
 }
 
@@ -1733,18 +1741,29 @@ fn migrate_upload_rejects_oversized_body_while_streaming() {
     let big = vec![b'Z'; 2048];
     let mut stream = TcpStream::connect_timeout(&server.addr, Duration::from_secs(5)).expect("connect");
     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
     let head = format!(
         "POST /api/migrate/save-folder/upload HTTP/1.1\r\nHost: {}\r\nrisu-auth: {}\r\nContent-Type: application/zip\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
         server.addr,
         jwt,
         big.len()
     );
-    stream.write_all(head.as_bytes()).unwrap();
+    let mut reader = stream.try_clone().expect("clone stream");
+    let reader_thread = thread::spawn(move || {
+        let mut raw = Vec::new();
+        match reader.read_to_end(&mut raw) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset && !raw.is_empty() => {}
+            Err(err) => panic!("read response: {err:?}"),
+        }
+        raw
+    });
+    let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(&big);
     let _ = stream.write_all(b"\r\n0\r\n\r\n");
     let _ = stream.flush();
-    let mut raw = Vec::new();
-    let _ = stream.read_to_end(&mut raw);
+    let raw = reader_thread.join().expect("reader thread");
+    assert!(!raw.is_empty(), "empty HTTP response before headers");
     let resp = RawResponse::parse(&raw);
     assert_eq!(resp.status, 413, "body: {}", String::from_utf8_lossy(&resp.body));
 }
