@@ -1555,7 +1555,11 @@ const authCodePath = path.join(process.cwd(), 'save', '__authcode')
 const inlayDir = path.join(savePath, 'inlays')
 const inlayMigrationMarker = path.join(inlayDir, '.migrated_to_fs')
 const hexRegex = /^[0-9a-fA-F]+$/;
-const BACKUP_IMPORT_MAX_BYTES = Number(process.env.RISU_BACKUP_IMPORT_MAX_BYTES ?? '0');
+const DEFAULT_BACKUP_IMPORT_MAX_BYTES = 512 * 1024 * 1024; // 512 MiB
+const configuredBackupImportMaxBytes = Number(process.env.RISU_BACKUP_IMPORT_MAX_BYTES);
+const BACKUP_IMPORT_MAX_BYTES = Number.isSafeInteger(configuredBackupImportMaxBytes) && configuredBackupImportMaxBytes > 0
+    ? configuredBackupImportMaxBytes
+    : DEFAULT_BACKUP_IMPORT_MAX_BYTES;
 const BACKUP_ENTRY_NAME_MAX_BYTES = 1024;
 // Backup uploads are cut off once the client has sent nothing for this long
 // (upload-stall.cjs).
@@ -7115,6 +7119,140 @@ app.post('/api/migrate/save-folder/execute', async (req, res, next) => {
     }
 });
 
+/**
+ * Pre-validates ZIP Local File Headers (0x04034b50) before feeding bytes to
+ * fflate.Unzip. fflate@0.8.2's z64e() walks extra fields without a bounds check,
+ * so a malformed LFH with compressedSize === 0xFFFFFFFF (and bit 3 clear) plus a
+ * missing or truncated ZIP64 extra field (0x0001) loops infinitely.
+ */
+function validateZipLocalFileHeaders(zipBuffer, maxUnzippedBytes) {
+    const len = zipBuffer.length;
+    const maxUnzippedBig = maxUnzippedBytes > 0 ? BigInt(maxUnzippedBytes) : 0n;
+    let declaredTotalBig = 0n;
+    // Mirrors fflate.Unzip's scan state:
+    //   0  -> scanning for the next LFH (0x04034b50)
+    //  -1  -> inside a non-ZIP64 data-descriptor (bit 3) entry
+    //  -2  -> inside a ZIP64 data-descriptor (bit 3) entry
+    let ddState = 0;
+    let pos = 0;
+
+    while (pos + 4 <= len) {
+        const sig = zipBuffer.readUInt32LE(pos);
+        if (sig === 0x04034b50) {
+            if (pos + 30 > len) {
+                return { ok: false, status: 400, error: 'Invalid or corrupted zip file' };
+            }
+            const flags = zipBuffer.readUInt16LE(pos + 6);
+            const compression = zipBuffer.readUInt16LE(pos + 8);
+            const rawCompSize = zipBuffer.readUInt32LE(pos + 18);
+            const rawUncompSize = zipBuffer.readUInt32LE(pos + 22);
+            const nameLen = zipBuffer.readUInt16LE(pos + 26);
+            const extraLen = zipBuffer.readUInt16LE(pos + 28);
+            const extraStart = pos + 30 + nameLen;
+            const dataStart = extraStart + extraLen;
+            if (dataStart > len) {
+                return { ok: false, status: 400, error: 'Invalid or corrupted zip file' };
+            }
+
+            const hasDataDescriptor = (flags & 0x08) !== 0;
+            if (!hasDataDescriptor && (rawCompSize === 0xFFFFFFFF || rawUncompSize === 0xFFFFFFFF)) {
+                let cursor = extraStart;
+                let foundZip64 = false;
+                let uncomp64 = BigInt(rawUncompSize);
+                let comp64 = BigInt(rawCompSize);
+                const minZip64DataBytes = rawCompSize === 0xFFFFFFFF ? 16 : 8;
+
+                while (cursor < dataStart) {
+                    if (cursor + 4 > dataStart) {
+                        return { ok: false, status: 400, error: 'Invalid or corrupted zip file' };
+                    }
+                    const fieldId = zipBuffer.readUInt16LE(cursor);
+                    const fieldSize = zipBuffer.readUInt16LE(cursor + 2);
+                    const fieldDataStart = cursor + 4;
+                    const fieldEnd = fieldDataStart + fieldSize;
+                    if (fieldEnd > dataStart) {
+                        return { ok: false, status: 400, error: 'Invalid or corrupted zip file' };
+                    }
+                    if (fieldId === 0x0001) {
+                        if (fieldSize < minZip64DataBytes) {
+                            return { ok: false, status: 400, error: 'Invalid or corrupted zip file' };
+                        }
+                        uncomp64 = zipBuffer.readBigUInt64LE(fieldDataStart);
+                        if (rawCompSize === 0xFFFFFFFF) {
+                            comp64 = zipBuffer.readBigUInt64LE(fieldDataStart + 8);
+                        }
+                        foundZip64 = true;
+                        break;
+                    }
+                    cursor = fieldEnd;
+                }
+                if (!foundZip64) {
+                    return { ok: false, status: 400, error: 'Invalid or corrupted zip file' };
+                }
+
+                const declared64 = compression === 0 && comp64 > uncomp64 ? comp64 : uncomp64;
+                if (maxUnzippedBig > 0n) {
+                    declaredTotalBig += declared64;
+                    if (declared64 > maxUnzippedBig || declaredTotalBig > maxUnzippedBig) {
+                        return {
+                            ok: false,
+                            status: 413,
+                            error: `Uncompressed zip exceeds max allowed size (${maxUnzippedBytes} bytes)`,
+                        };
+                    }
+                }
+                if (comp64 > BigInt(len - dataStart)) {
+                    return { ok: false, status: 400, error: 'Invalid or corrupted zip file' };
+                }
+                pos = dataStart + Number(comp64);
+                ddState = 0;
+                continue;
+            }
+
+            if (hasDataDescriptor) {
+                ddState = rawCompSize === 0xFFFFFFFF ? -2 : -1;
+                pos = dataStart;
+                continue;
+            }
+
+            const declared = Math.max(rawUncompSize, compression === 0 ? rawCompSize : 0);
+            if (maxUnzippedBig > 0n) {
+                declaredTotalBig += BigInt(declared);
+                if (BigInt(declared) > maxUnzippedBig || declaredTotalBig > maxUnzippedBig) {
+                    return {
+                        ok: false,
+                        status: 413,
+                        error: `Uncompressed zip exceeds max allowed size (${maxUnzippedBytes} bytes)`,
+                    };
+                }
+            }
+            if (dataStart + rawCompSize > len) {
+                return { ok: false, status: 400, error: 'Invalid or corrupted zip file' };
+            }
+            pos = dataStart + rawCompSize;
+            ddState = 0;
+            continue;
+        }
+
+        if (ddState < 0) {
+            if (sig === 0x08074b50) {
+                pos += ddState === -2 ? 20 : 12;
+                ddState = 0;
+                continue;
+            }
+            if (sig === 0x02014b50) {
+                pos += 4;
+                ddState = 0;
+                continue;
+            }
+        }
+
+        pos += 1;
+    }
+
+    return { ok: true };
+}
+
 app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res, { replacesData: true })) return;
@@ -7147,7 +7285,7 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
         const zipBuffer = Buffer.concat(chunks);
 
         const fflate = require('fflate');
-        const maxUnzippedBytes = BACKUP_IMPORT_MAX_BYTES > 0 ? BACKUP_IMPORT_MAX_BYTES : 0;
+        const maxUnzippedBytes = BACKUP_IMPORT_MAX_BYTES > 0 ? BACKUP_IMPORT_MAX_BYTES : DEFAULT_BACKUP_IMPORT_MAX_BYTES;
 
         let hasZipEocd = false;
         if (zipBuffer.length >= 22) {
@@ -7161,6 +7299,12 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
         }
         if (!hasZipEocd) {
             res.status(400).json({ error: 'Invalid or corrupted zip file' });
+            return;
+        }
+
+        const lfhValidation = validateZipLocalFileHeaders(zipBuffer, maxUnzippedBytes);
+        if (!lfhValidation.ok) {
+            res.status(lfhValidation.status).json({ error: lfhValidation.error });
             return;
         }
 
@@ -7201,7 +7345,9 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
                         zipTooLarge = true;
                         if (fileChunks) fileChunks.length = 0;
                         unzippedEntries.clear();
-                        file.terminate();
+                        if (typeof file.terminate === 'function') {
+                            file.terminate();
+                        }
                         return;
                     }
                     if (fileChunks) {

@@ -13,6 +13,7 @@ import { existsSync } from 'node:fs'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import http from 'node:http'
 import path from 'node:path'
+import zlib from 'node:zlib'
 import * as fflate from 'fflate'
 import { Packr } from 'msgpackr'
 import { spawnServer, type ServerHandle } from './helpers/spawnServer.js'
@@ -77,6 +78,131 @@ function spoofZipOriginalSize(zipBuf: Buffer, newSize: number): Buffer {
     }
   }
   return out
+}
+
+/**
+ * Build a minimal ZIP buffer containing a single Local File Header with
+ * compressedSize/uncompressedSize set to 0xFFFFFFFF (ZIP64 sentinel), bit 3 clear,
+ * custom extra bytes, and a trailing 22-byte EOCD record.
+ */
+function buildMalformedZip64Lfh(extraBytes: Buffer = Buffer.alloc(0)): Buffer {
+  const name = Buffer.from(DB_KEY_HEX, 'utf-8')
+  const lfh = Buffer.alloc(30 + name.length + extraBytes.length, 0)
+  lfh.writeUInt32LE(0x04034b50, 0)
+  lfh.writeUInt16LE(45, 4) // version needed (4.5 / ZIP64)
+  lfh.writeUInt16LE(0, 6) // flags: bit 3 clear
+  lfh.writeUInt16LE(8, 8) // deflate
+  lfh.writeUInt32LE(0xFFFFFFFF, 18) // compressedSize sentinel
+  lfh.writeUInt32LE(0xFFFFFFFF, 22) // uncompressedSize sentinel
+  lfh.writeUInt16LE(name.length, 26)
+  lfh.writeUInt16LE(extraBytes.length, 28)
+  name.copy(lfh, 30)
+  extraBytes.copy(lfh, 30 + name.length)
+
+  const eocd = Buffer.alloc(22, 0)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  return Buffer.concat([lfh, eocd])
+}
+
+/**
+ * Build a valid DEFLATE ZIP from pre-compressed chunks (with header originalSize
+ * optionally spoofed to `spoofedOriginalSize`) so multi-hundred-MiB zip-bomb
+ * payloads can be constructed quickly without compressing gigabytes in tests.
+ */
+function buildRepeatedDeflateZip(entryNames: string[], rawChunk: Buffer, spoofedOriginalSize?: number): Buffer {
+  const deflated = zlib.deflateRawSync(rawChunk, { level: 9 })
+  const crc = zlib.crc32(rawChunk) >>> 0
+  const uncompHeaderSize = spoofedOriginalSize ?? rawChunk.length
+  const localParts: Buffer[] = []
+  const cdParts: Buffer[] = []
+  let offset = 0
+
+  for (const entryName of entryNames) {
+    const nameBuf = Buffer.from(entryName, 'utf-8')
+    const lfh = Buffer.alloc(30 + nameBuf.length, 0)
+    lfh.writeUInt32LE(0x04034b50, 0)
+    lfh.writeUInt16LE(20, 4)
+    lfh.writeUInt16LE(0, 6)
+    lfh.writeUInt16LE(8, 8)
+    lfh.writeUInt32LE(crc, 14)
+    lfh.writeUInt32LE(deflated.length, 18)
+    lfh.writeUInt32LE(uncompHeaderSize, 22)
+    lfh.writeUInt16LE(nameBuf.length, 26)
+    nameBuf.copy(lfh, 30)
+    localParts.push(lfh, deflated)
+
+    const cdfh = Buffer.alloc(46 + nameBuf.length, 0)
+    cdfh.writeUInt32LE(0x02014b50, 0)
+    cdfh.writeUInt16LE(20, 4)
+    cdfh.writeUInt16LE(20, 6)
+    cdfh.writeUInt16LE(0, 8)
+    cdfh.writeUInt16LE(8, 10)
+    cdfh.writeUInt32LE(crc, 16)
+    cdfh.writeUInt32LE(deflated.length, 20)
+    cdfh.writeUInt32LE(uncompHeaderSize, 24)
+    cdfh.writeUInt16LE(nameBuf.length, 28)
+    cdfh.writeUInt32LE(offset, 42)
+    nameBuf.copy(cdfh, 46)
+    cdParts.push(cdfh)
+
+    offset += lfh.length + deflated.length
+  }
+
+  const cdBuf = Buffer.concat(cdParts)
+  const eocd = Buffer.alloc(22, 0)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(entryNames.length, 8)
+  eocd.writeUInt16LE(entryNames.length, 10)
+  eocd.writeUInt32LE(cdBuf.length, 12)
+  eocd.writeUInt32LE(offset, 16)
+
+  return Buffer.concat([...localParts, cdBuf, eocd])
+}
+
+/**
+ * Build a valid streaming ZIP using general-purpose bit 3 (data descriptor).
+ */
+function buildDataDescriptorZip(entryName: string, rawData: Buffer): Buffer {
+  const deflated = zlib.deflateRawSync(rawData, { level: 6 })
+  const crc = zlib.crc32(rawData) >>> 0
+  const nameBuf = Buffer.from(entryName, 'utf-8')
+
+  const lfh = Buffer.alloc(30 + nameBuf.length, 0)
+  lfh.writeUInt32LE(0x04034b50, 0)
+  lfh.writeUInt16LE(20, 4)
+  lfh.writeUInt16LE(0x08, 6) // bit 3 set: data descriptor follows payload
+  lfh.writeUInt16LE(8, 8)
+  lfh.writeUInt16LE(nameBuf.length, 26)
+  nameBuf.copy(lfh, 30)
+
+  const dd = Buffer.alloc(16, 0)
+  dd.writeUInt32LE(0x08074b50, 0)
+  dd.writeUInt32LE(crc, 4)
+  dd.writeUInt32LE(deflated.length, 8)
+  dd.writeUInt32LE(rawData.length, 12)
+
+  const cdOffset = lfh.length + deflated.length + dd.length
+  const cdfh = Buffer.alloc(46 + nameBuf.length, 0)
+  cdfh.writeUInt32LE(0x02014b50, 0)
+  cdfh.writeUInt16LE(20, 4)
+  cdfh.writeUInt16LE(20, 6)
+  cdfh.writeUInt16LE(0x08, 8)
+  cdfh.writeUInt16LE(8, 10)
+  cdfh.writeUInt32LE(crc, 16)
+  cdfh.writeUInt32LE(deflated.length, 20)
+  cdfh.writeUInt32LE(rawData.length, 24)
+  cdfh.writeUInt16LE(nameBuf.length, 28)
+  cdfh.writeUInt32LE(0, 42)
+  nameBuf.copy(cdfh, 46)
+
+  const eocd = Buffer.alloc(22, 0)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(1, 8)
+  eocd.writeUInt16LE(1, 10)
+  eocd.writeUInt32LE(cdfh.length, 12)
+  eocd.writeUInt32LE(cdOffset, 16)
+
+  return Buffer.concat([lfh, deflated, dd, cdfh, eocd])
 }
 
 async function waitForFile(filePath: string, timeoutMs = 8000): Promise<void> {
@@ -174,6 +300,91 @@ describe('save-folder upload zip-bomb protection', () => {
     expect(okRes.status).toBe(200)
     expect(await okRes.json()).toEqual({ ok: true, imported: 1 })
     await rm(trackedPath, { force: true })
+  })
+
+  test('rejects malformed ZIP64 LFH (missing/truncated/OOB extra field) with HTTP 400 rapidly without hanging', async () => {
+    const srv = await spawnServer()
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+
+    // 1. Missing ZIP64 extra field (extraLen = 0) with compressedSize = 0xFFFFFFFF and bit 3 clear.
+    const missingExtraZip = buildMalformedZip64Lfh(Buffer.alloc(0))
+
+    // 2. Truncated ZIP64 extra field (headerId = 0x0001, dataSize = 8 < 16 required for comp+uncomp).
+    const truncatedExtra = Buffer.alloc(12, 0)
+    truncatedExtra.writeUInt16LE(0x0001, 0)
+    truncatedExtra.writeUInt16LE(8, 2)
+    const truncatedExtraZip = buildMalformedZip64Lfh(truncatedExtra)
+
+    // 3. Out-of-bounds extra sub-field length overflowing extraLen.
+    const oobExtra = Buffer.alloc(6, 0)
+    oobExtra.writeUInt16LE(0x5455, 0)
+    oobExtra.writeUInt16LE(200, 2)
+    const oobExtraZip = buildMalformedZip64Lfh(oobExtra)
+
+    // 4. Valid normal ZIP followed by a malformed ZIP64 LFH embedded in trailing comment bytes.
+    const validZip = Buffer.from(fflate.zipSync({
+      [`save/${DB_KEY_HEX}`]: [new Uint8Array(buildMinimalDbBuffer()), { level: 6 }],
+    }))
+    const embeddedBadLfh = Buffer.concat([validZip, buildMalformedZip64Lfh(Buffer.alloc(0))])
+
+    for (const payload of [missingExtraZip, truncatedExtraZip, oobExtraZip, embeddedBadLfh]) {
+      const started = Date.now()
+      const res = await client.fetch('/api/migrate/save-folder/upload', {
+        method: 'POST',
+        headers: { 'content-type': 'application/zip' },
+        body: new Uint8Array(payload),
+      })
+      const elapsedMs = Date.now() - started
+      expect(res.status).toBe(400)
+      expect((await res.json() as { error?: string }).error).toBe('Invalid or corrupted zip file')
+      expect(elapsedMs).toBeLessThan(1000)
+    }
+
+    // 5. Legitimate streaming ZIP with bit 3 (data descriptor) still imports cleanly.
+    const streamingZip = buildDataDescriptorZip(`save/${DB_KEY_HEX}`, buildMinimalDbBuffer())
+    const ddRes = await client.fetch('/api/migrate/save-folder/upload', {
+      method: 'POST',
+      headers: { 'content-type': 'application/zip' },
+      body: new Uint8Array(streamingZip),
+    })
+    expect(ddRes.status).toBe(200)
+    expect(await ddRes.json()).toEqual({ ok: true, imported: 1 })
+  })
+
+  test('enforces finite default RISU_BACKUP_IMPORT_MAX_BYTES with sync UnzipInflate and returns HTTP 413 cleanly', async () => {
+    // Do NOT pass RISU_BACKUP_IMPORT_MAX_BYTES so the server uses its built-in default (512 MiB).
+    const srv = await spawnServer()
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+
+    // 9 x 64 MiB = 576 MiB > 512 MiB default, compressed to ~580 KiB with spoofed originalSize = 0
+    // so sync fflate.UnzipInflate inflates past the default cap and triggers the abort path.
+    const raw64MiB = Buffer.alloc(64 * 1024 * 1024, 0)
+    const entryNames = Array.from({ length: 9 }, (_, idx) => `pad-${idx}.bin`)
+    const bombZip = buildRepeatedDeflateZip(entryNames, raw64MiB, 0)
+    expect(bombZip.byteLength).toBeLessThan(2 * 1024 * 1024)
+
+    const res = await client.fetch('/api/migrate/save-folder/upload', {
+      method: 'POST',
+      headers: { 'content-type': 'application/zip' },
+      body: new Uint8Array(bombZip),
+    })
+    expect(res.status).toBe(413)
+    const body = await res.json() as { error?: string }
+    expect(body.error).toMatch(/exceeds max allowed size/i)
+
+    // Verify server remained completely healthy after the 413 abort (no unhandled exception / TypeError).
+    const validSmallZip = Buffer.from(fflate.zipSync({
+      [`save/${DB_KEY_HEX}`]: [new Uint8Array(buildMinimalDbBuffer()), { level: 6 }],
+    }))
+    const followUpRes = await client.fetch('/api/migrate/save-folder/upload', {
+      method: 'POST',
+      headers: { 'content-type': 'application/zip' },
+      body: new Uint8Array(validSmallZip),
+    })
+    expect(followUpRes.status).toBe(200)
+    expect(await followUpRes.json()).toEqual({ ok: true, imported: 1 })
   })
 })
 
