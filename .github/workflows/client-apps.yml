@@ -181,6 +181,35 @@ jobs:
         with:
           workspaces: src-tauri -> target
 
+      - name: Configure Android signing
+        id: signing
+        shell: bash
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            umask 077
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/release-keystore.jks"
+            if [ ! -s "$RUNNER_TEMP/release-keystore.jks" ]; then
+              echo "::error::Decoded ANDROID_KEYSTORE_BASE64 is empty."
+              exit 1
+            fi
+            echo "POCKETRISU_ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release-keystore.jks" >> "$GITHUB_ENV"
+            echo "signed_release=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$GITHUB_REF" == refs/tags/v* ]] || [ "$GITHUB_EVENT_NAME" != "workflow_dispatch" ]; then
+            echo "::error::Android release signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD) are required for release builds."
+            exit 1
+          fi
+          echo "Android signing secrets not configured for workflow_dispatch; building a debug APK instead."
+          echo "signed_release=false" >> "$GITHUB_OUTPUT"
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
@@ -203,27 +232,8 @@ jobs:
             }
           '
 
-      - name: Decode optional release keystore
-        shell: bash
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          # The secrets context is not allowed in step-level `if:`; check inside the script instead.
-          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "ANDROID_KEYSTORE_BASE64 secret not set; building with the debug signing config."
-            exit 0
-          fi
-          if [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
-            echo "Missing ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, or ANDROID_KEY_PASSWORD" >&2
-            exit 1
-          fi
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/release-keystore.jks"
-          echo "POCKETRISU_ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release-keystore.jks" >> "$GITHUB_ENV"
-
-      - name: Build Android APK (aarch64)
+      - name: Build signed Android release APK (aarch64)
+        if: steps.signing.outputs.signed_release == 'true'
         env:
           POCKETRISU_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           POCKETRISU_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -236,6 +246,7 @@ jobs:
         run: rm -f "$RUNNER_TEMP/release-keystore.jks"
 
       - name: Generate Android checksums
+        if: steps.signing.outputs.signed_release == 'true'
         shell: bash
         run: |
           shopt -s nullglob
@@ -248,7 +259,12 @@ jobs:
           cp "${apks[@]}" dist-artifacts/
           (cd dist-artifacts && sha256sum *.apk > SHA256SUMS-android.txt)
 
-      - name: Upload Android APK
+      - name: Build Android debug APK for manual dispatch (aarch64)
+        if: github.event_name == 'workflow_dispatch' && steps.signing.outputs.signed_release != 'true'
+        run: pnpm run tauri -- android build --apk --debug --target aarch64
+
+      - name: Upload signed Android release APK
+        if: steps.signing.outputs.signed_release == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pocketrisu-client-android
@@ -256,3 +272,11 @@ jobs:
           path: |
             dist-artifacts/*.apk
             dist-artifacts/SHA256SUMS-android.txt
+
+      - name: Upload Android debug APK (workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch' && steps.signing.outputs.signed_release != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pocketrisu-client-android-debug
+          if-no-files-found: error
+          path: src-tauri/gen/android/app/build/outputs/apk/**/debug/*.apk

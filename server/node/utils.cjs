@@ -164,9 +164,14 @@ async function checkCompressionStreams() {
  * @param {Uint8Array} data
  * @returns {Promise<Uint8Array>}
  */
-async function gunzipStream(data) {
+async function gunzipStream(data, maxOutputLength = 256 * 1024 * 1024) {
+    if (!Number.isFinite(maxOutputLength) || maxOutputLength <= 0) {
+        const error = new Error('Decoded database exceeds size limit');
+        error.code = 'ERR_BUFFER_TOO_LARGE';
+        throw error;
+    }
     const gunzip = require('node:util').promisify(require('node:zlib').gunzip);
-    return new Uint8Array(await gunzip(data, { maxOutputLength: 256 * 1024 * 1024 }));
+    return new Uint8Array(await gunzip(data, { maxOutputLength }));
 }
 
 async function boundedDecompress(data) {
@@ -258,6 +263,7 @@ class RisuSaveDecoder {
         // `onBlockError({ name, type, error })` is told about every block that
         // could not be read or applied and was skipped.
         const { resolveRemote = null, onBlockError = null } = options;
+        const maxBytes = 256 * 1024 * 1024;
         let decodedBytes = 0;
         const chatRecords = [];
         let offset = magicRisuSaveHeader.length;
@@ -298,10 +304,10 @@ class RisuSaveDecoder {
                 offset += length;
 
                 if (compression) {
-                    blockData = await gunzipStream(blockData);
+                    blockData = await gunzipStream(blockData, maxBytes - decodedBytes);
                 }
                 decodedBytes += blockData.length;
-                if (decodedBytes > 256 * 1024 * 1024) {
+                if (decodedBytes > maxBytes) {
                     const error = new Error('Decoded database exceeds size limit');
                     error.code = 'ERR_BUFFER_TOO_LARGE';
                     throw error;
@@ -394,7 +400,9 @@ class RisuSaveDecoder {
                         // that drops characters saved by upstream RisuAI.
                         if (!resolveRemote) break;
                         const remoteInfo = JSON.parse(this.blocks[key].content);
-                        if (!remoteInfo?.name || resolvedRemotes.has(remoteInfo.name) || resolvedRemotes.size >= MAX_RESOLVED_REMOTES) {
+                        const remoteName = typeof remoteInfo?.name === 'string' ? remoteInfo.name : '';
+                        if (!remoteName || remoteName.includes('..') || remoteName.includes('/') || remoteName.includes('\\') || remoteName.includes('\0')
+                            || resolvedRemotes.has(remoteName) || resolvedRemotes.size >= MAX_RESOLVED_REMOTES) {
                             break;
                         }
                         resolvedRemotes.add(remoteInfo.name);
@@ -402,6 +410,13 @@ class RisuSaveDecoder {
                         if (!resolved) {
                             logger.warn(`[RisuSaveDecoder] Remote block ${remoteInfo.name} could not be resolved`);
                             break;
+                        }
+                        const resolvedBytes = resolved.byteLength ?? resolved.length ?? 0;
+                        decodedBytes += resolvedBytes;
+                        if (decodedBytes > maxBytes) {
+                            const error = new Error('Decoded database exceeds size limit');
+                            error.code = 'ERR_BUFFER_TOO_LARGE';
+                            throw error;
                         }
                         // Push the resolved block back into the queue so it
                         // gets processed by a later iteration of this loop.
@@ -591,8 +606,10 @@ function calculateHash(node) {
                 return arrayHash;
             } else {
                 let objectHash = SEED_OBJECT;
-                for (const key in node)
+                for (const key in node) {
+                    if (!Object.prototype.hasOwnProperty.call(node, key)) continue;
                     objectHash += (Math.imul(calculateHash(key), PRIME_MULTIPLIER) + calculateHash(node[key]));
+                }
                 return objectHash >>> 0;
             }
         case 'string':
@@ -625,7 +642,7 @@ function calculateHash(node) {
  * @param {*} value - The value to normalize
  * @returns {*} - The normalized value
  */
-function normalizeJSON(value) {
+function normalizeJSON(value, seen = new WeakSet()) {
     if (value === null || value === undefined) return null;
     if (typeof value !== 'object') {
         if (typeof value === 'number' && !isFinite(value)) return null;
@@ -637,30 +654,46 @@ function normalizeJSON(value) {
     }
     if (value instanceof Date) return value.toISOString();
     if (value instanceof RegExp || value instanceof Error) return {};
-    if (Array.isArray(value)) {
-        const result = [];
-        for (const item of value) {
-            if (item === undefined) {
-                result.push(null);
-            } else {
-                const normalized = normalizeJSON(item);
-                result.push(normalized === undefined ? null : normalized);
+    if (seen.has(value)) return null;
+    seen.add(value);
+    try {
+        if (Array.isArray(value)) {
+            const result = [];
+            for (const item of value) {
+                if (item === undefined) {
+                    result.push(null);
+                } else {
+                    const normalized = normalizeJSON(item, seen);
+                    result.push(normalized === undefined ? null : normalized);
+                }
+            }
+            return result;
+        }
+        const result = {};
+        for (const key in value) {
+            if (Object.prototype.hasOwnProperty.call(value, key)) {
+                const propValue = value[key];
+                if (propValue !== undefined) {
+                    const normalized = normalizeJSON(propValue, seen);
+                    if (normalized !== undefined) {
+                        if (key === '__proto__') {
+                            Object.defineProperty(result, key, {
+                                value: normalized,
+                                enumerable: true,
+                                writable: true,
+                                configurable: true,
+                            });
+                        } else {
+                            result[key] = normalized;
+                        }
+                    }
+                }
             }
         }
         return result;
+    } finally {
+        seen.delete(value);
     }
-    const result = {};
-    for (const key in value) {
-        if (Object.prototype.hasOwnProperty.call(value, key)) {
-            const propValue = value[key];
-            if (propValue !== undefined) {
-                const normalized = normalizeJSON(propValue);
-                if (normalized !== undefined)
-                    result[key] = normalized;
-            }
-        }
-    }
-    return result;
 }
 
 // Strip auth/control and hop-by-hop headers before forwarding a client-supplied
@@ -704,6 +737,20 @@ const FALLBACK_REQ_HEADER_STRIP_LIST = new Set([
     'x-user-active',
 ]);
 
+const HTTP_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const HTTP_HEADER_VALUE_INVALID_RE = /[\r\n\0]/;
+const DANGEROUS_HEADER_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isValidForwardHeader(name, value) {
+    return (
+        typeof name === 'string' &&
+        typeof value === 'string' &&
+        HTTP_HEADER_NAME_RE.test(name) &&
+        !DANGEROUS_HEADER_KEYS.has(name.toLowerCase()) &&
+        !HTTP_HEADER_VALUE_INVALID_RE.test(value)
+    );
+}
+
 function hasHeaderCaseInsensitive(headers, targetLower) {
     for (const key of Object.keys(headers)) {
         if (key.toLowerCase() === targetLower) {
@@ -718,7 +765,7 @@ function normalizeForwardHeaders(input, { crossOrigin = false } = {}) {
     }
     const normalized = {};
     for (const [key, value] of Object.entries(input)) {
-        if (typeof key !== 'string' || typeof value !== 'string') continue;
+        if (!isValidForwardHeader(key, value)) continue;
         const lower = key.toLowerCase();
         if (FORWARD_HEADER_STRIP_LIST.has(lower) || (crossOrigin && !CROSS_ORIGIN_FORWARD_HEADERS.has(lower))) continue;
         normalized[key] = value;
@@ -944,6 +991,13 @@ function buildReverseProxyHeaders(reqHeaders, { risuHeaderRaw, clientIp } = {}) 
             const err = new Error('Invalid risu-header');
             err.statusCode = 400;
             throw err;
+        }
+        for (const [key, value] of Object.entries(parsed)) {
+            if (typeof value === 'string' && !isValidForwardHeader(key, value)) {
+                const err = new Error('Invalid risu-header');
+                err.statusCode = 400;
+                throw err;
+            }
         }
         header = normalizeForwardHeaders(parsed);
     } else {
@@ -1324,8 +1378,26 @@ function makeSsrfError(message, statusCode = 400, code = 'SSRF_BLOCKED') {
     return err;
 }
 
+const DNS_LOOKUP_TIMEOUT_MS = 15_000;
+
 async function defaultLookupAll(hostname) {
-    return await dns.promises.lookup(hostname, { all: true, verbatim: true });
+    let timer;
+    try {
+        return await Promise.race([
+            dns.promises.lookup(hostname, { all: true, verbatim: true }),
+            new Promise((_, reject) => {
+                timer = setTimeout(() => {
+                    const err = new Error('DNS lookup timed out');
+                    err.statusCode = 504;
+                    err.code = 'ETIMEDOUT';
+                    reject(err);
+                }, DNS_LOOKUP_TIMEOUT_MS);
+                timer.unref?.();
+            }),
+        ]);
+    } finally {
+        clearTimeout(timer);
+    }
 }
 
 function canonicalizeValidatedIp(ip) {
@@ -1375,6 +1447,9 @@ async function validateOutboundTargetUrl(rawUrl, options = {}) {
     }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
         throw makeSsrfError('Invalid target URL', statusCode);
+    }
+    if (parsed.username || parsed.password) {
+        throw makeSsrfError('Proxy target URL must not contain credentials', statusCode);
     }
 
     const normalizedHost = normalizeHostForSecurity(parsed.hostname);
@@ -1560,7 +1635,9 @@ function singleHttpRequestToAddress(validatedTarget, targetAddress, arg) {
 
         if (Number.isFinite(arg.timeoutMs) && arg.timeoutMs > 0) {
             req.setTimeout(arg.timeoutMs, () => {
-                req.destroy(new Error(`Upstream request timed out after ${arg.timeoutMs}ms`));
+                const timeoutErr = new Error(`Upstream request timed out after ${arg.timeoutMs}ms`);
+                if (upstreamRes) upstreamRes.destroy(timeoutErr);
+                req.destroy(timeoutErr);
             });
         }
 
@@ -1694,6 +1771,136 @@ async function requestSafeUpstreamStream(targetUrl, arg = {}) {
     }
 }
 
+const INLAY_COMPRESS_MAX_DIMENSION = 16_384;
+const INLAY_COMPRESS_MAX_PIXELS = 33_554_432; // ~128 MiB RGBA, parity with Rust decode_bounded_image
+
+function isBoundedInlayImageDimensions(width, height) {
+    if (!Number.isFinite(width) || !Number.isFinite(height)) return false;
+    if (width <= 0 || height <= 0) return false;
+    if (width > INLAY_COMPRESS_MAX_DIMENSION || height > INLAY_COMPRESS_MAX_DIMENSION) return false;
+    return width * height <= INLAY_COMPRESS_MAX_PIXELS;
+}
+
+/**
+ * Atomically write a secret/private file with owner-only (0600) permissions on POSIX.
+ */
+function writePrivateFileAtomicSync(targetPath, data) {
+    const dir = path.dirname(targetPath);
+    const base = path.basename(targetPath);
+    const tmpPath = path.join(dir, `.${base}.tmp.${process.pid}.${randomUUID()}`);
+    try {
+        fsSync.writeFileSync(tmpPath, data, { flag: 'wx', mode: 0o600 });
+        if (process.platform !== 'win32') {
+            try { fsSync.chmodSync(tmpPath, 0o600); } catch {}
+        }
+        fsSync.renameSync(tmpPath, targetPath);
+    } catch (err) {
+        try { fsSync.unlinkSync(tmpPath); } catch {}
+        throw err;
+    }
+}
+
+/**
+ * Stream-unzip hex-named save-folder entries while bounding raw ZIP directory
+ * entries, matching hex entries, and ACTUAL inflated byte output chunk-by-chunk
+ * so forged-header ZIP bombs abort before exhausting heap.
+ */
+function unzipHexEntriesBounded(
+    zipBytes,
+    {
+        hexRegex,
+        maxUnzipBytes,
+        maxHexEntries = 100_000,
+        maxRawEntries = 500_000,
+        chunkSize = 4096,
+    },
+) {
+    const bytes = zipBytes instanceof Uint8Array ? zipBytes : new Uint8Array(zipBytes);
+    const unzipper = new fflate.Unzip();
+    unzipper.register(fflate.UnzipInflate);
+    unzipper.register(fflate.UnzipPassThrough);
+
+    const unzipped = Object.create(null);
+    let rawEntryCount = 0;
+    let hexEntryCount = 0;
+    let actualUncompressedBytes = 0;
+
+    const makeLimitError = (message, statusCode = 413) => {
+        const err = new Error(message);
+        err.statusCode = statusCode;
+        return err;
+    };
+
+    unzipper.onfile = (file) => {
+        rawEntryCount += 1;
+        if (rawEntryCount > maxRawEntries) {
+            throw makeLimitError('Zip archive exceeds maximum entry count', 413);
+        }
+        const entryName = typeof file.name === 'string' ? file.name : '';
+        if (entryName.endsWith('/')) {
+            return;
+        }
+        const basename = path.basename(entryName);
+        if (basename.length === 0 || basename.length % 2 !== 0 || !hexRegex.test(basename)) {
+            return;
+        }
+        if (file.compression !== 0 && file.compression !== 8) {
+            throw makeLimitError(`Unsupported zip compression method: ${file.compression}`, 400);
+        }
+        hexEntryCount += 1;
+        if (hexEntryCount > maxHexEntries) {
+            throw makeLimitError('Zip archive exceeds maximum entry count', 413);
+        }
+        const declaredSize = Number.isFinite(file.originalSize)
+            ? file.originalSize
+            : (Number.isFinite(file.size) ? file.size : 0);
+        if (declaredSize < 0) {
+            throw makeLimitError('Invalid zip entry size', 400);
+        }
+        if (actualUncompressedBytes + declaredSize > maxUnzipBytes) {
+            throw makeLimitError('Decompressed zip exceeds max allowed size', 413);
+        }
+        const chunks = [];
+        let entryBytes = 0;
+        file.ondata = (err, data, final) => {
+            if (err) throw err;
+            if (data && data.length > 0) {
+                actualUncompressedBytes += data.length;
+                if (actualUncompressedBytes > maxUnzipBytes) {
+                    throw makeLimitError('Decompressed zip exceeds max allowed size', 413);
+                }
+                entryBytes += data.length;
+                chunks.push(data);
+            }
+            if (final) {
+                if (chunks.length === 1) {
+                    unzipped[entryName] = chunks[0];
+                } else {
+                    const merged = new Uint8Array(entryBytes);
+                    let offset = 0;
+                    for (const c of chunks) {
+                        merged.set(c, offset);
+                        offset += c.length;
+                    }
+                    unzipped[entryName] = merged;
+                }
+            }
+        };
+        file.start();
+    };
+
+    const step = Math.max(256, Math.floor(chunkSize));
+    if (bytes.length === 0) {
+        unzipper.push(bytes, true);
+    } else {
+        for (let offset = 0; offset < bytes.length; offset += step) {
+            const end = Math.min(bytes.length, offset + step);
+            unzipper.push(bytes.subarray(offset, end), end >= bytes.length);
+        }
+    }
+    return unzipped;
+}
+
 module.exports = {
     // Classes
     RisuSaveDecoder,
@@ -1728,10 +1935,15 @@ module.exports = {
     requestSafeUpstreamStream,
     checkHeader,
     checkCompressionStreams,
+    isBoundedInlayImageDimensions,
+    writePrivateFileAtomicSync,
+    unzipHexEntriesBounded,
     hasRemoteBlocks: data => hasBlock(data, RisuSaveType.REMOTE),
     hasSplitChatBlocks: data => hasBlock(data, RisuSaveType.CHAT) || hasBlock(data, RisuSaveType.CHARACTER_WITHOUT_CHAT),
 
     // Constants
+    INLAY_COMPRESS_MAX_DIMENSION,
+    INLAY_COMPRESS_MAX_PIXELS,
     RisuSaveType,
     magicHeader,
     magicCompressedHeader,

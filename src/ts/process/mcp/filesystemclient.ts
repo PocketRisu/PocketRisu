@@ -2,6 +2,8 @@ import { MCPClientLike } from "./internalmcp";
 import type { MCPTool, RPCToolCallContent } from "./mcplib";
 
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
+const MAX_SEARCH_DEPTH = 20;
+const MAX_SEARCH_RESULTS = 1000;
 const MUTATING_TOOLS = new Set(["fs_write_file", "fs_delete_file", "fs_create_directory", "fs_move_file", "fs_copy_file"]);
 const confirmFileAccess = typeof window === "undefined" ? () => false : window.confirm.bind(window);
 
@@ -607,7 +609,8 @@ export class FileSystemClient extends MCPClientLike {
         }
 
         const searchPath = args.path || "";
-        const maxDepth = args.maxDepth || 10;
+        const rawMaxDepth = typeof args.maxDepth === 'number' && Number.isFinite(args.maxDepth) ? Math.floor(args.maxDepth) : 10;
+        const maxDepth = Math.max(1, Math.min(rawMaxDepth, MAX_SEARCH_DEPTH));
         const caseSensitive = args.caseSensitive || false;
         const results: string[] = [];
 
@@ -632,18 +635,18 @@ export class FileSystemClient extends MCPClientLike {
         caseSensitive: boolean = false,
         results: string[] = []
     ): Promise<void> {
-        if (maxDepth <= 0) return;
+        if (maxDepth <= 0 || results.length >= MAX_SEARCH_RESULTS) return;
 
         for await (const [name, handle] of dirHandle.entries()) {
+            if (results.length >= MAX_SEARCH_RESULTS) return;
             const fullPath = currentPath ? `${currentPath}/${name}` : name;
             
             if (handle.kind === 'file') {
                 let matches = false;
 
-                // Pattern matching
+                // Pattern matching (linear-time glob matcher, ReDoS-safe)
                 if (pattern) {
-                    const regex = this.globToRegex(pattern, caseSensitive);
-                    matches = regex.test(name);
+                    matches = this.matchGlob(pattern, name, caseSensitive);
                 }
 
                 // Content search
@@ -669,14 +672,29 @@ export class FileSystemClient extends MCPClientLike {
         }
     }
 
-    private globToRegex(pattern: string, caseSensitive: boolean): RegExp {
-        const escaped = pattern
-            .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-            .replace(/\*/g, '.*')
-            .replace(/\?/g, '.');
-        
-        const flags = caseSensitive ? '' : 'i';
-        return new RegExp(`^${escaped}$`, flags);
+    private matchGlob(pattern: string, input: string, caseSensitive: boolean): boolean {
+        const p = caseSensitive ? pattern : pattern.toLowerCase();
+        const s = caseSensitive ? input : input.toLowerCase();
+        let pi = 0;
+        let si = 0;
+        let starIdx = -1;
+        let matchIdx = 0;
+        while (si < s.length) {
+            if (pi < p.length && (p[pi] === '?' || p[pi] === s[si])) {
+                pi++;
+                si++;
+            } else if (pi < p.length && p[pi] === '*') {
+                starIdx = pi++;
+                matchIdx = si;
+            } else if (starIdx !== -1) {
+                pi = starIdx + 1;
+                si = ++matchIdx;
+            } else {
+                return false;
+            }
+        }
+        while (pi < p.length && p[pi] === '*') pi++;
+        return pi === p.length;
     }
 
     private async copyFile(source: string, destination: string): Promise<RPCToolCallContent[]> {
@@ -689,6 +707,9 @@ export class FileSystemClient extends MCPClientLike {
 
         const sourceHandle = await this.getFileHandle(source);
         const file = await sourceHandle.getFile();
+        if (file.size > MAX_FILE_BYTES) {
+            throw new Error(`File exceeds maximum size limit of ${MAX_FILE_BYTES} bytes.`);
+        }
         const content = await file.arrayBuffer();
 
         const destHandle = await this.getFileHandle(destination, true);

@@ -335,6 +335,10 @@ pub(crate) fn sanitize_download_filename(desired_name: &str) -> String {
     bounded
 }
 
+fn path_entry_exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
 fn unique_download_path_with_limit(
     dir: &Path,
     desired_name: &str,
@@ -342,7 +346,7 @@ fn unique_download_path_with_limit(
 ) -> PathBuf {
     let raw_name = sanitize_download_filename(desired_name);
     let initial = dir.join(&raw_name);
-    if !initial.exists() {
+    if !path_entry_exists(&initial) {
         return initial;
     }
     let stem = Path::new(&raw_name)
@@ -360,7 +364,7 @@ fn unique_download_path_with_limit(
             None => format!("{stem} ({idx})"),
         };
         let candidate = dir.join(candidate_name);
-        if !candidate.exists() {
+        if !path_entry_exists(&candidate) {
             return candidate;
         }
     }
@@ -394,6 +398,13 @@ async fn start_startup_error_server(error_message: String) -> std::io::Result<St
             let mut res = Html(page).into_response();
             res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             res.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+            res.headers_mut().insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+            res.headers_mut().insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(
+                    "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+                ),
+            );
             res
         }
     });
@@ -729,6 +740,20 @@ mod tests {
         assert!(!is_allowed_webview_navigation("http://127.0.0.1:18501/", active, control));
         assert!(!is_allowed_webview_navigation("https://evil.example/", active, control));
         assert!(!is_allowed_webview_navigation("file:///etc/passwd", active, control));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unique_download_path_avoids_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dangling = dir.path().join("backup.bin");
+        symlink(dir.path().join("nonexistent-target"), &dangling).unwrap();
+        assert!(!dangling.exists());
+
+        let chosen = unique_download_path(dir.path(), "backup.bin");
+        assert_eq!(chosen.file_name().unwrap().to_str().unwrap(), "backup (1).bin");
     }
 
     #[test]

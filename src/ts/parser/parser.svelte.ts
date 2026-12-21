@@ -2069,7 +2069,10 @@ export function risuChatParser(da:string, arg:{
     let commentLatest:string[] = [""]
     let commentV = new Uint8Array(512)
     let thinkingMode = false
-    let tempVar:{[key:string]:string} = {}
+    let tempVar:{[key:string]:string} = Object.create(null)
+    let eachExpansions = 0
+    const MAX_EACH_EXPANSIONS = 256
+    const MAX_CBS_EXPANDED_LENGTH = Math.min(Math.max(da.length * 16, 1_000_000), 2_000_000)
     let functions:Map<string,{
         data:string,
         arg:string[]
@@ -2181,6 +2184,10 @@ export function risuChatParser(da:string, arg:{
                         const dat2 = nested.shift()
                         const matchResult = blockEndMatcher(dat2, blockType, matcherObj)
                         if(blockType.type === 'each'){
+                            if(++eachExpansions > MAX_EACH_EXPANSIONS){
+                                nested[0] += `ERROR: Loop expansion limit reached`
+                                break
+                            }
                             const asIndex = blockType.type2.lastIndexOf(' as ')
                             let sub = blockType.type2.substring(asIndex + 4).trim()
                             let array = parseArray(blockType.type2.substring(0, asIndex))
@@ -2196,8 +2203,15 @@ export function risuChatParser(da:string, arg:{
                             let added = ''
                             for(let i = 0; i < array.length; i++) {
                                 added += matchResult.replaceAll(`{{slot::${sub}}}`, typeof(array[i]) === 'string' ? array[i] as string : JSON.stringify(array[i]))
+                                if(da.length + added.length > MAX_CBS_EXPANDED_LENGTH){
+                                    nested[0] += `ERROR: Loop expansion size limit reached`
+                                    added = ''
+                                    break
+                                }
                             }
-                            da = da.substring(0, pointer + 1) + (blockType.mode === 'keep' ? added : added.trim()) + da.substring(pointer + 1)
+                            if(added){
+                                da = da.substring(0, pointer + 1) + (blockType.mode === 'keep' ? added : added.trim()) + da.substring(pointer + 1)
+                            }
                             break
                         }
                         if(blockType.type === 'function'){

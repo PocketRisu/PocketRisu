@@ -90,12 +90,22 @@ class StreamChunkWriter{
     }
 }
 
+const MAX_PNG_CHUNK_BYTES = 64 * 1024 * 1024;
+const MAX_PNG_CHUNKS = 8192;
+
 export const PngChunk = {
     read: (data:Uint8Array, chunkName:string[], arg:{checkCrc?:boolean} = {}) => {
         let pos = 8
-        let chunks:{[key:string]:string} = {}
-        while(pos < data.length){
+        let chunks:{[key:string]:string} = Object.create(null)
+        let chunkCount = 0
+        while(pos + 12 <= data.length){
+            if(++chunkCount > MAX_PNG_CHUNKS){
+                throw new Error('PNG contains too many chunks')
+            }
             const len = data[pos] * 0x1000000 + data[pos+1] * 0x10000 + data[pos+2] * 0x100 + data[pos+3]
+            if(!Number.isFinite(len) || len > MAX_PNG_CHUNK_BYTES || len > data.length - pos - 12){
+                throw new Error('Invalid or oversized PNG chunk')
+            }
             const type = data.slice(pos+4,pos+8)
             const typeString = new TextDecoder().decode(type)
             if(arg.checkCrc){
@@ -178,10 +188,23 @@ export const PngChunk = {
         await appendTrimed(await slice(0,8))
         let pos = 8
         const size = data instanceof Uint8Array ? data.length : Infinity
+        let chunkCount = 0
         while(pos < size){
+            if(++chunkCount > MAX_PNG_CHUNKS){
+                throw new Error('PNG contains too many chunks')
+            }
             const dataPart = await slice(pos,pos+4)
+            if(dataPart.length < 4){
+                break
+            }
             const len = dataPart[0] * 0x1000000 + dataPart[1] * 0x10000 + dataPart[2] * 0x100 + dataPart[3]
+            if(!Number.isFinite(len) || len > MAX_PNG_CHUNK_BYTES || (size !== Infinity && len > size - pos - 12)){
+                throw new Error('Invalid or oversized PNG chunk')
+            }
             const type = await slice(pos+4,pos+8)
+            if(type.length < 4){
+                break
+            }
             const typeString = new TextDecoder().decode(type)
             if(arg.checkCrc && !(data instanceof ReadableStream)){ //crc check is not supported for stream
                 const dataPart = await slice(pos+8+len,pos+12+len)

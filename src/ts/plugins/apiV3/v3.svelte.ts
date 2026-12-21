@@ -138,6 +138,8 @@ type TrackedEventListener = {
 };
 const pluginEventListeners: TrackedEventListener[] = [];
 
+const BLOCKED_STYLE_PROPERTIES = new Set(['__proto__', 'constructor', 'prototype']);
+
 export class SafeElement {
     #element: HTMLElement;
     #eventTarget: EventTarget;  // Differs from #element for SafeDocument
@@ -212,9 +214,15 @@ export class SafeElement {
         return this.#element.getAttribute(name);
     }
     public setStyle(property: string, value: string) {
+        if (typeof property !== 'string' || BLOCKED_STYLE_PROPERTIES.has(property)) {
+            throw new Error(`Invalid style property: ${String(property)}`);
+        }
         (this.#element.style as any)[property] = value;
     }
     public getStyle(property: string): string {
+        if (typeof property !== 'string' || BLOCKED_STYLE_PROPERTIES.has(property)) {
+            throw new Error(`Invalid style property: ${String(property)}`);
+        }
         return (this.#element.style as any)[property];
     }
     public getStyleAttribute(): string {
@@ -623,9 +631,12 @@ const makeMenuUnloadCallback = (menuId:string, menuStore: MenuDef[]) =>{
     }
 }
 
-const removeChatPanel = (id: string) => {
+const removeChatPanel = (id: string, ownerPluginName?: string) => {
     const index = chatPanelStore.findIndex(item => item.id === id);
     if(index !== -1){
+        if (ownerPluginName && chatPanelStore[index].pluginName !== ownerPluginName) {
+            throw new Error(`Chat panel '${id}' is owned by another plugin`);
+        }
         chatPanelStore.splice(index, 1);
     }
 }
@@ -1477,7 +1488,7 @@ export const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             }
 
             if(content === null || content === ''){
-                removeChatPanel(id);
+                removeChatPanel(id, plugin.name);
                 return {id};
             }
 
@@ -1493,6 +1504,9 @@ export const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             }
 
             if(existingIndex !== -1){
+                if (chatPanelStore[existingIndex].pluginName !== plugin.name) {
+                    throw new Error(`Chat panel '${id}' is owned by another plugin`);
+                }
                 chatPanelStore[existingIndex] = panel;
             }
             else{

@@ -17,6 +17,12 @@ import { generateAIImage } from "./stableDiff";
 import { writeInlayImage } from "./files/inlays";
 import { runScripted } from "./scriptings";
 import { calcString } from "./infunctions";
+import { boundedRegex } from "./boundedRegex";
+import { isDangerousObjectKey, safeJsonParse } from "./importSanitize";
+
+const MAX_V2_LOOP_ITERATIONS = 10_000
+const MAX_V2_WAIT_SECONDS = 60
+const MAX_LOW_LEVEL_TRIGGER_RECURSION = 64
 
 
 export interface triggerscript{
@@ -1111,7 +1117,7 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
 
     let tempVars:Record<string, string> = arg.tempVars ?? {}
     
-    let localVarScopes: Record<number, Record<string, string>>[] = [{}]
+    let localVarScopes: Record<number, Record<string, string>>[] = [Object.create(null)]
     let currentIndent = 0
     
 
@@ -1124,7 +1130,7 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
             return null
         }
         for (let indent = currentIndent; indent >= 0; indent--) {
-            if (currentScope[indent] && currentScope[indent][key] !== undefined) {
+            if (currentScope[indent] && Object.hasOwn(currentScope[indent], key) && currentScope[indent][key] !== undefined) {
                 const value = currentScope[indent][key]
                 return value
             }
@@ -1134,7 +1140,7 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
     
     function setLocalVar(key: string, value: string, indent: number): boolean {
         if (!localVarScopes || localVarScopes.length === 0) {
-            localVarScopes = [{}]
+            localVarScopes = [Object.create(null)]
         }
         const currentScope = localVarScopes[localVarScopes.length - 1]
         if (!currentScope) {
@@ -1145,7 +1151,7 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
         
         let foundIndent = -1
         for (let i = indent; i >= 0; i--) {
-            if (currentScope[i] && currentScope[i][key] !== undefined) {
+            if (currentScope[i] && Object.hasOwn(currentScope[i], key) && currentScope[i][key] !== undefined) {
                 foundIndent = i
                 break
             }
@@ -1154,7 +1160,7 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
         const targetIndent = foundIndent !== -1 ? foundIndent : indent
         
         if (!currentScope[targetIndent]) {
-            currentScope[targetIndent] = {}
+            currentScope[targetIndent] = Object.create(null)
         }
 
         if(currentScope[targetIndent][key] === finalValue){
@@ -1326,7 +1332,7 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                 }
                 else if(condition.type2 === 'regex'){
                     try {
-                        pass = new RegExp(val).test(da)
+                        pass = await boundedRegex<boolean>('test', val, '', da)
                     } catch {
                         pass = false
                     }
@@ -1415,7 +1421,8 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                     break
                 }
                 case 'runtrigger':{
-                    if(arg.recursiveCount < 10 || trigger.lowLevelAccess){
+                    const maxDepth = trigger.lowLevelAccess ? MAX_LOW_LEVEL_TRIGGER_RECURSION : 10
+                    if(arg.recursiveCount < maxDepth){
                         arg.recursiveCount++
                         const r = await runTrigger(char,'manual',{
                             chat,
@@ -1543,8 +1550,12 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                     }
 
                     const effectValue = risuChatParser(effect.value,{chara:char})
-                    const regex = new RegExp(effect.regex, effect.flags)
-                    const regexResult = regex.exec(effectValue)
+                    let regexResult: (string | undefined)[] | null = null
+                    try {
+                        regexResult = await boundedRegex<(string | undefined)[] | null>('exec', effect.regex, effect.flags, effectValue)
+                    } catch {
+                        regexResult = null
+                    }
                     const result = regexResult !== null
                         ? effect.result.replace(/\$[0-9]+/g, (match) => {
                             const index = Number(match.slice(1))
@@ -1773,19 +1784,30 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                     if(effect.endOfLoop){
                         const indent = effect.indent - 1
                         const originalIndex = index
+                        const totalIterations = (tempVars['totalLoopIterations'] ?? 0) + 1
+                        tempVars['totalLoopIterations'] = totalIterations
+                        if (totalIterations > MAX_V2_LOOP_ITERATIONS) {
+                            clearLocalVarsAtIndent(effect.indent)
+                            break
+                        }
+                        let foundLoop = false
                         for(; index >= 0; index--){
                             const ef = trigger.effect[index] as triggerEffectV2
                             if((ef.type === 'v2Loop' || ef.type === 'v2LoopNTimes') && indent === ef.indent){
-                                
+                                foundLoop = true
                                 if(ef.type === 'v2LoopNTimes'){
                                     let value = ef.valueType === 'value' ? risuChatParser(ef.value,{chara:char}) : getVar(risuChatParser(ef.value,{chara:char}))
                                     let valueNum = Number(value)
-                                    if(Number.isNaN(valueNum)){
+                                    if(!Number.isFinite(valueNum) || valueNum < 0){
                                         valueNum = 0
+                                    } else {
+                                        valueNum = Math.min(Math.floor(valueNum), MAX_V2_LOOP_ITERATIONS)
                                     }
                                     tempVars[index + 'LoopNTimes'] = (tempVars[index + 'LoopNTimes'] ?? 0) + 1
                                     if(tempVars[index + 'LoopNTimes'] >= valueNum){
+                                        tempVars[index + 'LoopNTimes'] = 0
                                         index = originalIndex
+                                        clearLocalVarsAtIndent(effect.indent)
                                     }
                                     else{
                                         break
@@ -1794,6 +1816,9 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
 
                                 break
                             }
+                        }
+                        if (!foundLoop) {
+                            index = originalIndex
                         }
                         
                         //this is for preventing lagging
@@ -1823,7 +1848,8 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                     break
                 }
                 case 'v2RunTrigger':{
-                    if(arg.recursiveCount < 10 || trigger.lowLevelAccess){
+                    const maxDepth = trigger.lowLevelAccess ? MAX_LOW_LEVEL_TRIGGER_RECURSION : 10
+                    if(arg.recursiveCount < maxDepth){
                         arg.recursiveCount++
                         const r = await runTrigger(char,'manual',{
                             chat,
@@ -1974,8 +2000,12 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                     let value = effect.valueType === 'value' ? risuChatParser(effect.value,{chara:char}) : getVar(risuChatParser(effect.value,{chara:char}))
                     let regexValue = effect.regexType === 'value' ? risuChatParser(effect.regex,{chara:char}) : getVar(risuChatParser(effect.regex,{chara:char}))
                     let flagsValue = effect.flagsType === 'value' ? risuChatParser(effect.flags,{chara:char}) : getVar(risuChatParser(effect.flags,{chara:char}))
-                    let regex = new RegExp(regexValue, flagsValue)
-                    let regexResult = regex.exec(value)
+                    let regexResult: (string | undefined)[] | null = null
+                    try {
+                        regexResult = await boundedRegex<(string | undefined)[] | null>('exec', regexValue, flagsValue, value)
+                    } catch {
+                        regexResult = null
+                    }
                     let resultValue = effect.resultType === 'value' ? risuChatParser(effect.result,{chara:char}) : getVar(risuChatParser(effect.result,{chara:char}))
                     
                     let result = ''
@@ -2120,11 +2150,9 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                             const regexMatch = delimiter.match(/^\/(.+)\/([gimuy]*)$/)
                             if (regexMatch) {
                                 const [, pattern, flags] = regexMatch
-                                const regex = new RegExp(pattern, flags)
-                                result = source.split(regex)
+                                result = await boundedRegex<string[]>('split', pattern, flags, source)
                             } else {
-                                const regex = new RegExp(delimiter)
-                                result = source.split(regex)
+                                result = await boundedRegex<string[]>('split', delimiter, '', source)
                             }
                         } catch (error) {
                             result = [source]
@@ -2418,7 +2446,9 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                 }
                 case 'v2Wait':{
                     let value = effect.valueType === 'value' ? Number(risuChatParser(effect.value,{chara:char})) : Number(getVar(risuChatParser(effect.value,{chara:char})))
-                    await sleep(value * 1000)
+                    if (Number.isFinite(value) && value > 0) {
+                        await sleep(Math.min(value, MAX_V2_WAIT_SECONDS) * 1000)
+                    }
                     break
                 }
                 case 'v2GetRequestState':{
@@ -2493,7 +2523,7 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                     }
                     else if(condition === 'regex'){
                         try {
-                            pass = new RegExp(value).test(da)
+                            pass = await boundedRegex<boolean>('test', value, '', da)
                         } catch {
                             pass = false
                         }
@@ -2520,12 +2550,17 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                 case 'v2GetLorebookByName':{
                     char.globalLore = char.globalLore ?? []
                     const name = effect.nameType === 'value' ? risuChatParser(effect.name,{chara:char}) : getVar(risuChatParser(effect.name,{chara:char}))
-                    const regex = new RegExp(name, 'i')
                     const matchingIndices: number[] = []
                     for (let i = 0; i < char.globalLore.length; i++) {
                         const lore = char.globalLore[i]
-                        if (lore && lore.comment !== undefined && regex.test(lore.comment)) {
-                            matchingIndices.push(i)
+                        if (lore && lore.comment !== undefined) {
+                            try {
+                                if (await boundedRegex<boolean>('test', name, 'i', lore.comment)) {
+                                    matchingIndices.push(i)
+                                }
+                            } catch {
+                                break
+                            }
                         }
                     }
                     setVar(risuChatParser(effect.outputVar, {chara:char}), JSON.stringify(matchingIndices))
@@ -2647,8 +2682,7 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                         const value = effect.valueType === 'value' ? risuChatParser(effect.value,{chara:char}) : getVar(risuChatParser(effect.value,{chara:char}))
                         const regexPattern = effect.regexType === 'value' ? risuChatParser(effect.regex,{chara:char}) : getVar(risuChatParser(effect.regex,{chara:char}))
                         const flags = effect.flagsType === 'value' ? risuChatParser(effect.flags,{chara:char}) : getVar(risuChatParser(effect.flags,{chara:char}))
-                        const regex = new RegExp(regexPattern, flags)
-                        const result = regex.test(value)
+                        const result = await boundedRegex<boolean>('test', regexPattern, flags, value)
                         setVar(risuChatParser(effect.outputVar, {chara:char}), result ? '1' : '0')
                     } catch (error) {
                         setVar(risuChatParser(effect.outputVar, {chara:char}), '0')
@@ -2682,9 +2716,10 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                 case 'v2GetDictVar':{
                     try {
                         let varValue = effect.varType === 'value' ? risuChatParser(effect.var,{chara:char}) : getVar(risuChatParser(effect.var,{chara:char}))
-                        let dict = JSON.parse(varValue)
+                        let dict = safeJsonParse(varValue)
                         let key = effect.keyType === 'value' ? risuChatParser(effect.key,{chara:char}) : getVar(risuChatParser(effect.key,{chara:char}))
-                        setVar(risuChatParser(effect.outputVar, {chara:char}), dict[key] ?? 'null')
+                        const validDict = dict && typeof dict === 'object' && !Array.isArray(dict) && !isDangerousObjectKey(key) && Object.hasOwn(dict, key)
+                        setVar(risuChatParser(effect.outputVar, {chara:char}), validDict ? (dict[key] ?? 'null') : 'null')
                     } catch (error) {
                         setVar(risuChatParser(effect.outputVar, {chara:char}), 'null')
                     }
@@ -2695,21 +2730,26 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                         const value = effect.valueType === 'value' ? risuChatParser(effect.value,{chara:char}) : getVar(risuChatParser(effect.value,{chara:char}))
                         const key = effect.keyType === 'value' ? risuChatParser(effect.key,{chara:char}) : getVar(risuChatParser(effect.key,{chara:char}))
                         
-                        if(effect.varType === 'value') {
+                        if(effect.varType === 'value' || isDangerousObjectKey(key)) {
                             break
                         }
                         
                         let varValue = getVar(risuChatParser(effect.var,{chara:char}))
-                        let dict = JSON.parse(varValue)
+                        let dict = safeJsonParse(varValue)
+                        if (!dict || typeof dict !== 'object' || Array.isArray(dict)) {
+                            dict = Object.create(null)
+                        }
                         dict[key] = value
                         setVar(risuChatParser(effect.var, {chara:char}), JSON.stringify(dict))
                     } catch (error) {
                         if(effect.varType === 'var') {
                             const value = effect.valueType === 'value' ? risuChatParser(effect.value,{chara:char}) : getVar(risuChatParser(effect.value,{chara:char}))
                             const key = effect.keyType === 'value' ? risuChatParser(effect.key,{chara:char}) : getVar(risuChatParser(effect.key,{chara:char}))
-                            let dict = {}
-                            dict[key] = value
-                            setVar(risuChatParser(effect.var, {chara:char}), JSON.stringify(dict))
+                            if (!isDangerousObjectKey(key)) {
+                                let dict = Object.create(null)
+                                dict[key] = value
+                                setVar(risuChatParser(effect.var, {chara:char}), JSON.stringify(dict))
+                            }
                         }
                     }
                     break
@@ -2721,8 +2761,11 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                         }
                         
                         let varValue = getVar(risuChatParser(effect.var,{chara:char}))
-                        let dict = JSON.parse(varValue)
+                        let dict = safeJsonParse(varValue)
                         let key = effect.keyType === 'value' ? risuChatParser(effect.key,{chara:char}) : getVar(risuChatParser(effect.key,{chara:char}))
+                        if (isDangerousObjectKey(key) || !dict || typeof dict !== 'object' || Array.isArray(dict)) {
+                            break
+                        }
                         delete dict[key]
                         setVar(risuChatParser(effect.var, {chara:char}), JSON.stringify(dict))
                     } catch (error) {
@@ -2735,9 +2778,10 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                 case 'v2HasDictKey':{
                     try {
                         let varValue = effect.varType === 'value' ? risuChatParser(effect.var,{chara:char}) : getVar(risuChatParser(effect.var,{chara:char}))
-                        let dict = JSON.parse(varValue)
+                        let dict = safeJsonParse(varValue)
                         let key = effect.keyType === 'value' ? risuChatParser(effect.key,{chara:char}) : getVar(risuChatParser(effect.key,{chara:char}))
-                        setVar(risuChatParser(effect.outputVar, {chara:char}), Object.hasOwn(dict, key) ? '1' : '0')
+                        const hasKey = !isDangerousObjectKey(key) && dict && typeof dict === 'object' && !Array.isArray(dict) && Object.hasOwn(dict, key)
+                        setVar(risuChatParser(effect.outputVar, {chara:char}), hasKey ? '1' : '0')
                     } catch (error) {
                         setVar(risuChatParser(effect.outputVar, {chara:char}), '0')
                     }
@@ -2806,29 +2850,7 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                         const replacement = effect.replacementType === 'value' ? risuChatParser(effect.replacement,{chara:char}) : getVar(risuChatParser(effect.replacement,{chara:char}))
                         const flags = effect.flagsType === 'value' ? risuChatParser(effect.flags,{chara:char}) : getVar(risuChatParser(effect.flags,{chara:char}))
                         
-                        const regex = new RegExp(regexPattern, flags)
-                        const result = source.replace(regex, (...args) => {
-                            const match = args[0]
-                            const groups = args.slice(1, -2)
-                            
-                            const targetGroupMatch = resultFormat.match(/^\$(\d+)$/)
-                            if (targetGroupMatch) {
-                                const targetIndex = Number(targetGroupMatch[1])
-                                if (targetIndex === 0) {
-                                    return replacement
-                                } else {
-                                    const targetGroup = groups[targetIndex - 1]
-                                    if (targetGroup) {
-                                        return match.replace(targetGroup, replacement)
-                                    }
-                                }
-                            }
-                            
-                            return resultFormat.replace(/\$[0-9]+/g, (placeholder) => {
-                                const index = Number(placeholder.slice(1))
-                                return index === 0 ? match : (groups[index - 1] || '')
-                            }).replace(/\$&/g, match).replace(/\$\$/g, '$')
-                        })
+                        const result = await boundedRegex<string>('replaceFormat', regexPattern, flags, source, replacement, resultFormat)
                         setVar(risuChatParser(effect.outputVar, {chara:char}), result)
                     } catch (error) {
                         const source = effect.sourceType === 'value' ? risuChatParser(effect.source,{chara:char}) : getVar(risuChatParser(effect.source,{chara:char}))

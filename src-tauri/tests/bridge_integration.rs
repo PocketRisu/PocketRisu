@@ -1890,6 +1890,28 @@ async fn isolates_loopback_ports_and_emits_csp_nonce_and_asset_etag() {
         .unwrap();
     assert_eq!(cached_resp.status(), StatusCode::NOT_MODIFIED);
 
+    // Main app HTML emits the baseline anti-framing / base-uri / object CSP.
+    let index_resp = client
+        .get(format!("{}/", bridge.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(index_resp.status(), StatusCode::OK);
+    let app_csp = index_resp
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_eq!(
+        app_csp,
+        "object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    );
+    assert_eq!(
+        index_resp.headers().get(header::X_FRAME_OPTIONS).unwrap(),
+        "DENY"
+    );
+
     // Control setup page emits a fresh per-request CSP nonce matching the inline script.
     let setup_resp = client
         .get(format!("{}/__desktop/setup", bridge.control_base_url))
@@ -2097,6 +2119,18 @@ async fn hardens_prefix_escape_origin_mutations_canonical_index_delete_framing_r
             }),
         )
         .route(
+            "/api/echo-headers",
+            get(|headers: HeaderMap| async move {
+                let mut map = serde_json::Map::new();
+                for (k, v) in headers.iter() {
+                    if let Ok(s) = v.to_str() {
+                        map.insert(k.as_str().to_ascii_lowercase(), json!(s));
+                    }
+                }
+                Json(Value::Object(map))
+            }),
+        )
+        .route(
             "/api/redirect-unspecified",
             get(|| async {
                 Response::builder()
@@ -2275,7 +2309,19 @@ async fn hardens_prefix_escape_origin_mutations_canonical_index_delete_framing_r
     let staged_json: Value = staged_res.json().await.unwrap();
     let staged_url = staged_json["url"].as_str().unwrap();
     let staged_dir = config_dir.path().join(".staged-downloads");
-    assert_eq!(fs::read_dir(&staged_dir).unwrap().count(), 1);
+    let staged_entries: Vec<_> = fs::read_dir(&staged_dir)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(staged_entries.len(), 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = fs::metadata(&staged_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "staged download dir must be 0700, got {dir_mode:o}");
+        let file_mode = fs::metadata(staged_entries[0].path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "staged download file must be 0600, got {file_mode:o}");
+    }
     let fetched = client
         .get(format!("{}{}", bridge.base_url, staged_url))
         .send()
@@ -2285,6 +2331,21 @@ async fn hardens_prefix_escape_origin_mutations_canonical_index_delete_framing_r
     assert_eq!(fetched.bytes().await.unwrap().len(), 4096);
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert_eq!(fs::read_dir(&staged_dir).unwrap().count(), 0);
+
+    // Bridge must never leak x-desktop-token to upstream backends.
+    let echo_headers_res: Value = client
+        .get(format!("{}/api/echo-headers", bridge.base_url))
+        .header(DESKTOP_TOKEN_HEADER, &bridge.desktop_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        echo_headers_res.get(DESKTOP_TOKEN_HEADER).is_none(),
+        "x-desktop-token must be stripped before forwarding to upstream: {echo_headers_res}"
+    );
 
     // Concurrent switches must leave active_base_url, status targetOrigin, and addr_file consistent
     let sw1 = client

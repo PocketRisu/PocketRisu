@@ -46,6 +46,7 @@ const MAX_PERSISTED_SESSIONS: usize = 256;
 impl SessionStore {
     pub fn open(path: PathBuf) -> Arc<Self> {
         let now = now_ms();
+        crate::db::ensure_private_file(&path);
         let sessions = std::fs::read_to_string(&path)
             .ok()
             .and_then(|s| serde_json::from_str::<Vec<(String, u64)>>(&s).ok())
@@ -613,6 +614,8 @@ impl AppState {
         crate::db::ensure_private_dir(&model_dir);
         // server.cjs 1706-1708: with no client password, mint a one-time setup
         // code (32 random bytes hex) valid for 15 minutes and announce it.
+        crate::db::ensure_private_file(&save_dir.join("__password"));
+        crate::db::ensure_private_file(&save_dir.join("__jwt_secret"));
         let client_password = db
             .kv_get("clientPassword")
             .and_then(|v| String::from_utf8(v).ok())

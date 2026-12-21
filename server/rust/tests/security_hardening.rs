@@ -1422,7 +1422,7 @@ async fn backup_path_confinement_allowed_roots_and_symlink_guards() {
                 .await
                 .unwrap()
                 .status(),
-            StatusCode::BAD_REQUEST
+            StatusCode::NOT_FOUND
         );
         assert_eq!(
             client
@@ -1434,7 +1434,7 @@ async fn backup_path_confinement_allowed_roots_and_symlink_guards() {
                 .await
                 .unwrap()
                 .status(),
-            StatusCode::BAD_REQUEST
+            StatusCode::NOT_FOUND
         );
         assert_eq!(
             client
@@ -1447,7 +1447,7 @@ async fn backup_path_confinement_allowed_roots_and_symlink_guards() {
                 .await
                 .unwrap()
                 .status(),
-            StatusCode::BAD_REQUEST
+            StatusCode::NOT_FOUND
         );
         assert_eq!(std::fs::read(&outside_secret).unwrap(), b"secret-do-not-leak");
     }

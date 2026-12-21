@@ -473,3 +473,119 @@ test('setFullChat does not reuse a message already claimed by chatId for a posit
     { role: 'user', data: 'moved', chatId: 'id-1', time: 1 },
   ])
 })
+
+test('sensitive chat and persona reads require a valid active access key', async () => {
+  const result = await runScripted(
+    `
+      local initChat = getFullChat('')
+      local initName = getPersonaName('')
+      local initDesc = getPersonaDescription('')
+      listenEdit('editDisplay', function(id, value)
+        local forged = getFullChat('wrong-id')
+        local valid = getFullChat(id)
+        return tostring(#initChat) .. ':' .. initName .. ':' .. initDesc .. ':' .. tostring(#forged) .. ':' .. tostring(#valid) .. ':' .. tostring(debug == nil)
+      end)
+    `,
+    {
+      char: {} as never,
+      chat: { message: [{ role: 'user', data: 'secret', chatId: 'c1', time: 1 }] } as never,
+      data: 'msg',
+      mode: 'editDisplay',
+    }
+  )
+  expect(result.res).toBe('0:::0:1:true')
+})
+
+test('aborts runaway Lua initialization instead of hanging indefinitely', async () => {
+  await expect(
+    runScripted('while true do end', {
+      char: {} as never,
+      chat: { message: [] } as never,
+      mode: 'editDisplay',
+    })
+  ).rejects.toThrow(/timeout/i)
+})
+
+test('strips unsafe Lua standard libraries while preserving safe os time functions', async () => {
+  const result = await runScripted(
+    `
+      function onStart(id)
+        return {
+          ioNil = io == nil,
+          dofileNil = dofile == nil,
+          loadfileNil = loadfile == nil,
+          loadlibNil = package.loadlib == nil,
+          debugNil = debug == nil and package.loaded.debug == nil,
+          osExecNil = os.execute == nil,
+          osExitNil = os.exit == nil,
+          osGetenvNil = os.getenv == nil,
+          osRemoveNil = os.remove == nil,
+          osTimeOk = type(os.time()) == 'number',
+          jsonOk = json.decode('{"a":1}').a == 1,
+        }
+      end
+    `,
+    {
+      char: {} as never,
+      chat: { message: [] } as never,
+      mode: 'start',
+    }
+  )
+
+  expect(result.res).toEqual({
+    ioNil: true,
+    dofileNil: true,
+    loadfileNil: true,
+    loadlibNil: true,
+    debugNil: true,
+    osExecNil: true,
+    osExitNil: true,
+    osGetenvNil: true,
+    osRemoveNil: true,
+    osTimeOk: true,
+    jsonOk: true,
+  })
+})
+
+test('requires a valid active access key for getCharacterImage and getPersonaImage', async () => {
+  const { readImage } = await import('../globalApi.svelte')
+  const { getUserIcon } = await import('../util')
+  vi.mocked(readImage).mockClear()
+  vi.mocked(getUserIcon).mockReturnValue('persona.png')
+
+  const result = await runScripted(
+    `
+      onStart = async(function(id)
+        local badChar = getCharacterImage('wrong-id')
+        local badPersona = getPersonaImage('')
+        return badChar .. '|' .. badPersona
+      end)
+    `,
+    {
+      char: { type: 'character', image: 'char.png' } as never,
+      chat: { message: [] } as never,
+      mode: 'start',
+    }
+  )
+
+  expect(result.res).toBe('|')
+  expect(readImage).not.toHaveBeenCalled()
+})
+
+test('aborts runaway Lua handlers in non-editDisplay modes via functionTimeout', async () => {
+  const started = Date.now()
+  const result = await runScripted(
+    `
+      function onStart(id)
+        while true do end
+      end
+    `,
+    {
+      char: {} as never,
+      chat: { message: [] } as never,
+      mode: 'start',
+    }
+  )
+  expect(Date.now() - started).toBeLessThan(10_000)
+  expect(result.res).toBeUndefined()
+}, 12_000)

@@ -709,12 +709,19 @@ pub async fn export_backup_route(State(state): State<Arc<AppState>>, headers: He
     let cookie_ok = crate::auth::parse_session_cookie(&headers)
         .map(|token| {
             let now = now_ms();
-            state.sessions.blocking_entries().into_iter().any(|s| s.token == token && s.expires_at > now)
+            state
+                .sessions
+                .blocking_entries()
+                .into_iter()
+                .any(|s| crate::auth::timing_safe_string_equal(&s.token, &token) && s.expires_at > now)
         })
         .unwrap_or(false);
     if let Err(err) = ok {
         if !cookie_ok {
             return err.into_response();
+        }
+        if !crate::auth::is_same_host_browser_request(&headers, headers.get("host").and_then(|v| v.to_str().ok())) {
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": "Cross-origin request rejected" }))).into_response();
         }
     }
     if let Some(resp) = crate::routes::import_gate_pub(&state) {
@@ -797,6 +804,7 @@ pub async fn export_backup_route(State(state): State<Arc<AppState>>, headers: He
     });
     let mut res = Response::new(Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)));
     res.headers_mut().insert("content-type", HeaderValue::from_static("application/octet-stream"));
+    res.headers_mut().insert("cache-control", HeaderValue::from_static("private, no-store"));
     res.headers_mut().insert(
         "content-disposition",
         HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")).unwrap(),
@@ -979,6 +987,16 @@ pub async fn import_backup_from_source_with_options(
         let pre_import_snapshot = state_worker.db.create_backup_and_rotate(true).ok().flatten();
         state_worker.db.set_pre_import_snapshot(pre_import_snapshot);
         let _ = std::fs::create_dir_all(&inlay_dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&staging_root);
+            let _ = std::fs::set_permissions(&staging_root, std::fs::Permissions::from_mode(0o700));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::create_dir_all(&staging_root);
+        }
         let old_inlay_ids: Vec<String> = inlay::list_inlay_files(&inlay_dir).into_iter().map(|f| f.id).collect();
 
         let mut encrypted_marker = false;
@@ -1598,6 +1616,10 @@ mod tests {
         assert!(resolve_backup_storage_key("inlay_info/../evil").is_err());
         assert!(resolve_backup_storage_key("../evil").is_err());
         assert!(resolve_backup_storage_key("inlay/a/b").is_err());
+        assert!(resolve_backup_storage_key("assets/../evil.png").is_err());
+        assert!(resolve_backup_storage_key("assets/sub/pic.png").is_err());
+        assert!(resolve_backup_storage_key("inlay_meta/../evil").is_err());
+        assert!(resolve_backup_storage_key("inlay_thumb/a\\b").is_err());
         let long_utf8 = "가".repeat(400);
         assert!(resolve_backup_storage_key(&long_utf8).is_err());
     }

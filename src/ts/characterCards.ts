@@ -20,6 +20,7 @@ import { exportModuleLegacy, readModule, type RisuModule } from "./process/modul
 import { filterBlockedRealmCards, isRealmCreatorBlocked } from "./realmBlocking"
 import { cardDownloadName } from "./cardExport"
 import { normalizeOnboarding } from "./onboarding"
+import { isDangerousObjectKey, safeJsonParse } from "./process/importSanitize"
 
 
 const EXTERNAL_HUB_URL = 'https://sv.risuai.xyz';
@@ -64,7 +65,7 @@ export async function importCharacterProcess<T extends boolean = false>(f:{
             return null
         }
         const data = f.data instanceof Uint8Array ? f.data : new Uint8Array(await f.data.arrayBuffer())
-        const da = JSON.parse(Buffer.from(data).toString('utf-8'))
+        const da = safeJsonParse(Buffer.from(data).toString('utf-8'))
         if(await importCharacterCardSpec(da)){
             let db = getDatabase()
             return db.characters.length - 1 as any
@@ -99,7 +100,7 @@ export async function importCharacterProcess<T extends boolean = false>(f:{
             alertError(language.errors.noData)
             return
         }
-        const card:CharacterCardV3 = JSON.parse(cardData)
+        const card:CharacterCardV3 = safeJsonParse(cardData)
         if(card.spec !== 'chara_card_v3'){
             alertError(language.errors.noData)
             return
@@ -174,7 +175,9 @@ export async function importCharacterProcess<T extends boolean = false>(f:{
     const readGenerator = PngChunk.readGenerator(f.data, {
         returnTrimed: true
     })
-    const assets:{[key:string]:string} = {}
+    const MAX_PNG_CARD_CHUNK_CHARS = 5 * 1024 * 1024
+    const MAX_PNG_EXT_ASSETS = 1024
+    const assets:{[key:string]:string} = Object.create(null)
     let queueFetch:Promise<Response>[] = []
     let queueFetchKey:string[] = []
     let queueFetchData:Buffer[] = []
@@ -188,19 +191,25 @@ export async function importCharacterProcess<T extends boolean = false>(f:{
         }
         if(chunk.key === 'chara'){
             //For memory reason, limit to 5MB
-            if(readedChara.length < 5 * 1024 * 1024){
+            if(chunk.value.length <= MAX_PNG_CARD_CHUNK_CHARS){
                 readedChara = chunk.value
             }
             continue
         }
         if(chunk.key === 'ccv3'){
-            if(readedCCv3.length < 5 * 1024 * 1024){
+            if(chunk.value.length <= MAX_PNG_CARD_CHUNK_CHARS){
                 readedCCv3 = chunk.value
             }
             continue
         }
         if(chunk.key.startsWith('chara-ext-asset_')){
+            if(readedPngChunks >= MAX_PNG_EXT_ASSETS){
+                throw new Error('PNG character card contains too many asset chunks')
+            }
             const assetIndex = chunk.key.replace('chara-ext-asset_:', '').replace('chara-ext-asset_', '')
+            if(!assetIndex || isDangerousObjectKey(assetIndex)){
+                continue
+            }
             const assetData = Buffer.from(chunk.value, 'base64')
             if(pngChunks === 0){
                 alertWait('Loading... (Loaded ' + readedPngChunks + ' Assets)')
@@ -290,7 +299,7 @@ export async function importCharacterProcess<T extends boolean = false>(f:{
                 alertError(language.errors.noData)
                 return
             }
-            const metaData:RccCardMetaData = JSON.parse(Buffer.from(parts[4], 'base64').toString('utf-8'))
+            const metaData:RccCardMetaData = safeJsonParse(Buffer.from(parts[4], 'base64').toString('utf-8'))
             if(metaData.usePassword){
                 const password = await alertInput(language.inputCardPassword, undefined, undefined, { hideText: true })
                 if(!password){
@@ -299,7 +308,7 @@ export async function importCharacterProcess<T extends boolean = false>(f:{
                 else{
                     try {
                         const decrypted = await decryptBuffer(encrypted, password)         
-                        const charaData:CharacterCardV2Risu = JSON.parse(Buffer.from(decrypted).toString('utf-8'))
+                        const charaData:CharacterCardV2Risu = safeJsonParse(Buffer.from(decrypted).toString('utf-8'))
                         if(await importCharacterCardSpec(charaData, img, "normal", assets)){
                             let db = getDatabase()
                             return db.characters.length - 1
@@ -316,7 +325,7 @@ export async function importCharacterProcess<T extends boolean = false>(f:{
             else{
                 const decrypted = await decryptBuffer(encrypted, 'RISU_NONE')
                 try {
-                    const charaData:CharacterCardV2Risu = JSON.parse(Buffer.from(decrypted).toString('utf-8'))
+                    const charaData:CharacterCardV2Risu = safeJsonParse(Buffer.from(decrypted).toString('utf-8'))
                     if(await importCharacterCardSpec(charaData, img, "normal", assets)){
                         let db = getDatabase()
                         return db.characters.length - 1
@@ -329,14 +338,14 @@ export async function importCharacterProcess<T extends boolean = false>(f:{
 
         }
     }
-    const parsed = JSON.parse(Buffer.from(readedChara, 'base64').toString('utf-8'))
+    const parsed = safeJsonParse(Buffer.from(readedChara, 'base64').toString('utf-8'))
     //fix readedChara version pointing number instead of string because of previous version
     if(typeof (parsed as CharacterCardV2Risu)?.data?.character_version === 'number'){
         (parsed as CharacterCardV2Risu).data.character_version = (parsed as CharacterCardV2Risu).data.character_version.toString()
     }
 
     if(parsed.spec !== 'chara_card_v2' && parsed.spec !== 'chara_card_v3'){
-        const charaData:OldTavernChar = JSON.parse(Buffer.from(readedChara, 'base64').toString('utf-8'))
+        const charaData:OldTavernChar = safeJsonParse(Buffer.from(readedChara, 'base64').toString('utf-8'))
         const imgp = await saveAsset(img)
         db.characters.push(convertOffSpecCards(charaData, imgp))
         setDatabaseLite(db)
@@ -474,7 +483,7 @@ export async function characterURLImport() {
         const url = hash.replace('#import=', '')
         try {
             const parsed = new URL(url)
-            const hostname = parsed.hostname.toLowerCase()
+            const hostname = parsed.hostname.toLowerCase().replace(/\.$/, '')
             const isDisallowedHost = parsed.origin === location.origin
                 || hostname === 'localhost'
                 || hostname.endsWith('.localhost')
@@ -482,6 +491,8 @@ export async function characterURLImport() {
                 || hostname === '0.0.0.0'
                 || hostname === '[::1]'
                 || hostname === '[::]'
+                || hostname.startsWith('[::ffff:127.')
+                || hostname === '[::ffff:0.0.0.0]'
             if(parsed.protocol !== 'https:' || isDisallowedHost){
                 notifyError(language.errors.noData)
                 return null
@@ -511,7 +522,7 @@ export async function characterURLImport() {
         const data = hash.replace('#import_module=', '')
         let importData: any
         try {
-            importData = JSON.parse(Buffer.from(decodeURIComponent(data), 'base64').toString('utf-8'))
+            importData = safeJsonParse(Buffer.from(decodeURIComponent(data), 'base64').toString('utf-8'))
         } catch {
             notifyError(language.errors.noData)
             return null
@@ -528,6 +539,7 @@ export async function characterURLImport() {
         }
         importData.id = v4()
         delete importData.mcp
+        delete importData.assetManifest
 
         const confImport = await alertConfirm(`Import module "${importData.name.trim()}"?`)
         if(!confImport){
@@ -585,6 +597,9 @@ export async function characterURLImport() {
         }
         const module = new Uint8Array(await data.arrayBuffer())
         const md = await readModule(Buffer.from(module))
+        if(!md){
+            return
+        }
         md.id = v4()
         const db = getDatabase()
         db.modules.push(md)

@@ -52,6 +52,7 @@ function createPatchHashCache(calculateHash) {
 
         const valueHashes = new Map();
         for (const key in database) {
+            if (!Object.prototype.hasOwnProperty.call(database, key)) continue;
             valueHashes.set(key, calculateHash(database[key]));
         }
         return { valueHashes, fullHash: null };
@@ -74,6 +75,7 @@ function createPatchHashCache(calculateHash) {
 
         let rootHash = SEED_OBJECT;
         for (const key in database) {
+            if (!Object.prototype.hasOwnProperty.call(database, key)) continue;
             let valueHash = state.valueHashes.get(key);
             if (valueHash === undefined && !state.valueHashes.has(key)) {
                 valueHash = calculateHash(database[key]);
@@ -96,12 +98,22 @@ function createPatchHashCache(calculateHash) {
         if (!isObjectRoot(database)) return out;
         const state = getState(database);
         for (const key in database) {
+            if (!Object.prototype.hasOwnProperty.call(database, key)) continue;
             let valueHash = state.valueHashes.get(key);
             if (valueHash === undefined && !state.valueHashes.has(key)) {
                 valueHash = calculateHash(database[key]);
                 state.valueHashes.set(key, valueHash);
             }
-            out[key] = valueHash;
+            if (key === '__proto__') {
+                Object.defineProperty(out, key, {
+                    value: valueHash,
+                    enumerable: true,
+                    writable: true,
+                    configurable: true,
+                });
+            } else {
+                out[key] = valueHash;
+            }
         }
         return out;
     }

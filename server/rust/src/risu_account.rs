@@ -765,7 +765,7 @@ impl RisuAccountImport {
         if let Some(declared) = declared {
             let declared = declared.max(0.0) as u64;
             let staged = self.downloaded_bytes.load(Ordering::Relaxed);
-            if declared > MAX_RESPONSE_BYTES || staged + declared > MAX_STAGED_BYTES {
+            if declared > MAX_RESPONSE_BYTES || staged.saturating_add(declared) > MAX_STAGED_BYTES {
                 drop(resp);
                 return Err(AccountError::new("Account response exceeds size limit", "ACCOUNT_RESPONSE_TOO_LARGE", 413));
             }
@@ -2183,7 +2183,10 @@ mod tests {
         let leftovers: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.ends_with(".tmp") || name.contains(".tmp.")
+            })
             .collect();
         assert!(leftovers.is_empty(), "write_file_atomic error must remove .tmp file");
 

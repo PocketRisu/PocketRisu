@@ -48,7 +48,7 @@ vi.mock('./protonDriveClient', () => ({
     }),
 }))
 
-const { findProtonLink, isProtonImportable, importProtonFile, anySignal, openProtonShare } = await import('./protonImport')
+const { findProtonLink, isProtonImportable, importProtonFile, anySignal, openProtonShare, MAX_PROTON_IMPORT_BYTES } = await import('./protonImport')
 
 const bytes = (text: string) => new TextEncoder().encode(text)
 
@@ -231,5 +231,18 @@ describe('opened share', () => {
         }
         const entries = await (await open()).list('root')
         expect(entries.map((e) => e.name)).toEqual(['Unknown name', 'v1.10.risum'])
+    })
+
+    it('rejects oversized entry metadata, claimed sizes, and streamed payloads', async () => {
+        const opened = await open()
+        await expect(opened.download({ ...file, size: MAX_PROTON_IMPORT_BYTES + 1 })).rejects.toThrow('size limit')
+
+        claimedSize = MAX_PROTON_IMPORT_BYTES + 1
+        await expect(opened.download(file)).rejects.toThrow('size limit')
+
+        claimedSize = 1024
+        const tenMiB = new Uint8Array(10 * 1024 * 1024)
+        blocks = Array.from({ length: 11 }, () => tenMiB)
+        await expect(opened.download(file)).rejects.toThrow('size limit')
     })
 })

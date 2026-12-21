@@ -18,6 +18,11 @@ if (!process.env.SQLITE_TMPDIR) {
     process.env.SQLITE_TMPDIR = saveDir;
 }
 const db = new Database(dbPath);
+if (process.platform !== 'win32') {
+    for (const p of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+        try { if (fs.existsSync(p) && !fs.lstatSync(p).isSymbolicLink()) fs.chmodSync(p, 0o600); } catch {}
+    }
+}
 
 // WAL mode: better concurrent read performance, single-writer
 db.pragma('journal_mode = WAL');
@@ -40,6 +45,11 @@ db.exec(`
     updated_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER) * 1000)
   )
 `);
+if (process.platform !== 'win32') {
+    for (const p of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+        try { if (fs.existsSync(p) && !fs.lstatSync(p).isSymbolicLink()) fs.chmodSync(p, 0o600); } catch {}
+    }
+}
 
 // Entity tables (characters, chats, settings, presets, modules) were used in
 // a previous version. The tables are no longer created or used, but existing
@@ -54,7 +64,8 @@ function migrateFromSaveDir() {
     if (!fs.existsSync(savePath)) return;
     if (fs.existsSync(migrationMarker)) return;
 
-    const hexRegex = /^[0-9a-fA-F]+$/;
+    const hexRegex = /^(?:[0-9a-fA-F]{2})+$/;
+    const skipPrefixes = ['config/', 'plugin-storage-snapshot/', 'plugin-storage-blob/', '__import_stage/'];
     let files;
     try {
         files = fs.readdirSync(savePath, { withFileTypes: true });
@@ -81,6 +92,7 @@ function migrateFromSaveDir() {
                 console.log(`[DB] Migrating... ${i + 1}/${hexFiles.length}`);
             }
             const key = Buffer.from(hexFiles[i], 'hex').toString('utf-8');
+            if (skipPrefixes.some((p) => key.startsWith(p))) continue;
             const value = fs.readFileSync(path.join(savePath, hexFiles[i]));
             // Route the DB blob through chunking so an oversized legacy
             // database.bin migrates instead of hitting the BLOB bind limit,
@@ -210,8 +222,11 @@ function kvListWithSizes(prefix) {
     return rows.map(r => ({ key: r.key, size: r.size }));
 }
 
+const ALLOWED_WAL_MODES = new Set(['PASSIVE', 'FULL', 'RESTART', 'TRUNCATE']);
+
 function checkpointWal(mode = 'TRUNCATE') {
-    return db.pragma(`wal_checkpoint(${mode})`);
+    const safeMode = ALLOWED_WAL_MODES.has(mode) ? mode : 'TRUNCATE';
+    return db.pragma(`wal_checkpoint(${safeMode})`);
 }
 
 // Reclaim chunks no longer referenced by any manifest (live blob + snapshots).

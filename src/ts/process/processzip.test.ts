@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { unzipSync, zipSync } from 'fflate'
+import { Zip, ZipPassThrough, unzipSync, zipSync } from 'fflate'
 
 vi.mock('../globalApi.svelte', () => {
     class AppendableBuffer {
@@ -83,6 +83,39 @@ describe('bounded archive import', () => {
         controller.abort()
         await expect(parsing).rejects.toMatchObject({ name: 'AbortError' })
         expect(cancelled).toBe(true)
+    })
+
+    it('rejects path traversal, high-ratio zip bombs, and excessive entry counts', async () => {
+        const traversal = zipSync({ '../escape.txt': new Uint8Array([1]) })
+        await expect(unzipImportArchive(traversal)).rejects.toThrow('invalid entries')
+        await expect(new CharXImporter().parse(traversal)).rejects.toThrow('invalid entries')
+
+        const bomb = zipSync({ 'bomb.bin': new Uint8Array(2 * 1024 * 1024) }, { level: 9 })
+        await expect(unzipImportArchive(bomb)).rejects.toThrow('size limit')
+        await expect(new CharXImporter().parse(bomb)).rejects.toThrow('size limit')
+
+        const many: Record<string, Uint8Array> = {}
+        for (let i = 0; i < 1025; i++) many[`f${i}.txt`] = new Uint8Array(0)
+        await expect(unzipImportArchive(zipSync(many, { level: 0 }))).rejects.toThrow('too many')
+    })
+
+    it('uses null-prototype maps and rejects prototype-pollution entry names', async () => {
+        const importer = new CharXImporter()
+        expect(Object.getPrototypeOf(importer.assets)).toBeNull()
+
+        const chunks: Uint8Array[] = []
+        const zip = new Zip((err, data) => { if (!err && data) chunks.push(data) })
+        const entry = new ZipPassThrough('__proto__')
+        zip.add(entry)
+        entry.push(new Uint8Array([1, 2, 3]), true)
+        zip.end()
+        const protoZip = new Uint8Array(chunks.reduce((acc, c) => acc + c.length, 0))
+        let off = 0
+        for (const c of chunks) { protoZip.set(c, off); off += c.length }
+        await expect(importer.parse(protoZip)).rejects.toThrow('invalid entries')
+
+        const nestedZip = zipSync({ 'assets/constructor/a.png': new Uint8Array([1, 2, 3]) })
+        await expect(new CharXImporter().parse(nestedZip)).rejects.toThrow('invalid entries')
     })
 })
 

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { createRequire } from 'node:module'
+import zlib from 'node:zlib'
 import * as fflate from 'fflate'
 
 const require = createRequire(import.meta.url)
@@ -65,5 +66,13 @@ describe('RisuSave gzip decoding', () => {
 
         expect(unhandled).toEqual([])
         expect(error).toBeInstanceOf(Error)
+    })
+
+    it('rejects compressed saves whose expanded size exceeds the 256 MiB ceiling', async () => {
+        const tenMiB = Buffer.alloc(10 * 1024 * 1024)
+        const compressedBlock = zlib.gzipSync(tenMiB, { level: 1 })
+        const blocks = Array.from({ length: 27 }, (_, i) => block(utils.RisuSaveType.OTHER, `pad-${i}`, compressedBlock))
+        const save = Buffer.concat([MAGIC_RISUSAVE, ...blocks])
+        await expect(utils.decodeRisuSave(save)).rejects.toMatchObject({ code: 'ERR_BUFFER_TOO_LARGE' })
     })
 })

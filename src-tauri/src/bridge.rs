@@ -54,6 +54,9 @@ const SMALL_PROXY_BODY_LIMIT: u64 = 64 * 1024;
 const WS_RELAY_SEND_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_RELAY_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 
+const APP_DOCUMENT_BASELINE_CSP: &str =
+    "object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+
 fn setup_page_csp(nonce: &str) -> String {
     format!(
         "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
@@ -1706,6 +1709,44 @@ struct DownloadStreamState {
     _cleanup: Option<StagedPathGuard>,
 }
 
+async fn ensure_private_staged_dir(staged_dir: &Path) -> std::io::Result<()> {
+    let dir = staged_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(&dir)?;
+            let meta = std::fs::symlink_metadata(&dir)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "staged download directory is not a regular directory",
+                ));
+            }
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(&dir)
+        }
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+async fn create_private_staged_file(path: &Path) -> std::io::Result<tokio::fs::File> {
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+    }
+    opts.open(path).await
+}
+
 async fn handle_stage_client_download(state: ListenerState, req: Request) -> Response {
     if let Err(resp) =
         verify_same_origin_headers(req.headers(), state.listen_port, "client download")
@@ -1737,25 +1778,15 @@ async fn handle_stage_client_download(state: ListenerState, req: Request) -> Res
 
     let id = Uuid::new_v4().simple().to_string();
     let staged_dir = state.core.staged_dir.clone();
-    if tokio::fs::create_dir_all(&staged_dir).await.is_err() {
+    if ensure_private_staged_dir(&staged_dir).await.is_err() {
         return json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Failed to create download staging directory",
         );
     }
-    // Staged exports (backups, cards, presets) are owner-only.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(&staged_dir, std::fs::Permissions::from_mode(0o700)).await;
-    }
     let file_path = staged_dir.join(&id);
     let mut temp_guard = StagedPathGuard::acquire(&state.core, file_path.clone());
-    let mut open_opts = tokio::fs::OpenOptions::new();
-    open_opts.write(true).create_new(true);
-    #[cfg(unix)]
-    open_opts.mode(0o600);
-    let mut file = match open_opts.open(&file_path).await {
+    let mut file = match create_private_staged_file(&file_path).await {
         Ok(f) => f,
         Err(_) => {
             return json_error(
@@ -2715,7 +2746,10 @@ async fn proxy_http_request(
     let mut combined_cookies: Vec<String> = Vec::new();
     for (name, value) in &parts.headers {
         let lower_name = name.as_str().to_ascii_lowercase();
-        if is_hop_by_hop_header(name) || req_conn_tokens.contains(&lower_name) {
+        if is_hop_by_hop_header(name)
+            || req_conn_tokens.contains(&lower_name)
+            || lower_name == DESKTOP_TOKEN_HEADER
+        {
             continue;
         }
         if is_get_or_head && name == header::CONTENT_LENGTH {
@@ -3099,6 +3133,8 @@ async fn serve_vite_injected_html(
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::REFERRER_POLICY, "same-origin")
+        .header(header::X_FRAME_OPTIONS, "DENY")
+        .header(header::CONTENT_SECURITY_POLICY, APP_DOCUMENT_BASELINE_CSP)
         .header(header::CONTENT_LENGTH, bytes.len())
         .body(if is_head {
             Body::empty()
@@ -3227,6 +3263,8 @@ fn build_static_asset_response(
             .header(header::CACHE_CONTROL, cache_control)
             .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
             .header(header::REFERRER_POLICY, "same-origin")
+            .header(header::X_FRAME_OPTIONS, "DENY")
+            .header(header::CONTENT_SECURITY_POLICY, APP_DOCUMENT_BASELINE_CSP)
             .header(header::CONTENT_LENGTH, final_bytes.len())
             .body(if is_head {
                 Body::empty()
@@ -3462,6 +3500,25 @@ mod tests {
         assert!(normalize_asset_path("/assets/bad%00name.js").is_none());
         assert!(normalize_asset_path("/assets/bad%5cname.js").is_none());
         assert!(normalize_asset_path("/assets/%ZZbad.js").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_safe_file_rejects_symlink_escaping_asset_root() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, b"top-secret").unwrap();
+        let ok_file = root.path().join("index.html");
+        std::fs::write(&ok_file, b"<html>ok</html>").unwrap();
+
+        let escape_link = root.path().join("leak.txt");
+        symlink(&secret, &escape_link).unwrap();
+
+        assert!(resolve_safe_file(root.path(), "index.html").is_some());
+        assert!(resolve_safe_file(root.path(), "leak.txt").is_none());
     }
 
     #[test]
@@ -3746,6 +3803,31 @@ mod tests {
                 "expected WS subpath escape to be rejected: {bad_ws}"
             );
         }
+    }
+
+    #[test]
+    fn external_redirect_guard_blocks_loopback_unspecified_and_mapped_aliases() {
+        for disallowed in [
+            "http://127.0.0.1:18000/setup",
+            "http://[::1]:18000/setup",
+            "http://0.0.0.0:18000/setup",
+            "http://[::]:18000/setup",
+            "http://[::ffff:127.0.0.1]:18000/setup",
+            "http://[::ffff:0.0.0.0]:18000/setup",
+            "http://localhost:18000/setup",
+            "http://localhost.:18000/setup",
+            "http://sub.localhost:18000/setup",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+        ] {
+            let parsed = Url::parse(disallowed).unwrap();
+            assert!(
+                is_disallowed_external_redirect(&parsed),
+                "expected disallowed external redirect: {disallowed}"
+            );
+        }
+        let allowed = Url::parse("https://example.com/callback").unwrap();
+        assert!(!is_disallowed_external_redirect(&allowed));
     }
 
     #[tokio::test]

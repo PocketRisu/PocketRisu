@@ -6,6 +6,9 @@ const zlib = require('zlib');
 const MANIFEST_FORMAT_VERSION = 1;
 const OWNER_KINDS = new Set(['module', 'character', 'persona-module']);
 const DEFAULT_CACHE_BYTES = 64 * 1024 * 1024;
+const MAX_RAW_BYTES = 256 * 1024 * 1024;
+const MAX_FUZZY_DISTANCE = 64;
+const MAX_FUZZY_NAME_CHARS = 512;
 // Mirrors the client parser default (`data.assetMaxDifference ??= 4` in
 // src/ts/storage/database.svelte.ts). Callers wiring the user setting through
 // should pass it as { maxDistance } to resolveNames.
@@ -63,8 +66,11 @@ function encodeItems(items) {
     return { raw, payload, hash };
 }
 
-function decodeItems(payload, expectedHash) {
-    const raw = zlib.inflateRawSync(payload);
+function decodeItems(payload, expectedHash, maxOutputLength = MAX_RAW_BYTES) {
+    const bound = Number.isFinite(maxOutputLength) && maxOutputLength > 0
+        ? Math.min(Math.trunc(maxOutputLength), MAX_RAW_BYTES)
+        : MAX_RAW_BYTES;
+    const raw = zlib.inflateRawSync(payload, { maxOutputLength: bound });
     const hash = crypto.createHash('sha256').update(raw).digest('hex');
     if (expectedHash && hash !== expectedHash) {
         throw new Error(`Asset manifest checksum mismatch: expected ${expectedHash}, got ${hash}`);
@@ -89,28 +95,55 @@ function decodeAndValidateRow(row) {
     if (row.manifest_id !== expectedId) {
         throw new Error(`Asset manifest identity mismatch: ${row.manifest_id}`);
     }
-    const decoded = decodeItems(row.payload, row.content_hash);
+    if (!Number.isInteger(row.raw_bytes) || row.raw_bytes < 2 || row.raw_bytes > MAX_RAW_BYTES) {
+        throw new Error(`Asset manifest metadata mismatch: ${row.manifest_id}`);
+    }
+    const decoded = decodeItems(row.payload, row.content_hash, row.raw_bytes);
     if (decoded.items.length !== row.item_count || decoded.rawBytes !== row.raw_bytes) {
         throw new Error(`Asset manifest metadata mismatch: ${row.manifest_id}`);
     }
     return decoded;
 }
 
-function stringDistance(a, b) {
+function stringDistance(a, b, maxDistance = undefined) {
     if (a === b) return 0;
-    if (!a.length) return b.length;
+    if (b.length > a.length) {
+        const tmp = a;
+        a = b;
+        b = tmp;
+    }
+    const bound = maxDistance !== undefined && Number.isFinite(maxDistance)
+        ? Math.trunc(maxDistance)
+        : undefined;
+    if (bound !== undefined && (bound < 0 || a.length - b.length > bound)) {
+        return bound + 1;
+    }
     if (!b.length) return a.length;
-    let previous = Array.from({ length: b.length + 1 }, (_, i) => i);
+
+    let previous = new Int32Array(b.length + 1);
+    let current = new Int32Array(b.length + 1);
+    for (let j = 0; j <= b.length; j++) previous[j] = j;
+
     for (let i = 1; i <= a.length; i++) {
-        const current = [i];
+        current[0] = i;
+        let rowMin = i;
+        const ai = a[i - 1];
         for (let j = 1; j <= b.length; j++) {
-            current[j] = Math.min(
+            const cost = ai === b[j - 1] ? 0 : 1;
+            const v = Math.min(
                 current[j - 1] + 1,
                 previous[j] + 1,
-                previous[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1),
+                previous[j - 1] + cost,
             );
+            current[j] = v;
+            if (v < rowMin) rowMin = v;
         }
+        if (bound !== undefined && rowMin > bound) {
+            return bound + 1;
+        }
+        const swap = previous;
         previous = current;
+        current = swap;
     }
     return previous[b.length];
 }
@@ -386,10 +419,11 @@ function createAssetManifestStore(db, options = {}) {
         // parser: extensions are trimmed before scoring and the ceiling is
         // the user's assetMaxDifference setting, passed in as maxDistance.
         // It is only evaluated for exact misses.
-        const distanceCeiling = Math.max(0, Math.trunc(Number(maxDistance) || 0));
+        const distanceCeiling = Math.min(MAX_FUZZY_DISTANCE, Math.max(0, Math.trunc(Number(maxDistance) || 0)));
         for (const name of wanted) {
             if (Object.hasOwn(resolved, name)) continue;
             const trimmedName = trimAssetName(name);
+            if (trimmedName.length > MAX_FUZZY_NAME_CHARS) continue;
             let bestDistance = Number.POSITIVE_INFINITY;
             let bestPath = '';
             for (const loaded of loadedOwners) {
@@ -397,14 +431,21 @@ function createAssetManifestStore(db, options = {}) {
                 const items = loaded.items;
                 for (const item of items) {
                     const candidate = trimAssetName(item[0].toLocaleLowerCase());
+                    if (candidate.length > MAX_FUZZY_NAME_CHARS) continue;
                     // Length difference is a lower bound on edit distance.
                     if (Math.abs(candidate.length - trimmedName.length) > distanceCeiling) continue;
-                    const distance = stringDistance(trimmedName, candidate);
-                    if (distance < bestDistance) {
+                    const limit = Number.isFinite(bestDistance)
+                        ? Math.min(distanceCeiling, bestDistance - 1)
+                        : distanceCeiling;
+                    if (limit < 0) break;
+                    const distance = stringDistance(trimmedName, candidate, limit);
+                    if (distance <= limit && distance < bestDistance) {
                         bestDistance = distance;
                         bestPath = item[1];
+                        if (bestDistance === 0) break;
                     }
                 }
+                if (bestDistance === 0) break;
             }
             if (bestPath && bestDistance <= distanceCeiling) {
                 resolved[name] = bestPath;

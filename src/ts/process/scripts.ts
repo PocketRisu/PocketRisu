@@ -1,4 +1,5 @@
 import { boundedRegex } from './boundedRegex';
+import { safeJsonParse } from './importSanitize';
 import { get } from "svelte/store";
 import { CharEmotion, selectedCharID } from "../stores.svelte";
 import { type character, type customscript, getDatabase, getCurrentCharacter, getCurrentChat } from "../storage/database.svelte";
@@ -58,7 +59,7 @@ export async function importRegex(o?:customscript[]):Promise<customscript[]>{
     }
     let db = getDatabase()
     try {
-        const imported= JSON.parse(Buffer.from(filedata).toString('utf-8'))
+        const imported= safeJsonParse(Buffer.from(filedata).toString('utf-8'))
         if(imported.type === 'regex' && imported.data){
             const datas:customscript[] = imported.data
             const script = o

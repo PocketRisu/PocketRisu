@@ -3120,17 +3120,17 @@ export async function importThemePreset(f: {
     let pre: any
     if(f.name.endsWith('.risutheme')){
         let data = await decodeRPack(f.data)
-        const decoded = await decodeMsgpack(fflate.decompressSync(data))
+        const decoded = stripDangerousKeys(await decodeMsgpack(boundedDecompress(data, MAX_PRESET_EXPANDED_BYTES)))
         if(decoded.presetVersion === 1 && decoded.type === 'theme'){
             pre = {
                 ...safeStructuredClone(themePresetTemplate),
-                ...decodeMsgpack(Buffer.from(await decryptBuffer(decoded.preset, 'risutheme')))
+                ...stripDangerousKeys(decodeMsgpack(Buffer.from(await decryptBuffer(decoded.preset, 'risutheme'))))
             }
         }
     } else {
         pre = {
             ...safeStructuredClone(themePresetTemplate),
-            ...(JSON.parse(Buffer.from(f.data).toString('utf-8')))
+            ...(safeJsonParse(Buffer.from(f.data).toString('utf-8')))
         }
     }
 
@@ -3145,6 +3145,8 @@ export async function importThemePreset(f: {
 
 import { encode as encodeMsgpack, decode as decodeMsgpack } from "msgpackr/index-no-eval";
 import * as fflate from "fflate";
+import { boundedDecompress, safeJsonParse, stripDangerousKeys } from '../process/importSanitize';
+const MAX_PRESET_EXPANDED_BYTES = 64 * 1024 * 1024;
 import type { OnnxModelFiles } from '../process/transformers';
 import type { RisuModule } from '../process/modules';
 import { decodeRPack, encodeRPack } from '../rpack/rpack_js';
@@ -3220,14 +3222,14 @@ export async function importPreset(f:{
         if(f.name.endsWith('.risup')){
             data = await decodeRPack(data)
         }
-        const decoded = await decodeMsgpack(fflate.decompressSync(data))
+        const decoded = stripDangerousKeys(await decodeMsgpack(boundedDecompress(data, MAX_PRESET_EXPANDED_BYTES)))
         console.log(decoded)
         if((decoded.presetVersion === 0 || decoded.presetVersion === 2) && decoded.type === 'preset'){
-            pre = {...presetTemplate,...decodeMsgpack(Buffer.from(await decryptBuffer(decoded.preset ?? decoded.pres, 'risupreset')))}
+            pre = {...presetTemplate,...stripDangerousKeys(decodeMsgpack(Buffer.from(await decryptBuffer(decoded.preset ?? decoded.pres, 'risupreset'))))}
         }
     }
     else{
-        pre = {...presetTemplate,...(JSON.parse(Buffer.from(f.data).toString('utf-8')))}
+        pre = {...presetTemplate,...(safeJsonParse(Buffer.from(f.data).toString('utf-8')))}
         console.log(pre)
     }
     if(pre?.promptTemplate !== undefined){

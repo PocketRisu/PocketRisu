@@ -568,6 +568,15 @@ fn proxy_stream_jobs_revalidate_their_target() {
     );
     assert_eq!(reply.status, 200, "body: {:?}", text(&reply));
     assert!(text(&reply).contains("jobId"), "body: {:?}", text(&reply));
+
+    // Unauthenticated DELETE /proxy-stream-jobs/:id must be rejected.
+    let unauth_del = server.request("DELETE", "/proxy-stream-jobs/nonexistent", &[], b"");
+    assert_eq!(unauth_del.status, 400, "unauthenticated stream-job delete must fail auth");
+
+    // X-SERVER-REGISTER is stripped before forwarding to non-allowlisted / plain-HTTP targets.
+    let reg = server.proxy2(&provider.url("/echo"), &[("authorization", "X-SERVER-REGISTER")]);
+    assert_eq!(reg.status, 200, "body: {:?}", text(&reg));
+    assert!(!text(&reg).to_lowercase().contains("x-server-register"), "X-SERVER-REGISTER leaked: {:?}", text(&reg));
 }
 
 // ── validateOutboundTargetUrl (server/node/outbound-self-target.test.ts) ─────

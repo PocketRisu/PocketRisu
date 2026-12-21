@@ -1,5 +1,6 @@
 import { getDatabase } from "src/ts/storage/database.svelte";
-import { MCPClient, type JsonRPC, type MCPTool, type RPCToolCallContent } from "./mcplib";
+import { MCPClient, isAllowedMcpImportUrl, type JsonRPC, type MCPTool, type RPCToolCallContent } from "./mcplib";
+export { isAllowedMcpImportUrl };
 import { DBState } from "src/ts/stores.svelte";
 import { getModuleMcps } from "../modules";
 import { alertInput, notifySuccess, notifyError } from "src/ts/alert";
@@ -13,7 +14,7 @@ export type MCPToolWithURL = MCPTool & {
     mcpURL: string;
 };
 
-export const MCPs:Record<string,MCPClient|MCPClientLike> = {};
+export const MCPs:Record<string,MCPClient|MCPClientLike> = Object.create(null);
 
 export async function initializeMCPs(additionalMCPs?:string[]) {
     const db = getDatabase()
@@ -199,14 +200,7 @@ export async function importMCPModule(){
         ['https://mcp.deepwiki.com/mcp', 'DeepWiki MCP (https://mcp.deepwiki.com/mcp)'],
     ])
 
-    if(
-        !x.startsWith('http://localhost') &&
-        !x.startsWith('http://127') &&
-        !x.startsWith('https:') &&
-        !x.startsWith('internal:') &&
-        !x.startsWith('stdio:') &&
-        !x.startsWith('plugin:')
-    ){
+    if(!isAllowedMcpImportUrl(x)){
         notifyError('Invalid URL');
         return;
     }

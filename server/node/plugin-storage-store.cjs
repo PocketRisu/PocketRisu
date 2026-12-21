@@ -185,7 +185,14 @@ function createPluginStorageStore(deps) {
         stmtCopyPrefix.run(toPrefix, fromPrefix.length + 1, `${escaped}%`);
     }
 
+    function assertValidSnapshotId(snapshotId) {
+        if (typeof snapshotId !== 'string' || snapshotId.length === 0 || snapshotId.includes('/')) {
+            throw new Error(`Invalid plugin-storage snapshot id: ${String(snapshotId)}`);
+        }
+    }
+
     function readSnapshotMap(snapshotId) {
+        assertValidSnapshotId(snapshotId);
         const raw = kvGet(snapshotMapKeyFor(snapshotId));
         if (raw === null || raw === undefined) return null;
         const parsed = JSON.parse(Buffer.from(raw).toString('utf-8'));
@@ -211,6 +218,7 @@ function createPluginStorageStore(deps) {
     // and lands any blob not yet stored. Re-snapshotting an id replaces it.
     // Caller wraps this with the DB blob copy in one transaction.
     function snapshotTo(snapshotId) {
+        assertValidSnapshotId(snapshotId);
         // Drop a legacy-layout copy of the same id so the two never coexist.
         kvDelPrefix(snapshotPrefixFor(snapshotId));
         const entries = [];
@@ -238,6 +246,7 @@ function createPluginStorageStore(deps) {
     // migration). Caller wraps this with the blob restore in one transaction;
     // a missing blob throws so the whole restore rolls back.
     function restoreFrom(snapshotId) {
+        assertValidSnapshotId(snapshotId);
         const map = readSnapshotMap(snapshotId);
         kvDelPrefix(PREFIX);
         if (!map) {
@@ -278,6 +287,7 @@ function createPluginStorageStore(deps) {
     }
 
     const dropSnapshot = db.transaction((snapshotId) => {
+        assertValidSnapshotId(snapshotId);
         kvDel(snapshotMapKeyFor(snapshotId));
         kvDelPrefix(snapshotPrefixFor(snapshotId));
         gcBlobs();

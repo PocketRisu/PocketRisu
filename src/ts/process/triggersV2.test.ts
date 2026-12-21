@@ -1,5 +1,17 @@
 import { writable } from 'svelte/store'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
+import { runRegex } from './regexWorker'
+
+vi.mock('./boundedRegex', () => ({
+    boundedRegex: async (
+        operation: 'test' | 'match' | 'matchAll' | 'replace' | 'exec' | 'split' | 'replaceFormat',
+        pattern: string,
+        flags: string,
+        input: string,
+        replacement?: string,
+        resultFormat?: string,
+    ) => runRegex({ operation, pattern, flags, input, replacement, resultFormat }),
+}))
 
 vi.mock('../parser/chatML', () => ({ parseChatML: () => null }))
 vi.mock('../parser/parser.svelte', () => ({

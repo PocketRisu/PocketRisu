@@ -333,6 +333,10 @@ fn apply_blocks(
                     let name = info.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
                     let remote_type = info.get("type").and_then(|t| t.as_u64()).unwrap_or(0) as u8;
                     if !name.is_empty()
+                        && !name.contains("..")
+                        && !name.contains('/')
+                        && !name.contains('\\')
+                        && !name.contains('\0')
                         && !resolved_remotes.contains(&name)
                         && resolved_remotes.len() < MAX_RESOLVED_REMOTES
                     {
@@ -340,7 +344,7 @@ fn apply_blocks(
                         let f = resolve_remote.as_mut().unwrap();
                         if let Some(resolved) = f(name.clone(), remote_type) {
                             total_decoded_bytes = total_decoded_bytes.saturating_add(resolved.len());
-                            if total_decoded_bytes > MAX_EXPANDED_BYTES {
+                            if resolved.len() > MAX_EXPANDED_BYTES || total_decoded_bytes > MAX_EXPANDED_BYTES {
                                 return Err(too_large());
                             }
                             blocks.push(Block {

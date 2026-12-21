@@ -71,6 +71,32 @@ describe('account key listing', () => {
         await expect(accountImport.assertStagingLimit(stagingDir, 10)).resolves.toBeUndefined()
         await expect(accountImport.assertStagingLimit(stagingDir, 11)).rejects.toMatchObject({ code: 'ACCOUNT_STAGING_TOO_LARGE' })
     })
+
+    it('rejects oversized upstream account responses from Content-Length and mid-stream', async () => {
+        let cancelled = false
+        const oversizedHeader = createImport({
+            fetchImpl: async () => new Response(new ReadableStream({
+                cancel() { cancelled = true },
+            }), { status: 200, headers: { 'content-length': String(100 * 1024 * 1024 + 1) } }),
+        })
+        const headerResult = await oversizedHeader.prepare({ token: 'valid-token-1234', id: 'acct-1' })
+        expect(headerResult).toMatchObject({ error: { code: 'ACCOUNT_RESPONSE_TOO_LARGE' } })
+        expect(cancelled).toBe(true)
+
+        const chunk = new Uint8Array(10 * 1024 * 1024)
+        let sent = 0
+        const oversizedStream = createImport({
+            fetchImpl: async () => new Response(new ReadableStream({
+                pull(controller) {
+                    if (sent++ < 12) controller.enqueue(chunk)
+                    else controller.close()
+                },
+            }), { status: 200 }),
+        })
+        const streamResult = await oversizedStream.prepare({ token: 'valid-token-1234', id: 'acct-2' })
+        expect(streamResult).toMatchObject({ error: { code: 'ACCOUNT_RESPONSE_TOO_LARGE' } })
+        expect(sent).toBeLessThanOrEqual(12)
+    })
     it('lists the referenced assets and cold items like upstream', () => {
         const db = {
             customBackground: 'assets/bg.png',
@@ -621,6 +647,14 @@ describe('download and apply', () => {
 
     it('drops the files of an import that never started when the server restarts', async () => {
         await createImport().prepare({ token: account.token, id: account.id })
+        if (process.platform !== 'win32') {
+            const dirStat = await fs.stat(stagingDir)
+            expect(dirStat.mode & 0o777).toBe(0o700)
+            const dbStat = await fs.stat(path.join(stagingDir, 'database.risudat'))
+            expect(dbStat.mode & 0o777).toBe(0o600)
+            const metaStat = await fs.stat(path.join(stagingDir, 'meta.json'))
+            expect(metaStat.mode & 0o777).toBe(0o600)
+        }
         const restarted = createImport()
         expect(await restarted.status()).toMatchObject({ state: 'idle', blocking: false, staged: null })
         await expect(fs.access(stagingDir)).rejects.toThrow()

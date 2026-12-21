@@ -204,8 +204,18 @@ pub struct InlaySidecar {
     pub width: Option<f64>,
 }
 
+fn is_regular_non_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| !meta.file_type().is_symlink() && meta.is_file())
+        .unwrap_or(false)
+}
+
 pub fn read_inlay_sidecar(dir: &Path, id: &str) -> Option<InlaySidecar> {
-    let raw = std::fs::read(inlay_sidecar_path(dir, id)?).ok()?;
+    let sidecar_path = inlay_sidecar_path(dir, id)?;
+    if !is_regular_non_symlink(&sidecar_path) {
+        return None;
+    }
+    let raw = std::fs::read(&sidecar_path).ok()?;
     let parsed: Value = serde_json::from_slice(&raw).ok()?;
     Some(InlaySidecar {
         ext: normalize_inlay_ext(parsed.get("ext").and_then(|v| v.as_str()).unwrap_or("")),
@@ -683,6 +693,20 @@ pub fn encode_lossy_webp(image: &image::DynamicImage, quality: u8) -> Option<Vec
     Some(cursor.into_inner())
 }
 
+/// Decode an image with strict dimension and memory ceilings so crafted
+/// pixel-bomb payloads cannot exhaust server RAM.
+pub fn decode_bounded_image(bytes: &[u8]) -> Option<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode().ok()
+}
+
 /// Lazy lossy webp thumbnail (Q=75, max 320px side), cached atomically by source
 /// version in `<inlay_dir>/.thumbs/`.
 pub fn ensure_inlay_thumb(dir: &Path, id: &str, width: u32) -> Option<(Vec<u8>, String)> {
@@ -696,8 +720,13 @@ pub fn ensure_inlay_thumb(dir: &Path, id: &str, width: u32) -> Option<(Vec<u8>, 
         .unwrap_or(0);
     let version = inlay_source_version(mtime_ms, stat.len());
     let thumb_path = inlay_thumb_path(dir, id, &version)?;
-    if let Ok(buffer) = std::fs::read(&thumb_path) {
-        return Some((buffer, version));
+    if is_regular_non_symlink(&thumb_path) {
+        if let Ok(buffer) = std::fs::read(&thumb_path) {
+            return Some((buffer, version));
+        }
+    } else if thumb_path.symlink_metadata().is_ok() {
+        // Symlinked (or otherwise non-regular) cache file: reject, never follow.
+        return None;
     }
     let raw_ext = file_path.extension().and_then(|e| e.to_str()).unwrap_or("");
     let ext = normalize_inlay_ext(raw_ext);
@@ -717,7 +746,7 @@ pub fn ensure_inlay_thumb(dir: &Path, id: &str, width: u32) -> Option<(Vec<u8>, 
     ) {
         return None;
     }
-    let image = image::load_from_memory(&source_bytes).ok()?;
+    let image = decode_bounded_image(&source_bytes)?;
     let target_side = width.clamp(16, 2048);
     let thumb = if image.width() > target_side || image.height() > target_side {
         image.thumbnail(target_side, target_side)
@@ -731,10 +760,24 @@ pub fn ensure_inlay_thumb(dir: &Path, id: &str, width: u32) -> Option<(Vec<u8>, 
     let tdir = thumb_dir(dir);
     let _ = std::fs::create_dir_all(&tdir);
     let tmp_path = tdir.join(format!(".tmp-{id}-{}-{:x}", now_ms(), rand::random::<u32>()));
-    if std::fs::write(&tmp_path, &buffer).is_ok()
-        && std::fs::rename(&tmp_path, &thumb_path).is_err()
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        let _ = std::fs::remove_file(&tmp_path);
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut f) = opts.open(&tmp_path) {
+        use std::io::Write;
+        if f.write_all(&buffer).is_ok() {
+            drop(f);
+            if std::fs::rename(&tmp_path, &thumb_path).is_err() {
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        } else {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp_path);
+        }
     }
     Some((buffer, version))
 }

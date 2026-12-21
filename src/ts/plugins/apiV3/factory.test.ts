@@ -317,3 +317,29 @@ test('releases a call once after the last stream closes', async () => {
         expect(release).toHaveBeenCalledTimes(1)
     } finally { host.terminate() }
 })
+
+test('ignores postMessage events from non-opaque origins or malformed payloads', async () => {
+    const ping = vi.fn(() => 'pong')
+    const iframe = document.createElement('iframe')
+    const host = new SandboxHost({ ping })
+    const stop = host.run(iframe, '')
+    const postMessage = vi.fn()
+    Object.defineProperty(iframe, 'contentWindow', { value: { postMessage } })
+    try {
+        // Non-opaque origin (e.g., if sandboxed iframe navigated to an external origin) must be ignored
+        window.dispatchEvent(new MessageEvent('message', {
+            source: iframe.contentWindow,
+            origin: 'https://evil.example',
+            data: { type: 'CALL_ROOT', reqId: 'bad-origin', method: 'ping', args: [] },
+        }))
+        // Null/primitive data must not throw or dispatch
+        window.dispatchEvent(new MessageEvent('message', {
+            source: iframe.contentWindow,
+            origin: 'null',
+            data: null,
+        }))
+        await new Promise(resolve => setTimeout(resolve, 10))
+        expect(ping).not.toHaveBeenCalled()
+        expect(postMessage).not.toHaveBeenCalled()
+    } finally { stop() }
+})

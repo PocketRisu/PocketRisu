@@ -9,6 +9,7 @@ import { convertExternalLorebook } from "./lorebook.svelte"
 import { compressImage } from '../media'
 import type { AssetManifestDescriptor } from '../storage/nodeStorage'
 import { decodeRPack, encodeRPack } from "../rpack/rpack_js"
+import { safeJsonParse } from "./importSanitize"
 import { HideIconStore, moduleBackgroundEmbedding, ReloadGUIPointer } from "../stores.svelte"
 import {get} from "svelte/store"
 import { convertCharacterToModule, convertModuleToCharacter } from "../interchangeability"
@@ -141,19 +142,31 @@ export async function readModule(buf:Buffer, arg:{
     confirmLowLevelAccess?:boolean
 } = {}):Promise<RisuModule> {
     const confirmLowLevelAccess = arg.confirmLowLevelAccess ?? true
+    const MAX_MODULE_MAIN_BYTES = 32 * 1024 * 1024
+    const MAX_MODULE_ASSET_BYTES = 50 * 1024 * 1024
+    const MAX_MODULE_ASSETS = 1024
     let pos = 0
 
     const readLength = () => {
+        if (pos + 4 > buf.length) {
+            throw new Error('Truncated module length field')
+        }
         const len = buf.readUInt32LE(pos)
         pos += 4
         return len
     }
     const readByte = () => {
+        if (pos + 1 > buf.length) {
+            throw new Error('Truncated module header')
+        }
         const byte = buf.readUInt8(pos)
         pos += 1
         return byte
     }
-    const readData = (len:number) => {
+    const readData = (len:number, maxBytes:number) => {
+        if (len > maxBytes || len > buf.length - pos) {
+            throw new Error('Module entry exceeds size or buffer bounds')
+        }
         const data = buf.subarray(pos, pos + len)
         pos += len
         return data
@@ -171,11 +184,11 @@ export async function readModule(buf:Buffer, arg:{
     }
 
     const mainLen = readLength()
-    const mainData = readData(mainLen)
+    const mainData = readData(mainLen, MAX_MODULE_MAIN_BYTES)
     const main:{
         type:'risuModule'
         module:RisuModule
-    } = JSON.parse(Buffer.from(await decodeRPack(mainData)).toString())
+    } = safeJsonParse(Buffer.from(await decodeRPack(mainData)).toString())
 
     if(main.type !== 'risuModule'){
         console.error("Invalid module type")
@@ -234,7 +247,7 @@ export async function readModule(buf:Buffer, arg:{
 
     const tasks: AssetTask[] = []
     let i = 0
-    while(true){
+    while(pos < buf.length){
         const mark = readByte()
         if(mark === 0){
             break
@@ -243,8 +256,11 @@ export async function readModule(buf:Buffer, arg:{
             alertError(language.errors.noData)
             return
         }
+        if(tasks.length >= MAX_MODULE_ASSETS){
+            throw new Error('Module contains too many assets')
+        }
         const len = readLength()
-        const data = readData(len)
+        const data = readData(len, MAX_MODULE_ASSET_BYTES)
         tasks.push({
             index: i,
             data
@@ -325,7 +341,7 @@ export async function importModule(){
         return
     }
     try {
-        const importData = JSON.parse(Buffer.from(fileData).toString())
+        const importData = safeJsonParse(Buffer.from(fileData).toString())
         if(importData.type === 'risuModule'){
             if(
                 (!importData.name)

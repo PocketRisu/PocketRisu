@@ -562,7 +562,11 @@ async fn run_job(
     }
     handle.updated_at.store(now_ms(), Ordering::Relaxed);
     handle.notify.notify_waiters();
-    let mut file = match tokio::fs::OpenOptions::new().append(true).create(true).open(&path).await {
+    let mut open_opts = tokio::fs::OpenOptions::new();
+    open_opts.append(true).create(true);
+    #[cfg(unix)]
+    open_opts.mode(0o600);
+    let mut file = match open_opts.open(&path).await {
         Ok(file) => file,
         Err(_) => {
             finalize(state, job_id, "failed", Some("Journal open failed".into()), handle);
@@ -1001,7 +1005,9 @@ pub async fn model_job_ws_route(
     }
     let state2 = state.clone();
     let job_id = id.clone();
-    ws.max_message_size(64 * 1024).on_upgrade(move |socket| async move {
+    ws.max_message_size(64 * 1024)
+        .max_frame_size(16 * 1024)
+        .on_upgrade(move |socket| async move {
         stream_job_ws(state2, job_id, offset, socket).await
     })
 }
@@ -1498,6 +1504,7 @@ pub fn init(state: &AppState) {
         let conn = mj_conn(state);
         open_schema_conn(&conn);
     }
+    crate::db::ensure_private_sqlite_files(&state.save_dir.join("model-jobs.db"));
     mark_running_jobs_failed(state, "server restart");
     cleanup_terminal_jobs(state);
 }

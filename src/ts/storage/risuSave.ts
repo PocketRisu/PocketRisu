@@ -4,6 +4,9 @@ import * as fflate from "fflate";
 import { createBotPresetTemplate, getDatabase, type Database } from "./database.svelte";
 import { forageStorage } from "../globalApi.svelte";
 import { chatToStub } from "./chatStorage";
+import { boundedDecompress, isDangerousObjectKey, isSafeRemoteBlockName, readBoundedStream } from "../process/importSanitize";
+
+const MAX_RISUSAVE_EXPANDED_BYTES = 256 * 1024 * 1024;
 
 const packr = new Packr({
     useRecords:false
@@ -427,6 +430,7 @@ export class RisuSaveDecoder {
         const loadedBlocks = new Set<string>();
         const MAX_RESOLVED_REMOTES = 10000;
         let resolvedRemotes = 0;
+        let decodedBytes = 0;
         while (offset < data.length) {
             const blockStart = offset;
             try {
@@ -461,14 +465,16 @@ export class RisuSaveDecoder {
                 offset += length;
 
                 if (compression) {
-                    //decode using DecompressionStream
+                    //decode using DecompressionStream with bounded expanded ceiling
                     await checkCompressionStreams();
                     const cs = new DecompressionStream('gzip');
                     const writer = cs.writable.getWriter();
-                    writer.write(blockData as any);
-                    writer.close();
-                    const buf = await new Response(cs.readable).arrayBuffer();
-                    blockData = new Uint8Array(buf);
+                    void writer.write(blockData as any).then(() => writer.close()).catch(() => {});
+                    blockData = await readBoundedStream(cs.readable, MAX_RISUSAVE_EXPANDED_BYTES);
+                }
+                decodedBytes += blockData.byteLength;
+                if (decodedBytes > MAX_RISUSAVE_EXPANDED_BYTES) {
+                    throw new Error('Decoded RisuSave exceeds size limit');
                 }
 
                 loadedBlocks.add(name);
@@ -479,6 +485,9 @@ export class RisuSaveDecoder {
                     content: new TextDecoder().decode(blockData)
                 })   
             } catch (error) {
+                if (error instanceof Error && error.message.includes('exceeds size limit')) {
+                    throw error;
+                }
                 console.warn('Error reading RisuSave block:', error);
                 if (offset <= blockStart) {
                     break;
@@ -494,8 +503,8 @@ export class RisuSaveDecoder {
             switch(this.blocks[key].type){
                 case RisuSaveType.ROOT:{
                     const rootData = JSON.parse(this.blocks[key].content);
-                    for(const rootKey in rootData){
-                        if(!db[rootKey] && !rootKey.startsWith('__')){
+                    for(const rootKey of Object.keys(rootData ?? {})){
+                        if(!db[rootKey] && !rootKey.startsWith('__') && !isDangerousObjectKey(rootKey)){
                             db[rootKey] = rootData[rootKey];
                         }
                         if(rootKey === '__directory'){
@@ -572,6 +581,10 @@ export class RisuSaveDecoder {
                         type:RisuSaveType
                         name:string
                     } = JSON.parse(this.blocks[key].content);
+                    if (!isSafeRemoteBlockName(remoteInfo?.name)) {
+                        console.warn('Invalid RisuSave remote block name, skipping');
+                        break;
+                    }
                     const fileName = `remotes/${remoteInfo.name}.local.bin`
                     let remoteData:Uint8Array|null = null
                     const stored = await forageStorage.getItem(fileName);
@@ -634,7 +647,7 @@ export async function decodeRisuSave(data:Uint8Array){
         switch(header){
             case "compressed":
                 data = data.slice(magicCompressedHeader.length)
-                return decode(fflate.decompressSync(data))
+                return decode(boundedDecompress(data, MAX_RISUSAVE_EXPANDED_BYTES))
             case "raw":
                 data = data.slice(magicHeader.length)
                 return unpackr.decode(data)
@@ -643,10 +656,9 @@ export async function decodeRisuSave(data:Uint8Array){
                 data = data.slice(magicStreamCompressedHeader.length)
                 const cs = new DecompressionStream('gzip');
                 const writer = cs.writable.getWriter();
-                writer.write(data as any);
-                writer.close();
-                const buf = await new Response(cs.readable).arrayBuffer()
-                return unpackr.decode(new Uint8Array(buf))
+                void writer.write(data as any).then(() => writer.close()).catch(() => {});
+                const buf = await readBoundedStream(cs.readable, MAX_RISUSAVE_EXPANDED_BYTES)
+                return unpackr.decode(buf)
             }
             case "risusave":{
                 const decoder = new RisuSaveDecoder();
@@ -656,6 +668,9 @@ export async function decodeRisuSave(data:Uint8Array){
         return unpackr.decode(data)
     }
     catch (error) {
+        if (error instanceof Error && error.message.includes('exceeds size limit')) {
+            throw error;
+        }
         console.error('Error decoding RisuSave data:', error);
         try {
             console.log('risudecode')
@@ -664,7 +679,7 @@ export async function decodeRisuSave(data:Uint8Array){
             const dec = unpackr.decode(realData)
             return dec   
         } catch (error) {
-            const buf = Buffer.from(fflate.decompressSync(Buffer.from(data)))
+            const buf = Buffer.from(boundedDecompress(data, MAX_RISUSAVE_EXPANDED_BYTES))
             try {
                 return JSON.parse(buf.toString('utf-8'))                            
             } catch (error) {

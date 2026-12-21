@@ -287,8 +287,8 @@ function createRisuAccountImport({
             });
             const maxBytes = 100 * 1024 * 1024;
             const declared = Number(response.headers.get('content-length'));
-            if (Number.isFinite(declared) && declared > maxBytes) {
-                await response.body?.cancel();
+            if (Number.isFinite(declared) && declared > 0 && (declared > maxBytes || downloadedBytes + declared > MAX_STAGED_BYTES)) {
+                await response.body?.cancel?.().catch(() => {});
                 throw new AccountImportError('Account response exceeds size limit', 'ACCOUNT_RESPONSE_TOO_LARGE', 413);
             }
             const chunks = [];
@@ -297,7 +297,8 @@ function createRisuAccountImport({
                 for await (const chunk of response.body) {
                     total += chunk.length;
                     downloadedBytes += chunk.length;
-                    if (total > maxBytes || downloadedBytes > 1024 * 1024 * 1024) {
+                    if (total > maxBytes || downloadedBytes > MAX_STAGED_BYTES) {
+                        await response.body?.cancel?.().catch(() => {});
                         throw new AccountImportError('Account response exceeds size limit', 'ACCOUNT_RESPONSE_TOO_LARGE', 413);
                     }
                     chunks.push(chunk);
@@ -310,13 +311,13 @@ function createRisuAccountImport({
         }
     }
 
-    function redact(message) {
+    function redact(message, activeToken = token) {
         const text = String(message ?? '');
-        return token ? text.split(token).join('<token>') : text;
+        return activeToken ? text.split(activeToken).join('<token>') : text;
     }
 
-    function errorInfo(error) {
-        return { message: redact(error?.message || String(error)), code: error?.code ?? null };
+    function errorInfo(error, activeToken = token) {
+        return { message: redact(error?.message || String(error), activeToken), code: error?.code ?? null };
     }
 
     function parseRetryAfter(value) {
@@ -368,7 +369,7 @@ function createRisuAccountImport({
                 result = await send();
                 if (result.status === 200 && check && !check(result)) badContent = true;
             } catch (error) {
-                if (signal?.aborted) throw error;
+                if (signal?.aborted || error instanceof AccountImportError) throw error;
                 failure = error;
             }
             const retryable = failure || badContent || result.status === 429 || result.status >= 500;
@@ -404,18 +405,40 @@ function createRisuAccountImport({
         }
     }
 
+    async function ensurePrivateDir(dirPath) {
+        await fs.mkdir(dirPath, { recursive: true, mode: 0o700 });
+        if (process.platform !== 'win32') {
+            try {
+                const st = await fs.lstat(dirPath);
+                if (!st.isSymbolicLink() && st.isDirectory()) {
+                    await fs.chmod(dirPath, 0o700);
+                }
+            } catch {}
+        }
+    }
+
     async function writeFileAtomic(filePath, data) {
-        const temp = `${filePath}.${process.pid}.tmp`;
+        const temp = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
         await assertStagingLimit(stagingDir, Buffer.byteLength(data));
-        await fs.writeFile(temp, data);
-        await fs.rename(temp, filePath);
+        try {
+            await fs.writeFile(temp, data, { mode: 0o600, flag: 'wx' });
+            await fs.rename(temp, filePath);
+        } catch (err) {
+            await fs.rm(temp, { force: true }).catch(() => {});
+            throw err;
+        }
     }
 
     // Synchronous so that the blocking flag and the state change together.
     function writeStartedMeta(next) {
-        const temp = `${metaPath}.${process.pid}.tmp`;
-        fsSync.writeFileSync(temp, JSON.stringify({ preparedAt: Date.now(), ...next }));
-        fsSync.renameSync(temp, metaPath);
+        const temp = `${metaPath}.${process.pid}.${randomUUID()}.tmp`;
+        try {
+            fsSync.writeFileSync(temp, JSON.stringify({ preparedAt: Date.now(), ...next }), { mode: 0o600, flag: 'wx' });
+            fsSync.renameSync(temp, metaPath);
+        } catch (err) {
+            try { fsSync.rmSync(temp, { force: true }); } catch {}
+            throw err;
+        }
     }
 
     async function stagedAssetMatches(name) {
@@ -511,11 +534,15 @@ function createRisuAccountImport({
         current.promise = runPrepare(id, current).then(
             (summary) => ({ summary }),
             (error) => {
+                const info = errorInfo(error, newToken);
                 if (preparing === current) {
-                    lastError = errorInfo(error);
+                    lastError = info;
                     preparing = null;
                     token = null;
                     state = started ? 'needs-login' : 'idle';
+                }
+                if (error && typeof error === 'object') {
+                    error.message = info.message;
                 }
                 return { error };
             },
@@ -556,8 +583,9 @@ function createRisuAccountImport({
                 await fs.rm(stagingDir, { recursive: true, force: true });
             }
         }
-        await fs.mkdir(assetsDir, { recursive: true });
-        await fs.mkdir(coldDir, { recursive: true });
+        await ensurePrivateDir(stagingDir);
+        await ensurePrivateDir(assetsDir);
+        await ensurePrivateDir(coldDir);
         if (!started) {
             const encoded = Buffer.from(encodeRisuSaveLegacy(db, 'compression'));
             await ensureDiskSpace(encoded.length);

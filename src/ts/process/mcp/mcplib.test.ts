@@ -295,4 +295,28 @@ describe('MCPClient hardening', () => {
         expect(prompts).toHaveLength(2)
         expect(requestSpy).toHaveBeenCalledTimes(4)
     })
+
+    test('connectSSE aborts and cancels reader when unterminated event exceeds 4 MiB buffer cap', async () => {
+        const client = new MCPClient('https://mcp.example.com/sse')
+        const ac = new AbortController()
+        let cancelled = false
+        let chunksSent = 0
+        const chunk = new Uint8Array(1024 * 1024).fill(65) // 1 MiB without "\n\n"
+        const stream = new ReadableStream<Uint8Array>({
+            pull(controller) {
+                if (chunksSent++ < 6) {
+                    controller.enqueue(chunk)
+                } else {
+                    controller.close()
+                }
+            },
+            cancel() {
+                cancelled = true
+            },
+        })
+
+        await expect(client.connectSSE(stream, ac)).rejects.toThrow(/buffer exceeded size limit/i)
+        expect(ac.signal.aborted).toBe(true)
+        expect(cancelled).toBe(true)
+    })
 })

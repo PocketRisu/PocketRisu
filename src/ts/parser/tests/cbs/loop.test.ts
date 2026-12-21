@@ -143,4 +143,22 @@ describe('#each', () => {
       expect(quickParse('#each::keep [1, 2, 3] as n', '  - {{slot::n}}\n')).toBe(`  - 1\n  - 2\n  - 3\n`)
     })
   })
+
+  test('bounds recursive/exponential #each expansions to prevent CBS DoS', () => {
+    // 10 levels of 2-element #each = 1024 expansions, capped cleanly at MAX_EACH_EXPANSIONS (256)
+    let nested = 'x'
+    for (let i = 0; i < 10; i++) {
+      nested = `{{#each [1, 2] as v${i}}}${nested}{{/}}`
+    }
+    const output = risuChatParser(nested)
+    expect(output).toContain('ERROR: Loop expansion limit reached')
+  })
+
+  test('blocks prototype chain traversal and pollution in CBS dict/object helpers', () => {
+    expect(risuChatParser('{{dictelement::{}::constructor}}')).toBe('null')
+    expect(risuChatParser('{{dictelement::{}::toString}}')).toBe('null')
+    expect(risuChatParser('{{element::{}::constructor::constructor}}')).toBe('null')
+    expect(risuChatParser('{{makedict::__proto__=bad::constructor=bad::ok=1}}')).toBe('{"ok":"1"}')
+    expect(risuChatParser('{{objectassert::{"a":"1"}::__proto__::bad}}')).toBe('{"a":"1"}')
+  })
 })

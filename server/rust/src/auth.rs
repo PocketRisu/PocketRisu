@@ -181,9 +181,13 @@ pub fn check_auth_with(
     }
     let (payload, _signature) = jwt_verify(&header, &secret)
         .ok_or_else(|| fail(StatusCode::BAD_REQUEST, serde_json::json!({ "error": "Invalid Signature" })))?;
-    let Some(expires_at) = payload.get("exp").and_then(|e| e.as_u64()).map(|s| s.saturating_mul(1000)) else {
+    let Some(exp_secs) = payload
+        .get("exp")
+        .and_then(|e| e.as_u64().or_else(|| e.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64)))
+    else {
         return Err(fail(StatusCode::BAD_REQUEST, serde_json::json!({ "error": "Invalid Token" })));
     };
+    let expires_at = exp_secs.saturating_mul(1000);
     let now = now_ms();
     if expires_at < now {
         if !allow_expired {
@@ -262,6 +266,18 @@ pub fn check_active_session(
     Ok(auth)
 }
 
+fn canonical_peer_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(std::net::IpAddr::V6(v6)),
+        other => other,
+    }
+}
+
+/// Rate-limit by connected peer address only (`validate: { xForwardedForHeader: false }`
+/// in server.cjs — spoofed `X-Forwarded-For`/`X-Real-IP` headers are never trusted).
 pub fn rate_limit(
     state: &AppState,
     route: &str,
@@ -270,7 +286,7 @@ pub fn rate_limit(
     window_ms: u64,
 ) -> Option<(u64, u32)> {
     let ip = remote
-        .map(|addr| addr.ip().to_string())
+        .map(|addr| canonical_peer_ip(addr.ip()).to_string())
         .unwrap_or_else(|| "local".to_string());
     let key = format!("{route}:{ip}");
     let (allowed, reset_at) = state.rate_limiters.hit(&key, limit, window_ms);
@@ -346,12 +362,19 @@ pub(crate) fn origin_matches_host(origin: &str, host: &str) -> bool {
 /// headers are rejected; requests with no Origin (curl, server-to-server) are
 /// allowed through.
 pub fn is_same_host_browser_request(headers: &HeaderMap, host: Option<&str>) -> bool {
-    if headers
+    if let Some(site) = headers
         .get("sec-fetch-site")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("cross-site"))
     {
-        return false;
+        // server.cjs parity: only same-origin/none/absent pass; cross-site AND
+        // same-site (cross-port/subdomain) signals are rejected outright.
+        let site = site.trim();
+        if !site.is_empty()
+            && !site.eq_ignore_ascii_case("same-origin")
+            && !site.eq_ignore_ascii_case("none")
+        {
+            return false;
+        }
     }
     let mut origin_values = headers.get_all("origin").iter();
     let Some(origin_header) = origin_values.next() else {

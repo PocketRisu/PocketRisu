@@ -144,7 +144,7 @@ function resolveUpstreamPluginStorage(storage, { readCold, isPresent, source }) 
             // a V2 plugin), so both are newer — upstream's migrateLegacy drops
             // such a legacy entry unread. Its cold row is left in place.
             for (const key of Object.keys(legacyMap)) {
-                const id = legacyMap[key];
+                const id = Object.getOwnPropertyDescriptor(legacyMap, key)?.value;
                 if (isReservedKey(key)) continue;
                 if (indexEntries.has(key) || assigned.has(key) || isPresent(key)) {
                     shadowedLegacy.push(key);
@@ -157,7 +157,12 @@ function resolveUpstreamPluginStorage(storage, { readCold, isPresent, source }) 
                     value = undefined;
                 }
                 if (value === undefined) {
-                    legacyFailed[key] = id;
+                    Object.defineProperty(legacyFailed, key, {
+                        value: id,
+                        enumerable: true,
+                        writable: true,
+                        configurable: true,
+                    });
                     failed++;
                     continue;
                 }

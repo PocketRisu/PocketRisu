@@ -461,7 +461,7 @@ internal fun sanitizeDownloadName(raw: String): String {
     } else {
       ch
     }
-  }.joinToString("").trim().trimEnd('.', ' ').trim()
+  }.joinToString("").replace(Regex("_+"), "_").trim().trimEnd('.', ' ').trim()
   if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") {
     return "download.bin"
   }

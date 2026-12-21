@@ -74,6 +74,25 @@ export type RPCToolCallContent = RPCToolCallTextContent | RPCToolCallImageAudioC
 
 const MAX_SSE_ID_DONE = 4096
 const MAX_MCP_PAGINATION_PAGES = 1000
+const MAX_MCP_SSE_BUFFER_BYTES = 4 * 1024 * 1024
+
+export function isAllowedMcpImportUrl(raw: string): boolean {
+    if (typeof raw !== 'string') return false;
+    if (raw.startsWith('internal:') || raw.startsWith('stdio:') || raw.startsWith('plugin:')) {
+        return true;
+    }
+    try {
+        const parsed = new URL(raw);
+        if (parsed.protocol === 'https:') return true;
+        if (parsed.protocol === 'http:') {
+            const host = parsed.hostname.toLowerCase();
+            return host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+        }
+        return false;
+    } catch {
+        return false;
+    }
+}
 
 function validateMcpHttpUrl(raw: unknown, label: string): URL {
     if (typeof raw !== 'string' || !raw.trim()) {
@@ -216,6 +235,7 @@ export class MCPClient{
         const decoder = new TextDecoder("utf-8")
         let buffer = ""
         let done = false
+        let bufferExceeded = false
         this.sses.push({
             stream: stream,
             abortController: abortController
@@ -232,6 +252,12 @@ export class MCPClient{
 
                 let parts = buffer.split("\n\n")
                 buffer = parts.pop() || ""
+                if(buffer.length > MAX_MCP_SSE_BUFFER_BYTES){
+                    bufferExceeded = true
+                    abortController?.abort()
+                    await reader.cancel().catch(() => {})
+                    throw new Error('MCP SSE buffer exceeded size limit')
+                }
 
                 for(const part of parts){
                     let lines = part.split("\n")
@@ -300,7 +326,7 @@ export class MCPClient{
                 }
             }
         } catch (error: any) {
-            if(error?.name === 'AbortError' || abortController?.signal?.aborted){
+            if(!bufferExceeded && (error?.name === 'AbortError' || abortController?.signal?.aborted)){
                 return
             }
             throw error

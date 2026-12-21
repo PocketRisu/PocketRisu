@@ -120,12 +120,20 @@ pub fn is_same_host_ws_request(headers: &HeaderMap) -> bool {
 
 // ── Forward headers ──────────────────────────────────────────────────────────
 
+fn is_valid_forward_header(name: &str, value: &str) -> bool {
+    !name.is_empty()
+        && HeaderName::from_bytes(name.as_bytes()).is_ok()
+        && !value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+        && HeaderValue::from_str(value).is_ok()
+}
+
 pub fn normalize_forward_headers(input: &Value) -> Vec<(String, String)> {
     let Some(map) = input.as_object() else { return Vec::new() };
     map.iter()
-        .filter(|(_, v)| v.is_string())
+        .filter_map(|(k, v)| v.as_str().map(|s| (k, s)))
+        .filter(|(k, v)| is_valid_forward_header(k, v))
         .filter(|(k, _)| !FORWARD_HEADER_STRIP_LIST.contains(&k.to_lowercase().as_str()))
-        .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string()))
+        .map(|(k, v)| (k.clone(), v.to_string()))
         .collect()
 }
 
@@ -141,8 +149,15 @@ pub fn build_reverse_proxy_headers(
     let header: Vec<(String, String)> = if let Some(raw) = risu_header_raw.filter(|s| !s.is_empty()) {
         let decoded = percent_decode_str(raw).decode_utf8().map_err(|_| bad_request("Invalid risu-header"))?;
         let parsed: Value = serde_json::from_str(&decoded).map_err(|_| bad_request("Invalid risu-header"))?;
-        if !parsed.is_object() {
+        let Some(obj) = parsed.as_object() else {
             return Err(bad_request("Invalid risu-header"));
+        };
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                if !is_valid_forward_header(k, s) {
+                    return Err(bad_request("Invalid risu-header"));
+                }
+            }
         }
         normalize_forward_headers(&parsed)
     } else {
@@ -1833,7 +1848,7 @@ pub async fn sionyw_access_token(state: &AppState) -> Result<String, String> {
     let resp = state
         .client
         .post("https://account.sionyw.com/account/api/oauth/token")
-        .timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(15))
         .header("content-type", "application/x-www-form-urlencoded")
         .body(format!(
             "grant_type=refresh_token&refresh_token={}&client_id={}&client_secret={}",
@@ -1969,6 +1984,11 @@ async fn fanout_job(
             return;
         }
     };
+    if is_redirect_status(resp.status().as_u16()) {
+        emit_proxy_event(&job, json!({ "type": "error", "status": 502, "message": "Upstream redirects are disabled for this request" })).await;
+        finish_job(state, &job).await;
+        return;
+    }
     let mut filtered = Map::new();
     for (k, v) in resp.headers() {
         let lower = k.as_str().to_lowercase();
@@ -2404,6 +2424,10 @@ mod tests {
         h.insert("origin", HeaderValue::from_static("http://127.0.0.1:16177"));
         h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
         assert!(!is_same_host_ws_request(&h));
+        h.insert("sec-fetch-site", HeaderValue::from_static("same-site"));
+        assert!(!is_same_host_ws_request(&h));
+        h.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        assert!(is_same_host_ws_request(&h));
     }
 
     #[test]

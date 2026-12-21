@@ -12,9 +12,16 @@ function resetWorker() {
     pending.clear()
 }
 
-export function boundedRegex<T>(operation: RegexRequest['operation'], pattern: string, flags: string, input: string, replacement?: string): Promise<T> {
+export function boundedRegex<T>(
+    operation: RegexRequest['operation'],
+    pattern: string,
+    flags: string,
+    input: string,
+    replacement?: string,
+    resultFormat?: string,
+): Promise<T> {
     const key = JSON.stringify([pattern, flags])
-    if (pattern.length > 4096 || input.length > 131072 || (replacement?.length ?? 0) > 16384 ||
+    if (pattern.length > 4096 || input.length > 131072 || (replacement?.length ?? 0) > 16384 || (resultFormat?.length ?? 0) > 16384 ||
         timedOutPatterns.has(key) || pending.size >= 16 || typeof Worker === 'undefined') {
         return Promise.reject(new Error('Regex processing is unavailable or exceeds its limits'))
     }
@@ -40,6 +47,6 @@ export function boundedRegex<T>(operation: RegexRequest['operation'], pattern: s
             if (failed) reject(new Error('Regex processing failed or exceeded its deadline'))
             else resolve(value as T)
         })
-        currentWorker.postMessage({ id, request: { pattern, flags, input, operation, replacement } })
+        currentWorker.postMessage({ id, request: { pattern, flags, input, operation, replacement, resultFormat } })
     })
 }

@@ -15,6 +15,7 @@ const fs = require('fs');
 const fsp = require('fs/promises');
 const nodeCrypto = require('crypto');
 const { once } = require('events');
+const express = require('express');
 const { rateLimit } = require('express-rate-limit');
 const { WebSocketServer } = require('ws');
 const { setTimeout: sleep } = require('timers/promises');
@@ -35,14 +36,20 @@ const MODEL_JOB_TAIL_FALLBACK_MS = 1000;
 const MODEL_JOB_CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
 const MODEL_JOB_MAX_RETAINED_TERMINAL = 50;
 const MODEL_JOB_MAX_RETAINED_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const MODEL_JOB_MAX_ACTIVE_JOBS = 64;
+const MAX_PENDING_SENDS = 1000;
 
 const TERMINAL_STATUSES = ['done', 'failed', 'aborted'];
 
 function normalizeTimeoutMs(timeoutMs) {
-    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    const parsed = Math.floor(Number(timeoutMs));
+    if (!Number.isFinite(parsed) || parsed < 1) {
         return MODEL_JOB_DEFAULT_TIMEOUT_MS;
     }
-    return Math.min(MODEL_JOB_MAX_TIMEOUT_MS, Math.max(1, Math.floor(timeoutMs)));
+    if (parsed > MODEL_JOB_MAX_TIMEOUT_MS) {
+        return MODEL_JOB_MAX_TIMEOUT_MS;
+    }
+    return parsed;
 }
 
 // Shared strip-list from utils.cjs normalizeForwardHeaders (risu-auth and
@@ -99,10 +106,27 @@ function createModelJobs(opts = {}) {
     const wsHeartbeatMs = Number.isFinite(opts.wsHeartbeatMs) && opts.wsHeartbeatMs > 0
         ? Math.floor(opts.wsHeartbeatMs)
         : 20_000;
-    const journalDir = path.join(saveDir, 'model-jobs');
-    fs.mkdirSync(journalDir, { recursive: true });
+    const enforcePrivateMode = (filePath, mode) => {
+        if (process.platform === 'win32') return;
+        try {
+            if (!fs.lstatSync(filePath).isSymbolicLink()) {
+                fs.chmodSync(filePath, mode);
+            }
+        } catch {}
+    };
+    const enforceSqlitePrivateModes = (sqlitePath) => {
+        enforcePrivateMode(sqlitePath, 0o600);
+        enforcePrivateMode(`${sqlitePath}-wal`, 0o600);
+        enforcePrivateMode(`${sqlitePath}-shm`, 0o600);
+    };
 
-    const db = new Database(path.join(saveDir, 'model-jobs.db'));
+    const journalDir = path.join(saveDir, 'model-jobs');
+    fs.mkdirSync(journalDir, { recursive: true, mode: 0o700 });
+    enforcePrivateMode(journalDir, 0o700);
+
+    const dbPath = path.join(saveDir, 'model-jobs.db');
+    const db = new Database(dbPath);
+    enforceSqlitePrivateModes(dbPath);
     db.pragma('journal_mode = WAL');
     db.pragma('synchronous = NORMAL');
     db.pragma('busy_timeout = 5000');
@@ -196,6 +220,7 @@ function createModelJobs(opts = {}) {
             created_at INTEGER NOT NULL
         );
     `);
+    enforceSqlitePrivateModes(dbPath);
 
     const stmtInsert = db.prepare(`
         INSERT INTO model_jobs (id, chat_id, character_id, generation_id, adapter_kind, model, model_label, target_origin, kind, streaming, decoupled_streaming, escape_output, input_tokens, output_tokens, max_context, status, created_at)
@@ -249,6 +274,11 @@ function createModelJobs(opts = {}) {
     // A pending send this old is noise (the one-shot resume window has long
     // passed); swept by the same out-of-band cleanup timer as terminal jobs.
     const stmtPendingExpired = db.prepare(`DELETE FROM pending_sends WHERE created_at < ?`);
+    const stmtPendingPruneOverflow = db.prepare(`
+        DELETE FROM pending_sends WHERE chat_id IN (
+            SELECT chat_id FROM pending_sends ORDER BY created_at DESC LIMIT -1 OFFSET ?
+        )
+    `);
     const PENDING_SEND_MAX_AGE_MS = 48 * 60 * 60 * 1000;
 
     // In-memory state for running jobs: abort controller + live byte counter
@@ -367,13 +397,12 @@ function createModelJobs(opts = {}) {
     // --- pending sends ------------------------------------------------------
 
     function registerPendingSend(arg) {
-        const chatId = typeof arg?.chatId === 'string' ? arg.chatId : '';
-        if (!chatId) return { error: 'chatId is required', httpStatus: 400 };
-        stmtPendingUpsert.run(
-            chatId,
-            typeof arg.generationId === 'string' ? arg.generationId : null,
-            Date.now()
-        );
+        const rawChatId = typeof arg?.chatId === 'string' ? arg.chatId : '';
+        if (!rawChatId) return { error: 'chatId is required', httpStatus: 400 };
+        const chatId = rawChatId.slice(0, 128);
+        const generationId = typeof arg.generationId === 'string' ? arg.generationId.slice(0, 128) : null;
+        stmtPendingUpsert.run(chatId, generationId, Date.now());
+        stmtPendingPruneOverflow.run(MAX_PENDING_SENDS);
         return { success: true };
     }
 
@@ -417,17 +446,33 @@ function createModelJobs(opts = {}) {
     // a terminal status at EOF know the file is complete (they still do one
     // more read pass, see stream()).
     async function runJob(job, arg) {
-        const ws = fs.createWriteStream(journalPath(job.id), { flags: 'a' });
+        const ws = fs.createWriteStream(journalPath(job.id), { flags: 'a', mode: 0o600 });
         let writeError = null;
         ws.on('error', (err) => { writeError = writeError || err; });
+        const deadlineController = new AbortController();
+        let timedOut = false;
+        const parsedDeadlineMs = Math.floor(Number(arg.timeoutMs));
+        const deadlineMs = (
+            Number.isFinite(parsedDeadlineMs)
+            && parsedDeadlineMs >= 1
+            && parsedDeadlineMs <= MODEL_JOB_MAX_TIMEOUT_MS
+        ) ? parsedDeadlineMs : MODEL_JOB_DEFAULT_TIMEOUT_MS;
+        const deadlineTimer = setTimeout(() => {
+            timedOut = true;
+            const timeoutErr = new Error(`Model job timed out after ${deadlineMs}ms`);
+            timeoutErr.name = 'TimeoutError';
+            deadlineController.abort(timeoutErr);
+        }, deadlineMs);
+        deadlineTimer.unref?.();
+        const combinedSignal = AbortSignal.any([job.controller.signal, deadlineController.signal]);
         let error = null;
         try {
             const upstream = await requestUpstreamStream(arg.targetUrl, {
                 method: arg.method,
                 headers: arg.headers,
                 bodyBuffer: arg.bodyBuffer,
-                timeoutMs: arg.timeoutMs,
-                signal: job.controller.signal,
+                timeoutMs: deadlineMs,
+                signal: combinedSignal,
                 allowPrivateOrigins: arg.allowPrivateOrigins,
                 excludeLoopbackPorts: arg.excludeLoopbackPorts,
                 preValidatedTarget: arg.preValidatedTarget,
@@ -438,7 +483,7 @@ function createModelJobs(opts = {}) {
             stmtSetUpstream.run(upstream.status, contentType, job.id);
             notifyJobWaiters(job);
             for await (const chunk of upstream.body) {
-                if (job.controller.signal.aborted) break;
+                if (combinedSignal.aborted) break;
                 if (!chunk || chunk.length === 0) continue;
                 if (writeError) throw writeError;
                 if (job.bytesWritten + chunk.length > MODEL_JOB_MAX_JOURNAL_BYTES) {
@@ -449,14 +494,17 @@ function createModelJobs(opts = {}) {
                 notifyJobWaiters(job);
                 if (!ok) {
                     try {
-                        await once(ws, 'drain', { signal: job.controller.signal });
+                        await once(ws, 'drain', { signal: combinedSignal });
                     } catch (drainErr) {
-                        if (job.controller.signal.aborted) break;
+                        if (combinedSignal.aborted) break;
                         throw drainErr;
                     }
                 }
             }
             if (writeError) throw writeError;
+            if (timedOut) {
+                throw new Error(`Model job timed out after ${deadlineMs}ms`);
+            }
             if (job.controller.signal.aborted) {
                 const abortError = new Error('Model job aborted');
                 abortError.name = 'AbortError';
@@ -465,14 +513,23 @@ function createModelJobs(opts = {}) {
         } catch (err) {
             error = err;
         } finally {
+            clearTimeout(deadlineTimer);
             // Flush + close before flipping status terminal; resolve even if
             // the stream already errored/destroyed (end() still calls back).
             await new Promise((resolve) => ws.end(resolve));
             if (!error && writeError) error = writeError;
-            const status = !error ? 'done'
-                : (error.name === 'AbortError' || job.controller.signal.aborted) ? 'aborted'
-                : 'failed';
-            const message = status === 'failed' ? String(error?.message || error) : null;
+            let status;
+            let message = null;
+            if (!error) {
+                status = 'done';
+            } else if (job.controller.signal.aborted) {
+                status = 'aborted';
+            } else {
+                status = 'failed';
+                message = timedOut
+                    ? `Model job timed out after ${deadlineMs}ms`
+                    : String(error?.message || error);
+            }
             stmtFinalize.run(status, message, Date.now(), job.bytesWritten, job.id);
             activeJobs.delete(job.id);
             notifyJobWaiters(job);
@@ -484,10 +541,11 @@ function createModelJobs(opts = {}) {
     // Returns { jobId } or throws { httpStatus, message } style errors are
     // left to the route layer — this returns { error, status } instead.
     async function createJob(arg) {
-        const chatId = typeof arg.chatId === 'string' ? arg.chatId : '';
-        if (!chatId) {
+        const rawChatId = typeof arg.chatId === 'string' ? arg.chatId : '';
+        if (!rawChatId) {
             return { error: 'chatId is required', httpStatus: 400 };
         }
+        const chatId = rawChatId.slice(0, 128);
         const targetUrl = typeof arg.targetUrl === 'string' ? arg.targetUrl.trim() : '';
         // LLM generation requests are always POST with an optional pre-serialized
         // string body (jobFetch stringifies before sending) — reject anything else.
@@ -497,6 +555,9 @@ function createModelJobs(opts = {}) {
         }
         if (arg.body !== undefined && arg.body !== null && typeof arg.body !== 'string') {
             return { error: 'Body must be a string', httpStatus: 400 };
+        }
+        if (activeJobs.size >= MODEL_JOB_MAX_ACTIVE_JOBS) {
+            return { error: 'Too many active model jobs', httpStatus: 429 };
         }
         const allowPrivateOrigins = getAllowedPrivateOrigins ? await getAllowedPrivateOrigins() : null;
         const excludeLoopbackPorts = getExcludedLoopbackPorts ? getExcludedLoopbackPorts() : null;
@@ -552,8 +613,8 @@ function createModelJobs(opts = {}) {
             jobId,
             chatId,
             characterId,
-            typeof arg.generationId === 'string' ? arg.generationId : null,
-            typeof arg.adapterKind === 'string' ? arg.adapterKind : null,
+            typeof arg.generationId === 'string' ? arg.generationId.slice(0, 128) : null,
+            typeof arg.adapterKind === 'string' ? arg.adapterKind.slice(0, 128) : null,
             typeof arg.model === 'string' ? arg.model.slice(0, 128) : null,
             typeof arg.modelLabel === 'string' ? arg.modelLabel.slice(0, 128) : null,
             parsedTarget.origin + parsedTarget.pathname,
@@ -567,9 +628,11 @@ function createModelJobs(opts = {}) {
             Date.now()
         );
         activeJobs.set(jobId, job);
-        // Touch the journal synchronously so a stream reader attaching right
-        // after the POST returns never races the async open in runJob().
-        fs.closeSync(fs.openSync(journalPath(jobId), 'w'));
+        // Touch the journal synchronously with 0600 permissions so a stream reader
+        // attaching right after the POST returns never races the async open in runJob().
+        const jPath = journalPath(jobId);
+        fs.closeSync(fs.openSync(jPath, 'w', 0o600));
+        enforcePrivateMode(jPath, 0o600);
 
         const runPromise = runJob(job, {
             targetUrl,
@@ -647,6 +710,7 @@ function createModelJobs(opts = {}) {
         }
         res.status(200);
         res.set('content-type', row.content_type || 'application/octet-stream');
+        res.set('x-content-type-options', 'nosniff');
         // no-transform keeps the compression middleware (and any proxy) from
         // buffering/recoding the stream — journal bytes must pass unchanged.
         res.set('cache-control', 'no-cache, no-transform');
@@ -718,7 +782,7 @@ function createModelJobs(opts = {}) {
         if (!clientGone && !res.writableEnded) res.end();
     }
 
-    const modelJobWsServer = new WebSocketServer({ noServer: true });
+    const modelJobWsServer = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
     const WS_MAX_BUFFERED_BYTES = 512 * 1024;
 
     // WebSocket journal replay + live tail. Uses the browser/WebView's
@@ -785,7 +849,9 @@ function createModelJobs(opts = {}) {
 
             if (fh) {
                 try {
-                    let offset = Number.isFinite(startOffset) && startOffset > 0 ? Math.floor(startOffset) : 0;
+                    let offset = Number.isFinite(startOffset) && startOffset > 0
+                        ? Math.min(Math.floor(startOffset), MODEL_JOB_MAX_JOURNAL_BYTES)
+                        : 0;
                     let sawTerminal = false;
                     while (!clientGone && ws.readyState === 1) {
                         if (ws.bufferedAmount > WS_MAX_BUFFERED_BYTES) {
@@ -796,7 +862,10 @@ function createModelJobs(opts = {}) {
                         const { bytesRead } = await fh.read(buf, 0, buf.length, offset);
                         if (bytesRead > 0) {
                             offset += bytesRead;
-                            ws.send(buf.subarray(0, bytesRead), { binary: true });
+                            if (clientGone || ws.readyState !== 1) break;
+                            ws.send(buf.subarray(0, bytesRead), { binary: true }, (err) => {
+                                if (err) clientGone = true;
+                            });
                             continue;
                         }
                         if (sawTerminal) break;
@@ -817,7 +886,9 @@ function createModelJobs(opts = {}) {
                 type: 'end',
                 status: finalRow?.status ?? 'done',
                 error: finalRow?.error ?? undefined,
-            }));
+            }), (err) => {
+                if (err) clientGone = true;
+            });
             ws.close(1000, 'done');
         } finally {
             clearInterval(heartbeatTimer);
@@ -836,7 +907,7 @@ function createModelJobs(opts = {}) {
         const match = reqUrl.pathname.match(/^\/api\/model-jobs\/([^/]+)\/ws$/);
         if (!match) return false;
 
-        if (req.headers.origin && typeof isAllowedWsOrigin === 'function' && !isAllowedWsOrigin(req)) {
+        if (typeof isAllowedWsOrigin === 'function' && !isAllowedWsOrigin(req)) {
             socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
             socket.destroy();
             return true;
@@ -871,7 +942,9 @@ function createModelJobs(opts = {}) {
         }
 
         const rawOffset = Number(reqUrl.searchParams.get('offset') ?? '0');
-        const startOffset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0;
+        const startOffset = Number.isFinite(rawOffset) && rawOffset > 0
+            ? Math.min(Math.floor(rawOffset), MODEL_JOB_MAX_JOURNAL_BYTES)
+            : 0;
 
         modelJobWsServer.handleUpgrade(req, socket, head, (ws) => {
             void streamJobWs(jobId, ws, { startOffset }).catch((err) => {
@@ -1006,7 +1079,8 @@ function createModelJobs(opts = {}) {
             validate: { xForwardedForHeader: false },
             message: { error: 'Too many failed requests. Please try again later.' },
         });
-        app.post('/api/pending-sends', pendingSendLimiter, asyncHandler(async (req, res) => {
+        const pendingSendJson = express.json({ limit: '64kb' });
+        app.post('/api/pending-sends', pendingSendLimiter, pendingSendJson, asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
             const result = registerPendingSend({
                 chatId: req.body?.chatId,

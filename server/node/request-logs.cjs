@@ -74,8 +74,15 @@ function truncateTail(value, maxBytes) {
     return { text: buf.toString('utf8') + '...[truncated]', truncated: true };
 }
 
+const MAX_STAT_INT = 1_000_000_000_000;
+const MAX_DATE_MS = 8.64e15;
+
 function toInt(value) {
-    return Number.isFinite(value) ? Math.round(value) : null;
+    if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+    const rounded = Math.round(value);
+    if (rounded > MAX_STAT_INT) return MAX_STAT_INT;
+    if (rounded < -MAX_STAT_INT) return -MAX_STAT_INT;
+    return rounded;
 }
 
 function toNonNegInt(value) {
@@ -89,16 +96,22 @@ function str(value, max) {
     return max ? s.slice(0, max) : s;
 }
 
+function clampTimestamp(value) {
+    const n = typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : NaN;
+    return Number.isFinite(n) && Math.abs(n) <= MAX_DATE_MS ? n : Date.now();
+}
+
 // Local calendar day of the entry, used for the per-day usage chart. NodeOnly
 // serves a single household, so the server's timezone is the user's.
 function dayKey(timestamp) {
-    const d = new Date(timestamp);
+    const d = new Date(clampTimestamp(timestamp));
+    const safe = Number.isFinite(d.getTime()) ? d : new Date();
     const pad = (n) => String(n).padStart(2, '0');
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    return `${safe.getFullYear()}-${pad(safe.getMonth() + 1)}-${pad(safe.getDate())}`;
 }
 
 function normalizeEntry(entry) {
-    const timestamp = typeof entry.timestamp === 'number' && Number.isFinite(entry.timestamp) ? entry.timestamp : Date.now();
+    const timestamp = clampTimestamp(entry.timestamp);
     const category = CATEGORIES.includes(entry.category) ? entry.category : 'other';
     const source = SOURCES.includes(entry.source) ? entry.source : 'other';
     const route = ROUTES.includes(entry.route) ? entry.route : null;
@@ -108,9 +121,18 @@ function normalizeEntry(entry) {
         : { text: null, truncated: false };
     let body = { text: null, truncated: false };
     if (entry.requestBody != null) {
-        const preBody = truncateBody(String(entry.requestBody), MAX_BODY_BYTES);
+        const rawBody = String(entry.requestBody);
+        let preText = rawBody;
+        let preTruncated = false;
+        if (rawBody.length > MAX_BODY_BYTES * 2) {
+            const half = Math.floor(MAX_BODY_BYTES / 2);
+            const omittedKb = Math.round((rawBody.length - MAX_BODY_BYTES) / 1024);
+            preText = `${rawBody.slice(0, half)}\n\n...[${omittedKb} KB omitted]...\n\n${rawBody.slice(rawBody.length - half)}`;
+            preTruncated = true;
+        }
+        const preBody = truncateBody(preText, MAX_BODY_BYTES);
         const maskedBody = truncateBody(maskSensitive(preBody.text), MAX_BODY_BYTES);
-        body = { text: maskedBody.text, truncated: preBody.truncated || maskedBody.truncated };
+        body = { text: maskedBody.text, truncated: preTruncated || preBody.truncated || maskedBody.truncated };
     }
     const response = entry.responseBody != null
         ? truncateTail(maskSensitive(String(entry.responseBody).slice(0, MAX_BODY_BYTES * 2)), MAX_BODY_BYTES)
@@ -234,7 +256,13 @@ function createRequestLogs(opts = {}) {
     const saveDir = opts.saveDir || path.join(process.cwd(), 'save');
     fs.mkdirSync(saveDir, { recursive: true });
 
-    const db = new Database(path.join(saveDir, 'request-logs.db'));
+    const reqDbPath = path.join(saveDir, 'request-logs.db');
+    const db = new Database(reqDbPath);
+    if (process.platform !== 'win32') {
+        for (const p of [reqDbPath, `${reqDbPath}-wal`, `${reqDbPath}-shm`]) {
+            try { if (fs.existsSync(p) && !fs.lstatSync(p).isSymbolicLink()) fs.chmodSync(p, 0o600); } catch {}
+        }
+    }
     db.pragma('journal_mode = WAL');
     db.pragma('synchronous = NORMAL');
     db.pragma('busy_timeout = 5000');
@@ -307,6 +335,11 @@ function createRequestLogs(opts = {}) {
         CREATE INDEX IF NOT EXISTS idx_usage_timestamp ON usage(timestamp DESC);
         CREATE INDEX IF NOT EXISTS idx_usage_model ON usage(model);
     `);
+    if (process.platform !== 'win32') {
+        for (const p of [reqDbPath, `${reqDbPath}-wal`, `${reqDbPath}-shm`]) {
+            try { if (fs.existsSync(p) && !fs.lstatSync(p).isSymbolicLink()) fs.chmodSync(p, 0o600); } catch {}
+        }
+    }
 
     const stmtInsertRequest = db.prepare(`
         INSERT INTO requests (
@@ -624,7 +657,11 @@ function createRequestLogs(opts = {}) {
         app.get('/api/request-logs/:id', async (req, res, next) => {
             if (!await guard(req, res)) return;
             try {
-                const entry = getRequestLog(Number(req.params.id));
+                const id = Number(req.params.id);
+                if (!Number.isSafeInteger(id) || id <= 0) {
+                    return res.status(400).send({ error: 'invalid id' });
+                }
+                const entry = getRequestLog(id);
                 if (!entry) return res.status(404).send({ error: 'not found' });
                 res.send({ success: true, content: entry });
             } catch (error) {

@@ -7,6 +7,7 @@ import { LLMFlags, LLMFormat } from './model/types';
 import { get } from 'svelte/store';
 import { CurrentTriggerIdStore } from './stores.svelte';
 import { getCachedFullAssetManifest } from './storage/assetManifestCache';
+import { isDangerousObjectKey, safeJsonParse } from './process/importSanitize';
 
 export const defaultCBSRegisterArg: CBSRegisterArg = {
     registerFunction: () => { throw new Error('registerFunction not implemented') },
@@ -1197,7 +1198,11 @@ export function registerCBS(arg:CBSRegisterArg) {
     registerFunction({
         name: 'dictelement',
         callback: (str, matcherArg, args, vars) => {
-            const element = parseDict(args[0])[args[1]] ?? 'null'
+            const dict = parseDict(args[0])
+            const key = args[1]
+            const element = (typeof key === 'string' && !isDangerousObjectKey(key) && Object.hasOwn(dict, key))
+                ? (dict[key] ?? 'null')
+                : 'null'
             return typeof element === 'object' ? JSON.stringify(element) : String(element)
         },
         alias: ['dictelement', 'objectelement'],
@@ -1208,8 +1213,9 @@ export function registerCBS(arg:CBSRegisterArg) {
         name: 'objectassert',
         callback: (str, matcherArg, args, vars) => {
             const dict = parseDict(args[0])
-            if(!dict[args[1]]){
-                dict[args[1]] = args[2]
+            const key = args[1]
+            if(typeof key === 'string' && !isDangerousObjectKey(key) && (!Object.hasOwn(dict, key) || !dict[key])){
+                dict[key] = args[2]
             }
             return JSON.stringify(dict)
         },
@@ -1224,11 +1230,11 @@ export function registerCBS(arg:CBSRegisterArg) {
                 const agmts = args.slice(1)
                 let current: any = args[0]
                 for(const arg of agmts){
-                    const parsed = typeof current === 'string' ? JSON.parse(current) : current
+                    const parsed = typeof current === 'string' ? safeJsonParse(current) : current
                     if(parsed === null || typeof(parsed) !== 'object'){
                         return 'null'
                     }
-                    if(!Object.hasOwn(parsed, arg)){
+                    if(typeof arg !== 'string' || isDangerousObjectKey(arg) || !Object.hasOwn(parsed, arg)){
                         return 'null'
                     }
                     current = parsed[arg]
@@ -1318,7 +1324,7 @@ export function registerCBS(arg:CBSRegisterArg) {
     registerFunction({
         name: 'makedict',
         callback: (str, matcherArg, args, vars) => {
-            let out = {}
+            const out: Record<string, string> = Object.create(null)
             for(let i=0;i<args.length;i++){
                 const current = args[i]
                 const firstEqual = current.indexOf('=')
@@ -1326,6 +1332,9 @@ export function registerCBS(arg:CBSRegisterArg) {
                     continue
                 }
                 const key = current.substring(0, firstEqual)
+                if(isDangerousObjectKey(key)){
+                    continue
+                }
                 const value = current.substring(firstEqual + 1)
                 out[key] = value ?? 'null'
             }
@@ -1872,10 +1881,10 @@ export function registerCBS(arg:CBSRegisterArg) {
             const notation = args[0].split('d')
             const num = Number(notation[0])
             const sides = Number(notation[1])
-            if(!Number.isFinite(num) || !Number.isFinite(sides)){
+            if(!Number.isFinite(num) || !Number.isFinite(sides) || num < 1 || sides < 1){
                 return 'NaN'
             }
-            const rolls = Math.min(num, MAX_DICE_ROLLS)
+            const rolls = Math.min(Math.floor(num), MAX_DICE_ROLLS)
             let total = 0
             for(let i = 0; i < rolls; i++){
                 total += Math.floor(Math.random() * sides) + 1

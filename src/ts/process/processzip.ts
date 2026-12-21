@@ -4,6 +4,7 @@ import { asBuffer, Semaphore, sleep } from "../util";
 import { alertStore } from "../alert";
 import { hasher } from "../parser/parser.svelte";
 import { hubURL } from "../characterCards";
+import { isDangerousObjectKey } from "./importSanitize";
 
 // File size and chunk size constants
 const MAX_ASSET_SIZE_BYTES = 50 * 1024 * 1024; // 50MB
@@ -36,8 +37,11 @@ class ArchiveBudget {
     private names = new Set<string>();
 
     start(file: fflate.UnzipFile) {
+        const segments = file.name.split(/[\\/]/);
         if (++this.entries > MAX_ARCHIVE_ENTRIES || file.name.length > 1024 ||
-            this.names.has(file.name) || file.name.split(/[\\/]/).includes('..') ||
+            this.names.has(file.name) || segments.includes('..') ||
+            segments.some((seg) => isDangerousObjectKey(seg)) ||
+            isDangerousObjectKey(file.name) || file.name.includes('\0') ||
             file.name.startsWith('/') || file.name.includes('\\')) {
             throw new Error('Archive contains too many or invalid entries');
         }
@@ -196,6 +200,10 @@ export class CharXWriter{
 
     #sanitizeZipFilename(filename:string) {
         let sanitized = filename.replace(/[<>:"\\|?*\x00-\x1F]/g, '_');
+        sanitized = sanitized
+            .split('/')
+            .filter((seg) => seg !== '' && seg !== '.' && seg !== '..')
+            .join('/');
         sanitized = sanitized.replace(/[. ]+$/, '');
         const reservedNames = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
         if (reservedNames.test(sanitized)) {
@@ -267,10 +275,10 @@ export class CharXImporter{
     private onProgress?: (done: number, total: number) => void
 
     // Results: filename -> saved asset ID mapping
-    assets:{[key:string]:string} = {}
+    assets:{[key:string]:string} = Object.create(null)
 
     // Temporary buffers for accumulating file chunks during streaming
-    assetBuffers:{[key:string]:AppendableBuffer} = {}
+    assetBuffers:{[key:string]:AppendableBuffer} = Object.create(null)
 
     // Files excluded due to size limits (> MAX_ASSET_SIZE_BYTES)
     excludedFiles:string[] = []

@@ -18,7 +18,7 @@ android {
     compileSdk = 37
     namespace = "com.pocketrisu.app"
     defaultConfig {
-        manifestPlaceholders["usesCleartextTraffic"] = "true"
+        manifestPlaceholders["usesCleartextTraffic"] = "false"
         applicationId = "com.pocketrisu.app"
         minSdk = 24
         targetSdk = 37
@@ -26,14 +26,34 @@ android {
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
     }
     val releaseKeystorePath = System.getenv("POCKETRISU_ANDROID_KEYSTORE_PATH")?.trim().orEmpty()
-    val hasReleaseKeystore = releaseKeystorePath.isNotEmpty()
+    val releaseKeystorePassword = System.getenv("POCKETRISU_ANDROID_KEYSTORE_PASSWORD")?.trim().orEmpty()
+    val releaseKeyAlias = System.getenv("POCKETRISU_ANDROID_KEY_ALIAS")?.trim().orEmpty()
+    val releaseKeyPassword = System.getenv("POCKETRISU_ANDROID_KEY_PASSWORD")?.trim().orEmpty()
+    val hasCompleteReleaseSigning = releaseKeystorePath.isNotEmpty() &&
+        file(releaseKeystorePath).isFile &&
+        releaseKeystorePassword.isNotEmpty() &&
+        releaseKeyAlias.isNotEmpty() &&
+        releaseKeyPassword.isNotEmpty()
+    val isReleaseTagBuild = System.getenv("GITHUB_REF")?.startsWith("refs/tags/v") == true
+    val allowDebugReleaseSigning = !isReleaseTagBuild &&
+        System.getenv("POCKETRISU_ANDROID_ALLOW_DEBUG_SIGNING")?.trim().equals("true", ignoreCase = true)
+    val wantsReleaseTask = gradle.startParameter.taskNames.any {
+        it.contains("Release", ignoreCase = true) || it.equals("bundle", ignoreCase = true)
+    }
+    if (wantsReleaseTask && !hasCompleteReleaseSigning && !allowDebugReleaseSigning) {
+        throw GradleException(
+            "Android release signing is not configured (fail-closed). Set POCKETRISU_ANDROID_KEYSTORE_PATH " +
+                "(existing file), POCKETRISU_ANDROID_KEYSTORE_PASSWORD, POCKETRISU_ANDROID_KEY_ALIAS, and " +
+                "POCKETRISU_ANDROID_KEY_PASSWORD, or build a debug APK (or set POCKETRISU_ANDROID_ALLOW_DEBUG_SIGNING=true outside v* tag builds)."
+        )
+    }
     signingConfigs {
-        if (hasReleaseKeystore) {
+        if (hasCompleteReleaseSigning) {
             create("release") {
                 storeFile = file(releaseKeystorePath)
-                storePassword = System.getenv("POCKETRISU_ANDROID_KEYSTORE_PASSWORD") ?: ""
-                keyAlias = System.getenv("POCKETRISU_ANDROID_KEY_ALIAS") ?: ""
-                keyPassword = System.getenv("POCKETRISU_ANDROID_KEY_PASSWORD") ?: ""
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
             }
         }
     }
@@ -51,10 +71,10 @@ android {
             }
         }
         getByName("release") {
-            signingConfig = if (hasReleaseKeystore) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
+            if (hasCompleteReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            } else if (allowDebugReleaseSigning) {
+                signingConfig = signingConfigs.getByName("debug")
             }
             optimization {
                enable = true
@@ -98,3 +118,13 @@ dependencies {
 }
 
 apply(from = file("tauri.build.gradle.kts"))
+
+afterEvaluate {
+    tasks.findByName("testUniversalDebugUnitTest")?.let { universalTest ->
+        if (tasks.findByName("testDebugUnitTest") == null) {
+            tasks.register("testDebugUnitTest") {
+                dependsOn(universalTest)
+            }
+        }
+    }
+}

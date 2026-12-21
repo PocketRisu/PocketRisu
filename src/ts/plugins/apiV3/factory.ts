@@ -519,8 +519,11 @@ export class SandboxHost {
             };
 
             const handler = (event: MessageEvent) => {
-                if (event.source !== this.iframe?.contentWindow) return;
+                if (this.terminated || !this.iframe?.contentWindow) return;
+                if (event.source !== this.iframe.contentWindow) return;
+                if (event.origin && event.origin !== 'null') return;
                 const data = event.data;
+                if (!data || typeof data !== 'object') return;
 
                 if (data?.type === 'EXEC_RESULT' && data.reqId === reqId) {
                     window.removeEventListener('message', handler);
@@ -870,7 +873,9 @@ export class SandboxHost {
         this.iframe.setAttribute('csp', this.csp);
 
         const messageHandler = async (event: MessageEvent) => {
+            if (this.terminated || !this.iframe?.contentWindow) return;
             if (event.source !== this.iframe.contentWindow) return;
+            if (event.origin && event.origin !== 'null') return;
             const data = event.data as RpcMessage;
             if (!data || typeof data !== 'object') return;
 

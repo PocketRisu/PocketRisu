@@ -16,6 +16,11 @@ if (!fs.existsSync(saveDir)) {
 }
 const dbPath = path.join(saveDir, 'logs.db');
 const db = new Database(dbPath);
+if (process.platform !== 'win32') {
+    for (const p of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+        try { if (fs.existsSync(p) && !fs.lstatSync(p).isSymbolicLink()) fs.chmodSync(p, 0o600); } catch {}
+    }
+}
 
 db.pragma('journal_mode = WAL');
 db.pragma('synchronous = NORMAL');
@@ -38,6 +43,11 @@ db.exec(`
     CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON logs(timestamp DESC);
     CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
 `);
+if (process.platform !== 'win32') {
+    for (const p of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+        try { if (fs.existsSync(p) && !fs.lstatSync(p).isSymbolicLink()) fs.chmodSync(p, 0o600); } catch {}
+    }
+}
 
 const stmtInsert = db.prepare(`
     INSERT INTO logs
@@ -62,15 +72,15 @@ const BACKGROUND_SOURCES = ['console', 'uncaught', 'promise', 'express'];
 const MASK_PATTERNS = [
     // JWT (three base64url segments joined by dots, starts with eyJ)
     { re: /eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, replacement: '[REDACTED_JWT]' },
-    // JSON-quoted auth headers:  "x-api-key": "secret"  /  "authorization": "Bearer …"
-    { re: /"((?:x-)?api[-_]?key)"\s*:\s*"[^"]*"/gi, replacement: '"$1":"[REDACTED_API_KEY]"' },
+    // JSON-quoted auth headers:  "x-api-key": "secret"  /  "risu-auth": "secret"  /  "authorization": "Bearer …"
+    { re: /"((?:x-)?api[-_]?key|risu[-_]?auth)"\s*:\s*"[^"]*"/gi, replacement: '"$1":"[REDACTED_API_KEY]"' },
     { re: /"authorization"\s*:\s*"[^"]*"/gi, replacement: '"authorization":"[REDACTED_TOKEN]"' },
     // Bearer tokens
     { re: /Bearer\s+[A-Za-z0-9_.\-+/=]{10,}/gi, replacement: 'Bearer [REDACTED_TOKEN]' },
-    // Query-string secret parameters (?key=..., ?api_key=..., ?token=..., ?access_token=..., ?auth=..., ?sig=...)
-    { re: /([?&](?:api[-_]?key|key|token|access[-_]?token|auth(?:[-_]?key)?|sig|signature)=)[^&#\s"'<>]+/gi, replacement: '$1[REDACTED_API_KEY]' },
-    // Authorization header values (non-JSON form)
-    { re: /(Authorization\s*[:=]\s*)[^\s,;)}{&#]+/gi, replacement: '$1[REDACTED_TOKEN]' },
+    // Query-string secret parameters (?key=..., ?api_key=..., ?token=..., ?access_token=..., ?auth=..., ?risu-auth=..., ?sig=...)
+    { re: /([?&](?:api[-_]?key|key|token|access[-_]?token|auth(?:[-_]?key)?|risu[-_]?auth|sig|signature)=)[^&#\s"'<>]+/gi, replacement: '$1[REDACTED_API_KEY]' },
+    // Authorization / risu-auth header values (non-JSON form)
+    { re: /((?:Authorization|risu[-_]?auth)\s*[:=]\s*)[^\s,;)}{&#]+/gi, replacement: '$1[REDACTED_TOKEN]' },
     // Header-style api key fields (x-goog-api-key, x-api-key, api-key, api_key, apikey) — non-JSON form
     { re: /((?:x-goog-|x-)?api[-_]?key\s*[:=]\s*)['"]?[^'"\s,;)}{&#]+/gi, replacement: '$1[REDACTED_API_KEY]' },
     // Vendor-specific and generic secret-bearing JSON fields. Value-shape
@@ -80,12 +90,15 @@ const MASK_PATTERNS = [
     { re: /"(x-goog-api-key|x-goog-iam-authorization-token)"\s*:\s*"[^"]*"/gi, replacement: '"$1":"[REDACTED_API_KEY]"' },
     { re: /"(x-amz-security-token|x-amz-credential|x-amz-signature)"\s*:\s*"[^"]*"/gi, replacement: '"$1":"[REDACTED_TOKEN]"' },
     { re: /"(cookie|set-cookie)"\s*:\s*"[^"]*"/gi, replacement: '"$1":"[REDACTED_COOKIE]"' },
-    { re: /"([a-z0-9_-]*(?:secret|password|passwd|private[-_]?key|access[-_]?token|refresh[-_]?token|auth[-_]?key|session[-_]?key))"\s*:\s*"[^"]*"/gi, replacement: '"$1":"[REDACTED]"' },
+    { re: /\b((?:__Host-|__Secure-)?(?:[a-z0-9_-]+-)?risu-session=)[^;\s"'<>]+/gi, replacement: '$1[REDACTED_COOKIE]' },
+    { re: /((?:^|[\r\n])\s*(?:Cookie|Set-Cookie)\s*:\s*)[^\r\n]+/gi, replacement: '$1[REDACTED_COOKIE]' },
+    { re: /"([a-z0-9_-]*(?:secret|password|passwd|private[-_]?key|access[-_]?token|refresh[-_]?token|auth[-_]?key|session[-_]?key|setup[-_]?code))"\s*:\s*"[^"]*"/gi, replacement: '"$1":"[REDACTED]"' },
     // Google OAuth access tokens (service-account / Vertex), which carry no
     // recognizable prefix beyond ya29.
     { re: /ya29\.[A-Za-z0-9_\-]{20,}/g, replacement: '[REDACTED_TOKEN]' },
     // PEM private keys (service-account JSON pasted into a profile).
-    { re: /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, replacement: '[REDACTED_PRIVATE_KEY]' },
+    // Bounded header/body match prevents O(N^2) backtracking on repeated BEGIN headers.
+    { re: /-----BEGIN [A-Z ]{0,32}PRIVATE KEY-----(?:[^-]|-(?!-))*-----END [A-Z ]{0,32}PRIVATE KEY-----/g, replacement: '[REDACTED_PRIVATE_KEY]' },
     // Anthropic keys (more specific than sk-)
     { re: /sk-ant-[A-Za-z0-9_\-]{20,}/g, replacement: '[REDACTED_API_KEY]' },
     // Google API keys
@@ -359,7 +372,7 @@ function installProcessHandlers() {
                 platform: serverPlatform,
             });
         } catch {}
-        console.error('[uncaughtException]', err);
+        console.error('[uncaughtException]', maskSensitive(err instanceof Error ? formatErrorWithCause(err) : String(err)));
         // Preserve Node's default: terminate after uncaught exception.
         // better-sqlite3 writes synchronously, so the log entry above is already on disk.
         process.exit(1);
@@ -378,7 +391,7 @@ function installProcessHandlers() {
                 platform: serverPlatform,
             });
         } catch {}
-        console.error('[unhandledRejection]', reason);
+        console.error('[unhandledRejection]', maskSensitive(reason instanceof Error ? formatErrorWithCause(reason) : String(reason)));
         // Node 15+ default: treat unhandled rejection as fatal.
         process.exit(1);
     });

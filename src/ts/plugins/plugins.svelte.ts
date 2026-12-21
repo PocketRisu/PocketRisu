@@ -127,6 +127,7 @@ export const checkPluginUpdate = async (plugin: RisuPlugin) => {
 
         const response = await fetchPluginUpdateUrl(plugin.updateURL, {
             method: 'GET',
+            credentials: 'omit',
             headers: {
                 'Range': 'bytes=0-512'
             }

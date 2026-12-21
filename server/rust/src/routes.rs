@@ -762,10 +762,44 @@ fn flush_pending_db(state: &AppState) -> Result<(), String> {
     flush_pending_db_unlocked(state)
 }
 
+const MAX_PUBLIC_JSON_BYTES: usize = 2 * 1024 * 1024;
+
+/// Internal authentication secrets mirrored in SQLite KV for legacy Rust callers.
+/// Must never be exposed, overwritten, deleted, or listed via client KV endpoints.
+fn is_internal_secret_kv_key(key: &str) -> bool {
+    matches!(key, "jwtSecret" | "clientPassword")
+}
+
+fn is_regular_non_symlink(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| !meta.file_type().is_symlink() && meta.is_file())
+        .unwrap_or(false)
+}
+
+async fn read_reqwest_json_bounded(mut resp: reqwest::Response, limit: usize) -> Option<Value> {
+    if let Some(len) = resp.content_length() {
+        if len > limit as u64 {
+            return None;
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if buf.len().saturating_add(chunk.len()) > limit {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice::<Value>(&buf).ok()
+}
+
 fn session_cookie_ok(state: &AppState, headers: &HeaderMap) -> bool {
     let Some(token) = auth::parse_session_cookie(headers) else { return false };
     let now = now_ms();
-    state.sessions.blocking_entries().into_iter().any(|s| s.token == token && s.expires_at > now)
+    state
+        .sessions
+        .blocking_entries()
+        .into_iter()
+        .any(|s| auth::timing_safe_string_equal(&s.token, &token) && s.expires_at > now)
 }
 
 fn read_chat_delta_base(headers: &HeaderMap) -> Option<(i64, String)> {
@@ -1198,12 +1232,12 @@ fn serve_asset(
     if_none_match: Option<&str>,
 ) -> Response {
     // Exact-case walk: macOS/Windows FS are case-insensitive, but aliases like
-    // /API/leak.txt must not resolve to dist/api/leak.txt. Reject symlinks and
-    // verify canonical containment within dist_dir.
-    let Ok(canonical_root) = std::fs::canonicalize(dist_dir) else {
+    // /API/leak.txt must not resolve to dist/api/leak.txt. Reject symlinks at
+    // every segment and verify the canonical target stays inside dist_dir.
+    let Ok(canonical_dist) = std::fs::canonicalize(dist_dir) else {
         return err_json(StatusCode::NOT_FOUND, "Not found");
     };
-    let mut dir = dist_dir.to_path_buf();
+    let mut dir = canonical_dist.clone();
     let mut found = false;
     let segments: Vec<&str> = relative.split('/').collect();
     for (i, seg) in segments.iter().enumerate() {
@@ -1216,8 +1250,14 @@ fn serve_asset(
             return err_json(StatusCode::NOT_FOUND, "Not found");
         }
         dir = dir.join(seg);
+        let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+            return err_json(StatusCode::NOT_FOUND, "Not found");
+        };
+        if meta.file_type().is_symlink() {
+            return err_json(StatusCode::NOT_FOUND, "Not found");
+        }
         if i + 1 == segments.len() {
-            found = entry.file_type().map(|t| t.is_file()).unwrap_or(false);
+            found = meta.is_file();
         }
     }
     if !found {
@@ -1226,7 +1266,7 @@ fn serve_asset(
     let Ok(candidate) = std::fs::canonicalize(&dir) else {
         return err_json(StatusCode::NOT_FOUND, "Not found");
     };
-    if !candidate.starts_with(&canonical_root) {
+    if !candidate.starts_with(&canonical_dist) {
         return err_json(StatusCode::NOT_FOUND, "Not found");
     }
     let Ok(meta) = std::fs::metadata(&candidate) else {
@@ -1470,9 +1510,15 @@ async fn termux_notify(
 
 async fn test_auth(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let password = password_of(&state);
+    let same_host = auth::is_same_host_browser_request(
+        &headers,
+        headers.get("host").and_then(|v| v.to_str().ok()),
+    );
     let body = if password.is_empty() {
         json!({ "status": "unset", "setupCodeRequired": true })
-    } else if auth::check_auth(&state, &headers, false).is_ok() || session_cookie_ok(&state, &headers) {
+    } else if auth::check_auth(&state, &headers, false).is_ok()
+        || (same_host && session_cookie_ok(&state, &headers))
+    {
         json!({ "status": "success", "token": auth::create_server_jwt(&state.jwt_secret.lock().unwrap_or_else(|e| e.into_inner())) })
     } else {
         json!({ "status": "incorrect" })
@@ -1542,6 +1588,9 @@ async fn token_refresh_inner(
 ) -> Response {
     if let Some((_, _)) = auth::rate_limit(state, "refresh", remote, 30, 30_000) {
         return (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "Too many refresh attempts. Please try again later." }))).into_response();
+    }
+    if !auth::is_same_host_browser_request(headers, headers.get("host").and_then(|v| v.to_str().ok())) {
+        return err_json(StatusCode::FORBIDDEN, "Cross-origin request rejected");
     }
     let session_ok = session_cookie_ok(state, headers);
     let max_age = if session_ok { 7 * 24 * 60 * 60 * 1000 } else { 15 * 60 * 1000 };
@@ -1755,9 +1804,9 @@ async fn google_token_route(State(state): State<Arc<AppState>>, headers: HeaderM
     };
     let assertion = format!("{signing_input}.{signature}");
     let resp = state
-        .client
+        .proxy_http
         .post(token_uri)
-        .timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(15))
         .header("content-type", "application/x-www-form-urlencoded")
         .header("accept", "application/json")
         .body(format!("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={assertion}"))
@@ -1821,6 +1870,12 @@ async fn asset_handler(State(state): State<Arc<AppState>>, headers: HeaderMap, P
     if !session_cookie_ok(&state, &headers) {
         let mut res = Response::new(Body::from(""));
         *res.status_mut() = StatusCode::UNAUTHORIZED;
+        return res;
+    }
+    if !auth::is_same_host_browser_request(&headers, headers.get("host").and_then(|v| v.to_str().ok())) {
+        let mut res = Response::new(Body::from(""));
+        *res.status_mut() = StatusCode::FORBIDDEN;
+        res.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
         return res;
     }
     if !httpx::is_hex(&hex_key) {
@@ -1954,6 +2009,9 @@ async fn read_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     let Some(key) = httpx::hex_to_string(&file_path) else {
         return err_json(StatusCode::BAD_REQUEST, "Invaild Path");
     };
+    if is_internal_secret_kv_key(&key) {
+        return err_json(StatusCode::FORBIDDEN, "Forbidden key");
+    }
     let if_none_match = headers.get("if-none-match").and_then(|v| v.to_str().ok()).map(str::to_string);
     if key == DB_BLOB_KEY {
         if let Some(resp) = import_gate(&state) {
@@ -2055,6 +2113,11 @@ async fn write_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
     };
     if is_internal_reserved_key(&key) {
         return err_json(StatusCode::BAD_REQUEST, "Invalid key prefix");
+    }
+    // Secret KV mirrors (jwtSecret/clientPassword) must never be writable —
+    // an attacker write would poison the mirrored auth secret.
+    if is_internal_secret_kv_key(&key) {
+        return err_json(StatusCode::FORBIDDEN, "Forbidden key");
     }
     // database.bin is a raw binary save (server.cjs express.raw 2gb); every
     // other key stays on the JSON cap.
@@ -2343,6 +2406,9 @@ async fn patch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
     let Some(decoded_key) = httpx::hex_to_string(&file_path) else {
         return err_json(StatusCode::BAD_REQUEST, "Invaild Path");
     };
+    if is_internal_secret_kv_key(&decoded_key) {
+        return err_json(StatusCode::FORBIDDEN, "Forbidden key");
+    }
     if decoded_key != DB_BLOB_KEY && is_bulk_reserved_key(&decoded_key) {
         return err_json(StatusCode::BAD_REQUEST, "Invalid key prefix");
     }
@@ -2622,6 +2688,10 @@ async fn remove_route(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
     if is_internal_reserved_key(&key) {
         return err_json(StatusCode::BAD_REQUEST, "Invalid key prefix");
     }
+    // Mirrored auth secrets must never be removable via client KV endpoints.
+    if is_internal_secret_kv_key(&key) {
+        return err_json(StatusCode::FORBIDDEN, "Forbidden key");
+    }
     if key.starts_with("assets/") || key.starts_with("remotes/") {
         return err_json(StatusCode::CONFLICT, "asset removal must go through server-side cleanup");
     }
@@ -2692,7 +2762,13 @@ async fn list_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
             }
             keys
         } else {
-            state2.db.kv_list(&key_prefix).unwrap_or_default()
+            state2
+                .db
+                .kv_list(&key_prefix)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|k| !is_internal_secret_kv_key(k))
+                .collect()
         }
     })
     .await
@@ -3317,6 +3393,9 @@ async fn bulk_read_route(State(state): State<Arc<AppState>>, headers: HeaderMap,
     let work = tokio::task::spawn_blocking(move || -> Result<Response, Response> {
         let inlay_dir = state2.inlay_dir();
         let resolve = |key: &str| -> Option<Vec<u8>> {
+            if is_internal_secret_kv_key(key) {
+                return None;
+            }
             let mut value = if key.starts_with("inlay_info/") {
                 inlay::read_inlay_info_payload(&state2.db, &inlay_dir, key.strip_prefix("inlay_info/").unwrap())
             } else {
@@ -3402,7 +3481,10 @@ async fn bulk_write_route(State(state): State<Arc<AppState>>, headers: HeaderMap
         if key.is_empty() {
             return err_json(StatusCode::BAD_REQUEST, "Each bulk-write entry requires string key and base64 value");
         }
-        if key == DB_BLOB_KEY || BULK_WRITE_RESERVED_PREFIXES.iter().any(|prefix| key.starts_with(prefix)) {
+        if key == DB_BLOB_KEY
+            || is_internal_secret_kv_key(key)
+            || BULK_WRITE_RESERVED_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
+        {
             return err_json_with(StatusCode::BAD_REQUEST, &format!("Key cannot be written through bulk-write: {key}"), json!({}));
         }
         let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(val_b64) else {
@@ -4762,9 +4844,15 @@ async fn backup_server_list_route(State(state): State<Arc<AppState>>, headers: H
 }
 
 async fn backup_server_download_route(State(state): State<Arc<AppState>>, headers: HeaderMap, Path(filename): Path<String>) -> Response {
-    // checkBackupDownloadAuth: session cookie alone, else full auth.
-    if !session_cookie_ok(&state, &headers) && auth::check_auth(&state, &headers, false).is_err() {
-        return err_json(StatusCode::UNAUTHORIZED, "Unauthorized");
+    // checkBackupDownloadAuth: header auth first, else session cookie + same-host check.
+    let header_ok = auth::check_auth(&state, &headers, false).is_ok();
+    if !header_ok {
+        if !session_cookie_ok(&state, &headers) {
+            return err_json(StatusCode::UNAUTHORIZED, "Unauthorized");
+        }
+        if !auth::is_same_host_browser_request(&headers, headers.get("host").and_then(|v| v.to_str().ok())) {
+            return err_json(StatusCode::FORBIDDEN, "Cross-origin request rejected");
+        }
     }
     if !is_backup_filename(&filename) {
         return err_json(StatusCode::BAD_REQUEST, "Invalid backup filename");
@@ -4778,7 +4866,8 @@ async fn backup_server_download_route(State(state): State<Arc<AppState>>, header
     let (canon_path, stat) = match resolved {
         Ok(Ok(Some(found))) => found,
         Ok(Ok(None)) => return err_json(StatusCode::NOT_FOUND, "Backup file not found"),
-        Ok(Err(_)) => return err_json(StatusCode::BAD_REQUEST, "Invalid backup filename"),
+        // Symlinked or escaping backup name: parity with Node — not found.
+        Ok(Err(_)) => return err_json(StatusCode::NOT_FOUND, "Backup file not found"),
         Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
     };
     let Ok(file) = tokio::fs::File::open(&canon_path).await else {
@@ -4786,6 +4875,7 @@ async fn backup_server_download_route(State(state): State<Arc<AppState>>, header
     };
     let mut res = Response::new(Body::from_stream(tokio_util::io::ReaderStream::new(file)));
     res.headers_mut().insert("content-type", HeaderValue::from_static("application/octet-stream"));
+    res.headers_mut().insert("cache-control", HeaderValue::from_static("private, no-store"));
     if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
         res.headers_mut().insert("content-disposition", v);
     }
@@ -4815,7 +4905,8 @@ async fn backup_server_delete_route(State(state): State<Arc<AppState>>, headers:
                 Err(_) => Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, "Delete failed")),
             },
             Ok(None) => Err(err_json(StatusCode::NOT_FOUND, "Backup file not found")),
-            Err(_) => Err(err_json(StatusCode::BAD_REQUEST, "Invalid backup filename")),
+            // Symlinked or escaping backup name: parity with Node — not found.
+            Err(_) => Err(err_json(StatusCode::NOT_FOUND, "Backup file not found")),
         }
     })
     .await
@@ -5027,7 +5118,9 @@ async fn backup_server_restore_route(State(state): State<Arc<AppState>>, headers
         let (canon_path, stat) = match path_guard::resolve_existing_regular_file_in_dir(&dir, &filename) {
             Ok(Some(found)) => found,
             Ok(None) => return Err(err_json(StatusCode::NOT_FOUND, "Backup file not found")),
-            Err(_) => return Err(err_json(StatusCode::BAD_REQUEST, "Invalid backup filename")),
+            // Well-formed name that is a symlink (or escapes the backups dir
+            // via realpath): parity with Node — "not found", not "invalid".
+            Err(_) => return Err(err_json(StatusCode::NOT_FOUND, "Backup file not found")),
         };
         let total_bytes = stat.len();
         let required = total_bytes.saturating_mul(2);
@@ -5082,12 +5175,23 @@ async fn backup_server_restore_route(State(state): State<Arc<AppState>>, headers
             last_emit_bytes.store(bytes, Ordering::Relaxed);
             let _ = tx_p.try_send(format!("{{\"type\":\"progress\",\"bytes\":{bytes},\"totalBytes\":{total_bytes}}}\n"));
         });
-        let outcome = match tokio::fs::File::open(&path).await {
-            Ok(file) => {
-                let body = Body::from_stream(tokio_util::io::ReaderStream::new(file));
-                backups::import_backup_from_source_with_options(&state2, body, 0, None, Some(on_progress)).await
+        let outcome = if !is_regular_non_symlink(&path) {
+            Err(backups::ImportError { status: StatusCode::NOT_FOUND, message: "Backup file not found".into(), code: "BACKUP_NOT_FOUND".into() })
+        } else {
+            match tokio::fs::File::open(&path).await {
+                Ok(file) => {
+                    let body = Body::from_stream(tokio_util::io::ReaderStream::new(file));
+                    backups::import_backup_from_source_with_options(
+                        &state2,
+                        body,
+                        backups::backup_import_max_bytes(),
+                        None,
+                        Some(on_progress),
+                    )
+                    .await
+                }
+                Err(_) => Err(backups::ImportError { status: StatusCode::NOT_FOUND, message: "Backup file not found".into(), code: "BACKUP_NOT_FOUND".into() }),
             }
-            Err(_) => Err(backups::ImportError { status: StatusCode::NOT_FOUND, message: "Backup file not found".into(), code: "BACKUP_NOT_FOUND".into() }),
         };
         drop(ticker);
         match outcome {
@@ -5401,7 +5505,9 @@ fn import_hex_dir(state: &AppState, dir: &std::path::Path) -> Result<Value, Stri
             continue;
         };
         let Some(key) = httpx::hex_to_string(&name) else { continue };
-        if MIGRATE_RESERVED_PREFIXES.iter().any(|prefix| key.starts_with(prefix)) {
+        if is_internal_secret_kv_key(&key)
+            || MIGRATE_RESERVED_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
+        {
             continue;
         }
         if key == DB_BLOB_KEY {
@@ -5576,7 +5682,9 @@ fn extract_migrate_zip_entries(zip_bytes: &[u8], max_bytes: u64) -> Result<Vec<(
             continue;
         }
         let Some(key) = httpx::hex_to_string(&basename) else { continue };
-        if MIGRATE_RESERVED_PREFIXES.iter().any(|prefix| key.starts_with(prefix)) {
+        if is_internal_secret_kv_key(&key)
+            || MIGRATE_RESERVED_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
+        {
             continue;
         }
         entries.push((key, buffer));
@@ -5831,7 +5939,7 @@ async fn inlays_compress_route(State(state): State<Arc<AppState>>, headers: Head
             let state_step = state2.clone();
             let saved_bytes = tokio::task::spawn_blocking(move || -> Option<i64> {
                 let original = std::fs::read(&entry.file_path).ok()?;
-                let img = image::load_from_memory(&original).ok()?;
+                let img = inlay::decode_bounded_image(&original)?;
                 let webp = inlay::encode_lossy_webp(&img, quality)?;
                 if webp.is_empty() || (webp.len() as i64) >= original.len() as i64 {
                     return None;
@@ -6274,9 +6382,9 @@ async fn public_stats_route(State(state): State<Arc<AppState>>) -> Response {
     if !status.is_success() {
         return err_json(status, "upstream error");
     }
-    match resp.json::<Value>().await {
-        Ok(data) if data.is_object() => Json(data).into_response(),
-        Ok(_) | Err(_) => err_json(StatusCode::BAD_GATEWAY, "fetch failed"),
+    match read_reqwest_json_bounded(resp, MAX_PUBLIC_JSON_BYTES).await {
+        Some(data) if data.is_object() => Json(data).into_response(),
+        Some(_) | None => err_json(StatusCode::BAD_GATEWAY, "fetch failed"),
     }
 }
 
@@ -6313,7 +6421,7 @@ async fn supporters_route(State(state): State<Arc<AppState>>) -> Response {
     if !status.is_success() {
         return err_json(status, "upstream error");
     }
-    let Ok(mut data) = resp.json::<Value>().await else {
+    let Some(mut data) = read_reqwest_json_bounded(resp, MAX_PUBLIC_JSON_BYTES).await else {
         return err_json(StatusCode::BAD_GATEWAY, "fetch failed");
     };
     let Some(map) = data.as_object_mut() else {
@@ -6352,7 +6460,7 @@ async fn update_check_route(State(state): State<Arc<AppState>>, query: RawQuery)
         None => None,
     };
     let upstream_ok = match resp {
-        Some(r) if r.status().is_success() => r.json::<Value>().await.ok().filter(Value::is_object),
+        Some(r) if r.status().is_success() => read_reqwest_json_bounded(r, MAX_PUBLIC_JSON_BYTES).await.filter(Value::is_object),
         _ => None,
     };
     let mut response = upstream_ok

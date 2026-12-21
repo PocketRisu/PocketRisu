@@ -139,12 +139,28 @@ export async function runScripted(code:string, arg:{
                 ScriptingEngineState.engine = await luaFactory.createEngine({
                     injectObjects: true,
                     enableProxy: false,
-                    functionTimeout: mode === 'editDisplay' ? 2000 : undefined,
+                    functionTimeout: mode === 'editDisplay' ? 2000 : 5000,
                     traceAllocations: true,
                 })
                 const luaEngine = ScriptingEngineState.engine
                 luaEngine.global.setMemoryMax(64 * 1024 * 1024)
-                luaEngine.doStringSync('debug = nil; package.loaded.debug = nil')
+                luaEngine.doStringSync(`
+                    debug = nil
+                    io = nil
+                    dofile = nil
+                    loadfile = nil
+                    if package then
+                        package.loaded.debug = nil
+                        package.loaded.io = nil
+                        package.loadlib = nil
+                    end
+                    if os then
+                        os = { clock = os.clock, date = os.date, difftime = os.difftime, time = os.time }
+                        if package and package.loaded then
+                            package.loaded.os = os
+                        end
+                    end
+                `)
                 const editListeners = new Set<string>()
                 ScriptingEngineState.editListeners = editListeners
                 luaEngine.global.set('__registerEditListener', (eventType: string) => {
@@ -219,7 +235,12 @@ export async function runScripted(code:string, arg:{
                 return alertConfirm(value).then(res => res ? true : false)
             })
 
+            const hasReadAccess = (id: string) => ScriptingSafeIds.has(id) || ScriptingEditDisplayIds.has(id)
+
             declareAPI('getChatMain', (id:string, index:number) => {
+                if(!hasReadAccess(id)){
+                    return JSON.stringify(null)
+                }
                 const chat = ScriptingEngineState.chat.message.at(index)
                 if(!chat){
                     return JSON.stringify(null)
@@ -234,16 +255,25 @@ export async function runScripted(code:string, arg:{
             })
 
             declareAPI('getChatData', (id:string, index:number) => {
+                if(!hasReadAccess(id)){
+                    return ''
+                }
                 const chat = ScriptingEngineState.chat.message.at(index)
                 return chat?.data ?? ''
             })
 
             declareAPI('getChatRole', (id:string, index:number) => {
+                if(!hasReadAccess(id)){
+                    return ''
+                }
                 const chat = ScriptingEngineState.chat.message.at(index)
                 return chat?.role ?? ''
             })
 
             declareAPI('getRecentChatsMain', (id:string, count:number) => {
+                if(!hasReadAccess(id)){
+                    return JSON.stringify([])
+                }
                 const chats = ScriptingEngineState.chat.message
                 const safeCount = Math.max(0, Math.floor(count || 0))
                 const start = Math.max(0, chats.length - safeCount)
@@ -308,10 +338,16 @@ export async function runScripted(code:string, arg:{
             })
 
             declareAPI('getChatLength', (id:string) => {
+                if(!hasReadAccess(id)){
+                    return 0
+                }
                 return ScriptingEngineState.chat.message.length
             })
 
             declareAPI('getFullChatMain', (id:string) => {
+                if(!hasReadAccess(id)){
+                    return JSON.stringify([])
+                }
                 const data = JSON.stringify(ScriptingEngineState.chat.message.map((v) => {
                     return {
                         role: v.role,
@@ -551,6 +587,9 @@ export async function runScripted(code:string, arg:{
             })
 
             declareAPI('getCharacterImageMain', async (id:string) => {
+                if(!hasReadAccess(id)){
+                    return ''
+                }
                 try {
                     const targetChar = getScriptChar(ScriptingEngineState)
                     const character = targetChar && targetChar.type === 'character' ? targetChar : undefined
@@ -585,6 +624,9 @@ export async function runScripted(code:string, arg:{
             })
 
             declareAPI('getPersonaImageMain', async (id:string) => {
+                if(!hasReadAccess(id)){
+                    return ''
+                }
                 try {
                     const icon = withSendContext(ScriptingEngineState.sendContext, () => getUserIcon())
 
@@ -652,13 +694,13 @@ export async function runScripted(code:string, arg:{
             };
 
             declareAPI('LLMMain', async (id:string, promptStr:string, useMultimodal: boolean = false, optionsStr?: string) => {
+                if(!ScriptingLowLevelIds.has(id)){
+                    return
+                }
                 let prompt:{
                     role: string,
                     content: string
                 }[] = JSON.parse(promptStr)
-                if(!ScriptingLowLevelIds.has(id)){
-                    return
-                }
                 let promptbody:OpenAIChat[] = prompt.map((dict) => {
                     let role:'system'|'user'|'assistant' = 'assistant'
                     switch(dict['role']){
@@ -848,6 +890,9 @@ export async function runScripted(code:string, arg:{
             })
 
             declareAPI('getCharacterFirstMessage', (id:string) => {
+                if(!hasReadAccess(id)){
+                    return ''
+                }
                 const char = getScriptChar(ScriptingEngineState)
                 return char && char.type === 'character' ? char.firstMessage : ''
             })
@@ -868,15 +913,24 @@ export async function runScripted(code:string, arg:{
             })
 
             declareAPI('getPersonaName', (id:string) => {
+                if(!hasReadAccess(id)){
+                    return ''
+                }
                 return withSendContext(ScriptingEngineState.sendContext, () => getUserName())
             })
 
             declareAPI('getPersonaDescription', (id:string) => {
+                if(!hasReadAccess(id)){
+                    return ''
+                }
                 const char = getScriptChar(ScriptingEngineState)
                 return withSendContext(ScriptingEngineState.sendContext, () => risuChatParser(getPersonaPrompt(), { chara: char?.type === 'character' ? char : undefined }))
             })
 
             declareAPI('getAuthorsNote', (id:string) => {
+                if(!hasReadAccess(id)){
+                    return ''
+                }
                 return getScriptChat(ScriptingEngineState)?.note ?? ''
             })
 
@@ -905,6 +959,9 @@ export async function runScripted(code:string, arg:{
 
             // Lore books
             declareAPI('getLoreBooksMain', (id:string, search:string) => {
+                if(!hasReadAccess(id)){
+                    return JSON.stringify([])
+                }
                 const selectedChar = getScriptChar(ScriptingEngineState)
                 if (!selectedChar || selectedChar.type !== 'character') {
                     return
@@ -1017,13 +1074,13 @@ export async function runScripted(code:string, arg:{
             })
 
             declareAPI('axLLMMain', async (id:string, promptStr:string, useMultimodal: boolean = false, optionsStr?: string) => {
+                if(!ScriptingLowLevelIds.has(id)){
+                    return
+                }
                 let prompt:{
                     role: string,
                     content: string
                 }[] = JSON.parse(promptStr)
-                if(!ScriptingLowLevelIds.has(id)){
-                    return
-                }
                 let promptbody:OpenAIChat[] = prompt.map((dict) => {
                     let role:'system'|'user'|'assistant' = 'assistant'
                     switch(dict['role']){
@@ -1141,6 +1198,9 @@ export async function runScripted(code:string, arg:{
             })
 
             declareAPI('getCharacterLastMessage', (id: string) => {
+                if(!hasReadAccess(id)){
+                    return ''
+                }
                 const chat = getScriptChat(ScriptingEngineState)
                 if (!chat) {
                     return ''
@@ -1161,44 +1221,9 @@ export async function runScripted(code:string, arg:{
             })
 
             declareAPI('getUserLastMessage', (id: string) => {
-                const chat = getScriptChat(ScriptingEngineState)
-                if (!chat) {
+                if(!hasReadAccess(id)){
                     return ''
                 }
-
-                let pointer = chat.message.length - 1
-                while (pointer >= 0) {
-                    if (chat.message[pointer].role === 'user') {
-                        const messageData = chat.message[pointer].data
-                        return messageData
-                    }
-                    pointer--
-                }
-
-                return ''
-            })
-
-            declareAPI('getCharacterLastMessage', (id: string) => {
-                const chat = getScriptChat(ScriptingEngineState)
-                if (!chat) {
-                    return ''
-                }
-
-                const selchar = getScriptChar(ScriptingEngineState)
-
-                let pointer = chat.message.length - 1
-                while (pointer >= 0) {
-                    if (chat.message[pointer].role === 'char') {
-                        const messageData = chat.message[pointer].data
-                        return messageData
-                    }
-                    pointer--
-                }
-
-                return selchar && selchar.type === 'character' ? selchar.firstMessage : ''
-            })
-
-            declareAPI('getUserLastMessage', (id: string) => {
                 const chat = getScriptChat(ScriptingEngineState)
                 if (!chat) {
                     return ''
@@ -1242,6 +1267,7 @@ export async function runScripted(code:string, arg:{
             }
         }
         let res:any
+        try {
         if(ScriptingEngineState.type === 'lua'){
             const luaEngine = ScriptingEngineState.engine
             try {
@@ -1350,9 +1376,11 @@ export async function runScripted(code:string, arg:{
                 }
             }
         }
-        ScriptingSafeIds.delete(accessKey)
-        ScriptingEditDisplayIds.delete(accessKey)
-        ScriptingLowLevelIds.delete(accessKey)
+        } finally {
+            ScriptingSafeIds.delete(accessKey)
+            ScriptingEditDisplayIds.delete(accessKey)
+            ScriptingLowLevelIds.delete(accessKey)
+        }
         chat = ScriptingEngineState.chat
 
         return {
@@ -1575,7 +1603,7 @@ function async(callback)
 
             checkresult = function()
                 if safe and result == Promise.resolve(result) then
-                    result:finally(step)
+                    result:finally(step):catch(reject)
                 else
                     step()
                 end

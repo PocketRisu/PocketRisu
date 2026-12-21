@@ -1326,4 +1326,62 @@ describe('model-jobs security and WS heartbeat', () => {
             fs.rmSync(dir, { recursive: true, force: true })
         }
     })
+
+    it('interpolates normalized numeric deadlineMs in timeout errors when timeoutMs is omitted or invalid', async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-jobs-timeout-msg-'))
+        const openResponses: http.ServerResponse[] = []
+        const upstream = http.createServer((_req, res) => {
+            res.writeHead(200, { 'content-type': 'text/plain' })
+            res.write('partial')
+            openResponses.push(res)
+        })
+        await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+        const upstreamPort = (upstream.address() as net.AddressInfo).port
+        const store = createModelJobs({
+            saveDir: dir,
+            getAllowedPrivateOrigins: async () => new Set([`http://127.0.0.1:${upstreamPort}`]),
+        })
+        const realSetTimeout = globalThis.setTimeout
+        const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+            fn: (...args: any[]) => void,
+            delay?: number,
+            ...args: any[]
+        ) => {
+            if (delay === 600_000) {
+                return realSetTimeout(fn, 60, ...args)
+            }
+            return realSetTimeout(fn, delay, ...args)
+        }) as typeof setTimeout)
+
+        try {
+            for (const [label, extra] of [
+                ['omitted', {}],
+                ['invalid', { timeoutMs: 'not-a-number' }],
+                ['non-positive', { timeoutMs: 0 }],
+            ] as const) {
+                const created = await store.createJob({
+                    chatId: `chat-timeout-${label}`,
+                    targetUrl: `http://127.0.0.1:${upstreamPort}/v1/stream`,
+                    method: 'POST',
+                    headers: {},
+                    body: '{}',
+                    ...extra,
+                })
+                expect(created.jobId, label).toBeTruthy()
+                await created.runPromise
+                const row = store.getJob(created.jobId)
+                expect(row?.status, label).toBe('failed')
+                expect(row?.error, label).toBe('Model job timed out after 600000ms')
+                expect(String(row?.error || ''), label).not.toContain('undefinedms')
+            }
+        } finally {
+            setTimeoutSpy.mockRestore()
+            store.close()
+            for (const r of openResponses) {
+                try { r.destroy() } catch {}
+            }
+            await new Promise<void>((resolve) => upstream.close(() => resolve()))
+            fs.rmSync(dir, { recursive: true, force: true })
+        }
+    })
 })

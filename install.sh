@@ -100,7 +100,7 @@ elif [ -d "$INSTALL_DIR" ]; then
     [ "$answer" = "y" ] || [ "$answer" = "Y" ] || error "Aborted."
 
     KEEP_DIR="$KEEP_PATH"
-    mkdir "$KEEP_DIR"
+    mkdir -m 700 "$KEEP_DIR"
     if [ -d "$INSTALL_DIR/save" ]; then
         mv "$INSTALL_DIR/save" "$KEEP_DIR/save"
     fi
@@ -164,8 +164,26 @@ if ! command -v cloudflared >/dev/null 2>&1; then
             *) warn "Unsupported architecture $CF_ARCH_RAW for cloudflared. Skipping."; CF_ARCH="" ;;
         esac
         if [ -n "$CF_ARCH" ]; then
-            CF_DEST="$INSTALL_DIR/bin/cloudflared"
-            mkdir -p "$INSTALL_DIR/bin"
+            CF_VERSION="2026.12.2"
+            CF_SHA256=""
+            case "${CF_OS}-${CF_ARCH}" in
+                darwin-arm64) CF_SHA256="9a01239dc2fbdb1af4b7ea7230db612069ae2e6a2ca4466ee70e18b04b7156e3" ;;
+                darwin-amd64) CF_SHA256="f64432dc7b116f78f70853900cc2bb2fd8bc2d9b38acd704b23dcdce2cacfa97" ;;
+                linux-amd64)  CF_SHA256="758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2" ;;
+                linux-arm64)  CF_SHA256="4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947" ;;
+                *) warn "Unsupported platform ${CF_OS}-${CF_ARCH} for pinned cloudflared. Skipping." ;;
+            esac
+            verify_sha256() {
+                local expected="$1"
+                local file="$2"
+                if command -v sha256sum >/dev/null 2>&1; then
+                    echo "${expected}  ${file}" | sha256sum -c - >/dev/null 2>&1
+                elif command -v shasum >/dev/null 2>&1; then
+                    echo "${expected}  ${file}" | shasum -a 256 -c - >/dev/null 2>&1
+                else
+                    return 1
+                fi
+            }
             download_quiet() {
                 if command -v curl >/dev/null 2>&1; then
                     curl -fsSL "$1" -o "$2" 2>/dev/null
@@ -173,27 +191,34 @@ if ! command -v cloudflared >/dev/null 2>&1; then
                     wget -qO "$2" "$1" 2>/dev/null
                 fi
             }
-            if [ "$CF_OS" = "darwin" ]; then
-                CF_URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-${CF_ARCH}.tgz"
-                CF_TGZ="$TMP_DIR/cloudflared.tgz"
-                info "Installing cloudflared..."
-                if download_quiet "$CF_URL" "$TMP_DIR/cloudflared.tgz"; then
-                    tar -xzf "$TMP_DIR/cloudflared.tgz" -C "$INSTALL_DIR/bin/"
-                    chmod +x "$CF_DEST"
-                    rm -f "$TMP_DIR/cloudflared.tgz"
-                    info "cloudflared installed successfully."
+            if [ -n "$CF_SHA256" ]; then
+                CF_DEST="$INSTALL_DIR/bin/cloudflared"
+                mkdir -p "$INSTALL_DIR/bin"
+                if [ "$CF_OS" = "darwin" ]; then
+                    CF_URL="https://github.com/cloudflare/cloudflared/releases/download/${CF_VERSION}/cloudflared-darwin-${CF_ARCH}.tgz"
+                    CF_TGZ="$TMP_DIR/cloudflared.tgz"
+                    info "Installing cloudflared v${CF_VERSION}..."
+                    if download_quiet "$CF_URL" "$CF_TGZ" && verify_sha256 "$CF_SHA256" "$CF_TGZ"; then
+                        tar -xzf "$CF_TGZ" -C "$INSTALL_DIR/bin/"
+                        chmod +x "$CF_DEST"
+                        rm -f "$CF_TGZ"
+                        info "cloudflared installed successfully."
+                    else
+                        rm -f "$CF_TGZ"
+                        warn "Failed to download or verify cloudflared SHA-256 checksum. Remote access feature will be unavailable."
+                    fi
                 else
-                    rm -f "$CF_TGZ"
-                    warn "Failed to install cloudflared. Remote access feature will be unavailable."
-                fi
-            else
-                CF_URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${CF_ARCH}"
-                info "Installing cloudflared..."
-                if download_quiet "$CF_URL" "$CF_DEST"; then
-                    chmod +x "$CF_DEST"
-                    info "cloudflared installed successfully."
-                else
-                    warn "Failed to install cloudflared. Remote access feature will be unavailable."
+                    CF_URL="https://github.com/cloudflare/cloudflared/releases/download/${CF_VERSION}/cloudflared-linux-${CF_ARCH}"
+                    CF_TMP="$TMP_DIR/cloudflared"
+                    info "Installing cloudflared v${CF_VERSION}..."
+                    if download_quiet "$CF_URL" "$CF_TMP" && verify_sha256 "$CF_SHA256" "$CF_TMP"; then
+                        mv "$CF_TMP" "$CF_DEST"
+                        chmod +x "$CF_DEST"
+                        info "cloudflared installed successfully."
+                    else
+                        rm -f "$CF_TMP"
+                        warn "Failed to download or verify cloudflared SHA-256 checksum. Remote access feature will be unavailable."
+                    fi
                 fi
             fi
         fi

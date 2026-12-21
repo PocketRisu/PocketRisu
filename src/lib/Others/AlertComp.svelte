@@ -40,6 +40,7 @@
     import { getDetailedOSLabel, getFallbackOSLabel, getRisuEnvironmentLabel, isTauriDesktop, openTauriBackendSetup } from "src/ts/platform";
 
     let showDetails = $state(false);
+    let loginFrame = $state<HTMLIFrameElement | null>(null);
     let translatedStackTrace = $state('');
     let stackTraceTranslationFailed = $state(false);
     let isTranslating = $state(false);
@@ -209,7 +210,7 @@
 </script>
 
 <svelte:window onmessage={async (e) => {
-    if(isTrustedHubOrigin(e.origin)){
+    if(isTrustedHubOrigin(e.origin) && loginFrame && e.source === loginFrame.contentWindow){
         if(e.data?.msg?.data?.vaild && $alertStore.type === 'login'){
             $alertStore = {
                 type: 'none',
@@ -234,7 +235,7 @@
 
             {#if $alertStore.type === 'login'}
                 <div class="fixed top-0 left-0 bg-black/50 w-full h-full flex justify-center items-center">
-                    <iframe src={hubURL + '/hub/login'} title="login" class="w-full h-full">
+                    <iframe bind:this={loginFrame} src={hubURL + '/hub/login'} title="login" class="w-full h-full">
                     </iframe>
                 </div>
             {:else if $alertStore.type === 'selectChar'}

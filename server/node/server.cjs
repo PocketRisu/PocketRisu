@@ -55,6 +55,9 @@ const {
     extractConfiguredLocalOrigins,
     validateOutboundTargetUrl,
     requestSafeUpstreamStream,
+    isBoundedInlayImageDimensions,
+    writePrivateFileAtomicSync,
+    unzipHexEntriesBounded,
 } = require('./utils.cjs');
 const { createPatchHashCache, decodePointerSegment } = require('./patch-hash-cache.cjs');
 const { clonePatchSnapshot } = require('./patch-selective-clone.cjs');
@@ -172,8 +175,10 @@ function isLoopbackSocket(req) {
 }
 
 function isSameHostBrowserRequest(req) {
-    const site = req.headers?.['sec-fetch-site'];
-    if (typeof site === 'string' && site.toLowerCase() === 'cross-site') {
+    const site = typeof req.headers?.['sec-fetch-site'] === 'string'
+        ? req.headers['sec-fetch-site'].trim().toLowerCase()
+        : '';
+    if (site && site !== 'same-origin' && site !== 'none') {
         return false;
     }
     const origin = req.headers?.origin;
@@ -1542,13 +1547,13 @@ app.post('/api/termux-notify', termuxNotifyLimiter, async (req, res) => {
     // A request relayed through a local reverse proxy arrives with a loopback
     // remoteAddress even when the browser is remote, so any forwarded request
     // counts as non-local.
-    const addr = String(req.socket.remoteAddress || '');
-    const isLoopback =
-        !req.headers['x-forwarded-for'] && (
-            addr === '127.0.0.1' ||
-            addr === '::1' ||
-            addr === '::ffff:127.0.0.1'
-        );
+    const hasForwardedHeader = Boolean(
+        req.headers['x-forwarded-for']
+        || req.headers['forwarded']
+        || req.headers['x-real-ip']
+        || req.headers['cf-connecting-ip']
+    );
+    const isLoopback = !hasForwardedHeader && isLoopbackSocket(req);
 
     if (!isLoopback) {
         return res.status(403).json({ error: 'localhost only' });
@@ -1597,25 +1602,33 @@ app.post('/api/termux-notify', termuxNotifyLimiter, async (req, res) => {
     });
 
     let replied = false;
+    const reply = (status, body) => {
+        if (replied || res.headersSent || res.writableEnded) return;
+        replied = true;
+        res.status(status).json(body);
+    };
+    const killTimer = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch {}
+        reply(504, { error: 'notification timed out' });
+    }, 10_000);
+    killTimer.unref?.();
 
-    child.once('error', (error) => {
-        console.error('[TermuxNotify]', error);
-
-        if (!replied) {
-            replied = true;
-            res.status(500).json({
-                error: 'notification failed'
-            });
+    res.once('close', () => {
+        if (!res.writableEnded && !replied) {
+            clearTimeout(killTimer);
+            try { child.kill(); } catch {}
         }
     });
 
+    child.once('error', (error) => {
+        clearTimeout(killTimer);
+        console.error('[TermuxNotify]', error);
+        reply(500, { error: 'notification failed' });
+    });
+
     child.once('close', (code) => {
-        if (!replied) {
-            replied = true;
-            res.status(code === 0 ? 200 : 500).json({
-                ok: code === 0
-            });
-        }
+        clearTimeout(killTimer);
+        reply(code === 0 ? 200 : 500, { ok: code === 0 });
     });
 });
 
@@ -1948,6 +1961,10 @@ function customInlayKeepEntry(rootDir) {
 
 const passwordPath = path.join(process.cwd(), 'save', '__password')
 if(existsSync(passwordPath)){
+    if (process.platform !== 'win32') {
+        const fsSync = require('fs');
+        try { if (!fsSync.lstatSync(passwordPath).isSymbolicLink()) fsSync.chmodSync(passwordPath, 0o600) } catch {}
+    }
     password = readFileSync(passwordPath, 'utf-8')
 }
 let setupCode = password ? null : nodeCrypto.randomBytes(32).toString('hex');
@@ -1963,6 +1980,10 @@ if (setupCode) process.stderr.write(`[Setup] Initial setup code (valid for 15 mi
 const jwtSecretPath = path.join(savePath, '__jwt_secret')
 let jwtSecret
 if (existsSync(jwtSecretPath)) {
+    if (process.platform !== 'win32') {
+        const fsSync = require('fs');
+        try { if (!fsSync.lstatSync(jwtSecretPath).isSymbolicLink()) fsSync.chmodSync(jwtSecretPath, 0o600) } catch {}
+    }
     jwtSecret = readFileSync(jwtSecretPath, 'utf-8').trim()
 }
 if (!jwtSecret) {
@@ -2179,69 +2200,18 @@ let tunnelStatus = 'off';   // 'off' | 'downloading' | 'starting' | 'running' | 
 let tunnelError = null;
 let tunnelStartTimeout = null;
 
-const CLOUDFLARED_ASSETS = {
-    'darwin-arm64':  { url: 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64.tgz', type: 'tgz' },
-    'darwin-x64':    { url: 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-amd64.tgz', type: 'tgz' },
-    'linux-x64':     { url: 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64', type: 'bin' },
-    'linux-arm64':   { url: 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64', type: 'bin' },
-    // Termux reports process.platform === 'android' but the linux-arm64
-    // cloudflared binary (statically linked Go) runs cleanly on Bionic.
-    'android-arm64': { url: 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64', type: 'bin' },
-    'win32-x64':     { url: 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe', type: 'bin' },
-};
-
 function findCloudflaredBinary() {
     const ext = process.platform === 'win32' ? '.exe' : '';
     const bundled = path.join(process.cwd(), 'bin', 'cloudflared' + ext);
-    if (existsSync(bundled)) return bundled;
+    try {
+        if (statSync(bundled).isFile()) return bundled;
+    } catch {}
     try {
         execFileSync(process.platform === 'win32' ? 'where' : 'which', ['cloudflared'], { stdio: 'pipe' });
         return 'cloudflared';
     } catch {
         return null;
     }
-}
-
-async function downloadCloudflared() {
-    const key = `${process.platform}-${process.arch}`;
-    const asset = CLOUDFLARED_ASSETS[key];
-    if (!asset) throw new Error(`Unsupported platform: ${key}`);
-
-    const ext = process.platform === 'win32' ? '.exe' : '';
-    const binDir = path.join(process.cwd(), 'bin');
-    const dest = path.join(binDir, 'cloudflared' + ext);
-
-    if (!existsSync(binDir)) await fs.mkdir(binDir, { recursive: true });
-
-    console.log(`[Tunnel] Downloading cloudflared for ${key}...`);
-    const res = await fetch(asset.url, {
-        headers: { 'User-Agent': 'pocketrisu' },
-        redirect: 'follow',
-        signal: AbortSignal.timeout(120_000),
-    });
-    if (!res.ok || !res.body) {
-        throw new Error(`HTTP ${res.status}`);
-    }
-
-    const tmpName = asset.type === 'tgz'
-        ? `_cloudflared-${Date.now()}.tgz`
-        : `_cloudflared-${Date.now()}${ext}.tmp`;
-    const tmpPath = path.join(binDir, tmpName);
-    const ws = require('fs').createWriteStream(tmpPath);
-    try {
-        await pipeline(Readable.fromWeb(res.body), ws);
-        if (asset.type === 'tgz') {
-            execFileSync('tar', ['-xzf', tmpPath, '-C', binDir], { stdio: 'pipe', timeout: 120_000 });
-        } else {
-            await fs.rename(tmpPath, dest);
-        }
-    } finally {
-        await fs.rm(tmpPath, { force: true }).catch(() => {});
-    }
-
-    if (process.platform !== 'win32') await fs.chmod(dest, 0o755);
-    console.log('[Tunnel] cloudflared downloaded successfully.');
-    return dest;
 }
 
 function stopTunnel() {
@@ -2308,13 +2278,14 @@ function getSelfUpdateAssetInfo(version) {
 function isSafeInlayId(id) {
     return typeof id === 'string' &&
         id.length > 0 &&
+        id.length <= 200 &&
         !id.startsWith('.') &&
         !id.endsWith('.') &&
         !id.includes('..') &&
-        !id.includes(':') &&
-        !id.includes('\0') &&
         !id.includes('/') &&
-        !id.includes('\\');
+        !id.includes('\\') &&
+        !/[\x00-\x1f\x7f<>:"|?*]/.test(id) &&
+        !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(id);
 }
 
 function normalizeInlayExt(ext) {
@@ -2428,6 +2399,7 @@ async function resolveInlayFilePath(id) {
         const match = entries.find((entry) => (
             entry.isFile() &&
             entry.name.startsWith(`${id}.`) &&
+            entry.name.lastIndexOf('.') === id.length &&
             entry.name !== `${id}.meta.json`
         ));
         if (!match) return null;
@@ -2465,7 +2437,16 @@ async function writeInlaySidecar(id, info) {
         height: typeof info?.height === 'number' ? info.height : undefined,
         width: typeof info?.width === 'number' ? info.width : undefined,
     };
-    await fs.writeFile(getInlaySidecarPath(id), JSON.stringify(sidecar));
+    const targetPath = getInlaySidecarPath(id);
+    const tmpPath = path.join(inlayDir, `.tmp-${id}-meta-${Date.now()}-${nodeCrypto.randomBytes(4).toString('hex')}`);
+    assertInsideInlayDir(tmpPath);
+    try {
+        await fs.writeFile(tmpPath, JSON.stringify(sidecar));
+        await fs.rename(tmpPath, targetPath);
+    } catch (err) {
+        await fs.unlink(tmpPath).catch(() => {});
+        throw err;
+    }
 }
 
 async function writeInlayFile(id, ext, buffer, info = null) {
@@ -2753,9 +2734,10 @@ async function fetchLatestRelease(lang) {
         });
         if (lang) params.set('l', String(lang).slice(0, 16));
         const url = `${UPDATE_CHECK_URL}?${params}`;
-        const res = await fetch(url);
+        const res = await fetch(url, { signal: AbortSignal.timeout(15_000) });
         if (!res.ok) return null;
         const data = await res.json();
+        if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
         if (data.hasUpdate) {
             console.log(`[Update] New version available: v${data.latestVersion} (current: v${currentVersion}, ${data.severity})`);
         }
@@ -2809,15 +2791,27 @@ function parseSessionCookie(req) {
 
 function sessionAuthMiddleware(req, res, next) {
     const token = parseSessionCookie(req)
-    if (token && (sessions.get(token) ?? 0) > Date.now()) return next()
-    res.status(401).end()
+    if (!token || (sessions.get(token) ?? 0) <= Date.now()) {
+        return res.status(401).end()
+    }
+    if (!isSameHostBrowserRequest(req)) {
+        return res.status(403).json({ error: 'Cross-origin request rejected' })
+    }
+    return next()
 }
 
 // Backup GETs are also opened as plain browser downloads (<a download>), which
 // carry the session cookie (HttpOnly, SameSite=Strict) but no risu-auth header.
 async function checkBackupDownloadAuth(req, res) {
+    if (await checkAuth(req, res, true)) return true
     const token = parseSessionCookie(req)
-    if (token && (sessions.get(token) ?? 0) > Date.now()) return true
+    if (token && (sessions.get(token) ?? 0) > Date.now()) {
+        if (!isSameHostBrowserRequest(req)) {
+            res.status(403).json({ error: 'Cross-origin request rejected' })
+            return false
+        }
+        return true
+    }
     return checkAuth(req, res)
 }
 
@@ -3015,7 +3009,9 @@ function normalizeFilePathHeader(value) {
 }
 
 function isHex(str) {
-    return typeof str === 'string' && hexRegex.test(str.toUpperCase().trim());
+    if (typeof str !== 'string') return false;
+    const s = str.trim();
+    return s.length > 0 && s.length % 2 === 0 && hexRegex.test(s.toUpperCase());
 }
 
 // NodeOnly: server-issued JWT (see jwt_secret comment above)
@@ -3040,7 +3036,7 @@ function getRequestTimeoutMs(timeoutHeader) {
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
         return null;
     }
-    return timeoutMs;
+    return Math.min(PROXY_STREAM_MAX_TIMEOUT_MS, timeoutMs);
 }
 
 function createTimeoutController(timeoutMs) {
@@ -3315,6 +3311,8 @@ function createProxyStreamJob(arg) {
     return job;
 }
 
+const PROXY_STREAM_MAX_CLIENT_BUFFERED_BYTES = 16 * 1024 * 1024;
+
 function pushJobEvent(job, event) {
     job.updatedAt = Date.now();
     const text = JSON.stringify(event);
@@ -3331,10 +3329,14 @@ function pushJobEvent(job, event) {
         }
         return;
     }
-    for (const client of job.clients) {
-        if (client.readyState === client.OPEN) {
-            client.send(text);
+    for (const client of [...job.clients]) {
+        if (client.readyState !== client.OPEN) continue;
+        if (client.bufferedAmount > PROXY_STREAM_MAX_CLIENT_BUFFERED_BYTES) {
+            try { client.terminate(); } catch {}
+            job.clients.delete(client);
+            continue;
         }
+        client.send(text);
     }
 }
 
@@ -3400,8 +3402,15 @@ async function runProxyStreamJob(job, arg) {
         pushJobEvent(job, { type: 'done' });
         markJobDone(job);
     } catch (error) {
-        const message = error?.name === 'AbortError' ? 'Proxy stream job aborted' : `${error}`;
-        pushJobEvent(job, { type: 'error', status: 504, message });
+        const isAbort = error?.name === 'AbortError' || job.abortController.signal.aborted;
+        const isTimeout = error?.statusCode === 504 || /timed out/i.test(String(error?.message || ''));
+        const status = isAbort ? 499 : isTimeout ? 504 : 502;
+        const message = isAbort
+            ? 'Proxy stream job aborted'
+            : isTimeout
+                ? 'Upstream request timed out'
+                : 'Upstream proxy stream failed';
+        pushJobEvent(job, { type: 'error', status, message });
         markJobDone(job);
     }
 }
@@ -3409,8 +3418,15 @@ async function runProxyStreamJob(job, arg) {
 // --- Proxy Stream: WebSocket setup ---
 
 function setupProxyStreamWebSocket(server) {
-    const wsServer = new WebSocketServer({ noServer: true });
+    const wsServer = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
     server.on('upgrade', async (req, socket, head) => {
+        socket.on('error', () => { try { socket.destroy(); } catch {} });
+        const rejectUpgrade = (line) => {
+            if (!socket.destroyed && socket.writable) {
+                try { socket.write(line); } catch {}
+            }
+            try { socket.destroy(); } catch {}
+        };
         try {
             const reqUrl = new URL(req.url || '/', 'http://localhost');
             if (reqUrl.pathname.startsWith('/api/model-jobs/') && reqUrl.pathname.endsWith('/ws')) {
@@ -3426,15 +3442,13 @@ function setupProxyStreamWebSocket(server) {
                 return;
             }
             if (!isSameHostBrowserRequest(req)) {
-                socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-                socket.destroy();
+                rejectUpgrade('HTTP/1.1 403 Forbidden\r\n\r\n');
                 return;
             }
 
             const auth = reqUrl.searchParams.get('risu-auth') || normalizeAuthHeader(req.headers['risu-auth']);
             if (!await isAuthorizedProxyRequest({ headers: { 'risu-auth': auth } })) {
-                socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-                socket.destroy();
+                rejectUpgrade('HTTP/1.1 401 Unauthorized\r\n\r\n');
                 return;
             }
 
@@ -3442,8 +3456,7 @@ function setupProxyStreamWebSocket(server) {
             const jobId = pathParts.length >= 3 ? pathParts[1] : '';
             const job = proxyStreamJobs.get(jobId);
             if (!job) {
-                socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
-                socket.destroy();
+                rejectUpgrade('HTTP/1.1 404 Not Found\r\n\r\n');
                 return;
             }
 
@@ -3451,8 +3464,7 @@ function setupProxyStreamWebSocket(server) {
                 wsServer.emit('connection', ws, req, jobId);
             });
         } catch {
-            socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
-            socket.destroy();
+            rejectUpgrade('HTTP/1.1 400 Bad Request\r\n\r\n');
         }
     });
 
@@ -3671,12 +3683,11 @@ function resolveBackupStorageKey(name) {
         return 'database/database.bin';
     }
 
-    if (
-        name.startsWith('inlay_thumb/') ||
-        name.startsWith('inlay_meta/')
-    ) {
-        if (isInvalidBackupPathSegment(name)) {
-            throw new Error(`Invalid backup entry name: ${name}`);
+    if (name.startsWith('inlay_thumb/') || name.startsWith('inlay_meta/')) {
+        const prefixLen = name.startsWith('inlay_thumb/') ? 'inlay_thumb/'.length : 'inlay_meta/'.length;
+        const suffix = name.slice(prefixLen);
+        if (!suffix || suffix.includes('/') || suffix.includes('\\') || isInvalidBackupPathSegment(suffix)) {
+            throw backupImportError(`Invalid backup entry name: ${name}`, 'BACKUP_BAD_NAME');
         }
         return name;
     }
@@ -3832,7 +3843,10 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
     const backupInlayDir = path.join(targetInlayDir, `.import-backup-${swapStageId}`);
     await fs.rm(stagingDir, { recursive: true, force: true });
     await fs.rm(backupInlayDir, { recursive: true, force: true });
-    await fs.mkdir(stagingDir, { recursive: true });
+    await fs.mkdir(stagingDir, { recursive: true, mode: 0o700 });
+    if (process.platform !== 'win32') {
+        await fs.chmod(stagingDir, 0o700).catch(() => {});
+    }
 
     // Entry ids become file names here. Ids are validated before use, and
     // this check keeps a crafted name from writing outside the staging dir
@@ -3852,7 +3866,7 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
     }
     function writeStagingInlayFileSync(id, ext, buffer, info) {
         const normalizedExt = normalizeInlayExt(ext);
-        writeFileSync(stagingInlayFilePath(id, normalizedExt), Buffer.from(buffer));
+        writeFileSync(stagingInlayFilePath(id, normalizedExt), Buffer.from(buffer), { mode: 0o600 });
         const sidecar = {
             ext: normalizedExt,
             name: typeof info?.name === 'string' ? info.name : id,
@@ -3860,7 +3874,7 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
             height: typeof info?.height === 'number' ? info.height : undefined,
             width: typeof info?.width === 'number' ? info.width : undefined,
         };
-        writeFileSync(stagingSidecarPath(id), JSON.stringify(sidecar));
+        writeFileSync(stagingSidecarPath(id), JSON.stringify(sidecar), { mode: 0o600 });
     }
     function writeStagingSidecarSync(id, info) {
         const sidecar = {
@@ -3870,7 +3884,7 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
             height: typeof info?.height === 'number' ? info.height : undefined,
             width: typeof info?.width === 'number' ? info.width : undefined,
         };
-        writeFileSync(stagingSidecarPath(id), JSON.stringify(sidecar));
+        writeFileSync(stagingSidecarPath(id), JSON.stringify(sidecar), { mode: 0o600 });
     }
 
     await flushPendingDb();
@@ -3975,6 +3989,10 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
                         writeStagingSidecarSync(id, legacyInlayInfoMap.get(id));
                     }
                 } else if (name.startsWith('inlay_thumb/')) {
+                    const suffix = name.slice('inlay_thumb/'.length);
+                    if (!suffix || suffix.includes('/') || suffix.includes('\\') || isInvalidBackupPathSegment(suffix)) {
+                        throw backupImportError(`Invalid inlay thumb entry name: ${name}`, 'BACKUP_BAD_NAME');
+                    }
                     // Skip deprecated thumbnail entries from legacy backups
                 } else if (name === 'encryption.risudat') {
                     // Upstream RisuAI (web build, account sync) writes this
@@ -4405,6 +4423,7 @@ const reverseProxyFunc = async (req, res, next) => {
         logger.error(`[Proxy] ${req.method} ${urlParam}`, err);
         return res.status(502).send({ error: 'Failed to resolve proxy target host' });
     }
+    const parsedTargetUrl = preValidatedTarget.url;
 
     const timeoutMs = getRequestTimeoutMs(req.headers['risu-timeout-ms']);
     const timeout = createTimeoutController(timeoutMs);
@@ -4434,7 +4453,7 @@ const reverseProxyFunc = async (req, res, next) => {
                 const authCode = await fs.readFile(authCodePath, {
                     encoding: 'utf-8'
                 });
-                header['authorization'] = `Bearer ${authCode}`;
+                header['authorization'] = `Bearer ${authCode.trim()}`;
             }
         }
         let requestBodyBuffer = undefined;
@@ -4470,6 +4489,9 @@ const reverseProxyFunc = async (req, res, next) => {
         }
     }
     catch (err) {
+        if (originalResponse?.body && !originalResponse.body.destroyed) {
+            originalResponse.body.destroy();
+        }
         if (err?.statusCode === 400 || err?.statusCode === 502) {
             if (!res.headersSent) {
                 res.status(err.statusCode).send({ error: err.message });
@@ -4539,6 +4561,7 @@ async function getSionywAccessToken() {
         headers: {
             'Content-Type': 'application/x-www-form-urlencoded'
         },
+        signal: AbortSignal.timeout(15_000),
         body: new URLSearchParams({
             grant_type: 'refresh_token',
             refresh_token: refreshToken,
@@ -4553,10 +4576,10 @@ async function getSionywAccessToken() {
 
     const tokenData = await tokenResponse.json();
 
-    //Update the refresh token in the client data file
+    //Update the refresh token in the client data file atomically with 0600 permissions
     if(tokenData.refresh_token && tokenData.refresh_token !== refreshToken){
         clientData.refresh_token = tokenData.refresh_token;
-        writeFileSync(clientDataPath, JSON.stringify(clientData), 'utf-8');
+        writePrivateFileAtomicSync(clientDataPath, JSON.stringify(clientData));
     }
 
     accessTokenCache.token = tokenData.access_token;
@@ -4782,13 +4805,16 @@ async function hubProxyFunc(req, res) {
             await pipeline(finalResponse.body, res);
         }
     } catch (error) {
-        logger.error("[Hub Proxy] Error:", error);
+        logger.error('[Hub Proxy] Error:', error);
+        if (res.destroyed || clientAbort.signal.aborted) return;
         if (!res.headersSent) {
             const status = error?.statusCode === 400 || error?.statusCode === 502 ? error.statusCode : 502;
             res.status(status).send({ error: 'Proxy request failed: ' + error.message });
         } else {
             res.end();
         }
+    } finally {
+        res.off('close', onClose);
     }
 }
 
@@ -4923,7 +4949,7 @@ app.get('/api/test_auth', asyncRoute(async(req, res) => {
     else if(!await checkAuth(req, res, true)){
         // JWT missing/invalid – fall back to session cookie (survives page refresh)
         const sessionToken = parseSessionCookie(req)
-        if (sessionToken && (sessions.get(sessionToken) ?? 0) > Date.now()) {
+        if (sessionToken && (sessions.get(sessionToken) ?? 0) > Date.now() && isSameHostBrowserRequest(req)) {
             res.send({status: 'success', token: createServerJwt()})
         } else {
             res.send({status: 'incorrect'})
@@ -4955,6 +4981,9 @@ app.post('/api/login', loginRouteLimiter, asyncRoute(async (req, res) => {
 // NodeOnly: token refresh endpoint (pairs with server-side JWT)
 app.post('/api/token/refresh', refreshRouteLimiter, asyncRoute(async (req, res) => {
     res.setHeader('cache-control', 'no-store');
+    if (!isSameHostBrowserRequest(req)) {
+        return res.status(403).json({ error: 'Cross-origin request rejected' });
+    }
     const sessionToken = parseSessionCookie(req);
     const hasValidSession = Boolean(sessionToken && (sessions.get(sessionToken) ?? 0) > Date.now());
     if (!await checkAuth(req, res, false, {
@@ -5253,6 +5282,7 @@ app.post('/api/crypto', async (req, res) => {
 // Never log the SA JSON / private key / assertion / OAuth body.
 const GOOGLE_OAUTH_TOKEN_URI = 'https://oauth2.googleapis.com/token'
 app.post('/api/model-preset/google-service-account/token', async (req, res) => {
+    res.setHeader('cache-control', 'no-store')
     if (!await checkAuth(req, res)) return
     try {
         const serviceAccountJson = req.body && req.body.serviceAccountJson
@@ -5308,6 +5338,8 @@ app.post('/api/model-preset/google-service-account/token', async (req, res) => {
         try {
             googleRes = await fetch(tokenUri, {
                 method: 'POST',
+                redirect: 'error',
+                signal: AbortSignal.timeout(15_000),
                 headers: {
                     'Content-Type': 'application/x-www-form-urlencoded',
                     Accept: 'application/json',
@@ -5324,6 +5356,7 @@ app.post('/api/model-preset/google-service-account/token', async (req, res) => {
 
         // Forward Google's status + body verbatim (client maps errors).
         const text = await googleRes.text().catch(() => '')
+        res.set('Cache-Control', 'no-store')
         const contentType = googleRes.headers.get('content-type')
         if (contentType) res.set('content-type', contentType)
         res.status(googleRes.status).send(text)
@@ -5680,13 +5713,21 @@ app.post('/api/write', async (req, res, next) => {
             }
 
             if (key.startsWith('inlay/')) {
-                const id = key.slice('inlay/'.length)
-                const parsed = JSON.parse(Buffer.from(fileContent).toString('utf-8'));
-                const type = typeof parsed?.type === 'string' ? parsed.type : 'image';
-                const ext = normalizeInlayExt(parsed?.ext);
-                const buffer = type === 'signature'
-                    ? Buffer.from(typeof parsed?.data === 'string' ? parsed.data : '', 'utf-8')
-                    : decodeDataUri(parsed?.data).buffer;
+                const id = key.slice('inlay/'.length);
+                if (!isSafeInlayId(id)) {
+                    return res.status(400).send({ error: 'Invalid inlay id' });
+                }
+                let parsed, type, ext, buffer;
+                try {
+                    parsed = JSON.parse(Buffer.from(fileContent).toString('utf-8'));
+                    type = typeof parsed?.type === 'string' ? parsed.type : 'image';
+                    ext = normalizeInlayExt(parsed?.ext);
+                    buffer = type === 'signature'
+                        ? Buffer.from(typeof parsed?.data === 'string' ? parsed.data : '', 'utf-8')
+                        : decodeDataUri(parsed?.data).buffer;
+                } catch {
+                    return res.status(400).send({ error: 'Invalid inlay payload' });
+                }
                 await writeInlayFile(id, ext, buffer, {
                     ext,
                     name: typeof parsed?.name === 'string' ? parsed.name : id,
@@ -5698,8 +5739,16 @@ app.post('/api/write', async (req, res, next) => {
                 kvDel(`inlay_thumb/${id}`);
                 kvDel(`inlay_info/${id}`);
             } else if (key.startsWith('inlay_info/')) {
-                const id = key.slice('inlay_info/'.length)
-                const parsed = JSON.parse(Buffer.from(fileContent).toString('utf-8'));
+                const id = key.slice('inlay_info/'.length);
+                if (!isSafeInlayId(id)) {
+                    return res.status(400).send({ error: 'Invalid inlay id' });
+                }
+                let parsed;
+                try {
+                    parsed = JSON.parse(Buffer.from(fileContent).toString('utf-8'));
+                } catch {
+                    return res.status(400).send({ error: 'Invalid inlay info payload' });
+                }
                 await writeInlaySidecar(id, parsed);
                 kvDel(key);
             } else if (key === 'database/database.bin') {
@@ -5943,7 +5992,7 @@ app.post('/api/patch', async (req, res, next) => {
                 return ms;
             };
             const decodedKey = Buffer.from(filePath, 'hex').toString('utf-8');
-            if (isInternalReservedKey(decodedKey)) {
+            if (isInternalReservedKey(decodedKey) || (decodedKey !== DB_BLOB_KEY && BULK_WRITE_RESERVED_PREFIXES.some((prefix) => decodedKey.startsWith(prefix)))) {
                 return res.status(400).json({ error: 'Invalid key prefix' });
             }
 
@@ -6305,9 +6354,19 @@ app.post('/api/asset-manifests/resolve', async (req, res, next) => {
         if (owners.length > 200 || names.length > 1000) {
             return res.status(413).json({ error: 'Too many asset manifest owners or names' });
         }
+        if (names.some((n) => typeof n === 'string' && n.length > 512)) {
+            return res.status(400).json({ error: 'Asset name exceeds maximum length' });
+        }
+        const rawMaxDistance = req.body?.maxDistance;
+        const parsedDistance = (rawMaxDistance === undefined || rawMaxDistance === null || rawMaxDistance === '' || typeof rawMaxDistance === 'boolean')
+            ? NaN
+            : Number(rawMaxDistance);
+        const maxDistance = Number.isFinite(parsedDistance)
+            ? Math.min(64, Math.max(0, Math.trunc(parsedDistance)))
+            : undefined;
         const fuzzy = new Set();
         const resolved = assetManifestStore.resolveNames(owners, names, {
-            maxDistance: req.body?.maxDistance,
+            maxDistance,
             fuzzyNamesOut: fuzzy,
         });
         res.json({ resolved, fuzzy: [...fuzzy] });
@@ -6384,13 +6443,20 @@ const BULK_BATCH = 50;
 const BULK_READ_MAX_KEYS = 2000;
 const BULK_READ_MAX_BYTES = 256 * 1024 * 1024;
 const BULK_WRITE_RESERVED_PREFIXES = [
-    'inlay/',
-    'inlay_info/',
-    'inlay_thumb/',
-    'config/',
     '__import_stage/',
+    'config/',
+    'database/',
+    'archive/',
+    'archive-meta/',
+    'plugin-storage/',
     'plugin-storage-snapshot/',
     'plugin-storage-blob/',
+    'migration/',
+    'migration-backup/',
+    'inlay/',
+    'inlay_info/',
+    'inlay_meta/',
+    'inlay_thumb/',
 ];
 
 app.post('/api/assets/bulk-read', async (req, res, next) => {
@@ -6775,6 +6841,7 @@ app.get('/api/backup/export', async (req, res, next) => {
         const filenameBase = settingsOnly ? 'risu-settings' : 'risu-backup';
         const filenameSuffix = settingsOnly ? '' : target === 'upstream' ? '-upstream' : '';
         res.setHeader('content-type', 'application/octet-stream');
+        res.setHeader('cache-control', 'private, no-store');
         res.setHeader('content-disposition', `attachment; filename="${filenameBase}-${Date.now()}${filenameSuffix}.bin"`);
         res.setHeader('content-length', totalBytes);
         res.setHeader('x-risu-backup-assets', namespacedEntries.length);
@@ -7149,7 +7216,7 @@ app.post('/api/backup/server/save', async (req, res, next) => {
         const finalPath = resolveBackupFilePath(filename, activeBackupsDir);
         const tmpPath = resolvePathInsideDir(activeBackupsDir, `${filename}.tmp`);
         const { createWriteStream: createFsWriteStream } = require('fs');
-        const writeStream = createFsWriteStream(tmpPath);
+        const writeStream = createFsWriteStream(tmpPath, { flags: 'wx', mode: 0o600 });
 
         let closed = false;
         let writeComplete = false;
@@ -7267,12 +7334,18 @@ app.post('/api/backup/server/restore', async (req, res, next) => {
         const filename = asSingleString(req.body?.filename);
         const filePath = resolveBackupFilePath(filename);
         if (!filePath) {
-            res.status(400).json({ error: 'Invalid backup filename' });
+            // Well-formed name that escapes the backups dir (e.g. symlink outside)
+            // is "not found", not "invalid" — matches Node/Rust parity.
+            res.status(BACKUP_FILENAME_REGEX.test(filename) ? 404 : 400).json({ error: 'Invalid backup filename' });
             return;
         }
         let fileStat;
         try {
-            fileStat = await fs.stat(filePath);
+            fileStat = await fs.lstat(filePath);
+            if (!fileStat.isFile() || fileStat.isSymbolicLink()) {
+                res.status(404).json({ error: 'Backup file not found' });
+                return;
+            }
         } catch {
             res.status(404).json({ error: 'Backup file not found' });
             return;
@@ -7334,10 +7407,15 @@ app.delete('/api/backup/server/:filename', async (req, res, next) => {
         const filename = asSingleString(req.params.filename);
         const filePath = resolveBackupFilePath(filename);
         if (!filePath) {
-            res.status(400).json({ error: 'Invalid backup filename' });
+            res.status(BACKUP_FILENAME_REGEX.test(filename) ? 404 : 400).json({ error: 'Invalid backup filename' });
             return;
         }
         try {
+            const stat = await fs.lstat(filePath);
+            if (!stat.isFile() || stat.isSymbolicLink()) {
+                res.status(404).json({ error: 'Backup file not found' });
+                return;
+            }
             await fs.unlink(filePath);
         } catch (err) {
             if (err.code === 'ENOENT') {
@@ -7359,17 +7437,22 @@ app.get('/api/backup/server/download/:filename', async (req, res, next) => {
         const filename = asSingleString(req.params.filename);
         const filePath = resolveBackupFilePath(filename);
         if (!filePath) {
-            res.status(400).json({ error: 'Invalid backup filename' });
+            res.status(BACKUP_FILENAME_REGEX.test(filename) ? 404 : 400).json({ error: 'Invalid backup filename' });
             return;
         }
         let stat;
         try {
-            stat = await fs.stat(filePath);
+            stat = await fs.lstat(filePath);
+            if (!stat.isFile() || stat.isSymbolicLink()) {
+                res.status(404).json({ error: 'Backup file not found' });
+                return;
+            }
         } catch {
             res.status(404).json({ error: 'Backup file not found' });
             return;
         }
         res.setHeader('content-type', 'application/octet-stream');
+        res.setHeader('cache-control', 'private, no-store');
         res.setHeader('content-disposition', `attachment; filename="${filename}"`);
         res.setHeader('content-length', stat.size);
         const { createReadStream } = require('fs');
@@ -7741,6 +7824,7 @@ app.post('/api/chat-content/:chaId/:chatIndex', async (req, res, next) => {
 
 // ── Save-folder migration endpoints ──────────────────────────────────────────
 const migrationMarkerPath = path.join(savePath, '.migrated_to_sqlite');
+const MIGRATE_RESERVED_PREFIXES = ['config/', 'plugin-storage-snapshot/', 'plugin-storage-blob/', '__import_stage/'];
 
 function resolveAllowedMigrationDir(rawPath) {
     if (rawPath === undefined || rawPath === null || rawPath === '') {
@@ -7787,7 +7871,7 @@ function scanHexFilesInDir(dirPath) {
         return { hexFiles: [], count: 0, totalSize: 0, hasDatabase: false };
     }
     const hexFiles = entries
-        .filter((d) => d.isFile() && hexRegex.test(d.name))
+        .filter((d) => d.isFile() && isHex(d.name))
         .map((d) => d.name);
     let totalSize = 0;
     let hasDatabase = false;
@@ -7858,16 +7942,19 @@ async function importHexFilesFromDir(dirPath) {
     );
     const now = Date.now();
 
+    let imported = 0;
     const run = sqliteDb.transaction(() => {
         clearExistingData();
         for (const hexFile of hexFiles) {
             const key = Buffer.from(hexFile, 'hex').toString('utf-8');
+            if (MIGRATE_RESERVED_PREFIXES.some((prefix) => key.startsWith(prefix))) continue;
             const fullPath = resolvePathInsideDir(safeDir, hexFile);
             const value = readFileSync(fullPath);
             // Chunk the DB blob so an oversized database.bin imports instead of
             // failing the BLOB bind limit; other keys keep the bulk fast path.
-            if (key === DB_BLOB_KEY) { kvSet(key, value); continue; }
+            if (key === DB_BLOB_KEY) { kvSet(key, value); imported++; continue; }
             insert.run(key, value, now);
+            imported++;
         }
     });
     run();
@@ -7876,12 +7963,13 @@ async function importHexFilesFromDir(dirPath) {
     await migrateInlaysToFilesystem();
 
     writeFileSync(migrationMarkerPath, new Date().toISOString(), 'utf-8');
-    return { imported: hexFiles.length };
+    return { imported };
 }
 
 async function importHexEntries(entries) {
     if (entries.length === 0) return { imported: 0 };
-    const hasDb = entries.some(e => e.key === 'database/database.bin');
+    const filtered = entries.filter((e) => !MIGRATE_RESERVED_PREFIXES.some((prefix) => e.key.startsWith(prefix)));
+    const hasDb = filtered.some(e => e.key === 'database/database.bin');
     if (!hasDb) throw new Error('Data does not contain database/database.bin');
 
     await flushPendingDb();
@@ -7895,7 +7983,7 @@ async function importHexEntries(entries) {
 
     const run = sqliteDb.transaction(() => {
         clearExistingData();
-        for (const { key, value } of entries) {
+        for (const { key, value } of filtered) {
             // Chunk the DB blob so an oversized database.bin imports instead of
             // failing the BLOB bind limit; other keys keep the bulk fast path.
             if (key === DB_BLOB_KEY) { kvSet(key, value); continue; }
@@ -7908,7 +7996,7 @@ async function importHexEntries(entries) {
     await migrateInlaysToFilesystem();
 
     writeFileSync(migrationMarkerPath, new Date().toISOString(), 'utf-8');
-    return { imported: entries.length };
+    return { imported: filtered.length };
 }
 
 app.post('/api/migrate/save-folder/scan', async (req, res, next) => {
@@ -7997,40 +8085,15 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
         const zipBuffer = Buffer.concat(chunks);
 
         const maxUnzipBytes = BACKUP_IMPORT_MAX_BYTES > 0 ? BACKUP_IMPORT_MAX_BYTES : 2 * 1024 * 1024 * 1024;
-        const fflate = require('fflate');
         const SAVE_FOLDER_ZIP_MAX_ENTRIES = 100_000;
-        let zipEntryCount = 0;
-        let zipUncompressedBytes = 0;
+        const SAVE_FOLDER_ZIP_MAX_RAW_DIR_ENTRIES = 500_000;
         let unzipped;
         try {
-            unzipped = fflate.unzipSync(new Uint8Array(zipBuffer), {
-                filter: (file) => {
-                    const basename = path.basename(file.name || '');
-                    if (!hexRegex.test(basename)) {
-                        return false;
-                    }
-                    zipEntryCount += 1;
-                    if (zipEntryCount > SAVE_FOLDER_ZIP_MAX_ENTRIES) {
-                        const limitErr = new Error('Zip archive exceeds maximum entry count');
-                        limitErr.statusCode = 413;
-                        throw limitErr;
-                    }
-                    const entrySize = Number.isFinite(file.originalSize)
-                        ? file.originalSize
-                        : (Number.isFinite(file.size) ? file.size : 0);
-                    if (entrySize < 0) {
-                        const sizeErr = new Error('Invalid zip entry size');
-                        sizeErr.statusCode = 400;
-                        throw sizeErr;
-                    }
-                    zipUncompressedBytes += entrySize;
-                    if (zipUncompressedBytes > maxUnzipBytes) {
-                        const limitErr = new Error('Decompressed zip exceeds max allowed size');
-                        limitErr.statusCode = 413;
-                        throw limitErr;
-                    }
-                    return true;
-                },
+            unzipped = unzipHexEntriesBounded(new Uint8Array(zipBuffer), {
+                hexRegex,
+                maxUnzipBytes,
+                maxHexEntries: SAVE_FOLDER_ZIP_MAX_ENTRIES,
+                maxRawEntries: SAVE_FOLDER_ZIP_MAX_RAW_DIR_ENTRIES,
             });
         } catch (err) {
             if (err?.statusCode === 413) {
@@ -8041,7 +8104,6 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
             return;
         }
 
-        const MIGRATE_RESERVED_PREFIXES = ['config/', '__import_stage/', 'plugin-storage-snapshot/', 'plugin-storage-blob/'];
         const entries = [];
         let actualUncompressed = 0;
         for (const [entryPath, data] of Object.entries(unzipped)) {
@@ -8052,7 +8114,7 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
             }
             if (data.length === 0) continue;
             const basename = path.basename(entryPath);
-            if (!hexRegex.test(basename)) continue;
+            if (!isHex(basename)) continue;
             try {
                 const key = Buffer.from(basename, 'hex').toString('utf-8');
                 if (MIGRATE_RESERVED_PREFIXES.some((prefix) => key.startsWith(prefix))) {
@@ -10328,15 +10390,17 @@ app.post('/api/inlays/compress', sessionAuthMiddleware, async (req, res) => {
             try {
                 const original = await fs.readFile(entry.filePath);
                 const img = vips.Image.newFromBuffer(original)
-                let webpBuf
+                let webpBuf = null
                 try {
-                    const out = img.writeToBuffer('.webp', { Q: quality })
-                    webpBuf = Buffer.from(out);
+                    if (isBoundedInlayImageDimensions(img.width, img.height)) {
+                        const out = img.writeToBuffer('.webp', { Q: quality })
+                        webpBuf = Buffer.from(out);
+                    }
                 } finally {
                     img.delete()
                 }
 
-                if (webpBuf.length < original.length) {
+                if (webpBuf && webpBuf.length < original.length) {
                     const sidecar = await readInlaySidecar(entry.id);
                     const info = sidecar || {};
                     await writeInlayFile(entry.id, 'webp', webpBuf, { ...info, ext: 'webp' });
@@ -10372,9 +10436,13 @@ app.post('/api/inlays/compress', sessionAuthMiddleware, async (req, res) => {
 app.get('/api/public-stats', async (req, res) => {
     if (PUBLIC_STATS_DISABLED) return res.json({ disabled: true });
     try {
-        const r = await fetch(PUBLIC_STATS_URL);
+        const r = await fetch(PUBLIC_STATS_URL, { signal: AbortSignal.timeout(15_000) });
         if (!r.ok) { res.status(r.status).json({ error: 'upstream error' }); return; }
         const data = await r.json();
+        if (!data || typeof data !== 'object' || Array.isArray(data)) {
+            res.status(502).json({ error: 'invalid upstream response' });
+            return;
+        }
         res.json(data);
     } catch {
         res.status(502).json({ error: 'fetch failed' });
@@ -10389,9 +10457,13 @@ app.get('/api/supporters', async (req, res) => {
     if (UPDATE_CHECK_DISABLED) { res.json({ disabled: true, supporters: [], tiers: [] }); return; }
     if (supportersCache.data && Date.now() - supportersCache.at < 60_000) { res.json(supportersCache.data); return; }
     try {
-        const r = await fetch(SUPPORTERS_URL);
+        const r = await fetch(SUPPORTERS_URL, { signal: AbortSignal.timeout(15_000) });
         if (!r.ok) { res.status(r.status).json({ error: 'upstream error' }); return; }
         const data = await r.json();
+        if (!data || typeof data !== 'object' || Array.isArray(data)) {
+            res.status(502).json({ error: 'invalid upstream response' });
+            return;
+        }
         data.nameUrl = SUPPORTER_NAME_URL;
         supportersCache = { at: Date.now(), data };
         res.json(data);
