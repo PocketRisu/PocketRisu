@@ -774,6 +774,7 @@ export function setDatabase(data:Database){
     data.nodeOnlyArchivedCharacters ??= []
     data.nodeOnlyHideArchivedCharacters ??= false
     data.nodeOnlyHiddenCharacterIds ??= []
+    data.nodeOnlyVaultPinnedChaIds ??= []
     // One-time migration: the global "show folder name in icon" toggle became
     // a per-folder display mode. A truthy global value marks folders that
     // have no mode yet as 'name' and is then cleared, so this never runs twice.
@@ -1669,6 +1670,9 @@ export interface Database{
     // the character manager still lists them). chaIds, kept at DB level so
     // the flag survives deactivation and never rides along in .charx exports.
     nodeOnlyHiddenCharacterIds?:string[]
+    // Characters pinned in the character manager so inactive-cleanup never
+    // selects them. chaIds, kept at DB level like nodeOnlyHiddenCharacterIds.
+    nodeOnlyVaultPinnedChaIds?:string[]
     // Reopen the last active character on boot instead of landing on Home.
     // Default OFF — an unexpected jump into a chat surprises users who open
     // the app to browse. Toggled in accessibility settings (Others tab).

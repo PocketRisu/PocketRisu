@@ -7,7 +7,7 @@
     import { v4 } from "uuid";
     import {
         ArchiveIcon, ArchiveRestoreIcon, DownloadIcon, EyeIcon, EyeOffIcon, FolderIcon, FolderPlusIcon,
-        PlusIcon, SettingsIcon, SquareArrowOutUpRightIcon, TrashIcon, Undo2Icon, XIcon,
+        HistoryIcon, PinIcon, PinOffIcon, PlusIcon, SettingsIcon, SquareArrowOutUpRightIcon, TrashIcon, Undo2Icon, XIcon,
     } from "@lucide/svelte";
     import ShSearchInput from "src/lib/UI/GUI/ShSearchInput.svelte";
     import ShButton from "src/lib/UI/GUI/ShButton.svelte";
@@ -28,9 +28,16 @@
     import { addCharacter, changeChar, getCharImage, removeChar } from "src/ts/characters";
     import { exportChar } from "src/ts/characterCards";
     import { activateCharacter, archiveCharacter, archiveCharacters, deleteTrashedCharacter, promptActivateCharacter, restoreTrashedCharacter, trashDeactivatedCharacter, type BulkArchiveOutcome } from "src/ts/characterArchive";
-    import { checkCharOrder } from "src/ts/globalApi.svelte";
+    import { checkCharOrder, requestImmediateSave } from "src/ts/globalApi.svelte";
     import { alertConfirm, alertError, alertInput, alertSelect, notifySuccess } from "src/ts/alert";
-    import { findCharacterIndexbyId } from "src/ts/util";
+    import { findCharacterIndexbyId, makeAgoText } from "src/ts/util";
+    import { get } from "svelte/store";
+    import { generatingCharacterIds } from "src/ts/process/generationState";
+    import { listDraftChaIds } from "src/ts/storage/chatDraft";
+    import {
+        findInactiveCandidates, formatBytes, setVaultPinned, INACTIVE_DAY_PRESETS,
+        type InactiveCandidate,
+    } from "src/ts/characterInactive";
     import {
         buildGridSections, buildManagerEntries, matchesFilter, matchesSearch, sortEntries,
         type ManagerEntry, type ManagerFilter, type ManagerSort,
@@ -61,6 +68,15 @@
     // A bulk trash / deactivation is running: its buttons stay disabled.
     let bulkBusy = $state(false);
 
+    // Inactive-character cleanup panel (issue #138).
+    let inactiveOpen = $state(false);
+    let inactiveDays = $state<number>(30);
+    let inactiveIncludeNoActivity = $state(false);
+    let inactiveDraftIds = $state<Set<string>>(new Set());
+    let inactiveDraftsLoading = $state(false);
+    let inactiveSelectedIds = $state<Set<string>>(new Set());
+    let inactiveNow = $state(Date.now());
+
     let search = $derived(externalSearch ?? searchLocal);
     let entries = $derived(buildManagerEntries(DBState.db));
     let liveEntries = $derived([...entries.values()].filter((e) => !e.trashed));
@@ -77,6 +93,27 @@
     let dragDisabled = $derived(search.length > 0 || filter !== 'all' || selectMode);
     let activeChaId = $derived(DBState.db.characters[$selectedCharID]?.chaId);
     let folders = $derived(DBState.db.characterOrder.filter(isFolderEntry));
+
+    // Always exclude the open character, generating characters and characters
+    // with a composer draft from the inactive-cleanup candidate list.
+    let generatingIds = $derived($generatingCharacterIds);
+    let inactiveExcludedIds = $derived(new Set<string>([
+        ...(activeChaId ? [activeChaId] : []),
+        ...generatingIds,
+        ...inactiveDraftIds,
+    ]));
+    let inactiveCandidates = $derived(inactiveOpen && !inactiveDraftsLoading
+        ? findInactiveCandidates({
+            db: DBState.db,
+            entries: liveEntries,
+            days: inactiveDays,
+            includeNoActivity: inactiveIncludeNoActivity,
+            now: inactiveNow,
+            excludeChaIds: inactiveExcludedIds,
+        })
+        : []);
+    let selectedInactiveCandidates = $derived(inactiveCandidates.filter((c) => inactiveSelectedIds.has(c.entry.chaId)));
+    let inactiveSelectedBytes = $derived(selectedInactiveCandidates.reduce((sum, c) => sum + c.estimatedBytes, 0));
 
     function loadGridCompact(): boolean {
         try { return localStorage.getItem('risu-character-manager-grid-compact') === '1'; } catch { return false; }
@@ -127,6 +164,93 @@
 
     function setHiddenFor(chaIds: string[], value: boolean) {
         DBState.db.nodeOnlyHiddenCharacterIds = setHidden(DBState.db.nodeOnlyHiddenCharacterIds ?? [], chaIds, value);
+    }
+
+    function togglePin(entry: ManagerEntry) {
+        setVaultPinned(DBState.db, entry.chaId, !entry.pinned);
+        void requestImmediateSave();
+    }
+
+    async function toggleInactiveCleanup() {
+        if (inactiveOpen) {
+            inactiveOpen = false;
+            inactiveSelectedIds = new Set();
+            return;
+        }
+        inactiveOpen = true;
+        inactiveSelectedIds = new Set();
+        inactiveNow = Date.now();
+        inactiveDraftsLoading = true;
+        try {
+            inactiveDraftIds = await listDraftChaIds();
+        } catch {
+            inactiveDraftIds = new Set();
+        } finally {
+            inactiveDraftsLoading = false;
+            inactiveNow = Date.now();
+        }
+    }
+
+    function toggleInactiveCandidate(candidate: InactiveCandidate) {
+        const next = new Set(inactiveSelectedIds);
+        if (next.has(candidate.entry.chaId)) next.delete(candidate.entry.chaId);
+        else next.add(candidate.entry.chaId);
+        inactiveSelectedIds = next;
+    }
+
+    function selectAllInactive() {
+        inactiveSelectedIds = new Set(inactiveCandidates.map((c) => c.entry.chaId));
+    }
+
+    async function deactivateInactiveSelected() {
+        if (bulkBusy || inactiveDraftsLoading) return;
+        // Re-check right before acting: pins, the open character, generations
+        // and drafts may have changed while the panel was open.
+        inactiveNow = Date.now();
+        let drafts = inactiveDraftIds;
+        try { drafts = await listDraftChaIds(); } catch {}
+        inactiveDraftIds = drafts;
+        const openCharId = DBState.db.characters[$selectedCharID]?.chaId;
+        const excluded = new Set<string>([
+            ...(openCharId ? [openCharId] : []),
+            ...get(generatingCharacterIds),
+            ...drafts,
+        ]);
+        const current = findInactiveCandidates({
+            db: DBState.db,
+            entries: liveEntries,
+            days: inactiveDays,
+            includeNoActivity: inactiveIncludeNoActivity,
+            now: inactiveNow,
+            excludeChaIds: excluded,
+        }).filter((c) => inactiveSelectedIds.has(c.entry.chaId));
+        if (current.length === 0) return;
+        if (!await alertConfirm(language.inactiveDeactivateConfirm(current.length, inactiveDays))) return;
+        bulkBusy = true;
+        try {
+            const first = await archiveCharacters(current.map((c) => c.entry.chaId));
+            let outcome = first;
+            if (!first.stopped && first.lost.length > 0
+                && await alertConfirm(language.bulkDeactivateLostChats(first.lost.length, bulkList(first.lost)))) {
+                const second = await archiveCharacters(first.lost.map((l) => l.chaId), { acceptLostChats: true });
+                outcome = {
+                    done: first.done + second.done,
+                    failed: [...first.failed, ...second.failed],
+                    lost: second.lost,
+                    stopped: second.stopped,
+                };
+            }
+            reportBulk(outcome, false);
+            inactiveSelectedIds = new Set();
+            if (outcome.failed.length === 0 && outcome.lost.length === 0 && !outcome.stopped) {
+                inactiveOpen = false;
+            }
+        } catch (error) {
+            alertError(language.deactivateCharacterFailed + (error instanceof Error ? error.message : String(error)));
+        } finally {
+            bulkBusy = false;
+            inactiveNow = Date.now();
+        }
     }
 
     async function moveToFolderPrompt(chaIds: string[]) {
@@ -338,6 +462,13 @@
         <ShDropdownMenuItem onSelect={() => setHiddenFor([entry.chaId], true)}><EyeOffIcon /><span>{language.hideFromSidebar}</span></ShDropdownMenuItem>
     {/if}
     <ShDropdownMenuItem onSelect={() => moveToFolderPrompt([entry.chaId])}><FolderIcon /><span>{language.folderMoveTo}</span></ShDropdownMenuItem>
+    {#if !entry.archived}
+        {#if entry.pinned}
+            <ShDropdownMenuItem onSelect={() => togglePin(entry)}><PinOffIcon /><span>{language.inactiveUnpin}</span></ShDropdownMenuItem>
+        {:else}
+            <ShDropdownMenuItem onSelect={() => togglePin(entry)}><PinIcon /><span>{language.inactivePin}</span></ShDropdownMenuItem>
+        {/if}
+    {/if}
     {#if sort === 'order'}
         <ShDropdownMenuItem onSelect={() => moveEntry(entry, -1)}><span>{language.moveUp}</span></ShDropdownMenuItem>
         <ShDropdownMenuItem onSelect={() => moveEntry(entry, 1)}><span>{language.moveDown}</span></ShDropdownMenuItem>
@@ -372,7 +503,7 @@
         {#each items as entry (entry.chaId)}
             <button
                 type="button"
-                class="flex flex-col items-center gap-1 rounded-md text-textcolor transition-colors {gridCompact ? 'p-0.5' : 'p-1.5'} {activeChaId === entry.chaId ? 'bg-selected' : 'risu-interactive-surface'}"
+                class="relative flex flex-col items-center gap-1 rounded-md text-textcolor transition-colors {gridCompact ? 'p-0.5' : 'p-1.5'} {activeChaId === entry.chaId ? 'bg-selected' : 'risu-interactive-surface'}"
                 class:opacity-60={entry.archived}
                 title={entry.name}
                 onclick={() => open(entry)}
@@ -395,6 +526,11 @@
                 </div>
                 {#if !gridCompact}
                     <span class="w-full text-center text-xs leading-tight line-clamp-2 break-all">{entry.name}</span>
+                {/if}
+                {#if entry.pinned}
+                    <span class="pointer-events-none absolute left-0 top-0 rounded bg-black/60 p-0.5 text-white" title={language.inactivePinnedBadge}>
+                        <PinIcon size={10} />
+                    </span>
                 {/if}
             </button>
         {/each}
@@ -452,11 +588,85 @@
                         {language.gridHideNames}
                     </label>
                 {/if}
+                <ShButton size="sm" variant="outline" onclick={toggleInactiveCleanup}><HistoryIcon /><span class="max-sm:hidden">{language.inactiveCleanup}</span></ShButton>
             </div>
         </div>
 
         {#if filter === 'hidden'}
             <div class="px-4 pb-2 text-xs text-textcolor2">{language.hiddenFromSidebarHint}</div>
+        {/if}
+
+        {#if inactiveOpen}
+            <div class="mx-4 mb-3 rounded-md border border-darkborderc bg-bgcolor p-3 text-sm text-textcolor">
+                <div class="flex items-center gap-2 mb-2">
+                    <HistoryIcon size={16} />
+                    <span class="font-medium">{language.inactiveCleanupTitle}</span>
+                    <div class="grow"></div>
+                    <button
+                        type="button"
+                        class="p-1 rounded text-textcolor2 hover:text-textcolor hover:bg-selected"
+                        aria-label={language.close}
+                        onclick={() => { inactiveOpen = false; inactiveSelectedIds = new Set(); }}
+                    >
+                        <XIcon size={18} />
+                    </button>
+                </div>
+                <p class="text-xs text-textcolor2 leading-relaxed mb-2">{language.inactiveCleanupDesc}</p>
+                <div class="flex flex-wrap items-center gap-2 mb-2">
+                    <label class="flex items-center gap-1.5 text-xs text-textcolor2">
+                        {language.inactiveDaysLabel}
+                        <ShSelect bind:value={inactiveDays} size="sm" className="w-28" onchange={() => { inactiveSelectedIds = new Set(); inactiveNow = Date.now(); }}>
+                            {#each INACTIVE_DAY_PRESETS as days}
+                                <OptionInput value={days}>{language.inactiveDaysOption(days)}</OptionInput>
+                            {/each}
+                        </ShSelect>
+                    </label>
+                    <label class="flex items-center gap-1.5 text-xs text-textcolor2 cursor-pointer select-none">
+                        <ShSwitch checked={inactiveIncludeNoActivity} onCheckedChange={(v) => { inactiveIncludeNoActivity = v; inactiveSelectedIds = new Set(); }} />
+                        {language.inactiveIncludeNoActivity}
+                    </label>
+                </div>
+                {#if inactiveDraftsLoading}
+                    <div class="py-3 text-center text-xs text-textcolor2">{language.inactiveLoading}</div>
+                {:else if inactiveCandidates.length === 0}
+                    <div class="py-3 text-center text-xs text-textcolor2">{language.inactiveNoCandidates}</div>
+                {:else}
+                    <div class="flex items-center gap-2 mb-2 text-xs text-textcolor2">
+                        <span>{language.inactiveSelectedSummary(selectedInactiveCandidates.length, formatBytes(inactiveSelectedBytes))}</span>
+                        <div class="grow"></div>
+                        <ShButton variant="ghost" size="xs" onclick={selectAllInactive}>{language.inactiveSelectAll}</ShButton>
+                        <ShButton variant="ghost" size="xs" disabled={inactiveSelectedIds.size === 0} onclick={() => { inactiveSelectedIds = new Set(); }}>{language.inactiveClear}</ShButton>
+                    </div>
+                    <div class="max-h-56 overflow-y-auto border border-darkborderc/50 rounded-sm mb-2">
+                        {#each inactiveCandidates as candidate (candidate.entry.chaId)}
+                            <label class="flex items-center gap-2 px-2 py-1.5 border-b border-darkborderc/30 last:border-b-0 cursor-pointer text-xs">
+                                <input
+                                    type="checkbox"
+                                    class="shrink-0 h-4 w-4 accent-[var(--risu-theme-primary)]"
+                                    checked={inactiveSelectedIds.has(candidate.entry.chaId)}
+                                    onchange={() => toggleInactiveCandidate(candidate)}
+                                />
+                                <span class="truncate flex-1 text-textcolor">{candidate.entry.name}</span>
+                                {#if candidate.entry.pinned}
+                                    <PinIcon size={11} class="shrink-0 text-textcolor2" />
+                                {/if}
+                                <span class="text-textcolor2 shrink-0">{candidate.lastActivity ? language.inactiveLastUsed(makeAgoText(candidate.lastActivity)) : language.inactiveNoActivity}</span>
+                                <span class="text-textcolor2 shrink-0 w-16 text-right tabular-nums">{formatBytes(candidate.estimatedBytes)}</span>
+                            </label>
+                        {/each}
+                    </div>
+                {/if}
+                <div class="flex justify-end">
+                    <ShButton
+                        variant="destructive"
+                        size="sm"
+                        disabled={bulkBusy || inactiveDraftsLoading || selectedInactiveCandidates.length === 0}
+                        onclick={deactivateInactiveSelected}
+                    >
+                        <ArchiveIcon size={14} />{language.inactiveDeactivate(selectedInactiveCandidates.length)}
+                    </ShButton>
+                </div>
+            </div>
         {/if}
 
         {#if selectMode && tab === 0}

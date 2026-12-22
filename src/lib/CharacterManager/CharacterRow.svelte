@@ -2,7 +2,7 @@
     // One character row in the manager. The header line opens the character;
     // the ⋯ menu content comes from the parent (order-mode items differ).
     import type { Snippet } from "svelte";
-    import { ArchiveIcon, EllipsisVerticalIcon, EyeOffIcon, MessageSquareIcon } from "@lucide/svelte";
+    import { ArchiveIcon, EllipsisVerticalIcon, EyeOffIcon, MessageSquareIcon, PinIcon } from "@lucide/svelte";
     import ShDropdownMenu from "src/lib/UI/GUI/ShDropdownMenu.svelte";
     import ShDropdownMenuTrigger from "src/lib/UI/GUI/ShDropdownMenuTrigger.svelte";
     import ShDropdownMenuContent from "src/lib/UI/GUI/ShDropdownMenuContent.svelte";
@@ -67,6 +67,11 @@
             {#if entry.hidden}
                 <span class="shrink-0 inline-flex items-center gap-0.5 rounded border border-darkborderc px-1 py-0.5 text-[10px] leading-none text-textcolor2" title={language.hiddenFromSidebarHint}>
                     <EyeOffIcon size={10} />{language.hiddenBadge}
+                </span>
+            {/if}
+            {#if entry.pinned}
+                <span class="shrink-0 inline-flex items-center gap-0.5 rounded border border-darkborderc px-1 py-0.5 text-[10px] leading-none text-textcolor2" title={language.inactivePinnedBadge}>
+                    <PinIcon size={10} />{language.inactivePinnedBadge}
                 </span>
             {/if}
             {#if entry.archived}

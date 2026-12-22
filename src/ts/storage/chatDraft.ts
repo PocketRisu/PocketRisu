@@ -129,6 +129,23 @@ export function flushChatDraft(chaId: string, chatId: string, draft: ChatDraft):
     enqueue(() => persistSave(key, draft))
 }
 
+/** Characters (chaIds) that currently have at least one composer draft. */
+export async function listDraftChaIds(): Promise<Set<string>> {
+    const out = new Set<string>()
+    await ensureIndex()
+    await writeChain
+    for (const key of draftKeys ?? []) {
+        if (!key.startsWith(PREFIX)) continue
+        const chaId = key.slice(PREFIX.length).split('/')[0]
+        if (chaId) out.add(chaId)
+    }
+    if (saveTimerKey?.startsWith(PREFIX)) {
+        const chaId = saveTimerKey.slice(PREFIX.length).split('/')[0]
+        if (chaId) out.add(chaId)
+    }
+    return out
+}
+
 /** Drop a chat's draft after its message is sent. The chat lives on, so the key stays writable. */
 export function removeChatDraft(chaId: string, chatId: string): void {
     if (!chaId || !chatId) return

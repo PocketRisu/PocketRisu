@@ -5,7 +5,7 @@ import type { OrderEntry } from './characterOrder'
 function entry(chaId: string, extra: Partial<ManagerEntry> = {}): ManagerEntry {
     return {
         chaId, index: 0, name: chaId, image: '', chatCount: 0, lastInteraction: 0, creationDate: 0,
-        archived: false, hidden: false, trashed: false, ...extra,
+        archived: false, hidden: false, trashed: false, pinned: false, ...extra,
     }
 }
 

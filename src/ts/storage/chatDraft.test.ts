@@ -34,6 +34,7 @@ const {
     scheduleSaveChatDraft,
     removeChatDraft,
     sweepOrphanDrafts,
+    listDraftChaIds,
     chatDraftKey,
 } = await import('./chatDraft')
 
@@ -110,5 +111,15 @@ describe('chatDraft round trip', () => {
     test('load returns null for a chat with no draft', async () => {
         const loaded = await loadChatDraft('empty', 'c1')
         expect(loaded).toBeNull()
+    })
+
+    test('listDraftChaIds groups draft keys by character', async () => {
+        flushChatDraft('draft-a', 'c1', { m: 'one', t: '' })
+        flushChatDraft('draft-a', 'c2', { m: 'two', t: '' })
+        flushChatDraft('draft-b', 'c1', { m: 'three', t: '' })
+        const ids = await listDraftChaIds()
+        expect(ids.has('draft-a')).toBe(true)
+        expect(ids.has('draft-b')).toBe(true)
+        expect(ids.has('chat-only')).toBe(false)
     })
 })

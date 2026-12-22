@@ -18,6 +18,7 @@ export interface ManagerEntry {
     archived: boolean
     hidden: boolean
     trashed: boolean
+    pinned: boolean
 }
 
 export type ManagerSort = 'order' | 'recent' | 'name' | 'created' | 'chats'
@@ -25,6 +26,7 @@ export type ManagerFilter = 'all' | 'hidden' | 'archived'
 
 export function buildManagerEntries(db: Database): Map<string, ManagerEntry> {
     const hidden = new Set(db.nodeOnlyHiddenCharacterIds ?? [])
+    const pinned = new Set(db.nodeOnlyVaultPinnedChaIds ?? [])
     const out = new Map<string, ManagerEntry>()
     for (let i = 0; i < db.characters.length; i++) {
         const c = db.characters[i]
@@ -40,6 +42,7 @@ export function buildManagerEntries(db: Database): Map<string, ManagerEntry> {
             archived: false,
             hidden: hidden.has(c.chaId),
             trashed: !!c.trashTime,
+            pinned: pinned.has(c.chaId),
         })
     }
     for (const stub of db.nodeOnlyArchivedCharacters ?? []) {
@@ -55,6 +58,7 @@ export function buildManagerEntries(db: Database): Map<string, ManagerEntry> {
             archived: true,
             hidden: hidden.has(stub.chaId),
             trashed: !!stub.trashedAt,
+            pinned: pinned.has(stub.chaId),
         })
     }
     return out
