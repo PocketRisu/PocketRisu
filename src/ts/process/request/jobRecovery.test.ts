@@ -943,4 +943,41 @@ describe('attachRunningJob', () => {
         expect(claims()).toEqual([])                                      // not claimed → next boot recovers
         status.stopStatusTimer()
     })
+
+    test('encodes job.id across stream, claim, status poll, and abort DELETE URLs', async () => {
+        vi.useFakeTimers()
+        const { recovery, genState, status } = await loadModules()
+        const specialJobId = 'job/with?special#chars'
+        const encoded = encodeURIComponent(specialJobId)
+
+        // Poll -> done -> stream -> claim
+        const chat1 = makeChat({ id: 'chat-1' })
+        mocks.db.characters = [makeChar(chat1)]
+        const server1 = setupServer({
+            journals: { [encoded]: OPENAI_SSE },
+            jobStates: { [encoded]: [makeJob({ id: specialJobId, status: 'done' })] },
+        })
+        recovery.attachRunningJob(makeJob({ id: specialJobId, status: 'running' }) as any)
+        await vi.advanceTimersByTimeAsync(recovery.JOB_POLL_INITIAL_MS + 50)
+
+        expect(chat1.message).toHaveLength(1)
+        expect(server1.calls.some((c) => c.method === 'GET' && c.url === `/api/model-jobs/${encoded}`)).toBe(true)
+        expect(server1.calls.some((c) => c.method === 'GET' && c.url === `/api/model-jobs/${encoded}/stream`)).toBe(true)
+        expect(server1.calls.some((c) => c.method === 'POST' && c.url === `/api/model-jobs/${encoded}/claim`)).toBe(true)
+        expect(server1.calls.some((c) => c.url.includes(specialJobId))).toBe(false)
+
+        // Abort -> DELETE
+        const specialAbortJobId = 'job/abort?special#chars'
+        const encodedAbort = encodeURIComponent(specialAbortJobId)
+        const server2 = setupServer({
+            jobStates: { [encodedAbort]: [makeJob({ id: specialAbortJobId, status: 'running' })] },
+        })
+        recovery.attachRunningJob(makeJob({ id: specialAbortJobId, status: 'running' }) as any)
+        expect(genState.abortGeneration('chat-1')).toBe(true)
+        await vi.advanceTimersByTimeAsync(0)
+
+        expect(server2.calls.some((c) => c.method === 'DELETE' && c.url === `/api/model-jobs/${encodedAbort}`)).toBe(true)
+        expect(server2.calls.some((c) => c.url.includes(specialAbortJobId))).toBe(false)
+        status.stopStatusTimer()
+    })
 })
