@@ -14,6 +14,10 @@ export default defineConfig({
   test: {
     environment: 'happy-dom',
     setupFiles: ['vitest.setup.ts'],
+    // Integration tests spawn real Node servers; under CI contention a cold boot
+    // can exceed the 5s Vitest default. Match the compat/server configs.
+    testTimeout: 30_000,
+    hookTimeout: 30_000,
     // compat/server suites have their own node-environment configs
     // (vitest.config.compat.ts / vitest.config.server.ts); exclude here so
     // `pnpm test` doesn't pick them up under the wrong environment.

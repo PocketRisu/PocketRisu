@@ -240,7 +240,11 @@ jobs:
         run: pnpm build
 
       - name: Run tests
-        run: pnpm test
+        run: |
+          # Bound workers on self-hosted runners: spawning one worker per test file
+          # hits pids/tmpfs limits and starves server-boot timers.
+          pnpm exec vitest run --maxWorkers=4
+          pnpm exec vitest run --config vitest.config.server.ts --maxWorkers=2
 
       - name: Run compatibility tests
         run: pnpm exec vitest run --config vitest.config.compat.ts --maxWorkers=2

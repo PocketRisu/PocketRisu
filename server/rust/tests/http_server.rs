@@ -113,7 +113,7 @@ impl RunningServer {
         });
 
         let (read_bytes, line) = rx
-            .recv_timeout(Duration::from_secs(20))
+            .recv_timeout(Duration::from_secs(60))
             .unwrap_or_else(|e| {
                 let err_out = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
                 let _ = child.kill();

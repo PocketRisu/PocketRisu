@@ -111,8 +111,8 @@ export async function spawnServer(opts: SpawnServerOptions = {}): Promise<Server
     }
 
     const timeout = setTimeout(() => {
-      void finishErr(new Error(`Server did not start within 10 s.\nstdout: ${stdoutBuf}\nstderr: ${stderrBuf}`))
-    }, 10_000)
+      void finishErr(new Error(`Server did not start within 30 s.\nstdout: ${stdoutBuf}\nstderr: ${stderrBuf}`))
+    }, 30_000)
 
     const onStdout = (chunk: Buffer) => {
       stdoutBuf += chunk.toString()
