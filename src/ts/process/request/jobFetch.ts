@@ -539,7 +539,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                 wsConn.close()
                 closeActiveTransport = null
                 detach()
-                if (initialEvent.status === 'failed') claim()
+                if (initialEvent.status === 'done' || initialEvent.status === 'failed') claim()
                 throw new Error(initialEvent.error ?? `model job ${initialEvent.status}`)
             }
             // WS failed before 'headers' arrived: fall through to HTTP /stream.

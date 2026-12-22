@@ -772,6 +772,31 @@ describe('makeJobFetch', () => {
             })
         })
 
+        test('WS end done before headers claims the completed job and skips HTTP fallback', async () => {
+            const { calls } = setupServer({
+                create: { status: 200, body: { jobId: 'job-1', wsStream: true } },
+                streamChunks: ['http-fallback-chunk'],
+                job: { status: 'done' },
+            })
+            const sockets: FakeWebSocket[] = []
+            installWsEnv((_url, ws) => {
+                sockets.push(ws)
+                ws.sendText({ type: 'end', status: 'done' })
+            })
+            const opts = makeOpts({ reconnectBaseDelayMs: 1 })
+            await expect(makeJobFetch(opts)('https://provider.example/v1/chat', {
+                method: 'POST',
+                body: '{}',
+            })).rejects.toThrow('model job done')
+            expect(sockets).toHaveLength(1)
+            expect(sockets[0].closeCalls).toBeGreaterThanOrEqual(1)
+            expect(callsFor(calls, '/api/model-jobs/job-1/stream')).toHaveLength(0)
+            expect(opts.fallbackFetch).not.toHaveBeenCalled()
+            await vi.waitFor(() => {
+                expect(callsFor(calls, '/api/model-jobs/job-1/claim', 'POST')).toHaveLength(1)
+            })
+        })
+
         test('reattaches at offset when WS drops while server job is done with unread tail bytes', async () => {
             setupServer({
                 create: { status: 200, body: { jobId: 'job-1', wsStream: true } },
