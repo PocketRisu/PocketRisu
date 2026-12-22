@@ -4082,6 +4082,104 @@ async fn db_stats_modules_route(State(state): State<Arc<AppState>>, headers: Hea
     }
 }
 
+const CHUNK_GC_BATCH_SIZE: usize = 128;
+
+/// Issue #139: reclaim orphan chunks (and stale manifests) without VACUUM.
+/// Each batch is a short transaction under a fresh patch_lock so ordinary saves
+/// can interleave between batches.
+async fn db_chunks_gc_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(fail) = auth::check_auth(&state, &headers, false) {
+        return auth_resp(fail);
+    }
+    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: false, allow_during_import: false, replaces_data: false };
+    if let Err(fail) = auth::check_active_session(&state, &headers, opts) {
+        return auth_resp(fail);
+    }
+    if let Some(resp) = import_gate(&state) {
+        return resp;
+    }
+    let started = std::time::Instant::now();
+
+    // Persist any debounced writes once before sweeping.
+    let flush_state = state.clone();
+    match tokio::task::spawn_blocking(move || -> Result<(), Response> {
+        let _patch_guard = flush_state.patch_lock.blocking_lock();
+        if let Some(resp) = import_gate(&flush_state) {
+            return Err(resp);
+        }
+        flush_pending_db_unlocked(&flush_state).map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e))
+    }).await {
+        Ok(Ok(())) => {}
+        Ok(Err(resp)) => return resp,
+        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
+    }
+
+    let mut manifests_deleted = 0usize;
+    loop {
+        let batch_state = state.clone();
+        let batch = tokio::task::spawn_blocking(move || -> Result<usize, Response> {
+            let _patch_guard = batch_state.patch_lock.blocking_lock();
+            if let Some(resp) = import_gate(&batch_state) {
+                return Err(resp);
+            }
+            batch_state.db.delete_stale_chunk_manifests_batch(CHUNK_GC_BATCH_SIZE)
+                .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
+        }).await;
+        let n = match batch {
+            Ok(Ok(n)) => n,
+            Ok(Err(resp)) => return resp,
+            Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
+        };
+        manifests_deleted += n;
+        if n < CHUNK_GC_BATCH_SIZE {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    let mut cursor = String::new();
+    let mut chunks_reclaimed = 0usize;
+    let mut bytes_reclaimed = 0u64;
+    loop {
+        let batch_state = state.clone();
+        let batch_cursor = cursor.clone();
+        let batch = tokio::task::spawn_blocking(move || -> Result<(String, usize, u64, bool), Response> {
+            let _patch_guard = batch_state.patch_lock.blocking_lock();
+            if let Some(resp) = import_gate(&batch_state) {
+                return Err(resp);
+            }
+            batch_state.db.delete_orphan_chunks_batch(&batch_cursor, CHUNK_GC_BATCH_SIZE)
+                .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
+        }).await;
+        let (next_cursor, deleted, bytes, has_more) = match batch {
+            Ok(Ok(out)) => out,
+            Ok(Err(resp)) => return resp,
+            Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
+        };
+        cursor = next_cursor;
+        chunks_reclaimed += deleted;
+        bytes_reclaimed += bytes;
+        if !has_more {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    let remaining_state = state.clone();
+    let remaining_bytes = tokio::task::spawn_blocking(move || remaining_state.db.reclaimable_chunk_bytes().unwrap_or(0))
+        .await
+        .unwrap_or(0);
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    Json(json!({
+        "ok": true,
+        "chunksReclaimed": chunks_reclaimed,
+        "bytesReclaimed": bytes_reclaimed,
+        "manifestsDeleted": manifests_deleted,
+        "elapsedMs": elapsed_ms,
+        "remainingBytes": remaining_bytes,
+    })).into_response()
+}
+
 async fn db_optimize_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
@@ -7034,6 +7132,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/db/stats", routing::get(db_stats_route))
         .route("/api/db/stats/modules", routing::get(db_stats_modules_route))
         .route("/api/db/stats/characters", routing::get(db_stats_characters_route))
+        .route("/api/db/chunks/gc", routing::post(db_chunks_gc_route))
         .route("/api/db/optimize", routing::post(db_optimize_route))
         .route("/api/db/wal-checkpoint", routing::post(db_wal_checkpoint_route))
         .route("/api/db/snapshots", routing::get(db_snapshots_route).delete(db_snapshot_delete_route))

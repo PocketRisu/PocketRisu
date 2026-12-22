@@ -26,7 +26,8 @@ const getVips = () => {
 }
 const { kvGet, kvSet, kvDel, kvList,
         kvDelPrefix, kvListWithSizes, kvSize, kvGetUpdatedAt, kvCopyValue, clearEntities, checkpointWal,
-        gcChunks, reclaimableChunkBytes, isDbBlobChunked, snapshotFootprint, db: sqliteDb } = require('./db.cjs');
+        gcChunks, deleteStaleChunkManifestsBatch, sweepOrphanChunksBatch,
+        reclaimableChunkBytes, isDbBlobChunked, snapshotFootprint, db: sqliteDb } = require('./db.cjs');
 const {
     addLogBatch, queryLogs, clearLogs, countLogs,
     logger, installProcessHandlers, expressErrorMiddleware, closeLogs,
@@ -9740,6 +9741,71 @@ app.post('/api/db/assets/auto-sweep', async (req, res, next) => {
         if (result.error) return res.status(400).json(result);
         logger.info(`[AutoSweep] removed assets=${result.assetsDeleted}, remotes=${result.remotesDeleted}, scanned=${result.scanned}, bytes=${result.bytes}`);
         res.json(result);
+    } catch (err) { next(err); }
+});
+
+const CHUNK_GC_BATCH_DEFAULT = 128;
+const CHUNK_GC_BATCH_MAX = 512;
+
+app.post('/api/db/chunks/gc', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    if (!checkActiveSession(req, res, { changesData: false })) return;
+    if (storageBusyMessage()) {
+        return res.status(409).json({ error: storageBusyMessage() });
+    }
+    const rawBatch = Number(req.body?.batchSize);
+    const batchSize = Number.isFinite(rawBatch) && rawBatch > 0
+        ? Math.min(CHUNK_GC_BATCH_MAX, Math.max(1, Math.floor(rawBatch)))
+        : CHUNK_GC_BATCH_DEFAULT;
+    try {
+        const t0 = Date.now();
+        await queueStorageOperation(async () => { await flushPendingDb(); });
+        let manifestsDeleted = 0;
+        // Phase 1: drop manifests whose kv key is gone or no longer the chunk
+        // marker, so their chunks become eligible for the sweep in phase 2.
+        for (;;) {
+            const batch = await queueStorageOperation(async () => {
+                const busy = storageBusyMessage();
+                if (busy) return { busy };
+                return { count: deleteStaleChunkManifestsBatch(batchSize) };
+            });
+            if (batch.busy) return res.status(409).json({ error: batch.busy });
+            manifestsDeleted += batch.count;
+            if (batch.count < batchSize) break;
+            await new Promise(resolve => setImmediate(resolve));
+        }
+        // Phase 2: delete orphan chunks in cursor-ordered batches. Each batch is
+        // its own short transaction + queue slot, and we yield to the event loop
+        // between batches so normal saves interleave and WAL stays bounded.
+        let cursor = '';
+        let chunksReclaimed = 0;
+        let bytesReclaimed = 0;
+        for (;;) {
+            const batch = await queueStorageOperation(async () => {
+                const busy = storageBusyMessage();
+                if (busy) return { busy };
+                return { result: sweepOrphanChunksBatch(cursor, batchSize) };
+            });
+            if (batch.busy) return res.status(409).json({ error: batch.busy });
+            const result = batch.result;
+            chunksReclaimed += result.deleted;
+            bytesReclaimed += result.bytes;
+            cursor = result.cursor;
+            if (!result.hasMore) break;
+            await new Promise(resolve => setImmediate(resolve));
+        }
+        let remainingBytes = 0;
+        try { remainingBytes = reclaimableChunkBytes(); } catch {}
+        const elapsedMs = Date.now() - t0;
+        logger.info(`[ChunkGC] reclaimed ${chunksReclaimed} orphan chunks (${bytesReclaimed} bytes, ${manifestsDeleted} stale manifests) in ${elapsedMs}ms`);
+        res.json({
+            ok: true,
+            chunksReclaimed,
+            bytesReclaimed,
+            manifestsDeleted,
+            elapsedMs,
+            remainingBytes,
+        });
     } catch (err) { next(err); }
 });
 

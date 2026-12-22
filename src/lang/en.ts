@@ -2191,6 +2191,16 @@ export const languageEnglish = {
     storageOptimizeDone: (reclaimed: number, ms: number) =>
         `Reclaimed ${(reclaimed / 1024 / 1024).toFixed(1)} MB in ${(ms / 1000).toFixed(1)}s.`,
     storageOptimizeFailed: "Cleanup failed",
+    storageChunkGc: "Reclaim orphan chunks",
+    storageChunkGcHeader: (bytes: number) => `Orphan chunks: ${(bytes / 1024 / 1024).toFixed(1)} MB`,
+    storageChunkGcWhat: "Edited chats and rotated snapshots leave behind content chunks that no manifest references. Reclaiming deletes only those unreferenced chunks — no VACUUM, and no extra free disk space is needed.",
+    storageChunkGcWhen: "Use this when orphan chunks build up on a large database where VACUUM needs too much space or time. Freed pages are reused by later writes, and batches yield between saves; run Clean up now to shrink the file itself.",
+    storageChunkGcConfirm: (bytes: number) => `Reclaim ${(bytes / 1024 / 1024).toFixed(1)} MB of orphan chunks? Saves may pause briefly between batches.`,
+    storageChunkGcing: "Reclaiming orphan chunks...",
+    storageChunkGcDone: (chunks: number, bytes: number, ms: number) =>
+        `Reclaimed ${chunks} orphan chunks (${(bytes / 1024 / 1024).toFixed(1)} MB) in ${(ms / 1000).toFixed(1)}s.`,
+    storageChunkGcNoop: "No orphan chunks to reclaim.",
+    storageChunkGcFailed: "Orphan chunk cleanup failed",
 
     storageCleanup: "Clean up SQLite overhead",
 

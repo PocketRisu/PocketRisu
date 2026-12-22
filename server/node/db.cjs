@@ -236,6 +236,14 @@ function gcChunks() {
     return chunkStore.gc();
 }
 
+function deleteStaleChunkManifestsBatch(limit = 128) {
+    return chunkStore.deleteStaleManifestsBatch(limit);
+}
+
+function sweepOrphanChunksBatch(cursor = '', limit = 128) {
+    return chunkStore.sweepOrphanChunksBatch(cursor, limit);
+}
+
 // Bytes the next gc() would reclaim (true orphans + chunks held only by stale
 // manifests). Drives the Optimize button so self-healable leaks can be cleared.
 function reclaimableChunkBytes() {
@@ -271,6 +279,8 @@ module.exports = {
     clearEntities,
     checkpointWal,
     gcChunks,
+    deleteStaleChunkManifestsBatch,
+    sweepOrphanChunksBatch,
     reclaimableChunkBytes,
     isDbBlobChunked,
     snapshotFootprint,

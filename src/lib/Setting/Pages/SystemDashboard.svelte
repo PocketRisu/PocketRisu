@@ -350,6 +350,36 @@
         }
     }
 
+    async function runChunkGc() {
+        const orphanBytes = stats?.chunks?.orphanBytes ?? 0
+        if (orphanBytes <= 0) return
+        const ok = await alertConfirm(language.storageChunkGcConfirm(orphanBytes))
+        if (!ok) return
+        optimizeMessage = language.storageChunkGcing
+        optimizeOpen = true
+        try {
+            const res = await forageStorage.authenticatedFetch('/api/db/chunks/gc', {
+                method: 'POST',
+            })
+            const json = await res.json().catch(() => ({}))
+            if (!res.ok) {
+                notifyError(language.storageChunkGcFailed + ': ' + (json?.error || `HTTP ${res.status}`))
+                return
+            }
+            const deleted = json.chunksReclaimed ?? 0
+            if (deleted > 0) {
+                notifySuccess(language.storageChunkGcDone(deleted, json.bytesReclaimed ?? 0, json.elapsedMs ?? 0))
+            } else {
+                notifySuccess(language.storageChunkGcNoop)
+            }
+            await loadStats()
+        } catch (err) {
+            notifyError(language.storageChunkGcFailed + ': ' + (err instanceof Error ? err.message : String(err)))
+        } finally {
+            optimizeOpen = false
+        }
+    }
+
     async function runOptimize() {
         const ok = await alertConfirm(language.storageOptimizeConfirm)
         if (!ok) return
@@ -871,6 +901,27 @@
                 <SparklesIcon size={16} />
                 {language.storageOptimize}
             </ShButton>
+        </div>
+
+        <!-- Orphan chunk reclaim (issue #139): independent of VACUUM -->
+        <div class="border-t border-darkborderc/50 mt-4 pt-4">
+            <div class="flex items-baseline justify-between gap-2 mb-2 flex-wrap">
+                <div class="flex items-center gap-2 text-textcolor">
+                    <BlocksIcon size={16} />
+                    <span class="font-medium">{language.storageChunkGc}</span>
+                </div>
+                <span class="text-textcolor2 text-sm tabular-nums">
+                    {language.storageChunkGcHeader(stats.chunks?.orphanBytes ?? 0)}
+                </span>
+            </div>
+            <p class="text-textcolor2 text-sm leading-relaxed mb-2">{language.storageChunkGcWhat}</p>
+            <p class="text-textcolor2 text-sm leading-relaxed mb-3">{language.storageChunkGcWhen}</p>
+            <div class="flex justify-end">
+                <ShButton variant="outline" onclick={runChunkGc} disabled={(stats.chunks?.orphanBytes ?? 0) <= 0 || optimizeOpen}>
+                    <BlocksIcon size={16} />
+                    {language.storageChunkGc}
+                </ShButton>
+            </div>
         </div>
     </div>
 

@@ -300,6 +300,52 @@ fn gc_chunks_tx(conn: &mut Connection) -> rusqlite::Result<usize> {
     Ok(n)
 }
 
+fn delete_stale_manifests_batch(conn: &mut Connection, limit: usize) -> rusqlite::Result<usize> {
+    let tx = conn.transaction()?;
+    let keys: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT DISTINCT manifest_key FROM manifest_chunks WHERE NOT EXISTS ( \
+               SELECT 1 FROM kv WHERE kv.key = manifest_chunks.manifest_key AND kv.value = ?1) \
+               LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![CHUNK_MARKER, limit as i64], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<String>>>()?
+    };
+    for key in &keys {
+        tx.execute("DELETE FROM manifest_chunks WHERE manifest_key = ?1", params![key])?;
+    }
+    tx.commit()?;
+    Ok(keys.len())
+}
+
+fn sweep_orphan_chunks_batch(conn: &mut Connection, cursor: &str, limit: usize) -> rusqlite::Result<(String, usize, u64, bool)> {
+    let tx = conn.transaction()?;
+    let mut rows: Vec<(String, i64)> = {
+        let mut stmt = tx.prepare(
+            "SELECT hash, LENGTH(data) FROM chunks WHERE hash > ?1 AND NOT EXISTS ( \
+               SELECT 1 FROM manifest_chunks m WHERE m.hash = chunks.hash) \
+               ORDER BY hash LIMIT ?2",
+        )?;
+        let mapped = stmt.query_map(params![cursor, (limit as i64) + 1], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let has_more = rows.len() > limit;
+    if has_more {
+        rows.pop();
+    }
+    let next_cursor = rows.last().map(|r| r.0.clone()).unwrap_or_else(|| cursor.to_string());
+    let mut bytes = 0u64;
+    {
+        let mut del = tx.prepare("DELETE FROM chunks WHERE hash = ?1")?;
+        for (hash, size) in &rows {
+            del.execute(params![hash])?;
+            bytes += (*size).max(0) as u64;
+        }
+    }
+    tx.commit()?;
+    Ok((next_cursor, rows.len(), bytes, has_more))
+}
+
 fn reclaimable_bytes(conn: &Connection) -> rusqlite::Result<u64> {
     let total: i64 = conn.query_row(
         "SELECT COALESCE(SUM(LENGTH(data)), 0) FROM chunks WHERE hash NOT IN ( \
@@ -850,6 +896,18 @@ impl Db {
         self.with(gc_chunks_tx)
     }
 
+    /// Batched GC: delete up to `limit` stale manifest keys (keys whose kv row
+    /// is gone or no longer holds the chunk marker). Returns the key count.
+    pub fn delete_stale_chunk_manifests_batch(&self, limit: usize) -> rusqlite::Result<usize> {
+        self.with(|c| delete_stale_manifests_batch(c, limit))
+    }
+
+    /// Batched GC: delete up to `limit` orphan chunks ordered after `cursor`.
+    /// Returns `(next_cursor, deleted, bytes, has_more)`.
+    pub fn delete_orphan_chunks_batch(&self, cursor: &str, limit: usize) -> rusqlite::Result<(String, usize, u64, bool)> {
+        self.with(|c| sweep_orphan_chunks_batch(c, cursor, limit))
+    }
+
     /// Bytes the next gc would reclaim right now.
     pub fn reclaimable_chunk_bytes(&self) -> rusqlite::Result<u64> {
         self.with(|c| reclaimable_bytes(c))
@@ -1060,6 +1118,57 @@ mod tests {
         assert!(db.is_db_blob_chunked().unwrap());
         assert_eq!(db.kv_size("database/database.bin").unwrap(), big.len() as u64);
         db.checkpoint_wal().unwrap();
+    }
+
+    #[test]
+    fn batched_orphan_gc_preserves_live_chunks() {
+        let dir = std::env::temp_dir().join(format!("prust-db-gc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = open_db(&dir).unwrap();
+        db.with(|c| {
+            c.execute("INSERT INTO chunks(hash, data) VALUES('live', ?1)", params![&b"LIVE"[..]])?;
+            c.execute("INSERT INTO kv(key, value, updated_at) VALUES('livekey', ?1, 1)", params![CHUNK_MARKER])?;
+            c.execute("INSERT INTO manifest_chunks(manifest_key, seq, hash) VALUES('livekey', 0, 'live')", [])?;
+            for i in 0..5 {
+                let hash = format!("orphan{i}");
+                c.execute("INSERT INTO chunks(hash, data) VALUES(?1, ?2)", params![hash, &vec![b'x'; 10 + i][..]])?;
+            }
+            for i in 0..2 {
+                c.execute("INSERT INTO manifest_chunks(manifest_key, seq, hash) VALUES(?1, 0, ?2)", params![format!("ghost{i}"), format!("dead{i}")])?;
+            }
+            Ok(())
+        }).unwrap();
+
+        assert_eq!(db.delete_stale_chunk_manifests_batch(1).unwrap(), 1);
+        assert_eq!(db.delete_stale_chunk_manifests_batch(1).unwrap(), 1);
+        assert_eq!(db.delete_stale_chunk_manifests_batch(1).unwrap(), 0);
+
+        let mut cursor = String::new();
+        let mut deleted = 0usize;
+        let mut bytes = 0u64;
+        let mut rounds = 0usize;
+        loop {
+            let (next, n, b, has_more) = db.delete_orphan_chunks_batch(&cursor, 2).unwrap();
+            cursor = next;
+            deleted += n;
+            bytes += b;
+            rounds += 1;
+            if !has_more {
+                break;
+            }
+        }
+        assert_eq!(deleted, 5);
+        assert_eq!(bytes, 60);
+        assert_eq!(rounds, 3);
+        let (chunks, manifests): (i64, i64) = db
+            .with(|c| c.query_row(
+                "SELECT (SELECT COUNT(*) FROM chunks), (SELECT COUNT(*) FROM manifest_chunks WHERE manifest_key='livekey')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ))
+            .unwrap();
+        assert_eq!((chunks, manifests), (1, 1));
+        assert_eq!(db.reclaimable_chunk_bytes().unwrap(), 0);
     }
 
     #[test]

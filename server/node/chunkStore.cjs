@@ -102,6 +102,20 @@ function createChunkStore(db, opts = {}) {
     // snapshot/backup) is the live set; anything else is unreachable. Recomputed
     // from manifest_chunks each run — stateless, self-healing, can't over-delete.
     const gcSweep = db.prepare('DELETE FROM chunks WHERE hash NOT IN (SELECT hash FROM manifest_chunks)');
+    // Batched GC building blocks (issue #139): delete unreferenced manifests
+    // and orphan chunks a small batch at a time so a multi-GB DB can reclaim
+    // orphan chunks without VACUUM and without one huge WAL burst.
+    const selStaleManifestKeys = db.prepare(
+        `SELECT DISTINCT manifest_key FROM manifest_chunks WHERE NOT EXISTS (
+             SELECT 1 FROM kv WHERE kv.key = manifest_chunks.manifest_key AND kv.value = ?) LIMIT ?`,
+    );
+    const selOrphanChunkBatch = db.prepare(
+        `SELECT hash, LENGTH(data) AS size FROM chunks
+         WHERE hash > ? AND NOT EXISTS (
+             SELECT 1 FROM manifest_chunks m WHERE m.hash = chunks.hash)
+         ORDER BY hash LIMIT ?`,
+    );
+    const delChunkByHash = db.prepare('DELETE FROM chunks WHERE hash = ?');
     // Bytes gc would reclaim right now: chunks referenced by no marker-backed
     // (live) manifest. Counts true orphans + chunks held only by stale manifests.
     // The kv check is correlated on key (PK lookup per manifest key, ~6 keys), NOT
@@ -195,6 +209,31 @@ function createChunkStore(db, opts = {}) {
         return gcSweep.run().changes;
     });
 
+    const deleteStaleManifestsBatch = db.transaction((limit) => {
+        const keys = selStaleManifestKeys.all(CHUNK_MARKER, limit);
+        for (const row of keys) delManifest.run(row.manifest_key);
+        return keys.length;
+    });
+
+    // Cursor-based orphan sweep. `hasMore` reports whether at least one more
+    // batch remains; the caller yields between batches and resumes from cursor.
+    const sweepOrphanChunksBatch = db.transaction((cursor, limit) => {
+        const rows = selOrphanChunkBatch.all(cursor, limit + 1);
+        const hasMore = rows.length > limit;
+        if (hasMore) rows.pop();
+        let bytes = 0;
+        for (const row of rows) {
+            bytes += row.size;
+            delChunkByHash.run(row.hash);
+        }
+        return {
+            cursor: rows.length ? rows[rows.length - 1].hash : cursor,
+            deleted: rows.length,
+            bytes,
+            hasMore,
+        };
+    });
+
     function reclaimableBytes() {
         return selReclaimable.get(CHUNK_MARKER).b;
     }
@@ -207,7 +246,7 @@ function createChunkStore(db, opts = {}) {
         return !!row && isChunked(row.value);
     }
 
-    return { putValue, getValue, sizeValue, snapshotCost, snapshotValue, dropValue, gc, reclaimableBytes, isChunkedKey };
+    return { putValue, getValue, sizeValue, snapshotCost, snapshotValue, dropValue, gc, deleteStaleManifestsBatch, sweepOrphanChunksBatch, reclaimableBytes, isChunkedKey };
 }
 
 module.exports = { cdcSplit, createChunkStore, CHUNK_MARKER };

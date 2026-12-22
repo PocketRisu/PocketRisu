@@ -2402,6 +2402,19 @@ export const languageKorean = {
   storageOptimizeDone: (reclaimed: number, ms: number) =>
     `${(reclaimed / 1024 / 1024).toFixed(1)} MB 회수 (${(ms / 1000).toFixed(1)}초).`,
   storageOptimizeFailed: "정리 실패",
+  storageChunkGc: "고아 청크만 회수",
+  storageChunkGcHeader: (bytes: number) => `고아 청크: ${(bytes / 1024 / 1024).toFixed(1)} MB`,
+  storageChunkGcWhat:
+    "채팅 수정과 스냅샷 로테이션으로 어떤 manifest도 참조하지 않는 콘텐츠 청크가 남습니다. 회수는 이런 미참조 청크만 삭제하며 VACUUM과 달리 추가 디스크 공간이 필요하지 않습니다.",
+  storageChunkGcWhen:
+    "대용량 DB에서 VACUUM에 필요한 공간이나 시간이 부담될 때 사용하세요. 회수된 페이지는 이후 쓰기에 재사용되며 저장이 막히지 않도록 배치 사이에 양보합니다. 파일 크기 자체를 줄이려면 '지금 정리'를 실행하세요.",
+  storageChunkGcConfirm: (bytes: number) =>
+    `고아 청크 ${(bytes / 1024 / 1024).toFixed(1)} MB를 회수할까요? 배치 사이에 서버 저장이 잠시 멈출 수 있습니다.`,
+  storageChunkGcing: "고아 청크 회수 중...",
+  storageChunkGcDone: (chunks: number, bytes: number, ms: number) =>
+    `${(ms / 1000).toFixed(1)}초 동안 고아 청크 ${chunks}개(${(bytes / 1024 / 1024).toFixed(1)} MB)를 회수했습니다.`,
+  storageChunkGcNoop: "회수할 고아 청크가 없습니다.",
+  storageChunkGcFailed: "고아 청크 회수 실패",
 
   storageCleanup: "SQLite 오버헤드 정리",
 

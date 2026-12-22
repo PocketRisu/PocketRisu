@@ -2162,6 +2162,16 @@ export const languageChineseTraditional = {
     "storageOptimizeDone": (reclaimed: number, ms: number) =>
         `已在 ${(ms / 1000).toFixed(1)} 秒內釋放 ${(reclaimed / 1024 / 1024).toFixed(1)} MB 空間`,
     "storageOptimizeFailed": "清理失敗",
+    "storageChunkGc": "回收孤立區塊",
+    "storageChunkGcHeader": (bytes: number) => `孤立區塊：${(bytes / 1024 / 1024).toFixed(1)} MB`,
+    "storageChunkGcWhat": "編輯對話或輪替快照後，會留下沒有 manifest 參照的內容區塊。回收只會刪除這些無人參照的區塊，不需要 VACUUM，也不需要額外可用空間",
+    "storageChunkGcWhen": "當大型資料庫累積孤立區塊、而 VACUUM 需要的空間或時間不足時可使用。釋放的頁面會由後續寫入重用，批次之間會讓出處理機會；若要縮小檔案本身，請執行立即清理",
+    "storageChunkGcConfirm": (bytes: number) => `要回收 ${(bytes / 1024 / 1024).toFixed(1)} MB 的孤立區塊嗎？批次之間可能會短暫暫停儲存`,
+    "storageChunkGcing": "正在回收孤立區塊...",
+    "storageChunkGcDone": (chunks: number, bytes: number, ms: number) =>
+        `已回收 ${chunks} 個孤立區塊（${(bytes / 1024 / 1024).toFixed(1)} MB），耗時 ${(ms / 1000).toFixed(1)} 秒`,
+    "storageChunkGcNoop": "沒有可回收的孤立區塊",
+    "storageChunkGcFailed": "孤立區塊清理失敗",
 
     "storageCleanup": "清理 SQLite 額外空間",
 

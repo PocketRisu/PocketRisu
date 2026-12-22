@@ -17,6 +17,10 @@ const { cdcSplit, createChunkStore, CHUNK_MARKER } = pkg as {
         snapshotValue: (srcKey: string, dstKey: string) => void
         dropValue: (key: string) => void
         gc: () => number
+        deleteStaleManifestsBatch: (limit: number) => number
+        sweepOrphanChunksBatch: (cursor: string, limit: number) => {
+            cursor: string; deleted: number; bytes: number; hasMore: boolean
+        }
         isChunkedKey: (key: string) => boolean
         reclaimableBytes: () => number
     }
@@ -385,6 +389,56 @@ describe('gc — mark-sweep (참조 없는 조각만 삭제)', () => {
         expect(countManifest(db, 'snap')).toBe(0)
         expect(countChunks(db)).toBeLessThan(before)
         expect((store.getValue('live') as Buffer).length).toBeGreaterThan(0)
+    })
+})
+
+describe('batched orphan GC (issue #139)', () => {
+    const T = { threshold: 1024 }
+
+    it('deletes stale manifests in limited batches and leaves live manifests intact', () => {
+        const db = freshDb()
+        const store = createChunkStore(db, T)
+        store.putValue('live', randomBytes(4000))
+        for (let i = 0; i < 5; i++) {
+            db.prepare('INSERT INTO manifest_chunks(manifest_key, seq, hash) VALUES (?, 0, ?)')
+                .run(`ghost${i}`, `dead${i}`)
+        }
+        expect(store.deleteStaleManifestsBatch(2)).toBe(2)
+        expect(store.deleteStaleManifestsBatch(2)).toBe(2)
+        expect(store.deleteStaleManifestsBatch(2)).toBe(1)
+        expect(store.deleteStaleManifestsBatch(2)).toBe(0)
+        expect(countManifest(db, 'live')).toBeGreaterThan(0)
+        const ghosts = db.prepare("SELECT COUNT(*) c FROM manifest_chunks WHERE manifest_key LIKE 'ghost%'").get().c as number
+        expect(ghosts).toBe(0)
+    })
+
+    it('cursor-sweeps orphan chunks in limited batches without touching live chunks', () => {
+        const db = freshDb()
+        const store = createChunkStore(db, T)
+        store.putValue('live', randomBytes(8000))
+        const liveChunks = countChunks(db)
+        const ins = db.prepare('INSERT INTO chunks(hash, data) VALUES (?, ?)')
+        for (let i = 0; i < 7; i++) {
+            ins.run(`orphan${i}`, Buffer.alloc(100 + i, i))
+        }
+        let cursor = ''
+        let deleted = 0
+        let bytes = 0
+        let rounds = 0
+        for (;;) {
+            const batch = store.sweepOrphanChunksBatch(cursor, 3)
+            deleted += batch.deleted
+            bytes += batch.bytes
+            cursor = batch.cursor
+            rounds++
+            if (!batch.hasMore) break
+        }
+        expect(deleted).toBe(7)
+        expect(bytes).toBe(7 * 100 + (0 + 1 + 2 + 3 + 4 + 5 + 6))
+        expect(rounds).toBe(3)
+        expect(countChunks(db)).toBe(liveChunks)
+        expect(store.sweepOrphanChunksBatch('', 3).deleted).toBe(0)
+        expect(store.getValue('live')).not.toBeNull()
     })
 })
 

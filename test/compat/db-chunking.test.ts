@@ -194,6 +194,29 @@ describe('chunking lifecycle (real server, low threshold)', () => {
     expect((await getStats(client)).chunks.liveChunked).toBe(true)
   })
 
+  test('orphan chunks can be reclaimed without VACUUM (issue #139)', async () => {
+    const { client } = await boot() // default cooldown -> 2nd upload leaves v1 chunks orphaned
+    await uploadZip(client, bigDbBlob('AAA')) // v1 chunked
+    await uploadZip(client, bigDbBlob('BBB')) // v2 chunked; v1 has no snapshot
+
+    const before = await getStats(client)
+    expect(before.chunks.orphanBytes).toBeGreaterThan(0)
+
+    const res = await client.fetch('/api/db/chunks/gc', { method: 'POST' })
+    expect(res.status).toBe(200)
+    const body = await res.json()
+    expect(body.ok).toBe(true)
+    expect(body.chunksReclaimed).toBeGreaterThan(0)
+    expect(body.bytesReclaimed).toBeGreaterThan(0)
+    expect(body.remainingBytes).toBeLessThan(before.chunks.orphanBytes)
+
+    const after = await getStats(client)
+    expect(after.chunks.orphanBytes).toBeLessThan(before.chunks.orphanBytes)
+    expect(after.chunks.liveChunked).toBe(true)
+    const exported = dbBlobFromExport(await client.exportBackup())
+    expect(exported.includes(Buffer.from('BBB'))).toBe(true)
+  })
+
   test('optimize reclaims orphan chunks left by re-imports', async () => {
     const { client } = await boot() // default cooldown → 2nd import takes no snapshot
     await uploadZip(client, bigDbBlob('AAA')) // v1 chunked
