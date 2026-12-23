@@ -963,8 +963,8 @@ describe('attachRunningJob', () => {
         const chat1 = makeChat({ id: 'chat-1' })
         mocks.db.characters = [makeChar(chat1)]
         const server1 = setupServer({
-            journals: { [encoded]: OPENAI_SSE },
-            jobStates: { [encoded]: [makeJob({ id: specialJobId, status: 'done' })] },
+            journals: { [specialJobId]: OPENAI_SSE },
+            jobStates: { [specialJobId]: [makeJob({ id: specialJobId, status: 'done' })] },
         })
         recovery.attachRunningJob(makeJob({ id: specialJobId, status: 'running' }) as any)
         await vi.advanceTimersByTimeAsync(recovery.JOB_POLL_INITIAL_MS + 50)
@@ -979,7 +979,7 @@ describe('attachRunningJob', () => {
         const specialAbortJobId = 'job/abort?special#chars'
         const encodedAbort = encodeURIComponent(specialAbortJobId)
         const server2 = setupServer({
-            jobStates: { [encodedAbort]: [makeJob({ id: specialAbortJobId, status: 'running' })] },
+            jobStates: { [specialAbortJobId]: [makeJob({ id: specialAbortJobId, status: 'running' })] },
         })
         recovery.attachRunningJob(makeJob({ id: specialAbortJobId, status: 'running' }) as any)
         expect(genState.abortGeneration('chat-1')).toBe(true)
