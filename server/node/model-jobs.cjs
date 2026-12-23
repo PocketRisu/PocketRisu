@@ -181,6 +181,7 @@ function createModelJobs(opts = {}) {
             streaming INTEGER NOT NULL DEFAULT 0,
             escape_output INTEGER,
             decoupled_streaming INTEGER,
+            is_continue INTEGER,
             input_tokens INTEGER,
             output_tokens INTEGER,
             max_context INTEGER,
@@ -228,6 +229,9 @@ function createModelJobs(opts = {}) {
     try {
         db.exec(`ALTER TABLE model_jobs ADD COLUMN decoupled_streaming INTEGER`);
     } catch { /* column already present */ }
+    try {
+        db.exec(`ALTER TABLE model_jobs ADD COLUMN is_continue INTEGER`);
+    } catch { /* column already present */ }
 
     // Resumable sends: one tombstone per chat marking "a send was started here
     // and has not concluded". Holds NO pipeline state — the send's durable
@@ -244,8 +248,8 @@ function createModelJobs(opts = {}) {
     `);
 
     const stmtInsert = db.prepare(`
-        INSERT INTO model_jobs (id, chat_id, generation_id, adapter_kind, model, model_label, target_origin, kind, streaming, escape_output, decoupled_streaming, input_tokens, output_tokens, max_context, status, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)
+        INSERT INTO model_jobs (id, chat_id, generation_id, adapter_kind, model, model_label, target_origin, kind, streaming, escape_output, decoupled_streaming, is_continue, input_tokens, output_tokens, max_context, status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)
     `);
     const stmtGet = db.prepare(`SELECT * FROM model_jobs WHERE id = ?`);
     const stmtRunningForChat = db.prepare(`SELECT id, generation_id FROM model_jobs WHERE chat_id = ? AND status = 'running' AND kind = 'main' LIMIT 1`);
@@ -347,6 +351,7 @@ function createModelJobs(opts = {}) {
             streaming: !!row.streaming,
             escapeOutput: row.escape_output == null ? undefined : !!row.escape_output,
             decoupledStreaming: row.decoupled_streaming == null ? undefined : !!row.decoupled_streaming,
+            isContinue: row.is_continue == null ? undefined : !!row.is_continue,
             status: row.status,
             upstreamStatus: row.upstream_status,
             contentType: row.content_type,
@@ -552,6 +557,7 @@ function createModelJobs(opts = {}) {
             arg.streaming ? 1 : 0,
             arg.escapeOutput == null ? null : (arg.escapeOutput ? 1 : 0),
             arg.decoupledStreaming == null ? null : (arg.decoupledStreaming ? 1 : 0),
+            arg.isContinue == null ? null : (arg.isContinue ? 1 : 0),
             Number.isFinite(arg.inputTokens) ? Math.max(0, Math.round(arg.inputTokens)) : null,
             Number.isFinite(arg.outputTokens) ? Math.max(0, Math.round(arg.outputTokens)) : null,
             Number.isFinite(arg.maxContext) ? Math.max(0, Math.round(arg.maxContext)) : null,
@@ -731,6 +737,7 @@ function createModelJobs(opts = {}) {
                 streaming: !!req.body?.streaming,
                 escapeOutput: typeof req.body?.escapeOutput === 'boolean' ? req.body.escapeOutput : null,
                 decoupledStreaming: typeof req.body?.decoupledStreaming === 'boolean' ? req.body.decoupledStreaming : null,
+                isContinue: typeof req.body?.isContinue === 'boolean' ? req.body.isContinue : null,
                 timeoutMs: req.body?.timeoutMs
             });
             if (result.error) {

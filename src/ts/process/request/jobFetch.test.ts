@@ -482,12 +482,12 @@ describe('makeJobFetch', () => {
         expect(callsFor(calls, '/api/model-jobs/job-1/claim', 'POST')).toHaveLength(0)
     })
 
-    test('forwards escapeOutput and decoupledStreaming on job creation', async () => {
+    test('forwards escapeOutput, decoupledStreaming, and isContinue on job creation', async () => {
         const { calls } = setupServer({
             streamChunks: ['ok'],
             job: { status: 'done' },
         })
-        const res = await makeJobFetch(makeOpts({ escapeOutput: true, decoupledStreaming: true }))('https://provider.example/v1/chat', {
+        const res = await makeJobFetch(makeOpts({ escapeOutput: true, decoupledStreaming: true, isContinue: true }))('https://provider.example/v1/chat', {
             method: 'POST',
             body: '{}',
         })
@@ -496,6 +496,7 @@ describe('makeJobFetch', () => {
         const body = JSON.parse(String(createCall.init?.body))
         expect(body.escapeOutput).toBe(true)
         expect(body.decoupledStreaming).toBe(true)
+        expect(body.isContinue).toBe(true)
     })
 
     test('URL-encodes jobId with special path characters across stream, reattach, status, claim, and abort DELETE', async () => {

@@ -62,6 +62,8 @@ export interface JobFetchOptions {
     /** Snapshot of request-layer post-processing flags for terminal job recovery. */
     escapeOutput?: boolean
     decoupledStreaming?: boolean
+    /** Whether this generation continues the previous assistant message. */
+    isContinue?: boolean
     /** 'main' = chat generation (recoverable at boot, per-chat guard).
      *  'aux' = pipeline side request (translate / memory / …) riding the job
      *  transport only for its reconnectable stream — relay-only server-side. */
@@ -133,6 +135,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                     streaming: opts.streaming,
                     escapeOutput: opts.escapeOutput,
                     decoupledStreaming: opts.decoupledStreaming,
+                    isContinue: opts.isContinue,
                     timeoutMs: opts.timeoutMs,
                 }),
                 signal,

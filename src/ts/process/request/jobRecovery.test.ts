@@ -1136,3 +1136,235 @@ describe('recoverTerminalJob concurrency and rebase safety', () => {
         expect(pollServer.calls).toContainEqual({ url: `/api/model-jobs/${encodedPollId}`, method: 'DELETE' })
     })
 })
+
+describe('recoverTerminalJob continuation recovery', () => {
+    const OPENAI_JSON_HELLO = JSON.stringify({ choices: [{ message: { content: 'Hello' } }] })
+
+    afterEach(() => {
+        mocks.risuEscape.mockClear().mockImplementation((t: string) => t)
+        mocks.replacerafterRequest.clear()
+        mocks.saveChatToServer.mockClear().mockResolvedValue(undefined)
+    })
+
+    function makeContinuationMessage(data: string, overrides: Record<string, unknown> = {}, contOverrides: Record<string, unknown> = {}) {
+        return {
+            role: 'char',
+            data,
+            chatId: 'gen-1',
+            generationInfo: {
+                generationId: 'gen-2',
+                continuation: {
+                    generationId: 'gen-2',
+                    baseText: 'Hi: ',
+                    applied: false,
+                    ...contOverrides,
+                },
+            },
+            ...overrides,
+        }
+    }
+
+    test.each([
+        { mode: 'JSON', job: { streaming: false, decoupledStreaming: false }, journal: OPENAI_JSON_HELLO },
+        { mode: 'decoupled streaming', job: { streaming: true, decoupledStreaming: true }, journal: OPENAI_SSE },
+        { mode: 'ordinary streaming', job: { streaming: true, decoupledStreaming: false }, journal: OPENAI_SSE },
+    ])('$mode continuation with prefix "Hi: " and journal "Hello" produces "Hi: Hello" and claims once', async ({ job, journal }) => {
+        const { recovery } = await loadModules()
+        const chat = makeChat({ message: [makeContinuationMessage('Hi: ')] })
+        const char = makeChar(chat)
+        mocks.db.characters = [char]
+        const { claims } = setupServer({ journals: { 'job-cont': journal } })
+
+        await recovery.recoverTerminalJob(makeJob({
+            id: 'job-cont',
+            generationId: 'gen-2',
+            isContinue: true,
+            ...job,
+        }) as any)
+
+        expect(chat.message).toHaveLength(1)
+        expect(chat.message[0].data).toBe('Hi: Hello')
+        expect(chat.message[0].generationInfo.continuation.applied).toBe(true)
+        expect(char.reloadKeys).toBe(1)
+        expect(mocks.saveChatToServer).toHaveBeenCalledTimes(1)
+        expect(claims()).toEqual(['/api/model-jobs/job-cont/claim'])
+    })
+
+    test('JSON and decoupled continuations apply risuEscape and afterRequest to the suffix only', async () => {
+        const { recovery } = await loadModules()
+        const chat = makeChat({
+            message: [
+                makeContinuationMessage('Hi: '),
+                makeContinuationMessage('Yo: ', { chatId: 'gen-3', generationInfo: { generationId: 'gen-4', continuation: { generationId: 'gen-4', baseText: 'Yo: ', applied: false } } }),
+            ],
+        })
+        mocks.db.characters = [makeChar(chat)]
+        mocks.risuEscape.mockImplementation((t: string) => `[esc:${t}]`)
+        mocks.replacerafterRequest.add(async (t: string) => `${t}!`)
+        setupServer({
+            journals: {
+                'job-json': OPENAI_JSON_HELLO,
+                'job-decoupled': OPENAI_SSE,
+            },
+        })
+
+        await recovery.recoverTerminalJob(makeJob({ id: 'job-json', generationId: 'gen-2', isContinue: true, streaming: false, escapeOutput: true }) as any)
+        await recovery.recoverTerminalJob(makeJob({ id: 'job-decoupled', generationId: 'gen-4', isContinue: true, streaming: true, decoupledStreaming: true, escapeOutput: false }) as any)
+
+        expect(chat.message[0].data).toBe('Hi: [esc:Hello]!')
+        expect(chat.message[1].data).toBe('Yo: Hello!')
+    })
+
+    test('ordinary streaming fills a partial continuation prefix without dropping starting text', async () => {
+        const { recovery } = await loadModules()
+        const chat = makeChat({ message: [makeContinuationMessage('Hi: Hel')] })
+        mocks.db.characters = [makeChar(chat)]
+        const { claims } = setupServer({ journals: { 'job-cont': OPENAI_SSE } })
+
+        await recovery.recoverTerminalJob(makeJob({
+            id: 'job-cont',
+            generationId: 'gen-2',
+            isContinue: true,
+            streaming: true,
+            decoupledStreaming: false,
+        }) as any)
+
+        expect(chat.message[0].data).toBe('Hi: Hello')
+        expect(chat.message[0].generationInfo.continuation.applied).toBe(true)
+        expect(claims()).toEqual(['/api/model-jobs/job-cont/claim'])
+    })
+
+    test.each([
+        { mode: 'JSON', job: { streaming: false, decoupledStreaming: false }, journal: OPENAI_JSON_HELLO },
+        { mode: 'decoupled streaming', job: { streaming: true, decoupledStreaming: true }, journal: OPENAI_SSE },
+        { mode: 'ordinary streaming', job: { streaming: true, decoupledStreaming: false }, journal: OPENAI_SSE },
+    ])('$mode ambiguous legacy continuation without boundary metadata defers claim without mutating', async ({ job, journal }) => {
+        const { recovery } = await loadModules()
+        const chat = makeChat({
+            message: [{ role: 'char', data: 'Hi: ', chatId: 'gen-1', generationInfo: { generationId: 'gen-2' } }],
+        })
+        mocks.db.characters = [makeChar(chat)]
+        const { claims } = setupServer({ journals: { 'job-cont': journal } })
+        const after = vi.fn((t: string) => `${t}!`)
+        mocks.replacerafterRequest.add(after)
+
+        await recovery.recoverTerminalJob(makeJob({
+            id: 'job-cont',
+            generationId: 'gen-2',
+            ...job,
+        }) as any)
+
+        expect(chat.message).toHaveLength(1)
+        expect(chat.message[0].data).toBe('Hi: ')
+        expect(after).not.toHaveBeenCalled()
+        expect(mocks.saveChatToServer).not.toHaveBeenCalled()
+        expect(claims()).toEqual([])
+    })
+
+    test.each([
+        { mode: 'JSON', job: { streaming: false, decoupledStreaming: false }, journal: OPENAI_JSON_HELLO },
+        { mode: 'decoupled streaming', job: { streaming: true, decoupledStreaming: true }, journal: OPENAI_SSE },
+        { mode: 'ordinary streaming', job: { streaming: true, decoupledStreaming: false }, journal: OPENAI_SSE },
+    ])('$mode continuation with mismatched unapplied text defers claim without overwriting', async ({ job, journal }) => {
+        const { recovery } = await loadModules()
+        const chat = makeChat({ message: [makeContinuationMessage('Hi: user changed this')] })
+        mocks.db.characters = [makeChar(chat)]
+        const { claims } = setupServer({ journals: { 'job-cont': journal } })
+        const after = vi.fn((t: string) => `${t}!`)
+        mocks.replacerafterRequest.add(after)
+
+        await recovery.recoverTerminalJob(makeJob({
+            id: 'job-cont',
+            generationId: 'gen-2',
+            isContinue: true,
+            ...job,
+        }) as any)
+
+        expect(chat.message[0].data).toBe('Hi: user changed this')
+        expect(after).not.toHaveBeenCalled()
+        expect(mocks.saveChatToServer).not.toHaveBeenCalled()
+        expect(claims()).toEqual([])
+    })
+
+    test('isContinue job with missing target message defers claim instead of inserting orphan message', async () => {
+        const { recovery } = await loadModules()
+        const chat = makeChat({ message: [{ role: 'char', data: 'Hi: ', chatId: 'gen-1', generationInfo: { generationId: 'gen-1' } }] })
+        mocks.db.characters = [makeChar(chat)]
+        const { claims } = setupServer({ journals: { 'job-cont': OPENAI_JSON_HELLO } })
+
+        await recovery.recoverTerminalJob(makeJob({
+            id: 'job-cont',
+            generationId: 'gen-2',
+            isContinue: true,
+            streaming: false,
+        }) as any)
+
+        expect(chat.message).toHaveLength(1)
+        expect(chat.message[0].data).toBe('Hi: ')
+        expect(mocks.saveChatToServer).not.toHaveBeenCalled()
+        expect(claims()).toEqual([])
+    })
+
+    test.each([
+        { mode: 'JSON', job: { streaming: false, decoupledStreaming: false }, journal: OPENAI_JSON_HELLO },
+        { mode: 'decoupled streaming', job: { streaming: true, decoupledStreaming: true }, journal: OPENAI_SSE },
+        { mode: 'ordinary streaming', job: { streaming: true, decoupledStreaming: false }, journal: OPENAI_SSE },
+    ])('$mode retry after failed save preserves user later edits (even if shortened to baseText or shorter than suffix)', async ({ job, journal }) => {
+        const { recovery } = await loadModules()
+        const chat = makeChat({ message: [makeContinuationMessage('Hi: ')] })
+        mocks.db.characters = [makeChar(chat)]
+        const after = vi.fn((t: string) => t)
+        mocks.replacerafterRequest.add(after)
+        const { claims } = setupServer({ journals: { 'job-cont': journal } })
+
+        mocks.saveChatToServer.mockRejectedValueOnce(new Error('offline'))
+        await recovery.recoverTerminalJob(makeJob({
+            id: 'job-cont',
+            generationId: 'gen-2',
+            isContinue: true,
+            ...job,
+        }) as any)
+        expect(chat.message[0].data).toBe('Hi: Hello')
+        expect(claims()).toEqual([])
+
+        // User edits message after the first recovery pass wrote 'Hi: Hello',
+        // even shortening it back to the original prefix 'Hi: '.
+        chat.message[0].data = 'Hi: '
+        await recovery.recoverTerminalJob(makeJob({
+            id: 'job-cont',
+            generationId: 'gen-2',
+            isContinue: true,
+            ...job,
+        }) as any)
+
+        expect(chat.message[0].data).toBe('Hi: ')
+        if (!job.streaming || job.decoupledStreaming) {
+            expect(after).toHaveBeenCalledTimes(1)
+        }
+        expect(mocks.saveChatToServer).toHaveBeenCalledTimes(2)
+        expect(claims()).toEqual(['/api/model-jobs/job-cont/claim'])
+    })
+
+    test('JSON continuation edited during async afterRequest defers claim and preserves user edit', async () => {
+        const { recovery } = await loadModules()
+        const chat = makeChat({ message: [makeContinuationMessage('Hi: ')] })
+        mocks.db.characters = [makeChar(chat)]
+        mocks.replacerafterRequest.add(async (t: string) => {
+            chat.message[0].data = 'Hi: edited mid-plugin'
+            return `${t}!`
+        })
+        const { claims } = setupServer({ journals: { 'job-cont': OPENAI_JSON_HELLO } })
+
+        await recovery.recoverTerminalJob(makeJob({
+            id: 'job-cont',
+            generationId: 'gen-2',
+            isContinue: true,
+            streaming: false,
+        }) as any)
+
+        expect(chat.message[0].data).toBe('Hi: edited mid-plugin')
+        expect(chat.message[0].generationInfo.continuation.applied).toBe(false)
+        expect(mocks.saveChatToServer).not.toHaveBeenCalled()
+        expect(claims()).toEqual([])
+    })
+})

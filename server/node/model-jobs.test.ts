@@ -872,6 +872,7 @@ describe('model-jobs streamJob backpressure and safety', () => {
             const legacy = store.getJob('legacy-1')
             expect(legacy?.escapeOutput).toBeUndefined()
             expect(legacy?.decoupledStreaming).toBeUndefined()
+            expect(legacy?.isContinue).toBeUndefined()
 
             const created = store.createJob({
                 targetUrl: `http://127.0.0.1:${port}/v1/chat`,
@@ -883,11 +884,13 @@ describe('model-jobs streamJob backpressure and safety', () => {
                 streaming: true,
                 escapeOutput: true,
                 decoupledStreaming: true,
+                isContinue: true,
             })
             expect(created.error).toBeUndefined()
             const meta = store.getJob(created.jobId)
             expect(meta?.escapeOutput).toBe(true)
             expect(meta?.decoupledStreaming).toBe(true)
+            expect(meta?.isContinue).toBe(true)
             await created.runPromise
         } finally {
             store.close()

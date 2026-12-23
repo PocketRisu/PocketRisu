@@ -67,6 +67,7 @@ export interface ModelJobRecord {
     streaming?: boolean
     escapeOutput?: boolean
     decoupledStreaming?: boolean
+    isContinue?: boolean
     status: 'running' | 'done' | 'failed' | 'aborted'
     upstreamStatus?: number | null
     error?: string
@@ -468,6 +469,23 @@ function findExistingGenerationIndex(loc: LocatedChat, generationId?: string): n
         : -1
 }
 
+function isContinuationMessage(job: ModelJobRecord, message: Message): boolean {
+    if (job.isContinue === true) return true
+    if (job.generationId && message.generationInfo?.continuation?.generationId === job.generationId) return true
+    // Older jobs lack isContinue; a restamped continuation keeps the original
+    // message.chatId while moving generationInfo.generationId to the new job.
+    return typeof message.chatId === 'string'
+        && message.chatId.length > 0
+        && !!job.generationId
+        && message.chatId !== job.generationId
+}
+
+function shouldEscapeRecoveredText(job: ModelJobRecord, char: DbCharacter): boolean {
+    return job.escapeOutput !== undefined
+        ? job.escapeOutput
+        : (!job.streaming && char.type === 'character' && char.escapeOutput === true)
+}
+
 // Slot one terminal job into its chat. Idempotent (design §4 safety rule 2):
 // an existing message with this generationId is never duplicated — it is either
 // left alone or filled in from the journal (see fillPartialMessage).
@@ -569,9 +587,11 @@ async function recoverTerminalJobInner(job: ModelJobRecord): Promise<void> {
     if (result.ok === true) {
         const shouldRunAfterRequest = !job.streaming || job.decoupledStreaming === true
         if (targetExistingIdx === -1) {
-            const shouldEscape = job.escapeOutput !== undefined
-                ? job.escapeOutput
-                : (!job.streaming && targetLoc.char.type === 'character' && targetLoc.char.escapeOutput === true)
+            if (job.isContinue === true) {
+                diag(`recover ${job.id.slice(0, 8)}: continuation target missing -> deferred claim`)
+                return
+            }
+            const shouldEscape = shouldEscapeRecoveredText(job, targetLoc.char)
             const finalText = await applyRecoveredPostProcessing(job, result.text, shouldEscape, shouldRunAfterRequest)
             // Re-check live ownership and slot after async plugin replacers.
             if (get(generationStates).get(chatGenKey(job.chatId))?.kind === 'live') {
@@ -591,6 +611,16 @@ async function recoverTerminalJobInner(job: ModelJobRecord): Promise<void> {
                 insertRecoveredMessage(targetLoc, job, finalText, result.usage)
                 mutated = true
                 diag(`recover ${job.id.slice(0, 8)}: inserted len=${finalText.length}`)
+            } else if (isContinuationMessage(job, targetLoc.chat.message[targetExistingIdx])) {
+                const racedMsg = targetLoc.chat.message[targetExistingIdx]
+                const racedCont = racedMsg.generationInfo?.continuation
+                if (racedCont?.generationId === job.generationId && racedCont.applied === true) {
+                    mutated = mergeRecoveredGenerationInfo(racedMsg, job, result.usage)
+                    diag(`recover ${job.id.slice(0, 8)}: post-process raced applied continuation idx=${targetExistingIdx}`)
+                } else {
+                    diag(`recover ${job.id.slice(0, 8)}: post-process raced ambiguous continuation idx=${targetExistingIdx} -> deferred claim`)
+                    return
+                }
             } else if (shouldRunAfterRequest) {
                 mutated = mergeRecoveredGenerationInfo(targetLoc.chat.message[targetExistingIdx], job, result.usage)
                 diag(`recover ${job.id.slice(0, 8)}: post-process raced live/existing idx=${targetExistingIdx} -> skipped fill`)
@@ -599,6 +629,79 @@ async function recoverTerminalJobInner(job: ModelJobRecord): Promise<void> {
                 const textChanged = fillPartialMessage(targetLoc, targetExistingIdx, result.text)
                 mutated = metadataChanged || textChanged
                 diag(`recover ${job.id.slice(0, 8)}: post-process raced streaming idx=${targetExistingIdx}`)
+            }
+        } else if (isContinuationMessage(job, targetLoc.chat.message[targetExistingIdx])) {
+            const existingMsg = targetLoc.chat.message[targetExistingIdx]
+            const cont = existingMsg.generationInfo?.continuation
+            if (!cont || cont.generationId !== job.generationId || typeof cont.baseText !== 'string') {
+                diag(`recover ${job.id.slice(0, 8)}: continuation state ambiguous idx=${targetExistingIdx} -> deferred claim`)
+                return
+            }
+            if (cont.applied === true) {
+                mutated = mergeRecoveredGenerationInfo(existingMsg, job, result.usage)
+                diag(`recover ${job.id.slice(0, 8)}: continuation already applied idx=${targetExistingIdx} -> preserved text`)
+            } else if (shouldRunAfterRequest) {
+                const base = cont.baseText
+                if ((existingMsg.data ?? '') !== base) {
+                    diag(`recover ${job.id.slice(0, 8)}: continuation text diverged idx=${targetExistingIdx} -> deferred claim`)
+                    return
+                }
+                const shouldEscape = shouldEscapeRecoveredText(job, targetLoc.char)
+                const finalSuffix = await applyRecoveredPostProcessing(job, result.text, shouldEscape, true)
+                if (get(generationStates).get(chatGenKey(job.chatId))?.kind === 'live') {
+                    diag(`recover ${job.id.slice(0, 8)}: live send owns chat after continuation post-process -> skipped`)
+                    return
+                }
+                const postLoc = await locateChat(job.chatId)
+                if (!postLoc) {
+                    console.warn('[ModelJobRecovery] chat missing after post-process for job', job.id, '- claiming without slot-in')
+                    diag(`recover ${job.id.slice(0, 8)}: chat missing after continuation post-process -> claim only`, `chatId=${job.chatId}`)
+                    await claimJob(job.id)
+                    return
+                }
+                const postIdx = findExistingGenerationIndex(postLoc, job.generationId)
+                if (postIdx === -1) {
+                    diag(`recover ${job.id.slice(0, 8)}: continuation target vanished after post-process -> deferred claim`)
+                    return
+                }
+                const postMsg = postLoc.chat.message[postIdx]
+                const postCont = postMsg.generationInfo?.continuation
+                targetLoc = postLoc
+                targetExistingIdx = postIdx
+                if (postCont?.generationId === job.generationId && postCont.applied === true) {
+                    mutated = mergeRecoveredGenerationInfo(postMsg, job, result.usage)
+                    diag(`recover ${job.id.slice(0, 8)}: continuation applied during post-process idx=${postIdx} -> preserved text`)
+                } else if (!postCont || postCont.generationId !== job.generationId || postCont.baseText !== base || (postMsg.data ?? '') !== base) {
+                    diag(`recover ${job.id.slice(0, 8)}: continuation changed during post-process idx=${postIdx} -> deferred claim`)
+                    return
+                } else {
+                    postMsg.data = base + finalSuffix
+                    postCont.applied = true
+                    mergeRecoveredGenerationInfo(postMsg, job, result.usage)
+                    bumpReload(postLoc)
+                    mutated = true
+                    diag(`recover ${job.id.slice(0, 8)}: continuation applied idx=${postIdx} base=${base.length} suffix=${finalSuffix.length}`)
+                }
+            } else {
+                const base = cont.baseText
+                const current = existingMsg.data ?? ''
+                const full = base + result.text
+                if (current === full) {
+                    cont.applied = true
+                    mergeRecoveredGenerationInfo(existingMsg, job, result.usage)
+                    mutated = true
+                    diag(`recover ${job.id.slice(0, 8)}: streaming continuation already complete idx=${targetExistingIdx} -> marked applied`)
+                } else if (current === base || (current.startsWith(base) && result.text.startsWith(current.slice(base.length)) && current.length < full.length)) {
+                    existingMsg.data = full
+                    cont.applied = true
+                    mergeRecoveredGenerationInfo(existingMsg, job, result.usage)
+                    bumpReload(targetLoc)
+                    mutated = true
+                    diag(`recover ${job.id.slice(0, 8)}: streaming continuation filled idx=${targetExistingIdx} base=${base.length} before=${current.length} suffix=${result.text.length}`)
+                } else {
+                    diag(`recover ${job.id.slice(0, 8)}: streaming continuation diverged idx=${targetExistingIdx} -> deferred claim`)
+                    return
+                }
             }
         } else if (shouldRunAfterRequest) {
             // Non-streaming and decoupled-streaming live sends only push after
