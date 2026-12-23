@@ -226,14 +226,86 @@ for candidate in "$TMP_DIR"/PocketRisu-* "$TMP_DIR"/Risuai-NodeOnly-*; do
 done
 [ -d "$EXTRACTED_DIR" ] || error "Extraction failed."
 
+has_no_symlink_components() {
+    local base="$1"
+    local rel="$2"
+    local rest="$rel"
+    local cur="$base"
+    local part
+    while [ -n "$rest" ]; do
+        case "$rest" in
+            */*) part="${rest%%/*}"; rest="${rest#*/}" ;;
+            *)   part="$rest"; rest="" ;;
+        esac
+        [ -n "$part" ] || continue
+        cur="$cur/$part"
+        if [ -L "$cur" ]; then
+            return 1
+        fi
+        if [ -e "$cur" ] && [ ! -d "$cur" ]; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+restore_ssl_certs() {
+    local src_root="$1"
+    local dst_root="$2"
+    local list_file="$TMP_DIR/ssl-restore-list"
+    local src rel dst parent
+
+    [ -d "$src_root" ] && [ ! -L "$src_root" ] || return 1
+    has_no_symlink_components "$SCRIPT_DIR" "$SSL_CERT_DIR" || return 1
+    mkdir -p -- "$dst_root" || return 1
+
+    find "$src_root" -mindepth 1 -print0 > "$list_file" || return 1
+
+    while IFS= read -r -d '' src; do
+        rel="${src#"$src_root"/}"
+        [ -n "$rel" ] && [ "$rel" != "$src" ] || return 1
+        case "$rel" in
+            /*|*\\*|..|../*|*/..|*/../*) return 1 ;;
+        esac
+        dst="$dst_root/$rel"
+
+        # Check existing path components strictly below dst_root so we never
+        # traverse a symlink pointing outside the target directory.
+        case "$rel" in
+            */*) parent="${rel%/*}" ;;
+            *)   parent="." ;;
+        esac
+        if [ "$parent" != "." ]; then
+            has_no_symlink_components "$dst_root" "$parent" || return 1
+        fi
+
+        if [ -d "$src" ] && [ ! -L "$src" ]; then
+            if [ -L "$dst" ] || { [ -e "$dst" ] && [ ! -d "$dst" ]; }; then
+                rm -f -- "$dst" || return 1
+            fi
+            mkdir -p -- "$dst" || return 1
+            continue
+        fi
+
+        # Give user files priority on collisions and never write through symlinks.
+        if [ -L "$dst" ] || [ -f "$dst" ]; then
+            rm -f -- "$dst" || return 1
+        elif [ -e "$dst" ]; then
+            return 1
+        fi
+
+        cp -Pp -- "$src" "$dst" || return 1
+    done < "$list_file"
+}
+
 # Keep the SSL certificate folder OUTSIDE TMP_DIR so a failure before mv does
 # not delete user certificates when EXIT cleans up TMP_DIR.
 SSL_CERT_DIR="server/node/ssl/certificate"
-if [ -d "$SCRIPT_DIR/$SSL_CERT_DIR" ] && [ ! -L "$SCRIPT_DIR/$SSL_CERT_DIR" ]; then
+if [ -d "$SCRIPT_DIR/$SSL_CERT_DIR" ] && has_no_symlink_components "$SCRIPT_DIR" "$SSL_CERT_DIR"; then
     info "Keeping SSL certificates..."
     SSL_BACKUP_DIR=$(mktemp -d "$SCRIPT_DIR/.pocketrisu-ssl-backup-XXXXXX")
     chmod 700 "$SSL_BACKUP_DIR"
-    cp -Rp -- "$SCRIPT_DIR/$SSL_CERT_DIR" "$SSL_BACKUP_DIR/certificate"
+    cp -RPp -- "$SCRIPT_DIR/$SSL_CERT_DIR" "$SSL_BACKUP_DIR/certificate"
 fi
 
 # ── Replace files (preserve save/ and user files) ──────────────────────────────
@@ -306,11 +378,14 @@ while IFS= read -r -d '' entry; do
     mv -- "$entry" "$SCRIPT_DIR/"
 done < <(find "$EXTRACTED_DIR" -mindepth 1 -maxdepth 1 -print0)
 
-# Restore SSL certificates if not already present in the updated tree
-if [ -n "$SSL_BACKUP_DIR" ] && [ -d "$SSL_BACKUP_DIR/certificate" ]; then
-    if [ ! -d "$SCRIPT_DIR/$SSL_CERT_DIR" ]; then
-        mkdir -p "$SCRIPT_DIR/server/node/ssl"
-        cp -Rp -- "$SSL_BACKUP_DIR/certificate" "$SCRIPT_DIR/$SSL_CERT_DIR"
+# Restore SSL certificates (merging into the updated tree if present so user
+# files always win on collisions; keep the backup intact unless restore succeeds).
+if [ -n "$SSL_BACKUP_DIR" ]; then
+    if [ ! -d "$SSL_BACKUP_DIR/certificate" ]; then
+        error "SSL certificate backup is missing at $SSL_BACKUP_DIR/certificate; keeping $SSL_BACKUP_DIR"
+    fi
+    if ! restore_ssl_certs "$SSL_BACKUP_DIR/certificate" "$SCRIPT_DIR/$SSL_CERT_DIR"; then
+        error "Failed to restore SSL certificates. Backup kept in $SSL_BACKUP_DIR"
     fi
     rm -rf -- "$SSL_BACKUP_DIR"
     SSL_BACKUP_DIR=""
