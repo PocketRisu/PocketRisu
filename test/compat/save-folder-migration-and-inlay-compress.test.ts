@@ -7,24 +7,69 @@
  * 2. /api/inlays/compress mid-loop import cancellation SSE payload:
  *    must emit `{ type: 'error', message: ... }` (not `error`) to match
  *    InlayCompressButton.svelte.
+ * 3. /api/migrate/save-folder import rollback (maintainer item 1): an EBUSY
+ *    on removing the old inlay directory after the SQL commit must roll back
+ *    BOTH the database and the old inlay assets; a retry must succeed.
+ * 4. Backup import size policies (maintainer item 3): /api/backup/import/prepare
+ *    is a streamed-.bin preflight and must accept 536870913 bytes while the
+ *    ZIP expansion limit stays enforced separately.
+ * 5. Duplicate normalized database keys (maintainer item 4): two ZIP entries
+ *    (or two save-folder hex files) decoding to the same key must be rejected
+ *    before any write.
  */
 import { afterAll, describe, expect, test } from 'vitest'
 import { existsSync } from 'node:fs'
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import http from 'node:http'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import * as fflate from 'fflate'
 import { Packr } from 'msgpackr'
 import { spawnServer, type ServerHandle } from './helpers/spawnServer.js'
-import { createClient } from './helpers/client.js'
+import { createClient, type RisuClient } from './helpers/client.js'
+import { encodeBackup } from './helpers/encode.js'
+
+const utils = require('../../server/node/utils.cjs') as typeof import('../../server/node/utils.cjs')
 
 const PRELOAD_PATH = path.resolve(import.meta.dirname, 'helpers', 'inlay-compress-and-unzip-preload.cjs')
+const EBUSY_PRELOAD_PATH = path.resolve(import.meta.dirname, 'helpers', 'fail-inlay-swap-ebusy-preload.cjs')
 const MAGIC_RAW = Buffer.from([0, 82, 73, 83, 85, 83, 65, 86, 69, 0, 7])
 const packr = new Packr({ useRecords: false })
 const encodeDb = (data: unknown) => Buffer.concat([MAGIC_RAW, packr.encode(data)])
 const DB_KEY_HEX = Buffer.from('database/database.bin', 'utf-8').toString('hex')
 const CONFIG_KEY_HEX = Buffer.from('config/theme.json', 'utf-8').toString('hex')
+
+function dbWithCharacters(chars: Array<{ chaId: string, tag: string }>): Buffer {
+  return encodeDb({
+    characters: chars.map((c) => ({
+      chaId: c.chaId, type: 'character', name: c.chaId, desc: '', firstMessage: 'hi', image: '',
+      chats: [{
+        id: `${c.chaId}-chat`, name: 'c', lastDate: 1, localLore: [], note: '', scriptstate: {},
+        message: [{ role: 'char', data: c.tag }],
+      }],
+      chatPage: 0, lastInteraction: 1,
+    })),
+    characterOrder: chars.map((c) => c.chaId),
+    apiType: 'openai', mainPrompt: '', jailbreak: '', globalNote: '',
+    temperature: 80, maxContext: 4000, maxResponse: 300, frequencyPenalty: 70, PresensePenalty: 70,
+    personas: [{ name: 'Default', icon: '', personaPrompt: '' }],
+    botPresets: [], botPresetsId: 0, moduleIntergration: [], selectedCharacter: 0,
+  })
+}
+
+function inlayRecord(name: string, bytes: string): Buffer {
+  return Buffer.from(JSON.stringify({
+    type: 'image', ext: 'png', name,
+    data: `data:image/png;base64,${Buffer.from(bytes).toString('base64')}`,
+  }))
+}
+
+async function readDbChaIds(client: RisuClient): Promise<string[]> {
+  const read = await client.fetch('/api/read', { headers: { 'file-path': DB_KEY_HEX } })
+  expect(read.status).toBe(200)
+  const db = utils.normalizeJSON(await utils.decodeRisuSave(Buffer.from(await read.arrayBuffer()))) as any
+  return db.characters.map((c: any) => c.chaId)
+}
 
 const servers: ServerHandle[] = []
 afterAll(async () => {
@@ -487,5 +532,249 @@ describe('inlays compress SSE error payload', () => {
     expect(errorEvent).toBeDefined()
     expect(errorEvent?.message).toBe('Compression stopped because an import started')
     expect(errorEvent?.error).toBeUndefined()
+  })
+})
+
+describe('save-folder import rolls back database and files on inlay directory EBUSY', () => {
+  test('old inlay assets and the previous database survive an EBUSY old-directory removal, and a retry succeeds', async () => {
+    const srv = await spawnServer({
+      env: {
+        NODE_OPTIONS: `--require ${EBUSY_PRELOAD_PATH}`,
+      },
+    })
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+
+    // Baseline .bin import: character "before" plus an inlay kept as a file.
+    const baseline = encodeBackup([
+      { name: 'database.risudat', data: dbWithCharacters([{ chaId: 'before', tag: 'BEFORE-DB' }]) },
+      { name: 'inlay/old-inlay', data: inlayRecord('old-inlay', 'OLD-INLAY-BYTES') },
+    ])
+    expect((await client.importBackup(baseline)).ok).toBe(true)
+    const inlaysDir = path.join(srv.cwd, 'save', 'inlays')
+    expect(await readFile(path.join(inlaysDir, 'old-inlay.png'), 'utf-8')).toBe('OLD-INLAY-BYTES')
+
+    // The incoming save folder: new database + one new inlay.
+    const incoming = Buffer.from(fflate.zipSync({
+      [DB_KEY_HEX]: new Uint8Array(dbWithCharacters([{ chaId: 'after', tag: 'AFTER-DB' }])),
+      [Buffer.from('inlay/fresh', 'utf-8').toString('hex')]: new Uint8Array(inlayRecord('fresh', 'FRESH-INLAY-BYTES')),
+    }))
+
+    // Simulate EBUSY while the import removes the old inlay directory.
+    await writeFile(path.join(srv.cwd, 'fail-inlay-ebusy'), '1', 'utf-8')
+    const res = await client.fetch('/api/migrate/save-folder/upload', {
+      method: 'POST',
+      headers: { 'content-type': 'application/zip' },
+      body: new Uint8Array(incoming),
+    })
+    expect(res.status).toBe(400)
+    expect(((await res.json()) as { error?: string }).error).toMatch(/EBUSY|busy/i)
+
+    // Old inlay assets remain intact; the new ones never landed.
+    expect(await readFile(path.join(inlaysDir, 'old-inlay.png'), 'utf-8')).toBe('OLD-INLAY-BYTES')
+    expect(existsSync(path.join(inlaysDir, 'old-inlay.meta.json'))).toBe(true)
+    expect(existsSync(path.join(inlaysDir, '.migrated_to_fs'))).toBe(true)
+    expect(existsSync(path.join(inlaysDir, 'fresh.png'))).toBe(false)
+    expect(existsSync(path.join(srv.cwd, 'save', 'inlays_import_staging'))).toBe(false)
+    expect(existsSync(path.join(srv.cwd, 'save', 'inlays_import_backup'))).toBe(false)
+
+    // The database rolled back together with the files.
+    const chaIds = await readDbChaIds(client)
+    expect(chaIds).toContain('before')
+    expect(chaIds).not.toContain('after')
+
+    // Retry without the fault: the same payload installs cleanly.
+    await rm(path.join(srv.cwd, 'fail-inlay-ebusy'), { force: true })
+    const retry = await client.fetch('/api/migrate/save-folder/upload', {
+      method: 'POST',
+      headers: { 'content-type': 'application/zip' },
+      body: new Uint8Array(incoming),
+    })
+    expect(retry.status).toBe(200)
+    expect(await readFile(path.join(inlaysDir, 'fresh.png'), 'utf-8')).toBe('FRESH-INLAY-BYTES')
+    expect(existsSync(path.join(inlaysDir, 'old-inlay.png'))).toBe(false)
+    const chaIds2 = await readDbChaIds(client)
+    expect(chaIds2).toContain('after')
+    expect(chaIds2).not.toContain('before')
+  })
+})
+
+describe('duplicate normalized database keys are rejected before any write', () => {
+  test('two ZIP entries decoding to the same key are rejected with zero writes', async () => {
+    const srv = await spawnServer()
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+    expect((await client.importBackup(encodeBackup([
+      { name: 'database.risudat', data: dbWithCharacters([{ chaId: 'base', tag: 'BASE' }]) },
+    ]))).ok).toBe(true)
+
+    const validDb = dbWithCharacters([{ chaId: 'incoming', tag: 'INCOMING' }])
+    const corrupt = Buffer.from('this is not a risu database')
+    // Two hex file names that decode to the same `database/database.bin` key:
+    // the same basename in two subdirectories, and one differing only in hex
+    // casing (hex filenames are case-insensitive).
+    const upperHex = DB_KEY_HEX.toUpperCase()
+    const cases = [
+      Buffer.from(fflate.zipSync({
+        [`sub1/${DB_KEY_HEX}`]: new Uint8Array(validDb),
+        [`sub2/${DB_KEY_HEX}`]: new Uint8Array(corrupt),
+      })),
+      Buffer.from(fflate.zipSync({
+        [`sub1/${DB_KEY_HEX}`]: new Uint8Array(validDb),
+        [`sub2/${upperHex}`]: new Uint8Array(corrupt),
+      })),
+    ]
+
+    for (const zip of cases) {
+      const res = await client.fetch('/api/migrate/save-folder/upload', {
+        method: 'POST',
+        headers: { 'content-type': 'application/zip' },
+        body: new Uint8Array(zip),
+      })
+      expect(res.status).toBe(400)
+      expect(((await res.json()) as { error?: string }).error).toMatch(/duplicate normalized key/i)
+      // Zero writes: the validated database is still the installed one.
+      expect(await readDbChaIds(client)).toEqual(['base'])
+    }
+
+    // A clean single-entry upload still imports after the rejections.
+    const clean = Buffer.from(fflate.zipSync({
+      [`sub1/${DB_KEY_HEX}`]: new Uint8Array(validDb),
+    }))
+    const okRes = await client.fetch('/api/migrate/save-folder/upload', {
+      method: 'POST',
+      headers: { 'content-type': 'application/zip' },
+      body: new Uint8Array(clean),
+    })
+    expect(okRes.status).toBe(200)
+    expect(await okRes.json()).toEqual({ ok: true, imported: 1 })
+    expect(await readDbChaIds(client)).toEqual(['incoming'])
+  })
+
+  test('a save-folder directory with duplicate normalized keys is rejected before any write', async () => {
+    const srv = await spawnServer()
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+    expect((await client.importBackup(encodeBackup([
+      { name: 'database.risudat', data: dbWithCharacters([{ chaId: 'base', tag: 'BASE' }]) },
+    ]))).ok).toBe(true)
+
+    const dir = path.join(srv.cwd, 'dup-src')
+    await mkdir(dir, { recursive: true })
+    await writeFile(path.join(dir, DB_KEY_HEX), dbWithCharacters([{ chaId: 'incoming', tag: 'INCOMING' }]))
+    await writeFile(path.join(dir, DB_KEY_HEX.toUpperCase()), Buffer.from('this is not a risu database'))
+    // Windows directory names are case-insensitive, so the second write
+    // replaces the first and the folder holds a single unreadable database;
+    // case-sensitive filesystems keep both files and the duplicate-key guard
+    // rejects the pair. Either way the bad bytes must not reach the database.
+    const fileCount = (await readdir(dir)).length
+    const res = await client.fetch('/api/migrate/save-folder/execute', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: dir }),
+    })
+    expect(res.status).toBe(400)
+    const error = ((await res.json()) as { error?: string }).error ?? ''
+    if (fileCount === 1) expect(error).toMatch(/could not be decoded/i)
+    else expect(error).toMatch(/duplicate normalized key/i)
+    expect(await readDbChaIds(client)).toEqual(['base'])
+  })
+})
+
+describe('backup import size policies stay separate for streamed .bin and ZIP', () => {
+  test('prepare accepts 536870913 bytes for a streamed .bin and the backup imports', async () => {
+    const srv = await spawnServer()
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+
+    // Preflight only: 512 MiB + 1 byte passes the streamed .bin policy.
+    const prep = await client.fetch('/api/backup/import/prepare', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ size: 536870913 }),
+    })
+    expect(prep.status).toBe(200)
+    expect(await prep.json()).toEqual({ ok: true })
+
+    // A real 536870913-byte .bin (database + pad entry) imports end to end.
+    const dbData = dbWithCharacters([{ chaId: 'big', tag: 'BIG' }])
+    // Measure the pad entry's framing overhead with an empty payload first so
+    // the final backup lands on exactly 536870913 bytes.
+    const probe = encodeBackup([
+      { name: 'database.risudat', data: dbData },
+      { name: 'pad.bin', data: Buffer.alloc(0) },
+    ])
+    const padLen = 536870913 - probe.byteLength
+    const backup = encodeBackup([
+      { name: 'database.risudat', data: dbData },
+      { name: 'pad.bin', data: Buffer.alloc(padLen, 0x7a) },
+    ])
+    expect(backup.byteLength).toBe(536870913)
+    const result = await client.importBackup(backup)
+    expect(result.ok).toBe(true)
+    expect(await readDbChaIds(client)).toContain('big')
+
+    // The finite streamed cap still rejects beyond it.
+    const over = await client.fetch('/api/backup/import/prepare', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ size: 4 * 1024 * 1024 * 1024 + 1 }),
+    })
+    expect(over.status).toBe(413)
+  })
+
+  test('the ZIP expansion limit is enforced independently of the streamed .bin policy', async () => {
+    // ZIP expansion cap 64 KiB; streamed .bin cap stays at the default.
+    const srv = await spawnServer({ env: { RISU_BACKUP_IMPORT_MAX_BYTES: '65536' } })
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+
+    // prepare is the streamed-.bin preflight: 1 MiB passes even though the
+    // ZIP expansion cap is only 64 KiB.
+    const prep = await client.fetch('/api/backup/import/prepare', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ size: 1024 * 1024 }),
+    })
+    expect(prep.status).toBe(200)
+
+    // The ZIP upload still enforces the 64 KiB expansion cap.
+    const rawPayload = Buffer.alloc(2 * 1024 * 1024, 0x41)
+    const zip = Buffer.from(fflate.zipSync({
+      [DB_KEY_HEX]: [new Uint8Array(rawPayload), { level: 9 }],
+    }))
+    const res = await client.fetch('/api/migrate/save-folder/upload', {
+      method: 'POST',
+      headers: { 'content-type': 'application/zip' },
+      body: new Uint8Array(zip),
+    })
+    expect(res.status).toBe(413)
+    expect(((await res.json()) as { error?: string }).error).toMatch(/exceeds max allowed size/i)
+
+    // A low streamed cap rejects .bin preflights and keeps small ones working.
+    const srv2 = await spawnServer({ env: { RISU_BACKUP_STREAM_MAX_BYTES: '65536' } })
+    servers.push(srv2)
+    const client2 = await createClient(srv2.port, srv2.password)
+    const smallPrep = await client2.fetch('/api/backup/import/prepare', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ size: 60000 }),
+    })
+    expect(smallPrep.status).toBe(200)
+    const bigPrep = await client2.fetch('/api/backup/import/prepare', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ size: 70000 }),
+    })
+    expect(bigPrep.status).toBe(413)
+
+    const dbData = dbWithCharacters([{ chaId: 'small', tag: 'SMALL' }])
+    const smallBackup = encodeBackup([{ name: 'database.risudat', data: dbData }])
+    expect((await client2.importBackup(smallBackup)).ok).toBe(true)
+    const bigBackup = encodeBackup([
+      { name: 'database.risudat', data: dbData },
+      { name: 'pad.bin', data: Buffer.alloc(70000 - 4 - 'pad.bin'.length - 4 - dbData.length, 0x7a) },
+    ])
+    await expect(client2.importBackup(bigBackup)).rejects.toThrow(/prepare failed \(413\)/)
   })
 })

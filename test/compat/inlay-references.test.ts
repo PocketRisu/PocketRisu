@@ -4,7 +4,9 @@
  * swipes and chat script variables (image-generation triggers). Before, an
  * image kept only in another swipe or a trigger variable was offered for
  * deletion. Archive index rows counted by the old scanner are counted again
- * from their payload.
+ * from their payload. An archive row written while a cold-storage chat body
+ * was unavailable stays retryable: its incomplete index is never trusted as
+ * complete and is recounted once the body returns.
  */
 import { afterAll, describe, expect, test } from 'vitest'
 import Database from 'better-sqlite3'
@@ -59,7 +61,10 @@ afterAll(async () => {
 
 async function scan(client: RisuClient) {
   const res = await client.fetch('/api/inlays/references')
-  expect(res.status).toBe(200)
+  if (res.status !== 200) {
+    const text = await res.text()
+    throw new Error(`scan failed (${res.status}): ${text}`)
+  }
   return await res.json() as { refCounts: Record<string, number>, sources: { archived: number } }
 }
 
@@ -69,10 +74,10 @@ async function stop(server: ServerHandle) {
   await stopped
 }
 
-function archiveMetaRow(saveDir: string) {
+function archiveMetaRow(saveDir: string, chaId = 'arch') {
   const sqlite = new Database(path.join(saveDir, 'risuai.db'))
   try {
-    const row = sqlite.prepare(`SELECT key, value FROM kv WHERE key LIKE 'archive-meta/arch/%'`).get() as { key: string, value: Buffer }
+    const row = sqlite.prepare(`SELECT key, value FROM kv WHERE key LIKE 'archive-meta/${chaId}/%'`).get() as { key: string, value: Buffer }
     return { key: row.key, meta: JSON.parse(Buffer.from(row.value).toString('utf-8')) }
   } finally {
     sqlite.close()
@@ -178,5 +183,99 @@ describe('inlay references', () => {
     for (const id of ['cold-data', 'cold-swipe', 'cold-var']) {
       expect(refCounts[id]).toBeGreaterThan(0)
     }
+  })
+})
+
+describe('archive scanned while its cold-storage body was unavailable', () => {
+  test('stays retryable and recounts the inlay references once the body is restored', async () => {
+    const srv = await spawnServer()
+    servers.push(srv)
+    const c = await createClient(srv.port, srv.password)
+    const coldKey = 'cold-arch-key'
+    const database = {
+      characters: [{
+        chaId: 'cold-arch', type: 'character', name: 'cold-arch', desc: '', firstMessage: 'hi', image: '',
+        chats: [{
+          id: 'cold-chat', name: 'cold-chat', lastDate: 1, localLore: [], note: '',
+          message: [{ role: 'char', data: `\uEF01COLDSTORAGE\uEF01${coldKey}` }],
+        }],
+        chatPage: 0, lastInteraction: 1,
+      }],
+      characterOrder: ['cold-arch'],
+      apiType: 'openai', mainPrompt: '', jailbreak: '', globalNote: '',
+      temperature: 80, maxContext: 4000, maxResponse: 300, frequencyPenalty: 70, PresensePenalty: 70,
+      personas: [{ name: 'Default', icon: '', personaPrompt: '' }],
+      botPresets: [], botPresetsId: 0, moduleIntergration: [], selectedCharacter: 0,
+    }
+    // No coldstorage/<key> entry: the chat body is unavailable at archive time.
+    expect((await c.importBackup(encodeBackup([
+      { name: 'database.risudat', data: encodeDb(database) },
+    ]))).ok).toBe(true)
+
+    const archived = await c.fetch('/api/characters/cold-arch/archive', { method: 'POST' })
+    expect(archived.status).toBe(200)
+    const { stub } = await archived.json() as any
+    // Move it to the stub list like the client does, so only the archive row
+    // can vouch for the character's chats.
+    const read = await c.fetch('/api/read', { headers: { 'file-path': DB_KEY_HEX } })
+    const db = utils.normalizeJSON(await utils.decodeRisuSave(Buffer.from(await read.arrayBuffer()))) as any
+    const patched = await c.fetch('/api/patch', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'file-path': DB_KEY_HEX },
+      body: JSON.stringify({
+        patch: [
+          { op: 'remove', path: `/characters/${db.characters.findIndex((ch: any) => ch.chaId === 'cold-arch')}` },
+          { op: 'add', path: '/nodeOnlyArchivedCharacters', value: [stub] },
+        ],
+        expectedHash: utils.calculateHash(db).toString(16),
+      }),
+    })
+    expect(patched.status).toBe(200)
+    // The patch persist is debounced (SAVE_INTERVAL); a /api/read flushes it
+    // so the stop + restart below copies the stubbed database from disk.
+    // (SIGTERM on Windows hard-kills the child, so the shutdown flush never
+    // runs and the debounce must be forced before the copy.)
+    await c.fetch('/api/read', { headers: { 'file-path': DB_KEY_HEX } })
+    await stop(srv)
+
+    // The incomplete scan must NOT mark its (empty) counts as a complete
+    // version-3 index: the row stays below the trusted version.
+    const firstSave = path.join(srv.cwd, 'save')
+    const { meta } = archiveMetaRow(firstSave, 'cold-arch')
+    expect(meta.inlayRefsVersion).not.toBe(3)
+    expect(Object.keys(meta.inlayRefs)).toHaveLength(0)
+
+    const second = await spawnServer({ seedSave: (saveDir) => cp(firstSave, saveDir, { recursive: true }) })
+    servers.push(second)
+    const after = await createClient(second.port, second.password)
+
+    // Body still unavailable: the scan stays 200 with no references, and the
+    // incomplete index is not upgraded — it must remain retryable.
+    const during = await scan(after)
+    expect(during.sources.archived).toBe(1)
+    expect(during.refCounts['cold-data']).toBeUndefined()
+    expect(archiveMetaRow(path.join(second.cwd, 'save'), 'cold-arch').meta.inlayRefsVersion).not.toBe(3)
+
+    // Restore the cold body and rescan: the references come back.
+    const sqlite = new Database(path.join(second.cwd, 'save', 'risuai.db'))
+    sqlite.prepare('INSERT OR REPLACE INTO kv (key, value, updated_at) VALUES (?, ?, ?)').run(
+      `coldstorage/${coldKey}`,
+      Buffer.from(JSON.stringify({
+        message: [{ role: 'char', data: 'hello {{inlay::cold-data}}', swipes: ['alt {{inlay::cold-swipe}}'] }],
+        scriptstate: { $img: '{{inlay::cold-var}}' },
+      }), 'utf-8'),
+      Date.now(),
+    )
+    sqlite.close()
+
+    const result = await scan(after)
+    for (const id of ['cold-data', 'cold-swipe', 'cold-var']) {
+      expect(result.refCounts[id]).toBeGreaterThan(0)
+    }
+    // Stored, so the next scan does not decode the payload again.
+    const updated = archiveMetaRow(path.join(second.cwd, 'save'), 'cold-arch').meta
+    expect(updated.inlayRefsVersion).toBe(3)
+    expect(updated.inlayRefs['cold-swipe']).toBeGreaterThan(0)
+    await stop(second)
   })
 })

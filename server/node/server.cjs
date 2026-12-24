@@ -363,6 +363,49 @@ function createBackupAndRotate({ force = false } = {}) {
     return backupKey;
 }
 
+// Applies a snapshot's blob + its plugin-storage half to the live database
+// and rebuilds the in-memory state (cache, chat store, etag). Caller holds
+// the storage queue. Returns false when the snapshot no longer exists.
+async function applySnapshotToLiveDb(key) {
+    if (kvSize(key) === null) {
+        return false;
+    }
+    // Blob and plugin rows come back together: the live plugin set is
+    // replaced by exactly the snapshot's (empty for a pre-split snapshot,
+    // whose data the decode below re-splits from the blob).
+    sqliteDb.transaction(() => {
+        kvCopyValue(key, DB_BLOB_KEY);
+        pluginStorage.restoreFrom(snapshotPluginId(key));
+        assetManifestStore.clearAll();
+    })();
+    // A preceding flush may have left one snapshot over the limits while the
+    // restored one was protected.
+    trimSnapshotsToLimits();
+    invalidateDbCache();
+    sessionLock.revokeAll();
+    // Snapshot may pre-date the remote-block migration. Clear the marker so
+    // migrateRemoteBlocksIfNeeded re-evaluates against the restored bytes.
+    kvDel(REMOTE_MIGRATION_MARKER_KEY);
+    // Pre-warm chat store from the just-restored blob so subsequent /api/read
+    // fetches and patch-sync baselines see the new data.
+    try {
+        const raw = kvGet(DB_BLOB_KEY);
+        if (raw) {
+            const dbObj = await decodeDatabaseWithPersistentChatIds(raw, {
+                createBackup: false,
+            });
+            await initChatStoreFromDisk(dbObj);
+            // Migration may have rewritten database.bin — etag must reflect
+            // the post-migration bytes the next /api/read sends.
+            const finalRaw = kvGet(DB_BLOB_KEY);
+            if (finalRaw) dbEtag = computeBufferEtag(Buffer.from(finalRaw));
+        }
+    } catch (e) {
+        logger.warn('[Snapshot restore] post-restore decode failed:', e?.message || e);
+    }
+    return true;
+}
+
 // The flush that took the persist timer, while it is still writing.
 let dbFlushInFlight = null;
 
@@ -1560,6 +1603,16 @@ const configuredBackupImportMaxBytes = Number(process.env.RISU_BACKUP_IMPORT_MAX
 const BACKUP_IMPORT_MAX_BYTES = Number.isSafeInteger(configuredBackupImportMaxBytes) && configuredBackupImportMaxBytes > 0
     ? configuredBackupImportMaxBytes
     : DEFAULT_BACKUP_IMPORT_MAX_BYTES;
+// The streamed .bin policy is deliberately separate from the ZIP expansion
+// limit above: /api/backup/import streams a .bin straight into SQLite and
+// never expands it in memory, so existing large .bin backups must stay
+// restorable even when the ZIP cap is lower. RISU_BACKUP_STREAM_MAX_BYTES
+// overrides the finite default.
+const DEFAULT_BACKUP_STREAM_MAX_BYTES = 4 * 1024 * 1024 * 1024; // 4 GiB
+const configuredBackupStreamMaxBytes = Number(process.env.RISU_BACKUP_STREAM_MAX_BYTES);
+const BACKUP_STREAM_MAX_BYTES = Number.isSafeInteger(configuredBackupStreamMaxBytes) && configuredBackupStreamMaxBytes > 0
+    ? configuredBackupStreamMaxBytes
+    : DEFAULT_BACKUP_STREAM_MAX_BYTES;
 const BACKUP_ENTRY_NAME_MAX_BYTES = 1024;
 // Backup uploads are cut off once the client has sent nothing for this long
 // (upload-stall.cjs).
@@ -2073,6 +2126,85 @@ async function readInlayAssetPayload(id) {
     }));
 }
 
+// Parses one `inlay/<id>` kv value into its file record. Shared by the boot
+// migration and the save-folder import staging so both write identical bytes.
+function parseInlayKvRecord(value) {
+    const parsed = JSON.parse(value.toString('utf-8'));
+    const type = typeof parsed?.type === 'string' ? parsed.type : 'image';
+    const ext = normalizeInlayExt(parsed?.ext);
+    const buffer = type === 'signature'
+        ? Buffer.from(typeof parsed?.data === 'string' ? parsed.data : '', 'utf-8')
+        : decodeDataUri(parsed?.data).buffer;
+    return { type, ext, buffer, parsed };
+}
+
+// Writes every inlay the committed database carries into `stagingDir` (file +
+// sidecar) WITHOUT touching the live inlay directory, then validates the
+// staged bytes. The save-folder import swaps directories only after this
+// returns, so any failure below can roll back database and files together.
+// Drops the `inlay/`, `inlay_thumb/` and `inlay_info/` rows as it stages:
+// a database rollback restores them from the pre-import snapshot.
+async function stageInlaysForImport(stagingDir) {
+    const resolvedStaging = path.resolve(stagingDir) + path.sep;
+    const keys = kvList('inlay/');
+    const staged = [];
+    for (const key of keys) {
+        const id = key.slice('inlay/'.length);
+        if (!isSafeInlayId(id)) continue;
+        const value = kvGet(key);
+        if (!value) continue;
+        const { type, ext, buffer, parsed } = parseInlayKvRecord(value);
+        const legacy = await readInlayLegacyInfo(id);
+        const info = legacy || {
+            ext,
+            name: typeof parsed?.name === 'string' ? parsed.name : id,
+            type,
+            height: parsed?.height,
+            width: parsed?.width,
+        };
+        const filePath = path.join(stagingDir, `${id}.${ext}`);
+        if (!path.resolve(filePath).startsWith(resolvedStaging)) {
+            throw new Error(`Path escapes inlay staging directory: ${filePath}`);
+        }
+        await fs.writeFile(filePath, buffer);
+        await fs.writeFile(path.join(stagingDir, `${id}.meta.json`), JSON.stringify({
+            ext: info.ext,
+            name: info.name,
+            type: info.type,
+            height: info.height,
+            width: info.width,
+        }));
+        kvDel(key);
+        kvDel(`inlay_thumb/${id}`);
+        kvDel(`inlay_info/${id}`);
+        staged.push({ filePath, bytes: buffer.length });
+    }
+    // Validate before the swap: every staged file exists with its exact bytes.
+    for (const entry of staged) {
+        const stat = await fs.stat(entry.filePath);
+        if (!stat.isFile() || stat.size !== entry.bytes) {
+            throw new Error(`Staged inlay failed validation: ${entry.filePath}`);
+        }
+    }
+    return staged.length;
+}
+
+// Undoes a partially applied inlay swap: drops the staged directory and puts
+// the parked old directory back. Best effort per step — a busy old directory
+// that cannot be removed keeps its files, which is exactly what a rollback
+// must preserve.
+async function rollbackInlaySwap({ stagingDir, backupInlayDir }) {
+    await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+    if (existsSync(backupInlayDir)) {
+        if (existsSync(inlayDir)) {
+            await fs.rm(inlayDir, { recursive: true, force: true }).catch(() => {});
+        }
+        await fs.rename(backupInlayDir, inlayDir).catch((error) => {
+            logger.error(`[Import] could not restore the old inlay directory: ${error?.message || error}`);
+        });
+    }
+}
+
 async function migrateInlaysToFilesystem() {
     await ensureInlayDir();
     if (existsSync(inlayMigrationMarker)) return;
@@ -2091,15 +2223,7 @@ async function migrateInlaysToFilesystem() {
         const value = kvGet(key);
         if (!value) continue;
         try {
-            const parsed = JSON.parse(value.toString('utf-8'));
-            const type = typeof parsed?.type === 'string' ? parsed.type : 'image';
-            const ext = normalizeInlayExt(parsed?.ext);
-            let buffer;
-            if (type === 'signature') {
-                buffer = Buffer.from(typeof parsed?.data === 'string' ? parsed.data : '', 'utf-8');
-            } else {
-                buffer = decodeDataUri(parsed?.data).buffer;
-            }
+            const { type, ext, buffer, parsed } = parseInlayKvRecord(value);
             const info = (await readInlayLegacyInfo(id)) || {
                 ext,
                 name: typeof parsed?.name === 'string' ? parsed.name : id,
@@ -6025,8 +6149,10 @@ app.post('/api/backup/import/prepare', async (req, res, next) => {
         }
 
         const size = Number(req.body?.size ?? 0);
-        if (BACKUP_IMPORT_MAX_BYTES > 0 && size > BACKUP_IMPORT_MAX_BYTES) {
-            res.status(413).json({ error: `Backup exceeds max allowed size (${BACKUP_IMPORT_MAX_BYTES} bytes)` });
+        // Preflight for the streamed .bin policy only — the ZIP expansion
+        // limit (BACKUP_IMPORT_MAX_BYTES) applies to save-folder uploads.
+        if (BACKUP_STREAM_MAX_BYTES > 0 && size > BACKUP_STREAM_MAX_BYTES) {
+            res.status(413).json({ error: `Backup exceeds max allowed size (${BACKUP_STREAM_MAX_BYTES} bytes)` });
             return;
         }
 
@@ -6084,8 +6210,8 @@ app.post('/api/backup/import', async (req, res, next) => {
         }
 
         const contentLength = Number(req.headers['content-length'] ?? '0');
-        if (BACKUP_IMPORT_MAX_BYTES > 0 && Number.isFinite(contentLength) && contentLength > BACKUP_IMPORT_MAX_BYTES) {
-            res.status(413).json({ error: `Backup exceeds max allowed size (${BACKUP_IMPORT_MAX_BYTES} bytes)` });
+        if (BACKUP_STREAM_MAX_BYTES > 0 && Number.isFinite(contentLength) && contentLength > BACKUP_STREAM_MAX_BYTES) {
+            res.status(413).json({ error: `Backup exceeds max allowed size (${BACKUP_STREAM_MAX_BYTES} bytes)` });
             return;
         }
 
@@ -6105,7 +6231,7 @@ app.post('/api/backup/import', async (req, res, next) => {
             let lastProgressWrite = 0;
             const totalBytes = Number.isFinite(contentLength) ? contentLength : 0;
             const result = await importBackupFromSource(req, {
-                maxBytes: BACKUP_IMPORT_MAX_BYTES,
+                maxBytes: BACKUP_STREAM_MAX_BYTES,
                 totalBytes,
                 onProgress: (received, total) => {
                     stall.received();
@@ -6124,7 +6250,7 @@ app.post('/api/backup/import', async (req, res, next) => {
             }) + '\n');
             res.end();
         } else {
-            const result = await importBackupFromSource(req, { maxBytes: BACKUP_IMPORT_MAX_BYTES, onProgress: stall.received });
+            const result = await importBackupFromSource(req, { maxBytes: BACKUP_STREAM_MAX_BYTES, onProgress: stall.received });
             res.json({
                 ok: true,
                 assetsRestored: result.assetsRestored,
@@ -6989,6 +7115,12 @@ function clearExistingData() {
 async function replaceWithHexImport(dbValue, writeRows) {
     await assertBackupDatabaseDecodable(dbValue);
     let imported = 0;
+    const stagingDir = path.join(savePath, 'inlays_import_staging');
+    const backupInlayDir = path.join(savePath, 'inlays_import_backup');
+    // 'pending' — snapshot released normally; 'done' — snapshot consumed by a
+    // rollback; 'kept' — the rollback could not restore the database, so the
+    // pre-import snapshot must survive trimming as the only way back.
+    let snapshotState = 'pending';
     try {
         await queueStorageOperation(async () => {
             await flushPendingDb();
@@ -7008,14 +7140,64 @@ async function replaceWithHexImport(dbValue, writeRows) {
             invalidateDbCache();
             sessionLock.revokeAll();
 
-            // Re-sync filesystem inlay storage before releasing the queue so
-            // concurrent requests never observe missing inlays.
-            await fs.rm(inlayDir, { recursive: true, force: true });
-            await fs.rm(inlayMigrationMarker, { force: true }).catch(() => {});
-            await migrateInlaysToFilesystem();
+            // Stage and validate the new inlays from the committed database
+            // BEFORE touching the old directory, then swap by rename. Every
+            // failure below rolls back both the database and the files: the
+            // old inlay directory is parked (or copied aside when busy) and
+            // the pre-import snapshot restores the database with it.
+            try {
+                await fs.rm(stagingDir, { recursive: true, force: true });
+                await fs.rm(backupInlayDir, { recursive: true, force: true });
+                await fs.mkdir(stagingDir, { recursive: true });
+                await stageInlaysForImport(stagingDir);
+
+                // Park the old inlay directory: rename when possible; when it
+                // is busy (EBUSY/EPERM on an open handle), keep a copy aside
+                // and clear it in place with retries.
+                if (existsSync(inlayDir)) {
+                    try {
+                        await fs.rename(inlayDir, backupInlayDir);
+                    } catch (parkError) {
+                        await fs.cp(inlayDir, backupInlayDir, { recursive: true });
+                        let clearError = null;
+                        for (let attempt = 0; attempt < 3; attempt++) {
+                            try {
+                                await fs.rm(inlayDir, { recursive: true, force: true });
+                                clearError = null;
+                                break;
+                            } catch (error) {
+                                clearError = error;
+                                await new Promise((resolve) => setTimeout(resolve, 30 * (attempt + 1)));
+                            }
+                        }
+                        if (clearError) throw clearError;
+                    }
+                }
+                await fs.rename(stagingDir, inlayDir);
+                await fs.writeFile(inlayMigrationMarker, new Date().toISOString(), 'utf-8');
+                await fs.rm(backupInlayDir, { recursive: true, force: true }).catch(() => {});
+            } catch (fileError) {
+                // Undo the file phase first, then restore the database from
+                // the pre-import snapshot so both halves return together.
+                await rollbackInlaySwap({ stagingDir, backupInlayDir });
+                if (preImportSnapshotKey) {
+                    try {
+                        restoringSnapshotKey = preImportSnapshotKey;
+                        try { await flushPendingDb(); } finally { restoringSnapshotKey = null; }
+                        snapshotState = (await applySnapshotToLiveDb(preImportSnapshotKey)) ? 'done' : 'kept';
+                    } catch (restoreError) {
+                        snapshotState = 'kept';
+                        logger.error(`[Import] inlay swap failed and database rollback failed: ${restoreError?.message || restoreError}`);
+                    }
+                } else {
+                    // Fresh install: nothing older to restore.
+                    snapshotState = 'done';
+                }
+                throw fileError;
+            }
         });
     } finally {
-        preImportSnapshotKey = null;
+        if (snapshotState !== 'kept') preImportSnapshotKey = null;
     }
 
     writeFileSync(migrationMarkerPath, new Date().toISOString(), 'utf-8');
@@ -7025,6 +7207,17 @@ async function replaceWithHexImport(dbValue, writeRows) {
 async function importHexEntries(entries) {
     const filtered = entries.filter((e) => !e.key.startsWith('config/'));
     if (filtered.length === 0) return { imported: 0 };
+    // Two ZIP subdirectories can decode to the same normalized key (e.g. hex
+    // file names differing only in case). Reject duplicates BEFORE any write:
+    // the bytes validated for the database must be the exact bytes installed,
+    // or a later corrupt entry silently overwrites the validated database.
+    const seenKeys = new Set();
+    for (const entry of filtered) {
+        if (seenKeys.has(entry.key)) {
+            throw new Error(`Duplicate normalized key in save folder: ${entry.key}`);
+        }
+        seenKeys.add(entry.key);
+    }
     const dbEntry = filtered.find((e) => e.key === DB_BLOB_KEY);
     if (!dbEntry) throw new Error('Data does not contain database/database.bin');
 
@@ -7044,6 +7237,19 @@ async function importHexFilesFromDir(dirPath) {
 
     const dbHexFile = hexFiles.find((f) => Buffer.from(f, 'hex').toString('utf-8') === DB_BLOB_KEY);
     if (!dbHexFile) throw new Error('Save folder does not contain database/database.bin');
+    // Same duplicate-key guard as importHexEntries: two hex file names can
+    // decode to one normalized key; the last writer would otherwise install
+    // unvalidated bytes over the validated database.
+    const seenKeys = new Set();
+    for (const hexFile of hexFiles) {
+        let key;
+        try { key = Buffer.from(hexFile, 'hex').toString('utf-8'); } catch { continue; }
+        if (key.startsWith('config/')) continue;
+        if (seenKeys.has(key)) {
+            throw new Error(`Duplicate normalized key in save folder: ${key}`);
+        }
+        seenKeys.add(key);
+    }
     const dbValue = readFileSync(path.join(dirPath, dbHexFile));
 
     // Stream one hex file at a time inside the transaction instead of buffering
@@ -8009,6 +8215,18 @@ async function writeArchiveRow(db, chaId, { acceptLostChats = false } = {}) {
         return { ok: false, status: 500, error: `Archive verification failed: ${err?.message || err}`, code: 'ARCHIVE_VERIFY_FAILED' };
     }
     const { chats: fullChats, ...card } = full;
+    // Scan with fail-closed cold storage: a cold body that is unavailable
+    // while the row is written must not stamp its (possibly empty) counts as
+    // a complete version-3 index — /api/inlays/references then rescans the
+    // row once the body returns, and an incomplete scan stays retryable.
+    const inlayCounts = Object.create(null);
+    let inlayRefsComplete = true;
+    try {
+        addInlayRefCounts(inlayCounts, fullChats, { failOnMissingCold: true });
+    } catch (err) {
+        inlayRefsComplete = false;
+        logger.warn(`[Inlay] archive ${archiveRowId(chaId, archivedAt)} scanned without all chat bodies: ${err?.message || err}`);
+    }
     const meta = {
         v: ARCHIVE_FORMAT_VERSION,
         chaId,
@@ -8024,8 +8242,8 @@ async function writeArchiveRow(db, chaId, { acceptLostChats = false } = {}) {
         // about which fields hold asset references.
         assetRefs: Array.from(buildUncleanableSet({ characters: [full] })),
         // Inlay references of the archived chats, for /api/inlays/references.
-        inlayRefs: (() => { const counts = Object.create(null); addInlayRefCounts(counts, fullChats); return counts; })(),
-        inlayRefsVersion: INLAY_REFS_VERSION,
+        inlayRefs: inlayCounts,
+        inlayRefsVersion: inlayRefsComplete ? INLAY_REFS_VERSION : INLAY_REFS_VERSION - 1,
     };
     kvSet(archiveMetaKey(chaId, archivedAt), Buffer.from(JSON.stringify(meta), 'utf-8'));
     logger.info(`[Archive] deactivated ${chaId}@${archivedAt} (${encoded.length} bytes, ${meta.chatCount} chats, ${meta.assetRefs.length} asset refs)`);
@@ -9245,46 +9463,9 @@ app.post('/api/db/snapshots/restore', async (req, res, next) => {
             // A delete may have run while this waited in the queue. Copying a
             // missing snapshot is a silent no-op that would still wipe the
             // live plugin storage below, so stop here instead.
-            if (kvSize(key) === null) {
+            if (!await applySnapshotToLiveDb(key)) {
                 snapshotMissing = true;
                 return;
-            }
-            // Blob and plugin rows come back together: the live plugin set is
-            // replaced by exactly the snapshot's (empty for a pre-split
-            // snapshot, whose data the decode below re-splits from the blob).
-            sqliteDb.transaction(() => {
-                kvCopyValue(key, DB_BLOB_KEY);
-                pluginStorage.restoreFrom(snapshotPluginId(key));
-                assetManifestStore.clearAll();
-            })();
-            // The flush above may have left one snapshot over the limits
-            // while the restored one was protected.
-            trimSnapshotsToLimits();
-            invalidateDbCache();
-            sessionLock.revokeAll();
-            // Snapshot may pre-date the remote-block migration. Clear the marker
-            // so migrateRemoteBlocksIfNeeded re-evaluates against the restored
-            // bytes instead of skipping based on the prior post-migration state.
-            kvDel(REMOTE_MIGRATION_MARKER_KEY);
-            // Pre-warm chat store from the just-restored blob so subsequent
-            // /api/read fetches and patch-sync baselines see the new data.
-            // Use decodeDatabaseWithPersistentChatIds so it runs the migration
-            // (now unmarked) and refreshes stale raw if the snapshot was a
-            // REMOTE-block format.
-            try {
-                const raw = kvGet(DB_BLOB_KEY);
-                if (raw) {
-                    const dbObj = await decodeDatabaseWithPersistentChatIds(raw, {
-                        createBackup: false,
-                    });
-                    await initChatStoreFromDisk(dbObj);
-                    // Migration may have rewritten database.bin — etag must
-                    // reflect the post-migration bytes the next /api/read sends.
-                    const finalRaw = kvGet(DB_BLOB_KEY);
-                    if (finalRaw) dbEtag = computeBufferEtag(Buffer.from(finalRaw));
-                }
-            } catch (e) {
-                logger.warn('[Snapshot restore] post-restore decode failed:', e?.message || e);
             }
         });
         if (snapshotMissing) {
