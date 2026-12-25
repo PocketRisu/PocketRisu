@@ -1780,11 +1780,12 @@ export async function saveDb() {
                 requeueTrackedChanges(toSave)
                 if (error instanceof SaveRejectedError) {
                     // Deterministic rejection: stop retrying immediately until
-                    // the next user edit (leaving changed=true would spin forever).
+                    // the next user edit, while keeping edits made during the
+                    // rejected attempt queued to save.
                     console.error(error)
                     alertError(error)
                     savetrys = 0
-                    changed = false
+                    changed = !gotChannel && editSeq > editSeqAtStart
                     return
                 }
                 if (gotChannel) {
