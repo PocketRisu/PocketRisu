@@ -2236,8 +2236,17 @@ async function rollbackInlaySwap({ stagingDir, backupInlayDir, backupReady = tru
                 logger.warn(`[Import] restored inlay directory by copy, but could not remove backup at ${backupInlayDir}: ${rmError?.message || rmError}`);
             });
         } catch (copyError) {
+            const preservedPath = `${backupInlayDir}.unrecovered-${Date.now()}-${process.pid}`;
+            let finalBackupPath = backupInlayDir;
+            try {
+                await fs.rename(backupInlayDir, preservedPath);
+                finalBackupPath = preservedPath;
+            } catch {
+                // Keep backupInlayDir in place if moving it aside fails;
+                // replaceWithHexImport refuses to overwrite an existing backup.
+            }
             logger.error(
-                `[Import] could not restore the old inlay directory (rename: ${renameError?.message || renameError}; copy: ${copyError?.message || copyError}); backup preserved at ${backupInlayDir}`
+                `[Import] could not restore the old inlay directory (rename: ${renameError?.message || renameError}; copy: ${copyError?.message || copyError}); backup preserved at ${finalBackupPath}`
             );
         }
     }
@@ -7158,6 +7167,11 @@ async function replaceWithHexImport(dbValue, writeRows, inlaySource = []) {
     try {
         await queueStorageOperation(async () => {
             await flushPendingDb();
+            if (existsSync(backupInlayDir)) {
+                throw new Error(
+                    `Previous inlay backup exists at ${backupInlayDir}; recover or remove it before retrying import`
+                );
+            }
             preImportSnapshotKey = createBackupAndRotate({ force: true }) ?? null;
 
             // Phase 1: stage, validate, and swap incoming inlays BEFORE
@@ -7169,7 +7183,6 @@ async function replaceWithHexImport(dbValue, writeRows, inlaySource = []) {
             let swappedInlays = false;
             try {
                 await fs.rm(stagingDir, { recursive: true, force: true });
-                await fs.rm(backupInlayDir, { recursive: true, force: true });
                 await fs.mkdir(stagingDir, { recursive: true });
                 stagedIds = await stageInlaysForImport(stagingDir, inlaySource);
 

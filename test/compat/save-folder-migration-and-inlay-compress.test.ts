@@ -703,8 +703,9 @@ describe('save-folder import rolls back database and files on inlay directory EB
     expect(await readKvOrNull(client, 'assets/new-asset.png')).toBeNull()
     expect(await readKvOrNull(client, 'coldstorage/new-cold')).toBeNull()
 
-    // 2. When rollback fs.cp ALSO fails, backupInlayDir must be preserved so
-    // the operator can recover manually, and SQLite remains untouched.
+    // 2. When rollback fs.cp ALSO fails, the backup must be preserved at a
+    // unique unrecovered path so the operator can recover manually, and SQLite
+    // remains untouched.
     await writeFile(path.join(srv.cwd, 'fail-inlay-cp-ebusy'), '1', 'utf-8')
     const res2 = await client.fetch('/api/migrate/save-folder/upload', {
       method: 'POST',
@@ -712,11 +713,58 @@ describe('save-folder import rolls back database and files on inlay directory EB
       body: new Uint8Array(incoming),
     })
     expect(res2.status).toBe(400)
-    expect(existsSync(backupDir)).toBe(true)
-    expect(await readFile(path.join(backupDir, 'old-inlay.png'), 'utf-8')).toBe('OLD-INLAY-BYTES')
+    const saveEntries = await readdir(path.join(srv.cwd, 'save'))
+    const unrecoveredName = saveEntries.find((name) => /^inlays_import_backup\.unrecovered-\d+-\d+$/.test(name))
+    expect(unrecoveredName).toBeDefined()
+    const unrecoveredDir = path.join(srv.cwd, 'save', unrecoveredName!)
+    expect(await readFile(path.join(unrecoveredDir, 'old-inlay.png'), 'utf-8')).toBe('OLD-INLAY-BYTES')
+    expect(existsSync(backupDir)).toBe(false)
     expect(await readDbChaIds(client)).toEqual(['before'])
     expect(await readKvOrNull(client, 'assets/old-asset.png')).toBe('OLD-ASSET-BYTES')
     expect(await readKvOrNull(client, 'coldstorage/old-cold')).toBe('OLD-COLD-BYTES')
+  })
+
+  test('refuses retry when a prior unrecovered inlays_import_backup exists and leaves it untouched', async () => {
+    const srv = await spawnServer()
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+
+    const baseline = encodeBackup([
+      { name: 'database.risudat', data: dbWithCharacters([{ chaId: 'before', tag: 'BEFORE-DB' }]) },
+      { name: 'inlay/old-inlay', data: inlayRecord('old-inlay', 'OLD-INLAY-BYTES') },
+    ])
+    expect((await client.importBackup(baseline)).ok).toBe(true)
+    await writeKv(client, 'assets/old-asset.png', 'OLD-ASSET-BYTES')
+    await writeKv(client, 'coldstorage/old-cold', 'OLD-COLD-BYTES')
+
+    const backupDir = path.join(srv.cwd, 'save', 'inlays_import_backup')
+    await mkdir(backupDir, { recursive: true })
+    await writeFile(path.join(backupDir, 'saved-backup-inlay.png'), 'UNRECOVERED-BACKUP-BYTES', 'utf-8')
+
+    const incoming = Buffer.from(fflate.zipSync({
+      [DB_KEY_HEX]: new Uint8Array(dbWithCharacters([{ chaId: 'after', tag: 'AFTER-DB' }])),
+      [Buffer.from('assets/new-asset.png', 'utf-8').toString('hex')]: new Uint8Array(Buffer.from('NEW-ASSET-BYTES')),
+      [Buffer.from('coldstorage/new-cold', 'utf-8').toString('hex')]: new Uint8Array(Buffer.from('NEW-COLD-BYTES')),
+      [Buffer.from('inlay/fresh', 'utf-8').toString('hex')]: new Uint8Array(inlayRecord('fresh', 'FRESH-INLAY-BYTES')),
+    }))
+
+    const res = await client.fetch('/api/migrate/save-folder/upload', {
+      method: 'POST',
+      headers: { 'content-type': 'application/zip' },
+      body: new Uint8Array(incoming),
+    })
+    expect(res.status).toBe(400)
+    const error = ((await res.json()) as { error?: string }).error ?? ''
+    expect(error).toContain(backupDir)
+
+    expect(await readFile(path.join(backupDir, 'saved-backup-inlay.png'), 'utf-8')).toBe('UNRECOVERED-BACKUP-BYTES')
+    expect(await readFile(path.join(srv.cwd, 'save', 'inlays', 'old-inlay.png'), 'utf-8')).toBe('OLD-INLAY-BYTES')
+    expect(existsSync(path.join(srv.cwd, 'save', 'inlays', 'fresh.png'))).toBe(false)
+    expect(await readDbChaIds(client)).toEqual(['before'])
+    expect(await readKvOrNull(client, 'assets/old-asset.png')).toBe('OLD-ASSET-BYTES')
+    expect(await readKvOrNull(client, 'coldstorage/old-cold')).toBe('OLD-COLD-BYTES')
+    expect(await readKvOrNull(client, 'assets/new-asset.png')).toBeNull()
+    expect(await readKvOrNull(client, 'coldstorage/new-cold')).toBeNull()
   })
 })
 
