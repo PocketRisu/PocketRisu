@@ -3104,13 +3104,13 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
     // a rejection later in the stream (duplicate entry, the encryption marker
     // upstream writes after every asset, a truncated upload, an undecodable
     // database) and left the old database without its images and cold items.
-    // Rows the import creates are removed again when it fails (createdKeys).
-    // Incoming rows overwrite same-named old rows on the way in and stay;
-    // asset names are content hashes and cold ids are UUIDs, so those carry
-    // the same data.
+    // Incoming KV rows are staged in a separate SQLite table once a batch
+    // flushes and are copied into `kv` only in the final transaction after
+    // database.risudat is received and validated. A failed or interrupted
+    // import therefore leaves both the old database and every existing row
+    // (including overwritten assets and cold items) untouched.
     const REPLACED_PREFIXES = ['assets/', 'inlay/', 'inlay_thumb/', 'inlay_meta/', 'inlay_info/', 'coldstorage/', 'drafts/', 'remotes/'];
     const importedKeys = new Set();
-    const createdKeys = new Set();
 
     const stagingDir = path.join(savePath, 'inlays_import_staging');
     const backupInlayDir = path.join(savePath, 'inlays_import_backup');
@@ -3166,9 +3166,42 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
     preImportSnapshotKey = createBackupAndRotate({ force: true }) ?? null;
 
     // Never hold an open SQLite BEGIN across `for await` or drop synchronous
-    // mode: buffer incoming KV writes and commit them in synchronous batches so
-    // concurrent requests cannot be swallowed into an uncommitted transaction.
+    // mode, and never write unvalidated entries into the live `kv` table.
+    // Small imports stay in `pendingKvBatch` (<= 16 MiB) and write straight
+    // to `kv` in the final transaction; larger imports spill batches into a
+    // dedicated staging table so memory stays bounded while live `kv` remains
+    // untouched until database.risudat is received and validated.
     const BATCH_BYTES_LIMIT = 16 * 1024 * 1024;
+    const STAGING_TABLE = 'backup_import_kv_staging';
+    let stagingTableUsed = false;
+    let insertStagingStmt = null;
+    const dropStagingTable = () => {
+        insertStagingStmt = null;
+        try {
+            sqliteDb.exec(`DROP TABLE IF EXISTS ${STAGING_TABLE}`);
+        } catch (cleanupError) {
+            logger.warn(`[Backup Import] Could not drop staging table ${STAGING_TABLE}:`, cleanupError);
+        }
+        stagingTableUsed = false;
+    };
+    const ensureStagingTable = () => {
+        if (stagingTableUsed) return;
+        sqliteDb.exec(`
+            DROP TABLE IF EXISTS ${STAGING_TABLE};
+            CREATE TABLE ${STAGING_TABLE} (
+                key        TEXT    PRIMARY KEY,
+                value      BLOB    NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+        `);
+        insertStagingStmt = sqliteDb.prepare(
+            `INSERT OR REPLACE INTO ${STAGING_TABLE} (key, value, updated_at) VALUES (?, ?, ?)`
+        );
+        stagingTableUsed = true;
+    };
+    // Clear any leftover staging table from a previously interrupted import.
+    dropStagingTable();
+
     let pendingKvBatch = [];
     let pendingKvBatchBytes = 0;
     const applyPendingKvBatch = () => {
@@ -3177,14 +3210,23 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
         pendingKvBatch = [];
         pendingKvBatchBytes = 0;
         for (const item of batch) {
-            if (kvGetUpdatedAt(item.key) === null) createdKeys.add(item.key);
             kvSet(item.key, item.value);
             importedKeys.add(item.key);
         }
     };
     const flushKvBatch = () => {
         if (pendingKvBatch.length === 0) return;
-        sqliteDb.transaction(applyPendingKvBatch)();
+        const batch = pendingKvBatch;
+        pendingKvBatch = [];
+        pendingKvBatchBytes = 0;
+        sqliteDb.transaction(() => {
+            ensureStagingTable();
+            const now = Date.now();
+            for (const item of batch) {
+                insertStagingStmt.run(item.key, item.value, now);
+                importedKeys.add(item.key);
+            }
+        })();
     };
 
     try {
@@ -3361,16 +3403,22 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
         }
         await queueStorageOperation(async () => {
             sqliteDb.transaction(() => {
+                // Apply earlier staged batches first so later entries in the
+                // tail batch win on duplicate normalized storage keys.
+                if (stagingTableUsed) {
+                    sqliteDb.exec(
+                        `INSERT OR REPLACE INTO kv (key, value, updated_at) SELECT key, value, updated_at FROM ${STAGING_TABLE}`
+                    );
+                }
                 applyPendingKvBatch();
                 kvSet('database/database.bin', pendingDatabase);
                 // Backup = full replace, same as assets/. The .bin carries plugin
                 // storage inside database.risudat (export reassembles it there, never
                 // as kv entries), so decodeDatabaseWithPersistentChatIds below
                 // re-splits it. Cleared only in the FINAL transaction, after the
-                // stream validated: entries are committed in BATCH_SIZE batches, so a
-                // delete in the first batch would survive a later truncation failure
-                // and leave the old database.bin with its plugin rows gone. Dropping
-                // the marker with the prefix makes the re-split a first migration
+                // stream validated, so a failed or truncated import leaves the old
+                // database and all of its existing rows untouched. Dropping the
+                // marker with the prefix makes the re-split a first migration
                 // (DB-wins), which is what a full replace means.
                 kvDelPrefix(pluginStorage.PREFIX);
                 for (const prefix of REPLACED_PREFIXES) {
@@ -3382,20 +3430,16 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
                 clearEntities();
                 assetManifestStore.clearAll();
             })();
+            if (stagingTableUsed) {
+                dropStagingTable();
+            }
             // The new database is committed: drop what describes the old one now.
             invalidateDbCache();
             sessionLock.revokeAll();
         });
     } catch (error) {
-        // Earlier batches are committed already: take back the rows they added.
-        if (createdKeys.size > 0) {
-            try {
-                sqliteDb.transaction(() => {
-                    for (const key of createdKeys) kvDel(key);
-                })();
-            } catch (cleanupError) {
-                logger.error(`[Backup Import] Could not remove ${createdKeys.size} row(s) of the failed import:`, cleanupError);
-            }
+        if (stagingTableUsed) {
+            dropStagingTable();
         }
         await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
         await fs.rm(backupInlayDir, { recursive: true, force: true }).catch(() => {});
