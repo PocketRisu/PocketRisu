@@ -205,7 +205,8 @@ function validateExtractedRoot(extractedRoot) {
 }
 
 function restoreBackupIntoRoot(backupDir, overwrite = true) {
-    if (!fs.existsSync(backupDir)) return;
+    const failed = [];
+    if (!fs.existsSync(backupDir)) return { ok: true, failed };
     for (const entry of fs.readdirSync(backupDir)) {
         const src = path.join(backupDir, entry);
         const dest = path.join(ROOT, entry);
@@ -215,9 +216,43 @@ function restoreBackupIntoRoot(backupDir, overwrite = true) {
             }
             if (!fs.existsSync(dest)) {
                 fs.renameSync(src, dest);
+            } else if (overwrite) {
+                throw new Error(`Destination still exists: ${dest}`);
             }
-        } catch { /* best effort */ }
+        } catch (err) {
+            failed.push({ entry, error: err && err.message ? err.message : String(err) });
+        }
     }
+    return { ok: failed.length === 0, failed };
+}
+
+function findMissingLiveFiles(backupDir) {
+    const missing = [];
+    const checkEntry = (relPath) => {
+        if (fs.existsSync(path.join(backupDir, relPath)) && !fs.existsSync(path.join(ROOT, relPath))) {
+            missing.push(relPath);
+        }
+    };
+    for (const entry of REQUIRED_ENTRIES) {
+        checkEntry(entry);
+    }
+    if (isWin) {
+        for (const entry of REQUIRED_WIN_ENTRIES) {
+            checkEntry(entry);
+        }
+    }
+    for (const file of REQUIRED_DIST_FILES) {
+        checkEntry(path.join('dist', file));
+    }
+    checkEntry(path.join('server', 'node', 'server.cjs'));
+    const backupSslDir = path.join(backupDir, 'server', 'node', 'ssl', 'certificate');
+    const liveSslDir = path.join(ROOT, 'server', 'node', 'ssl', 'certificate');
+    for (const relFile of listFilesRecursive(backupSslDir)) {
+        if (!fs.existsSync(path.join(liveSslDir, relFile))) {
+            missing.push(path.join('server', 'node', 'ssl', 'certificate', relFile));
+        }
+    }
+    return missing;
 }
 
 function listFilesRecursive(dir, baseDir = dir, files = []) {
@@ -288,10 +323,27 @@ async function main() {
         const prevBackup = path.join(tmpDir, 'backup');
         // Mirror server.cjs: only restore when the in-progress marker is still
         // present, because a leftover locked backup/PocketRisu.exe can survive
-        // cleanup after a successful Windows update.
-        if (fs.existsSync(inProgressMarker) && fs.existsSync(prevBackup)) {
-            log('Restoring files from previous interrupted update...');
-            restoreBackupIntoRoot(prevBackup, true);
+        // cleanup after a successful Windows update. Without a marker, preserve
+        // the backup whenever required live files or backup certs are missing.
+        if (fs.existsSync(prevBackup)) {
+            if (fs.existsSync(inProgressMarker)) {
+                log('Restoring files from previous interrupted update...');
+                const restoreResult = restoreBackupIntoRoot(prevBackup, true);
+                if (!restoreResult.ok) {
+                    const details = restoreResult.failed.map(f => `${f.entry}: ${f.error}`).join('; ');
+                    error(`Failed to restore files from previous interrupted update (${details}). Backup preserved at: ${prevBackup}`);
+                }
+            } else {
+                let missing = [];
+                try {
+                    missing = findMissingLiveFiles(prevBackup);
+                } catch (err) {
+                    error(`Could not inspect previous update backup (${err.message}). Backup preserved at: ${prevBackup}`);
+                }
+                if (missing.length > 0) {
+                    error(`Previous update backup has no in-progress marker, but required live files are missing (${missing.join(', ')}). Backup preserved at: ${prevBackup}`);
+                }
+            }
         }
         try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* locked leftovers tolerated */ }
     }
@@ -384,7 +436,11 @@ async function main() {
         } catch (e) {
             log(`Error backing up ${entry}: ${e.message}`);
             log('Restoring files already moved to backup...');
-            restoreBackupIntoRoot(backupDir, true);
+            const restoreResult = restoreBackupIntoRoot(backupDir, true);
+            if (!restoreResult.ok) {
+                const details = restoreResult.failed.map(f => `${f.entry}: ${f.error}`).join('; ');
+                process.stderr.write(`[ERROR] Failed to restore some files (${details}). Backup preserved at: ${backupDir}\n`);
+            }
             error(isWin
                 ? 'Update failed because some files are in use. Close the running PocketRisu window/console first, then run update.bat again.'
                 : 'Update failed because some files are in use. Stop the running server first, then try again.');
@@ -427,7 +483,11 @@ async function main() {
         // Restore from backup on failure
         log(`Error moving files: ${e.message}`);
         log('Restoring from backup...');
-        restoreBackupIntoRoot(backupDir, true);
+        const restoreResult = restoreBackupIntoRoot(backupDir, true);
+        if (!restoreResult.ok) {
+            const details = restoreResult.failed.map(f => `${f.entry}: ${f.error}`).join('; ');
+            process.stderr.write(`[ERROR] Failed to restore some files (${details}). Backup preserved at: ${backupDir}\n`);
+        }
         error('Update failed, previous version restored. Please try again.');
     }
 
@@ -445,7 +505,6 @@ async function main() {
     // Record what this release shipped, so the next update knows which entries
     // are app-managed and can leave everything else (user files) alone.
     fs.writeFileSync(path.join(ROOT, MANIFEST_NAME), newEntries.join('\n') + '\n');
-    try { fs.rmSync(inProgressMarker, { force: true }); } catch { /* noop */ }
 
     // Phase 4 (Windows): stage bin/ update for update.bat post-step
     if (isWin) {
@@ -466,6 +525,7 @@ async function main() {
 
     // Write version marker after all file replacement is truly complete.
     // On Windows, update.bat finalizes this after bin/ replacement succeeds.
+    // Keep .update-tmp/in-progress (and backup/) until finalization finishes.
     if (isWin) {
         fs.writeFileSync(path.join(tmpDir, 'latest-version'), latest);
         log('Staged version marker update for post-step finalize.');
@@ -473,10 +533,12 @@ async function main() {
         fs.writeFileSync(path.join(ROOT, '.installed-version'), latest);
     }
 
-    // Cleanup
+    // Cleanup — on Windows, update.bat clears in-progress and .update-tmp
+    // after bin/ replacement and .installed-version copy succeed.
     if (isWin) {
-        log('Leaving .update-tmp for update.bat post-step cleanup.');
+        log('Leaving .update-tmp (including in-progress marker) for update.bat post-step cleanup.');
     } else {
+        try { fs.rmSync(inProgressMarker, { force: true }); } catch { /* noop */ }
         try { fs.rmSync(tmpDir, { recursive: true, force: true }); }
         catch { log('Warning: could not remove .update-tmp, you can delete it manually.'); }
     }
