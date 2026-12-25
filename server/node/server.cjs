@@ -7595,13 +7595,16 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
         }
 
         const unzippedEntries = new Map();
+        const seenEntryNames = new Set();
+        const seenNormalizedKeys = new Set();
         let estimatedUnzipped = 0;
         let actualUnzipped = 0;
         let zipTooLarge = false;
         let zipError = null;
+        let zipDuplicateError = null;
 
         const unzipper = new fflate.Unzip((file) => {
-            if (zipTooLarge || zipError) return;
+            if (zipTooLarge || zipError || zipDuplicateError) return;
             const origSize = Number.isFinite(file.originalSize) ? file.originalSize : 0;
             const storedSize = file.compression === 0 && Number.isFinite(file.size) ? file.size : 0;
             const declaredSize = Math.max(origSize, storedSize);
@@ -7616,11 +7619,34 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
 
             const basename = path.basename(file.name);
             const isHexEntry = hexRegex.test(basename);
+            let normalizedKey = null;
+            if (isHexEntry) {
+                try {
+                    normalizedKey = Buffer.from(basename, 'hex').toString('utf-8');
+                } catch { /* invalid hex filename */ }
+            }
+            if (normalizedKey && !normalizedKey.startsWith('config/')) {
+                if (seenNormalizedKeys.has(normalizedKey)) {
+                    zipDuplicateError = `Duplicate normalized key in save folder: ${normalizedKey}`;
+                    unzippedEntries.clear();
+                    return;
+                }
+                seenNormalizedKeys.add(normalizedKey);
+            }
+            if (!file.name.endsWith('/')) {
+                if (seenEntryNames.has(file.name)) {
+                    zipDuplicateError = `Duplicate entry in zip file: ${file.name}`;
+                    unzippedEntries.clear();
+                    return;
+                }
+                seenEntryNames.add(file.name);
+            }
+
             const fileChunks = isHexEntry ? [] : null;
             let fileBytes = 0;
 
             file.ondata = (err, data, final) => {
-                if (zipTooLarge || zipError) return;
+                if (zipTooLarge || zipError || zipDuplicateError) return;
                 if (err) {
                     zipError = err;
                     return;
@@ -7642,6 +7668,11 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
                     }
                 }
                 if (final && fileChunks && fileBytes > 0) {
+                    if (unzippedEntries.has(file.name)) {
+                        zipDuplicateError = zipDuplicateError || `Duplicate entry in zip file: ${file.name}`;
+                        unzippedEntries.clear();
+                        return;
+                    }
                     unzippedEntries.set(file.name, Buffer.concat(fileChunks, fileBytes));
                 }
             };
@@ -7658,13 +7689,17 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
             for (let offset = 0; offset < zipBytes.length; offset += unzipChunkBytes) {
                 const end = Math.min(offset + unzipChunkBytes, zipBytes.length);
                 unzipper.push(zipBytes.subarray(offset, end), end === zipBytes.length);
-                if (zipTooLarge || zipError) break;
+                if (zipTooLarge || zipError || zipDuplicateError) break;
             }
         } catch (err) {
-            if (!zipTooLarge) zipError = err;
+            if (!zipTooLarge && !zipDuplicateError) zipError = err;
         }
         if (zipTooLarge) {
             res.status(413).json({ error: `Uncompressed zip exceeds max allowed size (${maxUnzippedBytes} bytes)` });
+            return;
+        }
+        if (zipDuplicateError) {
+            res.status(400).json({ error: zipDuplicateError });
             return;
         }
         if (zipError) {

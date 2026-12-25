@@ -768,7 +768,115 @@ describe('save-folder import rolls back database and files on inlay directory EB
   })
 })
 
+/**
+ * Build a valid DEFLATE ZIP from an explicit list of entries (allowing
+ * duplicate `name` values that object-based zipSync cannot emit).
+ */
+function buildZipWithEntries(entries: Array<{ name: string, data: Buffer }>): Buffer {
+  const localParts: Buffer[] = []
+  const cdParts: Buffer[] = []
+  let offset = 0
+
+  for (const { name, data } of entries) {
+    const deflated = zlib.deflateRawSync(data, { level: 6 })
+    const crc = zlib.crc32(data) >>> 0
+    const nameBuf = Buffer.from(name, 'utf-8')
+
+    const lfh = Buffer.alloc(30 + nameBuf.length, 0)
+    lfh.writeUInt32LE(0x04034b50, 0)
+    lfh.writeUInt16LE(20, 4)
+    lfh.writeUInt16LE(0, 6)
+    lfh.writeUInt16LE(8, 8)
+    lfh.writeUInt32LE(crc, 14)
+    lfh.writeUInt32LE(deflated.length, 18)
+    lfh.writeUInt32LE(data.length, 22)
+    lfh.writeUInt16LE(nameBuf.length, 26)
+    nameBuf.copy(lfh, 30)
+    localParts.push(lfh, deflated)
+
+    const cdfh = Buffer.alloc(46 + nameBuf.length, 0)
+    cdfh.writeUInt32LE(0x02014b50, 0)
+    cdfh.writeUInt16LE(20, 4)
+    cdfh.writeUInt16LE(20, 6)
+    cdfh.writeUInt16LE(0, 8)
+    cdfh.writeUInt16LE(8, 10)
+    cdfh.writeUInt32LE(crc, 16)
+    cdfh.writeUInt32LE(deflated.length, 20)
+    cdfh.writeUInt32LE(data.length, 24)
+    cdfh.writeUInt16LE(nameBuf.length, 28)
+    cdfh.writeUInt32LE(offset, 42)
+    nameBuf.copy(cdfh, 46)
+    cdParts.push(cdfh)
+
+    offset += lfh.length + deflated.length
+  }
+
+  const cdBuf = Buffer.concat(cdParts)
+  const eocd = Buffer.alloc(22, 0)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(entries.length, 8)
+  eocd.writeUInt16LE(entries.length, 10)
+  eocd.writeUInt32LE(cdBuf.length, 12)
+  eocd.writeUInt32LE(offset, 16)
+
+  return Buffer.concat([...localParts, cdBuf, eocd])
+}
+
 describe('duplicate normalized database keys are rejected before any write', () => {
+  test('two ZIP entries with the exact same file.name are rejected in Unzip with zero writes', async () => {
+    const srv = await spawnServer()
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+    expect((await client.importBackup(encodeBackup([
+      { name: 'database.risudat', data: dbWithCharacters([{ chaId: 'base', tag: 'BASE' }]) },
+      { name: 'inlay/old-inlay', data: inlayRecord('old-inlay', 'OLD-INLAY-BYTES') },
+    ]))).ok).toBe(true)
+    await writeKv(client, 'assets/old-asset.png', 'OLD-ASSET-BYTES')
+    await writeKv(client, 'coldstorage/old-cold', 'OLD-COLD-BYTES')
+
+    const validDb = dbWithCharacters([{ chaId: 'incoming', tag: 'INCOMING' }])
+    const corrupt = Buffer.from('this is not a risu database')
+    const extraEntries = [
+      { name: `save/${Buffer.from('assets/new-asset.png', 'utf-8').toString('hex')}`, data: Buffer.from('NEW-ASSET-BYTES') },
+      { name: `save/${Buffer.from('coldstorage/new-cold', 'utf-8').toString('hex')}`, data: Buffer.from('NEW-COLD-BYTES') },
+      { name: `save/${Buffer.from('inlay/fresh', 'utf-8').toString('hex')}`, data: inlayRecord('fresh', 'FRESH-INLAY-BYTES') },
+    ]
+    const cases = [
+      // VALID then CORRUPT
+      buildZipWithEntries([
+        { name: `save/${DB_KEY_HEX}`, data: validDb },
+        { name: `save/${DB_KEY_HEX}`, data: corrupt },
+        ...extraEntries,
+      ]),
+      // CORRUPT then VALID
+      buildZipWithEntries([
+        { name: `save/${DB_KEY_HEX}`, data: corrupt },
+        { name: `save/${DB_KEY_HEX}`, data: validDb },
+        ...extraEntries,
+      ]),
+    ]
+
+    const inlaysDir = path.join(srv.cwd, 'save', 'inlays')
+    for (const zip of cases) {
+      const res = await client.fetch('/api/migrate/save-folder/upload', {
+        method: 'POST',
+        headers: { 'content-type': 'application/zip' },
+        body: new Uint8Array(zip),
+      })
+      expect(res.status).toBe(400)
+      expect(((await res.json()) as { error?: string }).error).toMatch(/duplicate normalized key/i)
+
+      // Zero writes: database, assets/*, coldstorage/*, and inlays are untouched.
+      expect(await readDbChaIds(client)).toEqual(['base'])
+      expect(await readKvOrNull(client, 'assets/old-asset.png')).toBe('OLD-ASSET-BYTES')
+      expect(await readKvOrNull(client, 'coldstorage/old-cold')).toBe('OLD-COLD-BYTES')
+      expect(await readKvOrNull(client, 'assets/new-asset.png')).toBeNull()
+      expect(await readKvOrNull(client, 'coldstorage/new-cold')).toBeNull()
+      expect(await readFile(path.join(inlaysDir, 'old-inlay.png'), 'utf-8')).toBe('OLD-INLAY-BYTES')
+      expect(existsSync(path.join(inlaysDir, 'fresh.png'))).toBe(false)
+    }
+  })
+
   test('two ZIP entries decoding to the same key are rejected with zero writes', async () => {
     const srv = await spawnServer()
     servers.push(srv)
