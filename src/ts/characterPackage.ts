@@ -731,6 +731,12 @@ export async function importCharacterPackage(picked?: File): Promise<void> {
 
 export async function importPackageToCharacter(charIndex: number): Promise<void> {
     try {
+        const targetCharId = getDatabase().characters[charIndex]?.chaId
+        if (!targetCharId) {
+            alertError('Character not found')
+            return
+        }
+
         const file = await selectSingleFile(['zip'])
         if (!file) return
 
@@ -738,8 +744,7 @@ export async function importPackageToCharacter(charIndex: number): Promise<void>
         if (!parsed) return
         const { unzipped, manifest } = parsed
 
-        const db = getDatabase()
-        const targetChar = db.characters[charIndex] as character
+        const targetChar = getDatabase().characters.find((c) => c?.chaId === targetCharId) as character | undefined
         if (!targetChar) {
             alertError('Character not found')
             return
@@ -755,6 +760,11 @@ export async function importPackageToCharacter(charIndex: number): Promise<void>
         const summary = buildImportSummary(manifest)
         const confirmed = await alertConfirm(summary)
         if (!confirmed) return
+
+        if (!getDatabase().characters.some((c) => c?.chaId === targetCharId)) {
+            alertError('Character not found')
+            return
+        }
 
         const progressLabel = language.characterPackageImportToChar
         const importTotalSteps =
@@ -775,7 +785,6 @@ export async function importPackageToCharacter(charIndex: number): Promise<void>
             })
         }
 
-        const targetCharId = targetChar.chaId
         const personaIdMap = await importPersonas(manifest, unzipped, importProgress)
         const liveChar = getDatabase().characters.find((c) => c?.chaId === targetCharId) as character | undefined
         if (!liveChar) {

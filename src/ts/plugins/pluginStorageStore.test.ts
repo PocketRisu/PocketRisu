@@ -184,6 +184,28 @@ describe('write-through', () => {
         expect(await store.getItem('u')).toBeNull()
     })
 
+    test('setItem preserves existing value on unserializable inputs', async () => {
+        seed('keep', { ok: true })
+        await store.init()
+        expect(await store.getItem('keep')).toEqual({ ok: true })
+        calls.length = 0
+
+        const badInputs: any[] = [
+            { toJSON: () => undefined },
+            () => 'fn',
+            Symbol('sym'),
+            { toJSON() { throw new Error('boom') } },
+        ]
+        for (const bad of badInputs) {
+            await expect(store.setItem('keep', bad)).rejects.toThrow()
+        }
+
+        expect(calls.filter((c) => c.startsWith('remove:') || c.startsWith('set:'))).toHaveLength(0)
+        expect(store.keys()).toEqual(['keep'])
+        expect(JSON.parse(new TextDecoder().decode(kv.get(store.kvKeyFor('keep'))!))).toEqual({ ok: true })
+        expect(await store.getItem('keep')).toEqual({ ok: true })
+    })
+
     // C2: async writes for one key are serialized too.
     test('rapid async setItem for one key lands in call order', async () => {
         await store.init()
@@ -451,6 +473,28 @@ describe('preloadAll + sync ops (V2 mode)', () => {
         expect(store.getItemSync('u')).toBeNull()
         expect(store.keys()).toEqual([])
         await vi.waitFor(() => expect(kv.has(store.kvKeyFor('u'))).toBe(false))
+    })
+
+    test('setItemSync preserves existing value on unserializable inputs', async () => {
+        seed('keep', { ok: true })
+        await store.preloadAll()
+        calls.length = 0
+
+        const badInputs: any[] = [
+            { toJSON: () => undefined },
+            () => 'fn',
+            Symbol('sym'),
+            { toJSON() { throw new Error('boom') } },
+        ]
+        for (const bad of badInputs) {
+            expect(() => store.setItemSync('keep', bad)).toThrow()
+        }
+
+        await new Promise((r) => setTimeout(r, 10))
+        expect(calls.filter((c) => c.startsWith('remove:') || c.startsWith('set:'))).toHaveLength(0)
+        expect(store.keys()).toEqual(['keep'])
+        expect(JSON.parse(new TextDecoder().decode(kv.get(store.kvKeyFor('keep'))!))).toEqual({ ok: true })
+        expect(store.getItemSync('keep')).toEqual({ ok: true })
     })
 
     test('setItemSync retries a failed server write', async () => {

@@ -359,7 +359,9 @@ export async function setItem(key: string, value: any): Promise<void> {
     if (value === undefined) return removeItem(key);
     await init();
     const json = JSON.stringify(value);
-    if (json === undefined) return removeItem(key);
+    if (json === undefined) {
+        throw new TypeError(`Cannot serialize plugin storage value for "${key}"`);
+    }
     const bytes = encoder.encode(json);
     const hash = contentHash(json);
     if (serverHasValue(key, hash)) {
@@ -542,7 +544,9 @@ function enqueueSync(key: string, op: PendingOp) {
 export function setItemSync(key: string, value: any): void {
     if (value === undefined) return removeItemSync(key);
     const json = JSON.stringify(value);
-    if (json === undefined) return removeItemSync(key);
+    if (json === undefined) {
+        throw new TypeError(`Cannot serialize plugin storage value for "${key}"`);
+    }
     const bytes = encoder.encode(json);
     const hash = contentHash(json);
     if (serverHasValue(key, hash)) {
