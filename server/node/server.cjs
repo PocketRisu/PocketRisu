@@ -2081,8 +2081,7 @@ async function listInlayFiles() {
         .filter((entry) => isSafeInlayId(entry.id));
 }
 
-async function readInlayLegacyInfo(id) {
-    const value = kvGet(`inlay_info/${id}`);
+function parseInlayLegacyInfo(id, value) {
     if (!value) return null;
     try {
         const parsed = JSON.parse(value.toString('utf-8'));
@@ -2096,6 +2095,10 @@ async function readInlayLegacyInfo(id) {
     } catch {
         return null;
     }
+}
+
+async function readInlayLegacyInfo(id) {
+    return parseInlayLegacyInfo(id, kvGet(`inlay_info/${id}`));
 }
 
 async function readInlayInfoPayload(id) {
@@ -2138,23 +2141,22 @@ function parseInlayKvRecord(value) {
     return { type, ext, buffer, parsed };
 }
 
-// Writes every inlay the committed database carries into `stagingDir` (file +
-// sidecar) WITHOUT touching the live inlay directory, then validates the
-// staged bytes. The save-folder import swaps directories only after this
-// returns, so any failure below can roll back database and files together.
-// Drops the `inlay/`, `inlay_thumb/` and `inlay_info/` rows as it stages:
-// a database rollback restores them from the pre-import snapshot.
-async function stageInlaysForImport(stagingDir) {
+// Writes incoming inlays directly from the import source into `stagingDir`
+// (file + sidecar) WITHOUT touching SQLite or the live inlay directory, then
+// validates every staged file. Returns the Set of staged inlay IDs so the
+// subsequent SQLite commit transaction drops only the rows that were staged.
+async function stageInlaysForImport(stagingDir, inlaySource = []) {
     const resolvedStaging = path.resolve(stagingDir) + path.sep;
-    const keys = kvList('inlay/');
     const staged = [];
-    for (const key of keys) {
-        const id = key.slice('inlay/'.length);
+    const stagedIds = new Set();
+    for (const entry of inlaySource) {
+        const id = entry.id;
         if (!isSafeInlayId(id)) continue;
-        const value = kvGet(key);
+        const value = entry.getValue();
         if (!value) continue;
         const { type, ext, buffer, parsed } = parseInlayKvRecord(value);
-        const legacy = await readInlayLegacyInfo(id);
+        const legacyValue = entry.getLegacyInfo ? entry.getLegacyInfo() : null;
+        const legacy = parseInlayLegacyInfo(id, legacyValue);
         const info = legacy || {
             ext,
             name: typeof parsed?.name === 'string' ? parsed.name : id,
@@ -2174,10 +2176,8 @@ async function stageInlaysForImport(stagingDir) {
             height: info.height,
             width: info.width,
         }));
-        kvDel(key);
-        kvDel(`inlay_thumb/${id}`);
-        kvDel(`inlay_info/${id}`);
         staged.push({ filePath, bytes: buffer.length });
+        stagedIds.add(id);
     }
     // Validate before the swap: every staged file exists with its exact bytes.
     for (const entry of staged) {
@@ -2186,22 +2186,60 @@ async function stageInlaysForImport(stagingDir) {
             throw new Error(`Staged inlay failed validation: ${entry.filePath}`);
         }
     }
-    return staged.length;
+    return stagedIds;
+}
+
+function isStagedInlayKey(key, stagedIds) {
+    if (!stagedIds || stagedIds.size === 0) return false;
+    if (key.startsWith('inlay/')) return stagedIds.has(key.slice('inlay/'.length));
+    if (key.startsWith('inlay_thumb/')) return stagedIds.has(key.slice('inlay_thumb/'.length));
+    if (key.startsWith('inlay_info/')) return stagedIds.has(key.slice('inlay_info/'.length));
+    return false;
+}
+
+function readFileIfPresent(fullPath) {
+    try {
+        const stat = require('fs').statSync(fullPath);
+        if (!stat.isFile()) return null;
+        return readFileSync(fullPath);
+    } catch {
+        return null;
+    }
 }
 
 // Undoes a partially applied inlay swap: drops the staged directory and puts
-// the parked old directory back. Best effort per step — a busy old directory
-// that cannot be removed keeps its files, which is exactly what a rollback
-// must preserve.
-async function rollbackInlaySwap({ stagingDir, backupInlayDir }) {
+// the parked old directory back. When persistent EBUSY leaves `inlayDir`
+// non-empty so rename fails with ENOTEMPTY/EEXIST/EPERM, falls back to
+// recursive copy with force to restore any partially deleted unlocked files,
+// removing `backupInlayDir` only once recovery succeeds.
+async function rollbackInlaySwap({ stagingDir, backupInlayDir, backupReady = true, swappedInlays = false }) {
     await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
-    if (existsSync(backupInlayDir)) {
-        if (existsSync(inlayDir)) {
+    if (!backupReady) {
+        // Backup copy failed before the old directory was cleared; keep
+        // inlayDir untouched unless a fresh swap already landed on an empty dir.
+        await fs.rm(backupInlayDir, { recursive: true, force: true }).catch(() => {});
+        if (swappedInlays) {
             await fs.rm(inlayDir, { recursive: true, force: true }).catch(() => {});
         }
-        await fs.rename(backupInlayDir, inlayDir).catch((error) => {
-            logger.error(`[Import] could not restore the old inlay directory: ${error?.message || error}`);
-        });
+        return;
+    }
+    if (!existsSync(backupInlayDir)) return;
+    if (existsSync(inlayDir)) {
+        await fs.rm(inlayDir, { recursive: true, force: true }).catch(() => {});
+    }
+    try {
+        await fs.rename(backupInlayDir, inlayDir);
+    } catch (renameError) {
+        try {
+            await fs.cp(backupInlayDir, inlayDir, { recursive: true, force: true });
+            await fs.rm(backupInlayDir, { recursive: true, force: true }).catch((rmError) => {
+                logger.warn(`[Import] restored inlay directory by copy, but could not remove backup at ${backupInlayDir}: ${rmError?.message || rmError}`);
+            });
+        } catch (copyError) {
+            logger.error(
+                `[Import] could not restore the old inlay directory (rename: ${renameError?.message || renameError}; copy: ${copyError?.message || copyError}); backup preserved at ${backupInlayDir}`
+            );
+        }
     }
 }
 
@@ -7112,44 +7150,28 @@ function clearExistingData() {
     assetManifestStore.clearAll();
 }
 
-async function replaceWithHexImport(dbValue, writeRows) {
+async function replaceWithHexImport(dbValue, writeRows, inlaySource = []) {
     await assertBackupDatabaseDecodable(dbValue);
     let imported = 0;
     const stagingDir = path.join(savePath, 'inlays_import_staging');
     const backupInlayDir = path.join(savePath, 'inlays_import_backup');
-    // 'pending' — snapshot released normally; 'done' — snapshot consumed by a
-    // rollback; 'kept' — the rollback could not restore the database, so the
-    // pre-import snapshot must survive trimming as the only way back.
-    let snapshotState = 'pending';
     try {
         await queueStorageOperation(async () => {
             await flushPendingDb();
             preImportSnapshotKey = createBackupAndRotate({ force: true }) ?? null;
 
-            const insert = sqliteDb.prepare(
-                `INSERT OR REPLACE INTO kv (key, value, updated_at) VALUES (?, ?, ?)`
-            );
-            const now = Date.now();
-            sqliteDb.transaction(() => {
-                clearExistingData();
-                imported = writeRows(insert, now);
-            })();
-
-            // Invalidate caches and revoke stale sessions right after the DB
-            // commit so a filesystem error below can never leave old state live.
-            invalidateDbCache();
-            sessionLock.revokeAll();
-
-            // Stage and validate the new inlays from the committed database
-            // BEFORE touching the old directory, then swap by rename. Every
-            // failure below rolls back both the database and the files: the
-            // old inlay directory is parked (or copied aside when busy) and
-            // the pre-import snapshot restores the database with it.
+            // Phase 1: stage, validate, and swap incoming inlays BEFORE
+            // touching SQLite. Any failure here leaves every SQLite table and
+            // KV prefix (assets/*, coldstorage/*, remotes/*, drafts/*, etc.)
+            // completely untouched.
+            let stagedIds;
+            let backupReady = false;
+            let swappedInlays = false;
             try {
                 await fs.rm(stagingDir, { recursive: true, force: true });
                 await fs.rm(backupInlayDir, { recursive: true, force: true });
                 await fs.mkdir(stagingDir, { recursive: true });
-                await stageInlaysForImport(stagingDir);
+                stagedIds = await stageInlaysForImport(stagingDir, inlaySource);
 
                 // Park the old inlay directory: rename when possible; when it
                 // is busy (EBUSY/EPERM on an open handle), keep a copy aside
@@ -7157,8 +7179,10 @@ async function replaceWithHexImport(dbValue, writeRows) {
                 if (existsSync(inlayDir)) {
                     try {
                         await fs.rename(inlayDir, backupInlayDir);
+                        backupReady = true;
                     } catch (parkError) {
                         await fs.cp(inlayDir, backupInlayDir, { recursive: true });
+                        backupReady = true;
                         let clearError = null;
                         for (let attempt = 0; attempt < 3; attempt++) {
                             try {
@@ -7174,30 +7198,37 @@ async function replaceWithHexImport(dbValue, writeRows) {
                     }
                 }
                 await fs.rename(stagingDir, inlayDir);
+                swappedInlays = true;
                 await fs.writeFile(inlayMigrationMarker, new Date().toISOString(), 'utf-8');
-                await fs.rm(backupInlayDir, { recursive: true, force: true }).catch(() => {});
             } catch (fileError) {
-                // Undo the file phase first, then restore the database from
-                // the pre-import snapshot so both halves return together.
-                await rollbackInlaySwap({ stagingDir, backupInlayDir });
-                if (preImportSnapshotKey) {
-                    try {
-                        restoringSnapshotKey = preImportSnapshotKey;
-                        try { await flushPendingDb(); } finally { restoringSnapshotKey = null; }
-                        snapshotState = (await applySnapshotToLiveDb(preImportSnapshotKey)) ? 'done' : 'kept';
-                    } catch (restoreError) {
-                        snapshotState = 'kept';
-                        logger.error(`[Import] inlay swap failed and database rollback failed: ${restoreError?.message || restoreError}`);
-                    }
-                } else {
-                    // Fresh install: nothing older to restore.
-                    snapshotState = 'done';
-                }
+                await rollbackInlaySwap({ stagingDir, backupInlayDir, backupReady, swappedInlays });
                 throw fileError;
             }
+
+            // Phase 2: commit all SQLite rows atomically (dropping staged
+            // inlay/ rows inside the transaction). If this throws, SQLite
+            // rolls back all tables/prefixes atomically and we undo the swap.
+            try {
+                const insert = sqliteDb.prepare(
+                    `INSERT OR REPLACE INTO kv (key, value, updated_at) VALUES (?, ?, ?)`
+                );
+                const now = Date.now();
+                sqliteDb.transaction(() => {
+                    clearExistingData();
+                    imported = writeRows(insert, now, stagedIds);
+                })();
+            } catch (dbError) {
+                await rollbackInlaySwap({ stagingDir, backupInlayDir, backupReady, swappedInlays });
+                throw dbError;
+            }
+
+            // Both phases succeeded: discard the backup and invalidate caches.
+            await fs.rm(backupInlayDir, { recursive: true, force: true }).catch(() => {});
+            invalidateDbCache();
+            sessionLock.revokeAll();
         });
     } finally {
-        if (snapshotState !== 'kept') preImportSnapshotKey = null;
+        preImportSnapshotKey = null;
     }
 
     writeFileSync(migrationMarkerPath, new Date().toISOString(), 'utf-8');
@@ -7221,13 +7252,32 @@ async function importHexEntries(entries) {
     const dbEntry = filtered.find((e) => e.key === DB_BLOB_KEY);
     if (!dbEntry) throw new Error('Data does not contain database/database.bin');
 
-    return replaceWithHexImport(dbEntry.value, (insert, now) => {
+    const inlayInfoById = new Map();
+    const inlaySource = [];
+    for (const entry of filtered) {
+        if (entry.key.startsWith('inlay_info/')) {
+            inlayInfoById.set(entry.key.slice('inlay_info/'.length), entry.value);
+        }
+    }
+    for (const entry of filtered) {
+        if (entry.key.startsWith('inlay/')) {
+            const id = entry.key.slice('inlay/'.length);
+            inlaySource.push({
+                id,
+                getValue: () => entry.value,
+                getLegacyInfo: () => inlayInfoById.get(id) ?? null,
+            });
+        }
+    }
+
+    return replaceWithHexImport(dbEntry.value, (insert, now, stagedIds) => {
         for (const { key, value } of filtered) {
+            if (isStagedInlayKey(key, stagedIds)) continue;
             if (key === DB_BLOB_KEY) { kvSet(key, value); continue; }
             insert.run(key, value, now);
         }
         return filtered.length;
-    });
+    }, inlaySource);
 }
 
 async function importHexFilesFromDir(dirPath) {
@@ -7241,6 +7291,8 @@ async function importHexFilesFromDir(dirPath) {
     // decode to one normalized key; the last writer would otherwise install
     // unvalidated bytes over the validated database.
     const seenKeys = new Set();
+    const inlayInfoPathById = new Map();
+    const inlaySource = [];
     for (const hexFile of hexFiles) {
         let key;
         try { key = Buffer.from(hexFile, 'hex').toString('utf-8'); } catch { continue; }
@@ -7249,12 +7301,26 @@ async function importHexFilesFromDir(dirPath) {
             throw new Error(`Duplicate normalized key in save folder: ${key}`);
         }
         seenKeys.add(key);
+        if (key.startsWith('inlay_info/')) {
+            inlayInfoPathById.set(key.slice('inlay_info/'.length), path.join(dirPath, hexFile));
+        } else if (key.startsWith('inlay/')) {
+            const id = key.slice('inlay/'.length);
+            const fullPath = path.join(dirPath, hexFile);
+            inlaySource.push({
+                id,
+                getValue: () => readFileIfPresent(fullPath),
+                getLegacyInfo: () => {
+                    const infoPath = inlayInfoPathById.get(id);
+                    return infoPath ? readFileIfPresent(infoPath) : null;
+                },
+            });
+        }
     }
     const dbValue = readFileSync(path.join(dirPath, dbHexFile));
 
     // Stream one hex file at a time inside the transaction instead of buffering
     // multi-GB save folders into RAM.
-    return replaceWithHexImport(dbValue, (insert, now) => {
+    return replaceWithHexImport(dbValue, (insert, now, stagedIds) => {
         let count = 0;
         for (const hexFile of hexFiles) {
             const key = Buffer.from(hexFile, 'hex').toString('utf-8');
@@ -7263,13 +7329,14 @@ async function importHexFilesFromDir(dirPath) {
             let stat;
             try { stat = require('fs').statSync(fullPath); } catch { continue; }
             if (!stat.isFile()) continue;
+            if (isStagedInlayKey(key, stagedIds)) { count += 1; continue; }
             const value = key === DB_BLOB_KEY ? dbValue : readFileSync(fullPath);
             if (key === DB_BLOB_KEY) { kvSet(key, value); }
             else { insert.run(key, value, now); }
             count += 1;
         }
         return count;
-    });
+    }, inlaySource);
 }
 
 app.post('/api/migrate/save-folder/scan', async (req, res, next) => {

@@ -535,8 +535,26 @@ describe('inlays compress SSE error payload', () => {
   })
 })
 
+async function writeKv(client: RisuClient, key: string, data: string): Promise<void> {
+  const hexKey = Buffer.from(key, 'utf-8').toString('hex')
+  const res = await client.fetch('/api/write', {
+    method: 'POST',
+    headers: { 'file-path': hexKey, 'content-type': 'application/octet-stream' },
+    body: Buffer.from(data, 'utf-8'),
+  })
+  expect(res.status).toBe(200)
+}
+
+async function readKvOrNull(client: RisuClient, key: string): Promise<string | null> {
+  const hexKey = Buffer.from(key, 'utf-8').toString('hex')
+  const res = await client.fetch('/api/read', { headers: { 'file-path': hexKey } })
+  expect(res.status).toBe(200)
+  const buf = Buffer.from(await res.arrayBuffer())
+  return buf.byteLength === 0 ? null : buf.toString('utf-8')
+}
+
 describe('save-folder import rolls back database and files on inlay directory EBUSY', () => {
-  test('old inlay assets and the previous database survive an EBUSY old-directory removal, and a retry succeeds', async () => {
+  test('all SQLite KV prefixes and old inlay assets survive an EBUSY old-directory removal, and a retry succeeds', async () => {
     const srv = await spawnServer({
       env: {
         NODE_OPTIONS: `--require ${EBUSY_PRELOAD_PATH}`,
@@ -551,12 +569,23 @@ describe('save-folder import rolls back database and files on inlay directory EB
       { name: 'inlay/old-inlay', data: inlayRecord('old-inlay', 'OLD-INLAY-BYTES') },
     ])
     expect((await client.importBackup(baseline)).ok).toBe(true)
+
+    // Seed non-database.bin KV prefixes that applySnapshotToLiveDb does NOT restore.
+    await writeKv(client, 'assets/old-asset.png', 'OLD-ASSET-BYTES')
+    await writeKv(client, 'coldstorage/old-cold', 'OLD-COLD-BYTES')
+    await writeKv(client, 'remotes/old-remote.local.bin', 'OLD-REMOTE-BYTES')
+    await writeKv(client, 'drafts/old-draft', 'OLD-DRAFT-BYTES')
+
     const inlaysDir = path.join(srv.cwd, 'save', 'inlays')
     expect(await readFile(path.join(inlaysDir, 'old-inlay.png'), 'utf-8')).toBe('OLD-INLAY-BYTES')
 
-    // The incoming save folder: new database + one new inlay.
+    // The incoming save folder: new database, new non-db KV rows, and one new inlay.
     const incoming = Buffer.from(fflate.zipSync({
       [DB_KEY_HEX]: new Uint8Array(dbWithCharacters([{ chaId: 'after', tag: 'AFTER-DB' }])),
+      [Buffer.from('assets/new-asset.png', 'utf-8').toString('hex')]: new Uint8Array(Buffer.from('NEW-ASSET-BYTES')),
+      [Buffer.from('coldstorage/new-cold', 'utf-8').toString('hex')]: new Uint8Array(Buffer.from('NEW-COLD-BYTES')),
+      [Buffer.from('remotes/new-remote.local.bin', 'utf-8').toString('hex')]: new Uint8Array(Buffer.from('NEW-REMOTE-BYTES')),
+      [Buffer.from('drafts/new-draft', 'utf-8').toString('hex')]: new Uint8Array(Buffer.from('NEW-DRAFT-BYTES')),
       [Buffer.from('inlay/fresh', 'utf-8').toString('hex')]: new Uint8Array(inlayRecord('fresh', 'FRESH-INLAY-BYTES')),
     }))
 
@@ -578,10 +607,18 @@ describe('save-folder import rolls back database and files on inlay directory EB
     expect(existsSync(path.join(srv.cwd, 'save', 'inlays_import_staging'))).toBe(false)
     expect(existsSync(path.join(srv.cwd, 'save', 'inlays_import_backup'))).toBe(false)
 
-    // The database rolled back together with the files.
+    // ALL SQLite KV rows survive completely untouched with zero leaked rows from the failed import.
     const chaIds = await readDbChaIds(client)
     expect(chaIds).toContain('before')
     expect(chaIds).not.toContain('after')
+    expect(await readKvOrNull(client, 'assets/old-asset.png')).toBe('OLD-ASSET-BYTES')
+    expect(await readKvOrNull(client, 'coldstorage/old-cold')).toBe('OLD-COLD-BYTES')
+    expect(await readKvOrNull(client, 'remotes/old-remote.local.bin')).toBe('OLD-REMOTE-BYTES')
+    expect(await readKvOrNull(client, 'drafts/old-draft')).toBe('OLD-DRAFT-BYTES')
+    expect(await readKvOrNull(client, 'assets/new-asset.png')).toBeNull()
+    expect(await readKvOrNull(client, 'coldstorage/new-cold')).toBeNull()
+    expect(await readKvOrNull(client, 'remotes/new-remote.local.bin')).toBeNull()
+    expect(await readKvOrNull(client, 'drafts/new-draft')).toBeNull()
 
     // Retry without the fault: the same payload installs cleanly.
     await rm(path.join(srv.cwd, 'fail-inlay-ebusy'), { force: true })
@@ -596,6 +633,90 @@ describe('save-folder import rolls back database and files on inlay directory EB
     const chaIds2 = await readDbChaIds(client)
     expect(chaIds2).toContain('after')
     expect(chaIds2).not.toContain('before')
+    expect(await readKvOrNull(client, 'assets/new-asset.png')).toBe('NEW-ASSET-BYTES')
+    expect(await readKvOrNull(client, 'coldstorage/new-cold')).toBe('NEW-COLD-BYTES')
+    expect(await readKvOrNull(client, 'remotes/new-remote.local.bin')).toBe('NEW-REMOTE-BYTES')
+    expect(await readKvOrNull(client, 'drafts/new-draft')).toBe('NEW-DRAFT-BYTES')
+    expect(await readKvOrNull(client, 'assets/old-asset.png')).toBeNull()
+    expect(await readKvOrNull(client, 'coldstorage/old-cold')).toBeNull()
+    expect(await readKvOrNull(client, 'remotes/old-remote.local.bin')).toBeNull()
+    expect(await readKvOrNull(client, 'drafts/old-draft')).toBeNull()
+  })
+
+  test('persistent EBUSY (failing 4th rm too) restores partially deleted unlocked inlays via fs.cp fallback and handles backup safely', async () => {
+    const srv = await spawnServer({
+      env: {
+        NODE_OPTIONS: `--require ${EBUSY_PRELOAD_PATH}`,
+      },
+    })
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+
+    const baseline = encodeBackup([
+      { name: 'database.risudat', data: dbWithCharacters([{ chaId: 'before', tag: 'BEFORE-DB' }]) },
+      { name: 'inlay/old-inlay', data: inlayRecord('old-inlay', 'OLD-INLAY-BYTES') },
+    ])
+    expect((await client.importBackup(baseline)).ok).toBe(true)
+
+    await writeKv(client, 'assets/old-asset.png', 'OLD-ASSET-BYTES')
+    await writeKv(client, 'coldstorage/old-cold', 'OLD-COLD-BYTES')
+    await writeKv(client, 'remotes/old-remote.local.bin', 'OLD-REMOTE-BYTES')
+    await writeKv(client, 'drafts/old-draft', 'OLD-DRAFT-BYTES')
+
+    const inlaysDir = path.join(srv.cwd, 'save', 'inlays')
+    const backupDir = path.join(srv.cwd, 'save', 'inlays_import_backup')
+    await writeFile(path.join(inlaysDir, 'locked.png'), 'LOCKED-BYTES', 'utf-8')
+
+    const incoming = Buffer.from(fflate.zipSync({
+      [DB_KEY_HEX]: new Uint8Array(dbWithCharacters([{ chaId: 'after', tag: 'AFTER-DB' }])),
+      [Buffer.from('assets/new-asset.png', 'utf-8').toString('hex')]: new Uint8Array(Buffer.from('NEW-ASSET-BYTES')),
+      [Buffer.from('coldstorage/new-cold', 'utf-8').toString('hex')]: new Uint8Array(Buffer.from('NEW-COLD-BYTES')),
+      [Buffer.from('inlay/fresh', 'utf-8').toString('hex')]: new Uint8Array(inlayRecord('fresh', 'FRESH-INLAY-BYTES')),
+    }))
+
+    // 1. Persistent EBUSY where rollback fs.cp succeeds: unlocked files are
+    // restored from backup, locked file remains, and backup is removed.
+    await writeFile(path.join(srv.cwd, 'fail-inlay-ebusy-persistent'), '1', 'utf-8')
+    const res = await client.fetch('/api/migrate/save-folder/upload', {
+      method: 'POST',
+      headers: { 'content-type': 'application/zip' },
+      body: new Uint8Array(incoming),
+    })
+    expect(res.status).toBe(400)
+    expect(((await res.json()) as { error?: string }).error).toMatch(/EBUSY|busy/i)
+
+    expect(existsSync(path.join(srv.cwd, 'partial-delete-occurred'))).toBe(true)
+    expect(existsSync(path.join(srv.cwd, 'inlay-cp-restore-called'))).toBe(true)
+    expect(await readFile(path.join(inlaysDir, 'old-inlay.png'), 'utf-8')).toBe('OLD-INLAY-BYTES')
+    expect(await readFile(path.join(inlaysDir, 'locked.png'), 'utf-8')).toBe('LOCKED-BYTES')
+    expect(existsSync(path.join(inlaysDir, 'old-inlay.meta.json'))).toBe(true)
+    expect(existsSync(path.join(inlaysDir, '.migrated_to_fs'))).toBe(true)
+    expect(existsSync(path.join(inlaysDir, 'fresh.png'))).toBe(false)
+    expect(existsSync(path.join(srv.cwd, 'save', 'inlays_import_staging'))).toBe(false)
+    expect(existsSync(backupDir)).toBe(false)
+
+    expect(await readDbChaIds(client)).toEqual(['before'])
+    expect(await readKvOrNull(client, 'assets/old-asset.png')).toBe('OLD-ASSET-BYTES')
+    expect(await readKvOrNull(client, 'coldstorage/old-cold')).toBe('OLD-COLD-BYTES')
+    expect(await readKvOrNull(client, 'remotes/old-remote.local.bin')).toBe('OLD-REMOTE-BYTES')
+    expect(await readKvOrNull(client, 'drafts/old-draft')).toBe('OLD-DRAFT-BYTES')
+    expect(await readKvOrNull(client, 'assets/new-asset.png')).toBeNull()
+    expect(await readKvOrNull(client, 'coldstorage/new-cold')).toBeNull()
+
+    // 2. When rollback fs.cp ALSO fails, backupInlayDir must be preserved so
+    // the operator can recover manually, and SQLite remains untouched.
+    await writeFile(path.join(srv.cwd, 'fail-inlay-cp-ebusy'), '1', 'utf-8')
+    const res2 = await client.fetch('/api/migrate/save-folder/upload', {
+      method: 'POST',
+      headers: { 'content-type': 'application/zip' },
+      body: new Uint8Array(incoming),
+    })
+    expect(res2.status).toBe(400)
+    expect(existsSync(backupDir)).toBe(true)
+    expect(await readFile(path.join(backupDir, 'old-inlay.png'), 'utf-8')).toBe('OLD-INLAY-BYTES')
+    expect(await readDbChaIds(client)).toEqual(['before'])
+    expect(await readKvOrNull(client, 'assets/old-asset.png')).toBe('OLD-ASSET-BYTES')
+    expect(await readKvOrNull(client, 'coldstorage/old-cold')).toBe('OLD-COLD-BYTES')
   })
 })
 
