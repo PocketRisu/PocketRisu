@@ -70,6 +70,8 @@ function migrateFromSaveDir() {
     const insert = db.prepare(
         `INSERT OR IGNORE INTO kv (key, value, updated_at) VALUES (?, ?, ?)`
     );
+    const hasKvRow = db.prepare(`SELECT 1 FROM kv WHERE key = ?`);
+    const hasManifest = db.prepare(`SELECT 1 FROM manifest_chunks WHERE manifest_key = ? LIMIT 1`);
     const now = Date.now();
 
     const run = db.transaction(() => {
@@ -78,6 +80,11 @@ function migrateFromSaveDir() {
                 console.log(`[DB] Migrating... ${i + 1}/${hexFiles.length}`);
             }
             const key = Buffer.from(hexFiles[i], 'hex').toString('utf-8');
+            // Never overwrite an existing live SQLite DB (raw kv row or chunked
+            // manifest) when .migrated_to_sqlite is missing after an import.
+            if (key === DB_BLOB_KEY && (hasKvRow.get(key) || hasManifest.get(key))) {
+                continue;
+            }
             const value = fs.readFileSync(path.join(savePath, hexFiles[i]));
             // Route the DB blob through chunking so an oversized legacy
             // database.bin migrates instead of hitting the BLOB bind limit.
@@ -87,9 +94,13 @@ function migrateFromSaveDir() {
     });
     run();
 
-    fs.writeFileSync(migrationMarker, new Date().toISOString(), 'utf-8');
-    console.log(`[DB] Migration complete. ${hexFiles.length} files preserved in /save/.`);
-    console.log(`[DB] To free disk space, remove migrated files via Settings > Clean Up Save Folder.`);
+    try {
+        fs.writeFileSync(migrationMarker, new Date().toISOString(), 'utf-8');
+        console.log(`[DB] Migration complete. ${hexFiles.length} files preserved in /save/.`);
+        console.log(`[DB] To free disk space, remove migrated files via Settings > Clean Up Save Folder.`);
+    } catch (err) {
+        console.warn(`[DB] Migration complete, but failed to write migration marker at ${migrationMarker}: ${err?.message || err}`);
+    }
 }
 
 // Chunk-aware store for the full DB blob. The blob is split into

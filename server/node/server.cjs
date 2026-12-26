@@ -2256,7 +2256,8 @@ function assertNoPendingInlayBackup(backupInlayDir) {
     if (existsSync(backupInlayDir)) {
         throw backupImportError(
             `Previous inlay backup exists at ${backupInlayDir}; recover or remove it before retrying import`,
-            'INLAY_BACKUP_PENDING'
+            'INLAY_BACKUP_PENDING',
+            409
         );
     }
 }
@@ -3266,9 +3267,13 @@ function parseBackupChunk(buffer, onEntry) {
 
 // ─── Backup import guards ───────────────────────────────────────────────────
 
-function backupImportError(message, code) {
+function backupImportError(message, code, status) {
     const error = new Error(message);
     error.code = code;
+    if (typeof status === 'number') {
+        error.status = status;
+        error.statusCode = status;
+    }
     return error;
 }
 
@@ -6608,7 +6613,7 @@ app.post('/api/backup/server/save', async (req, res, next) => {
         if (!res.headersSent) {
             next(error);
         } else {
-            res.write(JSON.stringify({ type: 'error', message: error.message }) + '\n');
+            res.write(JSON.stringify({ type: 'error', message: error.message, code: error?.code }) + '\n');
             res.end();
         }
     }
@@ -6706,7 +6711,7 @@ app.post('/api/backup/server/restore', async (req, res, next) => {
         if (!res.headersSent) {
             next(error);
         } else {
-            res.write(JSON.stringify({ type: 'error', message: error.message }) + '\n');
+            res.write(JSON.stringify({ type: 'error', message: error.message, code: error?.code }) + '\n');
             res.end();
         }
     } finally {
@@ -7438,7 +7443,10 @@ app.post('/api/migrate/save-folder/execute', async (req, res, next) => {
             res.json({ ok: true, imported: result.imported });
         }
     } catch (error) {
-        res.status(400).json({ error: error.message || 'Import failed' });
+        const status = error?.code === 'INLAY_BACKUP_PENDING' ? 409 : 400;
+        const body = { error: error.message || 'Import failed' };
+        if (error?.code === 'INLAY_BACKUP_PENDING') body.code = error.code;
+        res.status(status).json(body);
     } finally {
         importInProgress = false;
     }
@@ -7774,7 +7782,10 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
             res.json({ ok: true, imported: result.imported });
         }
     } catch (error) {
-        res.status(400).json({ error: error.message || 'Import failed' });
+        const status = error?.code === 'INLAY_BACKUP_PENDING' ? 409 : 400;
+        const body = { error: error.message || 'Import failed' };
+        if (error?.code === 'INLAY_BACKUP_PENDING') body.code = error.code;
+        res.status(status).json(body);
     } finally {
         stall.stop();
         importInProgress = false;
@@ -10420,8 +10431,14 @@ app.use((err, req, res, next) => {
     if (res.headersSent) return next(err);
     // Body parsers reject an oversized body with type 'entity.too.large'; keep
     // its 413 so the client can show the size message instead of a generic one.
-    const status = err?.type === 'entity.too.large' ? 413 : 500;
-    res.status(status).json({ error: err?.message || 'internal server error' });
+    const status = err?.type === 'entity.too.large'
+        ? 413
+        : (typeof err?.status === 'number' && err.status >= 400 && err.status < 600
+            ? err.status
+            : (typeof err?.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 600 ? err.statusCode : 500));
+    const body = { error: err?.message || 'internal server error' };
+    if (err?.code && typeof err.code === 'string') body.code = err.code;
+    res.status(status).json(body);
 });
 
 // ─────────────────────────────────────────────────────────────────────────────

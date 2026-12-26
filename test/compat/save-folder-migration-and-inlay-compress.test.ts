@@ -755,9 +755,10 @@ describe('save-folder import rolls back database and files on inlay directory EB
       headers: { 'content-type': 'application/zip' },
       body: new Uint8Array(incoming),
     })
-    expect(res.status).toBe(400)
-    const error = ((await res.json()) as { error?: string }).error ?? ''
-    expect(error).toContain(backupDir)
+    expect(res.status).toBe(409)
+    const body = (await res.json()) as { error?: string, code?: string }
+    expect(body.code).toBe('INLAY_BACKUP_PENDING')
+    expect(body.error ?? '').toContain(backupDir)
 
     expect(await readFile(path.join(backupDir, 'saved-backup-inlay.png'), 'utf-8')).toBe('UNRECOVERED-BACKUP-BYTES')
     expect(await readFile(path.join(srv.cwd, 'save', 'inlays', 'old-inlay.png'), 'utf-8')).toBe('OLD-INLAY-BYTES')
@@ -874,17 +875,19 @@ describe('pending inlays_import_backup is preserved across restarts and ALL impo
     expect(await readFile(path.join(inlaysDir, 'fresh.png'), 'utf-8')).toBe('FRESH-INLAY-BYTES')
     expect(await readFile(path.join(backupDir, 'old-inlay.png'), 'utf-8')).toBe('OLD-INLAY-BYTES')
 
-    // 1. Retrying ZIP returns 400 and preserves backup.
+    // 1. Retrying ZIP returns 409 INLAY_BACKUP_PENDING and preserves backup.
     const zipRetry = await client2.fetch('/api/migrate/save-folder/upload', {
       method: 'POST',
       headers: { 'content-type': 'application/zip' },
       body: new Uint8Array(incoming),
     })
-    expect(zipRetry.status).toBe(400)
-    expect(((await zipRetry.json()) as { error?: string }).error).toContain(backupDir)
+    expect(zipRetry.status).toBe(409)
+    const zipRetryBody = (await zipRetry.json()) as { error?: string, code?: string }
+    expect(zipRetryBody.code).toBe('INLAY_BACKUP_PENDING')
+    expect(zipRetryBody.error).toContain(backupDir)
     expect(await readFile(path.join(backupDir, 'old-inlay.png'), 'utf-8')).toBe('OLD-INLAY-BYTES')
 
-    // 2. Retrying directory import returns 400 and preserves backup.
+    // 2. Retrying directory import returns 409 INLAY_BACKUP_PENDING and preserves backup.
     const srcDir = path.join(restarted.cwd, 'retry-dir')
     await mkdir(srcDir, { recursive: true })
     await writeFile(path.join(srcDir, DB_KEY_HEX), dbWithCharacters([{ chaId: 'after', tag: 'AFTER-DB' }]))
@@ -893,8 +896,10 @@ describe('pending inlays_import_backup is preserved across restarts and ALL impo
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ path: srcDir }),
     })
-    expect(dirRetry.status).toBe(400)
-    expect(((await dirRetry.json()) as { error?: string }).error).toContain(backupDir)
+    expect(dirRetry.status).toBe(409)
+    const dirRetryBody = (await dirRetry.json()) as { error?: string, code?: string }
+    expect(dirRetryBody.code).toBe('INLAY_BACKUP_PENDING')
+    expect(dirRetryBody.error).toContain(backupDir)
     expect(await readFile(path.join(backupDir, 'old-inlay.png'), 'utf-8')).toBe('OLD-INLAY-BYTES')
 
     // 3. .bin prepare returns 409 INLAY_BACKUP_PENDING and preserves backup.
@@ -907,7 +912,7 @@ describe('pending inlays_import_backup is preserved across restarts and ALL impo
     expect(await prep.json()).toMatchObject({ code: 'INLAY_BACKUP_PENDING' })
     expect(await readFile(path.join(backupDir, 'old-inlay.png'), 'utf-8')).toBe('OLD-INLAY-BYTES')
 
-    // 4. Direct .bin import MISSING database.risudat MUST fail without deleting backup.
+    // 4. Direct .bin import MISSING database.risudat MUST return 409 INLAY_BACKUP_PENDING without deleting backup.
     const missingDbBin = encodeBackup([
       { name: 'inlay/other', data: inlayRecord('other', 'OTHER-INLAY-BYTES') },
     ])
@@ -916,8 +921,10 @@ describe('pending inlays_import_backup is preserved across restarts and ALL impo
       headers: { 'content-type': 'application/x-risu-backup' },
       body: new Uint8Array(missingDbBin),
     })
-    expect(binMissingRes.status).toBeGreaterThanOrEqual(400)
-    expect(((await binMissingRes.json()) as { error?: string }).error).toContain(backupDir)
+    expect(binMissingRes.status).toBe(409)
+    const binMissingBody = (await binMissingRes.json()) as { error?: string, code?: string }
+    expect(binMissingBody.code).toBe('INLAY_BACKUP_PENDING')
+    expect(binMissingBody.error).toContain(backupDir)
     expect(await readFile(path.join(backupDir, 'old-inlay.png'), 'utf-8')).toBe('OLD-INLAY-BYTES')
 
     // 5. Direct valid .bin import (NDJSON) MUST fail with INLAY_BACKUP_PENDING without deleting backup.
@@ -980,7 +987,7 @@ describe('pending inlays_import_backup is preserved across restarts and ALL impo
     expect(await readFile(path.join(inlaysDir, 'fresh.png'), 'utf-8')).toBe('FRESH-INLAY-BYTES')
     expect(await readFile(path.join(backupDir, 'old-inlay.png'), 'utf-8')).toBe('OLD-INLAY-BYTES')
 
-    // Missing-db .bin import fails without deleting the leftover recovery copy.
+    // Missing-db .bin import returns 409 INLAY_BACKUP_PENDING without deleting the leftover recovery copy.
     const missingDbBin = encodeBackup([
       { name: 'inlay/other', data: inlayRecord('other', 'OTHER-INLAY-BYTES') },
     ])
@@ -989,17 +996,20 @@ describe('pending inlays_import_backup is preserved across restarts and ALL impo
       headers: { 'content-type': 'application/x-risu-backup' },
       body: new Uint8Array(missingDbBin),
     })
-    expect(binMissingRes.status).toBeGreaterThanOrEqual(400)
-    expect(((await binMissingRes.json()) as { error?: string }).error).toContain(backupDir)
+    expect(binMissingRes.status).toBe(409)
+    const binMissingBody = (await binMissingRes.json()) as { error?: string, code?: string }
+    expect(binMissingBody.code).toBe('INLAY_BACKUP_PENDING')
+    expect(binMissingBody.error).toContain(backupDir)
     expect(await readFile(path.join(backupDir, 'old-inlay.png'), 'utf-8')).toBe('OLD-INLAY-BYTES')
 
-    // ZIP retry also fails without deleting backup.
+    // ZIP retry also returns 409 INLAY_BACKUP_PENDING without deleting backup.
     const zipRetry = await client2.fetch('/api/migrate/save-folder/upload', {
       method: 'POST',
       headers: { 'content-type': 'application/zip' },
       body: new Uint8Array(incoming),
     })
-    expect(zipRetry.status).toBe(400)
+    expect(zipRetry.status).toBe(409)
+    expect(await zipRetry.json()).toMatchObject({ code: 'INLAY_BACKUP_PENDING' })
     expect(await readFile(path.join(backupDir, 'old-inlay.png'), 'utf-8')).toBe('OLD-INLAY-BYTES')
 
     // Once the operator removes the backup, normal import succeeds again.
@@ -1102,6 +1112,79 @@ describe('.migrated_to_sqlite write failure after commit reports committed warni
     expect(existsSync(markerPath)).toBe(true)
     expect(await readDbChaIds(client)).toEqual(['after-dir'])
     expect((await client.fetch('/api/migrate/save-folder/cleanup/scan', { method: 'POST' })).status).toBe(200)
+  })
+
+  test('restart with stale legacy hex database.bin in save/ and missing .migrated_to_sqlite preserves live chunked DB and survives unwritable marker', async () => {
+    // Low chunk threshold ensures the live DB is stored as chunked manifest rows.
+    const env = {
+      NODE_OPTIONS: `--require ${EBUSY_PRELOAD_PATH}`,
+      POCKETRISU_CHUNK_THRESHOLD: '64',
+    }
+    const srv = await spawnServer({ env })
+    const client = await createClient(srv.port, srv.password)
+
+    const baseline = encodeBackup([
+      { name: 'database.risudat', data: dbWithCharacters([{ chaId: 'before', tag: 'BEFORE-DB' }]) },
+    ])
+    expect((await client.importBackup(baseline)).ok).toBe(true)
+
+    // Plant stale legacy hex database.bin (and asset) in save/ to simulate an
+    // interrupted pre-migration save folder left alongside SQLite.
+    await writeFile(
+      path.join(srv.cwd, 'save', DB_KEY_HEX),
+      dbWithCharacters([{ chaId: 'stale-legacy-disk', tag: 'STALE-DISK' }]),
+    )
+    const staleAssetHex = Buffer.from('assets/stale-legacy.png', 'utf-8').toString('hex')
+    await writeFile(path.join(srv.cwd, 'save', staleAssetHex), Buffer.from('STALE-ASSET'))
+
+    const markerPath = path.join(srv.cwd, 'save', '.migrated_to_sqlite')
+    const incoming = Buffer.from(fflate.zipSync({
+      [DB_KEY_HEX]: new Uint8Array(dbWithCharacters([{ chaId: 'newly-committed', tag: 'NEWLY-COMMITTED' }])),
+      [Buffer.from('assets/new-asset.png', 'utf-8').toString('hex')]: new Uint8Array(Buffer.from('NEW-ASSET-BYTES')),
+    }))
+
+    await writeFile(path.join(srv.cwd, 'fail-migration-marker-write'), '1', 'utf-8')
+    const uploadRes = await client.fetch('/api/migrate/save-folder/upload', {
+      method: 'POST',
+      headers: { 'content-type': 'application/zip' },
+      body: new Uint8Array(incoming),
+    })
+    expect(uploadRes.status).toBe(200)
+    expect(await uploadRes.json()).toMatchObject({
+      ok: true,
+      imported: 2,
+      committed: true,
+      migrationMarkerWritten: false,
+    })
+    expect(existsSync(markerPath)).toBe(false)
+    expect(await readDbChaIds(client)).toEqual(['newly-committed'])
+
+    // Stop the first server cleanly without deleting cwd.
+    const exitPromise1 = new Promise<void>((resolve) => srv.child.once('exit', () => resolve()))
+    srv.child.kill('SIGTERM')
+    await exitPromise1
+
+    // Restart #1 while .migrated_to_sqlite is STILL unwritable:
+    // - db.cjs must NOT crash startup
+    // - db.cjs must NOT overwrite the live chunked DB with stale-legacy-disk
+    const restarted1 = await startExistingServer(srv.cwd, env)
+    const client1 = await createClient(restarted1.port, restarted1.password)
+    expect(await readDbChaIds(client1)).toEqual(['newly-committed'])
+    expect(existsSync(markerPath)).toBe(false)
+
+    const exitPromise2 = new Promise<void>((resolve) => restarted1.child.once('exit', () => resolve()))
+    restarted1.child.kill('SIGTERM')
+    await exitPromise2
+
+    // Restart #2 once marker is writable:
+    // - db.cjs writes .migrated_to_sqlite
+    // - live DB is STILL newly-committed (never overwritten by stale-legacy-disk)
+    await rm(path.join(srv.cwd, 'fail-migration-marker-write'), { force: true })
+    const restarted2 = await startExistingServer(srv.cwd, env)
+    servers.push(restarted2)
+    const client2 = await createClient(restarted2.port, restarted2.password)
+    expect(await readDbChaIds(client2)).toEqual(['newly-committed'])
+    expect(existsSync(markerPath)).toBe(true)
   })
 })
 
