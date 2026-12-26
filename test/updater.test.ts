@@ -560,4 +560,45 @@ describe('scripts/updater.cjs recovery and finalization', () => {
     expect(fs.existsSync(path.join(root, '.update-tmp', 'in-progress'))).toBe(true)
     expect(fs.readFileSync(path.join(root, '.update-tmp', 'backup', 'server', 'node', 'server.cjs'), 'utf-8')).toBe('server-v1')
   })
+
+  test('directory at bin/node is treated as missing in both unmarked backup check and package validation', () => {
+    const root = makeTempDir('risu-updater-nodedir-')
+    createFakeInstall(root, { platform: 'linux', version: 'v1.0.0', withBin: false, withServer: true, withCert: true })
+    const nodeRel = getBundledNodeRelPath('linux')
+    fs.mkdirSync(path.join(root, nodeRel), { recursive: true })
+    const backupDir = path.join(root, '.update-tmp', 'backup')
+    writeFile(path.join(backupDir, nodeRel), 'only-node-copy')
+
+    const backupRes = runUpdater(root, {
+      platform: 'linux',
+      failDownload: true,
+    })
+    expect(backupRes.status).not.toBe(0)
+    expect(backupRes.stderr).toContain(backupDir)
+    expect(backupRes.stderr).toContain(nodeRel)
+    expect(fs.readFileSync(path.join(backupDir, nodeRel), 'utf-8')).toBe('only-node-copy')
+
+    // Package with a directory at bin/node must also be rejected before replacement
+    const pkgRoot = makeTempDir('risu-updater-pkgdir-')
+    createFakeInstall(pkgRoot, { platform: 'linux', version: 'v1.0.0' })
+    const work = makeTempDir('risu-updater-dirarchive-')
+    const stage = path.join(work, 'pkg')
+    writeFile(path.join(stage, 'package.json'), JSON.stringify({ name: 'pocketrisu', version: '1.1.0' }))
+    writeFile(path.join(stage, 'dist', 'index.html'), '<html>v2</html>')
+    writeFile(path.join(stage, 'server', 'node', 'server.cjs'), 'server-v2')
+    fs.mkdirSync(path.join(stage, 'bin', 'node'), { recursive: true })
+    const assetName = `PocketRisu-v1.1.0-${getExpectedSuffix('linux')}.tar.gz`
+    const archivePath = path.join(work, assetName)
+    execFileSync('tar', ['-czf', archivePath, '-C', stage, '.'])
+
+    const pkgRes = runUpdater(pkgRoot, {
+      platform: 'linux',
+      archivePath,
+      assetName,
+    })
+    expect(pkgRes.status).not.toBe(0)
+    expect(pkgRes.stderr).toContain(nodeRel)
+    expect(fs.readFileSync(path.join(pkgRoot, '.installed-version'), 'utf-8').trim()).toBe('v1.0.0')
+    expect(fs.readFileSync(path.join(pkgRoot, 'server', 'node', 'server.cjs'), 'utf-8')).toBe('server-v1')
+  })
 })

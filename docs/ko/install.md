@@ -150,7 +150,7 @@ docker compose pull && docker compose up -d
 > docker exec risuai-nodeonly ls -la /app/backups
 > ```
 >
-> 컨테이너 안에서 사용자 지정 백업 경로(`/app/save/__backup_path`에 기록됨)를 사용 중이라면 `/app/backups` 대신 해당 경로에서 복사하고, `docker-compose.yml`에 별도 볼륨을 마운트하세요. 앱(설정 > 백업)에서 복원된 백업이 정상적으로 보이고 읽히는지 확인하기 전에는 임시 폴더(`./backups-migration`)를 삭제하지 마세요.
+> 컨테이너 안에서 사용자 지정 백업 경로(`/app/save/__backup_path`에 기록됨)를 사용 중이라면 `/app/backups` 대신 해당 경로에서 복사하고, `docker-compose.yml`에 별도 볼륨을 마운트하세요. 앱(설정 > 시스템 > 백업)에서 복원된 백업이 정상적으로 보이고 읽히는지 확인하기 전에는 임시 폴더(`./backups-migration`)를 삭제하지 마세요.
 
 ### 데이터 위치
 

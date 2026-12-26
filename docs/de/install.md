@@ -152,7 +152,7 @@ docker compose pull && docker compose up -d
 > docker exec risuai-nodeonly ls -la /app/backups
 > ```
 >
-> Wenn Sie im Container ein benutzerdefiniertes Backup-Verzeichnis konfiguriert haben (gespeichert in `/app/save/__backup_path`), kopieren Sie statt `/app/backups` aus diesem Pfad und binden Sie dafür ein eigenes Volume in `docker-compose.yml` ein. Löschen Sie den temporären Ordner (`./backups-migration`) erst, nachdem Sie in der App (Einstellungen > Backup) überprüft haben, dass die wiederhergestellten Backups vorhanden und lesbar sind.
+> Wenn Sie im Container ein benutzerdefiniertes Backup-Verzeichnis konfiguriert haben (gespeichert in `/app/save/__backup_path`), kopieren Sie statt `/app/backups` aus diesem Pfad und binden Sie dafür ein eigenes Volume in `docker-compose.yml` ein. Löschen Sie den temporären Ordner (`./backups-migration`) erst, nachdem Sie in der App (Einstellungen > System > Backups) überprüft haben, dass die wiederhergestellten Backups vorhanden und lesbar sind.
 
 ### Datenstandort
 

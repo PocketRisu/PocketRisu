@@ -152,7 +152,7 @@ docker compose pull && docker compose up -d
 > docker exec risuai-nodeonly ls -la /app/backups
 > ```
 >
-> Nếu bạn đã cấu hình thư mục sao lưu tùy chỉnh bên trong container (được ghi trong `/app/save/__backup_path`), hãy sao chép từ đường dẫn đó thay vì `/app/backups` và gắn volume riêng cho nó trong `docker-compose.yml`. Không xóa bản sao tạm (`./backups-migration`) cho đến khi bạn xác minh trong ứng dụng (Cài đặt > Sao lưu) rằng các bản sao lưu đã khôi phục hiển thị và đọc được.
+> Nếu bạn đã cấu hình thư mục sao lưu tùy chỉnh bên trong container (được ghi trong `/app/save/__backup_path`), hãy sao chép từ đường dẫn đó thay vì `/app/backups` và gắn volume riêng cho nó trong `docker-compose.yml`. Không xóa bản sao tạm (`./backups-migration`) cho đến khi bạn xác minh trong ứng dụng (Cài đặt > System > Backups) rằng các bản sao lưu đã khôi phục hiển thị và đọc được.
 
 ### Vị trí dữ liệu
 

@@ -152,7 +152,7 @@ docker compose pull && docker compose up -d
 > docker exec risuai-nodeonly ls -la /app/backups
 > ```
 >
-> 如果你在容器内配置了自定义备份目录(记录在 `/app/save/__backup_path` 中)，请改为从该路径复制，并在 `docker-compose.yml` 中为其挂载卷。在应用内(设置 > 备份)确认已恢复的备份可以正常显示和读取之前，请勿删除临时目录(`./backups-migration`)。
+> 如果你在容器内配置了自定义备份目录(记录在 `/app/save/__backup_path` 中)，请改为从该路径复制，并在 `docker-compose.yml` 中为其挂载卷。在应用内(设置 > System > Backups)确认已恢复的备份可以正常显示和读取之前，请勿删除临时目录(`./backups-migration`)。
 
 ### 数据位置
 

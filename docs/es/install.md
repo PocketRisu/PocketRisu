@@ -152,7 +152,7 @@ docker compose pull && docker compose up -d
 > docker exec risuai-nodeonly ls -la /app/backups
 > ```
 >
-> Si configuraste un directorio de copias personalizado dentro del contenedor (registrado en `/app/save/__backup_path`), copia desde esa ruta en lugar de `/app/backups` y monta un volumen para ella en `docker-compose.yml`. No elimines la copia temporal (`./backups-migration`) hasta verificar en la aplicación (Ajustes > Copia de seguridad) que los respaldos restaurados aparecen y se pueden leer.
+> Si configuraste un directorio de copias personalizado dentro del contenedor (registrado en `/app/save/__backup_path`), copia desde esa ruta en lugar de `/app/backups` y monta un volumen para ella en `docker-compose.yml`. No elimines la copia temporal (`./backups-migration`) hasta verificar en la aplicación (Configuración > System > Backups) que los respaldos restaurados aparecen y se pueden leer.
 
 ### Ubicación de los datos
 

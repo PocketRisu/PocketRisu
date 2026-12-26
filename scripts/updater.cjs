@@ -200,6 +200,14 @@ function getRequiredFiles() {
     ];
 }
 
+function isRegularFile(filePath) {
+    try {
+        return fs.statSync(filePath).isFile();
+    } catch {
+        return false;
+    }
+}
+
 function findMissingRequiredPaths(rootDir) {
     const missing = [];
     for (const entry of getRequiredEntries()) {
@@ -208,7 +216,7 @@ function findMissingRequiredPaths(rootDir) {
         }
     }
     for (const relPath of getRequiredFiles()) {
-        if (!fs.existsSync(path.join(rootDir, relPath))) {
+        if (!isRegularFile(path.join(rootDir, relPath))) {
             missing.push(relPath);
         }
     }
@@ -250,8 +258,8 @@ function restoreBackupIntoRoot(backupDir, overwrite = true) {
 
 function findMissingLiveFiles(backupDir) {
     const missing = [];
-    const checkEntry = (relPath) => {
-        if (fs.existsSync(path.join(backupDir, relPath)) && !fs.existsSync(path.join(ROOT, relPath))) {
+    const checkEntry = (relPath, existsFn = fs.existsSync) => {
+        if (existsFn(path.join(backupDir, relPath)) && !existsFn(path.join(ROOT, relPath))) {
             missing.push(relPath);
         }
     };
@@ -259,12 +267,12 @@ function findMissingLiveFiles(backupDir) {
         checkEntry(entry);
     }
     for (const relPath of getRequiredFiles()) {
-        checkEntry(relPath);
+        checkEntry(relPath, isRegularFile);
     }
     const backupSslDir = path.join(backupDir, 'server', 'node', 'ssl', 'certificate');
     const liveSslDir = path.join(ROOT, 'server', 'node', 'ssl', 'certificate');
     for (const relFile of listFilesRecursive(backupSslDir)) {
-        if (!fs.existsSync(path.join(liveSslDir, relFile))) {
+        if (!isRegularFile(path.join(liveSslDir, relFile))) {
             missing.push(path.join('server', 'node', 'ssl', 'certificate', relFile));
         }
     }

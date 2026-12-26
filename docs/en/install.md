@@ -150,7 +150,7 @@ docker compose pull && docker compose up -d
 > docker exec risuai-nodeonly ls -la /app/backups
 > ```
 >
-> If you configured a custom backup directory inside the container (recorded in `/app/save/__backup_path`), copy from that path instead of `/app/backups` and mount a volume for it in `docker-compose.yml`. Do not discard `./backups-migration` until you have verified that your restored backups appear and are readable in the app (Settings > Backup).
+> If you configured a custom backup directory inside the container (recorded in `/app/save/__backup_path`), copy from that path instead of `/app/backups` and mount a volume for it in `docker-compose.yml`. Do not discard `./backups-migration` until you have verified that your restored backups appear and are readable in the app (Settings > System > Backups).
 
 ### Data Location
 
