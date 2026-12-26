@@ -436,6 +436,29 @@ describe('recoverTerminalJob', () => {
         expect(claims()).toEqual(['/api/model-jobs/job-1/claim'])
     })
 
+    test.each(['done', 'failed'])('keeps an archived %s job until the chat is active again', async (status) => {
+        const { recovery } = await loadModules()
+        mocks.db.nodeOnlyArchivedCharacters = [{ chaId: 'c1', chatIds: ['chat-1'] }]
+        const { claims } = setupServer({ unclaimed: [makeJob({ status })], journals: { 'job-1': OPENAI_SSE } })
+        await recovery.recoverModelJobs()
+        expect(claims()).toEqual([])
+        expect(mocks.saveChatToServer).not.toHaveBeenCalled()
+
+        const chat = makeChat()
+        mocks.db.characters = [makeChar(chat)]
+        mocks.db.nodeOnlyArchivedCharacters = []
+        const flush = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true)
+        await recovery.recoverActivatedChats([makeChat({ id: 'other' })] as any, flush)
+        expect(flush).not.toHaveBeenCalled()
+        await recovery.recoverActivatedChats([chat] as any, flush)
+        expect(claims()).toEqual([])
+        await recovery.recoverActivatedChats([chat] as any, flush)
+        await recovery.recoverActivatedChats([chat] as any, flush)
+        expect(chat.message).toHaveLength(1)
+        expect(mocks.saveChatToServer).toHaveBeenCalledTimes(1)
+        expect(claims()).toEqual(['/api/model-jobs/job-1/claim'])
+    })
+
     test('missing chat claims and skips without touching anything', async () => {
         const { recovery } = await loadModules()
         mocks.db.characters = [makeChar(makeChat({ id: 'other-chat' }))]
@@ -783,6 +806,19 @@ describe('pending-send evaluation', () => {
         expect(get(pending.resumableSends).size).toBe(0)
     })
 
+    test('defers a pending send in an archived chat until activation', async () => {
+        const { recovery, pending } = await loadModules()
+        mocks.db.nodeOnlyArchivedCharacters = [{ chatIds: ['chat-1'] }]
+        const { calls } = setupServer({})
+        await recovery.evaluatePendingSend(record(), new Set())
+        expect(get(pending.resumableSends).size).toBe(0)
+        mocks.db.characters = [makeChar(makeChat({ message: [{ role: 'user', data: 'hello?' }] }))]
+        mocks.db.nodeOnlyArchivedCharacters = []
+        await recovery.evaluatePendingSend(record(), new Set())
+        expect(get(pending.resumableSends).has('chat-1')).toBe(true)
+        expect(calls.some((c) => c.method === 'DELETE')).toBe(false)
+    })
+
     test('missing chat clears silently', async () => {
         const { recovery, pending } = await loadModules()
         mocks.db.characters = []
@@ -1010,6 +1046,21 @@ describe('recoverTerminalJob concurrency and rebase safety', () => {
         mocks.risuEscape.mockClear().mockImplementation((t: string) => t)
         mocks.replacerafterRequest.clear()
         mocks.saveChatToServer.mockClear().mockResolvedValue(undefined)
+    })
+
+    test('rechecks the archive after an async response plugin', async () => {
+        const { recovery } = await loadModules()
+        mocks.db.characters = [makeChar(makeChat())]
+        mocks.replacerafterRequest.add(async (text: string) => {
+            mocks.db.characters = []
+            mocks.db.nodeOnlyArchivedCharacters = [{ chatIds: ['chat-1'] }]
+            return text
+        })
+        const journal = JSON.stringify({ choices: [{ message: { content: 'Hi' } }] })
+        const { claims } = setupServer({ journals: { 'job-1': journal } })
+        await recovery.recoverTerminalJob(makeJob({ streaming: false }) as any)
+        expect(claims()).toEqual([])
+        expect(mocks.saveChatToServer).not.toHaveBeenCalled()
     })
 
     test('deduplicates concurrent recoverTerminalJob calls for the same job id', async () => {

@@ -587,6 +587,7 @@ export const languageEnglish = {
     bulkArchiveStopped: "Changes could not be saved to the server, so the remaining characters were not processed. The ones already done keep retrying to save automatically.",
     bulkDeactivateLostChats: (count: number, list: string) =>
         `${count} character(s) have chats with no content on the server or in this browser; they open as empty chats.\n\n${list}\n\nThose chats will be kept as empty chats. Deactivate these characters too?`,
+    archiveChatBusy: "A chat has a pending send or response. Finish sending or recovering it before trying again.",
     archiveSaveFailed: "recent changes could not be saved to the server, so it was stopped to keep them. Try again in a moment.",
     rebaseSkippedArchived: (names: string) =>
         `"${names}" was deactivated on another device, so this device's unsaved edits to it were discarded.`,

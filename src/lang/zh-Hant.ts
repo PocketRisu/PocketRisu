@@ -2568,6 +2568,7 @@ export const languageChineseTraditional = {
     "bulkArchiveFailed": (done: number, failed: number, list: string) => `已完成 ${done} 個，失敗 ${failed} 個。失敗的角色保持原樣。\n\n${list}`,
     "bulkArchiveStopped": "變更未能儲存到伺服器，其餘角色未處理。已處理的角色會自動重試儲存。",
     "bulkDeactivateLostChats": (count: number, list: string) => `${count} 個角色有在伺服器和此瀏覽器中都沒有內容的聊天，開啟後顯示為空聊天。\n\n${list}\n\n這些聊天將以空聊天保存。也要停用這些角色嗎？`,
+    "archiveChatBusy": "聊天中有待傳送的訊息或待處理的回覆。請完成傳送或復原後再試。",
     "archiveSaveFailed": "最近的變更未能儲存到伺服器，為保護這些變更已中止。請稍後再試。",
     "activateCharacterAlreadyActive": "伺服器上此角色已是啟用狀態。請重新整理頁面。",
     "settingActionAdd": "新增",

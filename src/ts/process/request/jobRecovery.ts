@@ -592,6 +592,36 @@ async function applyRecoveredPostProcessing(
     return text
 }
 
+// A deactivated character still owns its chats. Leave its journal and
+// pending send for the next recovery pass after activation.
+const deferredChatIds = new Set<string>()
+
+function deferIfArchived(chatId: string): boolean {
+    const archived = getDatabase()?.nodeOnlyArchivedCharacters
+    if (!Array.isArray(archived) || !archived.some((stub) => Array.isArray(stub?.chatIds) && stub.chatIds.includes(chatId))) return false
+    deferredChatIds.add(chatId)
+    return true
+}
+
+// Avoid a full discovery pass on each activation when there is no work.
+export async function recoverActivatedChats(chats: Chat[], flush: () => Promise<boolean>): Promise<void> {
+    if (!chats.some((chat) => deferredChatIds.has(chat?.id)) || !await flush()) return
+    for (const chat of chats) deferredChatIds.delete(chat?.id)
+    // A pass that already skipped the chat can't recover it a second time.
+    if (recoveryInFlight) await recoveryInFlight
+    await recoverModelJobs()
+}
+
+async function handleMissingChat(job: ModelJobRecord): Promise<void> {
+    if (deferIfArchived(job.chatId)) {
+        diag('archived chat, deferring job ' + job.id.slice(0, 8))
+        return
+    }
+    console.warn('[ModelJobRecovery] chat missing for job', job.id, '- claiming without slot-in')
+    diag('missing chat, claiming job ' + job.id.slice(0, 8))
+    await claimJob(job.id)
+}
+
 async function recoverTerminalJobInner(job: ModelJobRecord): Promise<void> {
     // A LIVE send still owns this chat: the job finished server-side while the
     // tab was frozen and its stream is still replaying/reattaching (discovery
@@ -605,13 +635,7 @@ async function recoverTerminalJobInner(job: ModelJobRecord): Promise<void> {
         return
     }
     const loc = await locateChat(job.chatId)
-    if (!loc) {
-        // Chat was deleted while the job ran — nothing to slot into.
-        console.warn('[ModelJobRecovery] chat missing for job', job.id, '- claiming without slot-in')
-        diag(`recover ${job.id.slice(0, 8)}: chat missing -> claim only`, `chatId=${job.chatId}`)
-        await claimJob(job.id)
-        return
-    }
+    if (!loc) return handleMissingChat(job)
     if (job.status === 'failed') {
         // With the live message already in the chat the user saw this failure as
         // it happened; an error block on top would only duplicate it.
@@ -631,12 +655,7 @@ async function recoverTerminalJobInner(job: ModelJobRecord): Promise<void> {
         return
     }
     const liveLoc = await locateChat(job.chatId)
-    if (!liveLoc) {
-        console.warn('[ModelJobRecovery] chat missing after read for job', job.id, '- claiming without slot-in')
-        diag(`recover ${job.id.slice(0, 8)}: chat missing after read -> claim only`, `chatId=${job.chatId}`)
-        await claimJob(job.id)
-        return
-    }
+    if (!liveLoc) return handleMissingChat(job)
     const existingIdx = findExistingGenerationIndex(liveLoc, job.generationId)
     // A job recovered at boot never reached the live path's log flush (the tab
     // died mid-request), so record it here. The request body is absent by
@@ -661,12 +680,7 @@ async function recoverTerminalJobInner(job: ModelJobRecord): Promise<void> {
                 return
             }
             const postLoc = await locateChat(job.chatId)
-            if (!postLoc) {
-                console.warn('[ModelJobRecovery] chat missing after post-process for job', job.id, '- claiming without slot-in')
-                diag(`recover ${job.id.slice(0, 8)}: chat missing after post-process -> claim only`, `chatId=${job.chatId}`)
-                await claimJob(job.id)
-                return
-            }
+            if (!postLoc) return handleMissingChat(job)
             targetLoc = postLoc
             targetExistingIdx = findExistingGenerationIndex(targetLoc, job.generationId)
             if (targetExistingIdx === -1) {
@@ -715,12 +729,7 @@ async function recoverTerminalJobInner(job: ModelJobRecord): Promise<void> {
                     return
                 }
                 const postLoc = await locateChat(job.chatId)
-                if (!postLoc) {
-                    console.warn('[ModelJobRecovery] chat missing after post-process for job', job.id, '- claiming without slot-in')
-                    diag(`recover ${job.id.slice(0, 8)}: chat missing after continuation post-process -> claim only`, `chatId=${job.chatId}`)
-                    await claimJob(job.id)
-                    return
-                }
+                if (!postLoc) return handleMissingChat(job)
                 const postIdx = findExistingGenerationIndex(postLoc, job.generationId)
                 if (postIdx === -1) {
                     diag(`recover ${job.id.slice(0, 8)}: continuation target vanished after post-process -> deferred claim`)
@@ -961,7 +970,7 @@ export async function evaluatePendingSend(
     }
     const loc = await locateChat(record.chatId)
     if (!loc) {
-        clearPendingSend(record.chatId) // chat deleted — nothing to resume
+        if (!deferIfArchived(record.chatId)) clearPendingSend(record.chatId)
         return null
     }
     // Concluded: the send's message made it into the chat (live save or job

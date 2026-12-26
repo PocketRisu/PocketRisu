@@ -1,5 +1,6 @@
 import { describe, test, expect, vi, beforeEach } from 'vitest'
 import { get } from 'svelte/store'
+import { generationStates, startGeneration } from './process/generationState'
 
 // Deactivate → activate before the deactivation's save reached the server:
 // the server still lists the character as active (409 ARCHIVE_ALREADY_ACTIVE).
@@ -29,6 +30,8 @@ const overlay = vi.fn()
 const deselectCharacter = vi.fn()
 const state: { db: any } = { db: null }
 
+const recoverActivatedChats = vi.fn()
+vi.mock('./process/request/jobRecovery', () => ({ recoverActivatedChats: (...args: unknown[]) => recoverActivatedChats(...args) }))
 vi.mock('./globalApi.svelte', () => ({
     checkCharOrder: () => {},
     flushSaves: () => flushSaves(),
@@ -65,6 +68,7 @@ const restored = () => ({ chaId: 'c1', name: 'One', chats: [{ id: 'x', name: 'Ch
 
 beforeEach(() => {
     vi.clearAllMocks()
+    generationStates.set(new Map())
     flushSaves.mockResolvedValue(true)
 })
 
@@ -77,6 +81,7 @@ describe('activateCharacter', () => {
         expect(await activateCharacter('c1')).toBe(0)
         expect(flushSaves).toHaveBeenCalledTimes(1)
         expect(storage.activateCharacter).toHaveBeenNthCalledWith(2, 'c1', 1000)
+        expect(recoverActivatedChats).toHaveBeenCalledWith(restored().chats, expect.any(Function))
         expect(state.db.characters.map((c: any) => c.chaId)).toEqual(['c1'])
         expect(state.db.nodeOnlyArchivedCharacters).toEqual([])
     })
@@ -113,6 +118,15 @@ describe('activateCharacter', () => {
 })
 
 describe('archiveCharacter', () => {
+    test('does not trash a chat that started generating during the save', async () => {
+        state.db = { characters: [restored()], nodeOnlyArchivedCharacters: [] }
+        flushSaves.mockImplementation(async () => { startGeneration('x', 'gen'); return true })
+        storage.archiveCharacter.mockResolvedValue({ ...stub })
+        expect(await archiveCharacter(0, { skipConfirm: true, trash: true })).toBe(false)
+        expect(storage.archiveCharacter).not.toHaveBeenCalled()
+        expect(state.db.characters).toHaveLength(1)
+    })
+
     test('does not archive while earlier edits are still unsaved', async () => {
         state.db = { characters: [{ chaId: 'c1', name: 'One', chats: [] }], nodeOnlyArchivedCharacters: [] }
         flushSaves.mockResolvedValue(false)
@@ -152,6 +166,20 @@ describe('archiveCharacter', () => {
 describe('archiveCharacters (bulk)', () => {
     const chars = (n: number) => Array.from({ length: n }, (_, i) => ({ chaId: `c${i}`, name: `C${i}`, chats: [] }))
     const okFor = (ids: string[]) => ids.map((chaId) => ({ chaId, ok: true, stub: { chaId, name: chaId, archivedAt: 1 } }))
+
+    test('skips local generations and rechecks each success before dropping a chat', async () => {
+        state.db = { characters: chars(4).map((c, i) => ({ ...c, chats: [{ id: 'x' + i }] })), nodeOnlyArchivedCharacters: [] }
+        startGeneration('x0', 'gen')
+        storage.archiveCharacters.mockImplementation(async () => {
+            startGeneration('x1', 'bg', 'background')
+            return [...okFor(['c1', 'c2']), { chaId: 'c3', ok: false, code: 'ARCHIVE_CHAT_BUSY', error: 'busy' }]
+        })
+        const result = await archiveCharacters(['c0', 'c1', 'c2', 'c3'], { trash: true })
+        expect(storage.archiveCharacters).toHaveBeenCalledWith(['c1', 'c2', 'c3'], { acceptLostChats: true })
+        expect(result.done).toBe(1)
+        expect(result.failed.map((failure) => failure.reason)).toEqual(Array(3).fill('archiveChatBusy'))
+        expect(state.db.characters.map((c: any) => c.chaId)).toEqual(['c0', 'c1', 'c3'])
+    })
 
     test('sends chunks of 20 and saves after each, with one save before the first', async () => {
         state.db = { characters: chars(45), nodeOnlyArchivedCharacters: [] }

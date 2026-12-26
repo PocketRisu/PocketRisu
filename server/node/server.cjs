@@ -8116,6 +8116,11 @@ function patchTouchesCharacterLists(patch) {
         && (op.path === '' || op.path.startsWith('/characters') || op.path.startsWith('/nodeOnlyArchivedCharacters')));
 }
 
+function hasPendingArchiveWork(character) {
+    return Array.isArray(character?.chats)
+        && character.chats.some((chat) => chat?.id && modelJobs.hasPendingChatWork(chat.id));
+}
+
 // Returns a human-readable conflict, or null. `prev` may be undefined (cold
 // write). `patch` null means "assume the lists were touched".
 function findArchiveConflicts(prev, next, patch) {
@@ -8128,7 +8133,16 @@ function findArchiveConflicts(prev, next, patch) {
             if (c?.chaId && archived.has(c.chaId)) return `character ${c.chaId} is both active and deactivated`;
         }
     }
-    const prevIds = new Set((Array.isArray(prev?.characters) ? prev.characters : []).map((c) => c?.chaId).filter(Boolean));
+    const prevIds = new Set();
+    for (const c of Array.isArray(prev?.characters) ? prev.characters : []) {
+        if (!c?.chaId) continue;
+        prevIds.add(c.chaId);
+        // The client commits the move in a separate request. Work may have
+        // started since the archive row was verified.
+        if (archived.has(c.chaId) && hasPendingArchiveWork(c)) {
+            return 'character has an unfinished send or an unrecovered response';
+        }
+    }
     for (const c of nextChars) {
         if (!c?.chaId || prevIds.has(c.chaId)) continue;
         if (!hasAnyArchivePayload(c.chaId)) continue;
@@ -8378,6 +8392,9 @@ async function writeArchiveRow(db, chaId, { acceptLostChats = false } = {}) {
             return { ok: false, status: 409, error: err.message, code: err.code, chats: err.chats };
         }
         throw err;
+    }
+    if (hasPendingArchiveWork(full)) {
+        return { ok: false, status: 409, code: 'ARCHIVE_CHAT_BUSY', error: 'Finish the pending send or recover the response before deactivating this character.' };
     }
     // The trash marker lives on the stub (`trashedAt`), never in the row:
     // a legacy-trashed character migrating into the archive must come

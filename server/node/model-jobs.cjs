@@ -292,6 +292,15 @@ function createModelJobs(opts = {}) {
         INSERT INTO pending_sends (chat_id, generation_id, created_at) VALUES (?, ?, ?)
         ON CONFLICT(chat_id) DO UPDATE SET generation_id = excluded.generation_id, created_at = excluded.created_at
     `);
+    // Keep in sync with the active and unclaimed lists. Only main jobs
+    // can be recovered into a chat.
+    const stmtPendingForArchive = db.prepare(`
+        SELECT 1 FROM pending_sends WHERE chat_id = ?
+        UNION ALL
+        SELECT 1 FROM model_jobs WHERE chat_id = ? AND kind = 'main'
+            AND (status = 'running' OR (status IN ('done', 'failed') AND claimed = 0))
+        LIMIT 1
+    `);
     const stmtPendingDelete = db.prepare(`DELETE FROM pending_sends WHERE chat_id = ?`);
     const stmtPendingList = db.prepare(`SELECT * FROM pending_sends ORDER BY created_at ASC`);
     // A pending send this old is noise (the one-shot resume window has long
@@ -843,6 +852,7 @@ function createModelJobs(opts = {}) {
         clearPendingSend,
         claimPendingSend,
         listPendingSends,
+        hasPendingChatWork: (chatId) => !!stmtPendingForArchive.get(chatId, chatId),
         markRunningJobsFailed,
         cleanupTerminalJobs,
         journalPath,

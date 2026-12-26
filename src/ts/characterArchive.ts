@@ -19,12 +19,25 @@ import { alertConfirm, alertError, notifyError, notifySuccess } from "./alert"
 import { changeChar, deselectCharacter } from "./characters"
 import { checkCharOrder, flushSaves, forageStorage, requestImmediateSave, requiresFullEncoderReload, trackCharacterForSave } from "./globalApi.svelte"
 import { DBState, loadingOverlayStore, selectedCharID } from "./stores.svelte"
+import { recoverActivatedChats } from "./process/request/jobRecovery"
+import { chatGenKey, isChatGenerating } from "./process/generationState"
 import { convertStubsToPlaceholders } from "./storage/chatStorage"
 import type { ArchivedCharacterStub, character } from "./storage/database.svelte"
 import { CharacterArchiveError, type ArchiveBatchResult, type NodeStorage } from "./storage/nodeStorage"
 import { v4 } from "uuid"
 
 export { CharacterArchiveError }
+
+// A live send can still be preparing the request locally, before the
+// server has either a pending send or a job. Recheck after each await.
+function hasGeneration(chaId: string): boolean {
+    const char = DBState.db.characters.find((c) => c?.chaId === chaId)
+    return char?.chats?.some((chat) => chat && isChatGenerating(chatGenKey(chat.id))) ?? false
+}
+
+function checkGeneration(chaId: string) {
+    if (hasGeneration(chaId)) throw new CharacterArchiveError('ARCHIVE_CHAT_BUSY', language.archiveChatBusy)
+}
 
 function storage(): NodeStorage {
     return forageStorage.realStorage as NodeStorage
@@ -83,6 +96,7 @@ export async function archiveCharacter(index: number, arg: { skipConfirm?: boole
     // this build) are stored as the empty chats they already show as. The
     // trash accepts that outright; a deactivation asks first.
     const run = async (acceptLostChats: boolean) => {
+        checkGeneration(char.chaId)
         // A chat without an id is never uploaded by the save path; give it
         // one so its body reaches the server with the save below.
         let assignedIds = false
@@ -97,7 +111,9 @@ export async function archiveCharacter(index: number, arg: { skipConfirm?: boole
         // every chat body this browser holds) must have reached it first,
         // or the archived copy would silently miss them.
         if (!await flushSaves()) throw new Error(language.archiveSaveFailed)
+        checkGeneration(char.chaId)
         const stub = await storage().archiveCharacter(char.chaId, { acceptLostChats })
+        checkGeneration(char.chaId)
         // Re-resolve both: a save above may have rebased the database object,
         // and the array may have shifted while the server worked.
         const db = DBState.db
@@ -130,7 +146,9 @@ export async function archiveCharacter(index: number, arg: { skipConfirm?: boole
     // silent: no overlay, no dialogs — the caller reports (migration logs).
     const attempt = (acceptLostChats: boolean) => arg.silent ? run(acceptLostChats) : withOverlay(() => run(acceptLostChats))
     const fail = (error: unknown) => {
-        alertError(language.deactivateCharacterFailed + (error instanceof Error ? error.message : String(error)))
+        const reason = error instanceof CharacterArchiveError && error.code === 'ARCHIVE_CHAT_BUSY'
+            ? language.archiveChatBusy : error instanceof Error ? error.message : String(error)
+        alertError(language.deactivateCharacterFailed + reason)
         return false
     }
     try {
@@ -209,10 +227,16 @@ export async function archiveCharacters(chaIds: string[], arg: { trash?: boolean
     try {
         const names = new Map<string, string>()
         const targets: string[] = []
+        const skipBusy = (chaId: string) => {
+            if (!hasGeneration(chaId)) return false
+            outcome.failed.push({ chaId, name: names.get(chaId) ?? chaId, reason: language.archiveChatBusy })
+            return true
+        }
         for (const chaId of new Set(chaIds)) {
             const char = DBState.db.characters.find((c) => c?.chaId === chaId)
             if (!char) continue
             names.set(chaId, char.name || 'Unnamed')
+            if (skipBusy(chaId)) continue
             targets.push(chaId)
             // Same as a single deactivation: a chat without an id is never
             // uploaded, so it gets one before the first save below.
@@ -230,17 +254,20 @@ export async function archiveCharacters(chaIds: string[], arg: { trash?: boolean
         if (!await flushSaves()) throw new Error(language.archiveSaveFailed)
         for (let i = 0; i < targets.length; i += BULK_ARCHIVE_CHUNK) {
             const chunk = targets.slice(i, i + BULK_ARCHIVE_CHUNK)
-            const results: ArchiveBatchResult[] = await storage().archiveCharacters(chunk, { acceptLostChats: arg.acceptLostChats ?? trash })
+            const ready = chunk.filter((id) => !skipBusy(id))
+            if (!ready.length) continue
+            const results: ArchiveBatchResult[] = await storage().archiveCharacters(ready, { acceptLostChats: arg.acceptLostChats ?? trash })
             const successes: { chaId: string; stub: any }[] = []
             for (const r of results) {
                 const name = names.get(r.chaId) ?? r.chaId
                 if (r.ok) {
+                    if (skipBusy(r.chaId)) continue
                     successes.push({ chaId: r.chaId, stub: (r as Extract<ArchiveBatchResult, { ok: true }>).stub })
                     continue
                 }
                 const f = r as Extract<ArchiveBatchResult, { ok: false }>
                 if (f.code === 'ARCHIVE_CHATS_UNAVAILABLE') outcome.lost.push({ chaId: f.chaId, name, chats: f.chats ?? [] })
-                else outcome.failed.push({ chaId: f.chaId, name, reason: f.error })
+                else outcome.failed.push({ chaId: f.chaId, name, reason: f.code === 'ARCHIVE_CHAT_BUSY' ? language.archiveChatBusy : f.error })
             }
             outcome.done += applyArchived(successes, trash)
             if (!await flushSaves()) {
@@ -313,6 +340,7 @@ export async function activateCharacter(chaId: string): Promise<number> {
     checkCharOrder()
     requiresFullEncoderReload.state = true
     void requestImmediateSave()
+    void recoverActivatedChats(restored.chats, flushSaves)
     return db.characters.length - 1
 }
 
