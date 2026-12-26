@@ -866,6 +866,9 @@ export const languageKorean = {
   presetNew: "새 프리셋",
   presetManage: "프리셋 관리",
   moduleManage: "모듈 관리",
+  pluginLoadOrder: "플러그인 로드 순서",
+  pluginLoadOrderDesc: "위에 있는 플러그인부터 로드됩니다. 끌어서 순서를 바꾸고 적용하면 플러그인을 다시 불러옵니다.",
+  pluginLoadOrderPinned: "2.1 플러그인은 항상 먼저 로드됩니다.",
   pluginImport: "플러그인 임포트",
   pluginDevTools: "개발자 도구",
   presetDelete: "삭제하기",
@@ -1903,6 +1906,7 @@ export const languageKorean = {
     "플러그인 {} 이(가) Provider 접근 권한을 요청합니다. 무단 API 호출이 발생할 수 있습니다. 허용하시겠습니까?",
   inlayPermissionConsent:
     "플러그인 {}이(가) 인레이에 접근할 권한을 요청하고 있습니다. 인레이 내용을 읽거나 쓰거나 수정할 수 있습니다. 허용하시겠습니까?",
+  embeddingConsent: "플러그인 {}이(가) 임베딩/유사도 검색 기능을 사용하려고 합니다. 설정한 모델에 따라 문장이 외부 API로 전송될 수 있습니다. 허용하시겠습니까?",
   dbWriteConsent:
     "플러그인 {}이(가) 캐릭터, 채팅, 모듈, 설정 등 데이터베이스를 수정할 권한을 요청하고 있습니다. 허용하시겠습니까?",
   dbWriteAllowedNextWrite:

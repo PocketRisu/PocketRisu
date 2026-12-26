@@ -745,6 +745,45 @@ await Risuai.setDatabaseLite(db);
 
 `getDatabase()` returns `null` if the user has not granted database access consent.
 
+**Partial reads and writes**
+
+Request only the fields you need. The following example adds a module to the first character and checks that the character and its existing modules have not changed since the read.
+
+```javascript
+const db = await Risuai.getDatabase(['characters'], {
+    include: { characters: ['name', 'modules'] } // or exclude: { characters: ['chats'] }
+});
+
+const index = 0;
+const character = db?.characters?.[index];
+if (character && await Risuai.requestPluginPermission('dbWrite')) {
+    await Risuai.patchDatabase([
+        { op: 'test', path: ['characters', index, 'chaId'], value: character.chaId },
+        { op: 'test', path: ['characters', index, 'modules'], value: character.modules },
+        { op: 'replace', path: ['characters', index, 'modules'], value: [...(character.modules ?? []), moduleId] }
+    ]);
+}
+```
+
+- `chaId` (characters) and `id` (modules) are always kept so entries can be identified. An empty `include` list returns only those ids, plus `coldstorage` on characters in cold storage.
+- Each filter is an array of field names. `getDatabase()` throws on anything else, such as a single string, instead of returning the key unfiltered.
+- `getDatabase()` also throws when a filter names a key that is not one of the allowed database keys below, or when the options hold anything other than `include` and `exclude`. A typo such as `exclude: { charcters: ['chats'] }` or `exlude: { characters: ['chats'] }` fails instead of returning the chats. Field names inside a list are not checked: a misspelled field in `exclude` is not removed.
+- `patchDatabase()` takes a list of operations. Each one has a `path`: the chain of keys and array indexes you would use on a `getDatabase()` result, so `db.characters[3].name` is `['characters', 3, 'name']`. Array indexes are numbers. The first step is one of the allowed database keys below.
+    - `{ op: 'replace', path, value }` sets the value. Everything before the last step must already exist. On an object the field is created if it is missing; in an array the index must exist.
+    - `{ op: 'test', path, value }` checks the current value (a missing last field counts as `undefined`) and aborts the patch if it is different.
+- Every operation is checked before anything is written, and tests are checked against the database as it is before the patch. If an operation is invalid or a test fails, `patchDatabase()` throws and nothing is written. It resolves to `true` when the patch is applied, or `false` if the user declines a permission it needs: `dbWrite` always, and `db` as well when the patch contains a `test`, because a test reads the database.
+- Entries can be added, removed or reordered between your read and your patch, so an index can point at a different entry by then, and the value itself can change too. Test the entry's id and the value you are about to replace against what you read, as the example does. The patch then fails instead of overwriting something newer.
+- PocketRisu stores unopened chats separately. Use `getChatFromIndex` and `setChatToIndex` for a chat marked `_placeholder` or to replace a whole chat. A partial write to a loaded chat also schedules its body for saving.
+- Address individual character, module and persona fields. Use the full read and write APIs to replace whole entries or edit assets that live in a server manifest. Character IDs and server descriptors are protected.
+- `patchDatabase()` cannot write `plugins` or `pluginCustomStorage` as a whole. Address each storage key individually. One patch cannot write the same place twice, or a place inside another place it writes. It cannot create a field named like a member every object already has, such as `toString`. A value must be encodable as JSON (no BigInt or circular reference). Values that JSON encodes differently, such as `Map`, `Set` or `Date`, are accepted but do not survive a reload.
+
+**Filtered data is partial.** Keep the returned object intact if you write it back.
+
+- To change something in a filtered key, write that one value with `patchDatabase()`.
+- `setDatabase()` and `setDatabaseLite()` ignore filtered keys when you pass back the object `getDatabase()` returned, or a spread of it. A key is filtered when the filter removed at least one field from it. The returned object lists those keys in `__partialKeys`, and they stay ignored even if you assign full data to them afterwards.
+- That protection is lost once the filtered data leaves that object: building a new object (`setDatabase({ characters: db.characters })`) or copying filtered items into an unfiltered `getDatabase()` result. The partial data then replaces the full data, and everything you did not read (chats, lorebooks, other plugins' storage) is deleted.
+- `setCharacter()` and `setCharacterToIndex()` have no protection at all: a filtered character passed to them replaces the whole character.
+
 **Allowed database keys:**
 - `characters`
 - `modules`
@@ -788,6 +827,8 @@ character.customField = 'new value';
 await Risuai.setCharacter(character);
 ```
 
+`setCharacter()` replaces the whole character. Pass it only a character from `getCharacter()`, never one read with `getDatabase()` field filtering: the fields that were filtered out would be deleted. Use `patchDatabase()` for those.
+
 **Legacy names** (still work, but prefer new names):
 - `Risuai.getChar()` : Use `Risuai.getCharacter()`
 - `Risuai.setChar()` : Use `Risuai.setCharacter()`
@@ -817,6 +858,8 @@ const chat = await Risuai.getChatFromIndex(charIndex, chatIndex);
 // Save a modified chat back
 await Risuai.setChatToIndex(charIndex, chatIndex, chat);
 ```
+
+`setCharacterToIndex()` replaces the whole character. Pass it only a character from `getCharacterFromIndex()`, never one read with `getDatabase()` field filtering: the fields that were filtered out would be deleted. Use `patchDatabase()` for those.
 
 ## Advanced Features
 
@@ -1083,6 +1126,11 @@ await Risuai.addProvider(
 - `min_p`, `repetition_penalty`, `top_k`, `top_p`
 - `mode` — generation mode string
 
+**`ProviderResponse` fields:**
+- `success` — `false` reports a failure; `content` is then shown as the error message
+- `content` — generated text, or a `ReadableStream<string>` for streaming
+- `noRetry` — optional; set to `true` on a failure that a retry cannot fix (for example, the API rejected the request itself) so Risuai reports it once instead of retrying it up to the user's request retry count
+
 ### MCP Integration
 
 Register a custom [Model Context Protocol](https://modelcontextprotocol.io/) module to expose tools the AI can call:
@@ -1182,9 +1230,15 @@ if (granted) {
 }
 ```
 
-**Available permissions:** `'fetchLogs'`, `'db'`, `'dbWrite'`, `'mainDom'`, `'replacer'`, `'inlay'`
+**Available permissions:** `'fetchLogs'`, `'db'`, `'dbWrite'`, `'mainDom'`, `'replacer'`, `'provider'`, `'sendChat'`, `'embedding'`, `'inlay'`
 
-`'dbWrite'` is requested automatically by `setDatabase`, `setDatabaseLite`, `setCharacter`, `setCharacterToIndex` and `setChatToIndex`. If the user declines, the write is skipped. In PocketRisu the write that triggers the permission dialog is not applied either, because the data may have changed while the dialog was open: once the user allows it, that call rejects with an error so the plugin can read the data again and retry. Request `'dbWrite'` up front with `requestPluginPermission` to avoid that.
+`'dbWrite'` is requested automatically by `patchDatabase`, `setDatabase`, `setDatabaseLite`, `setCharacter`, `setCharacterToIndex` and `setChatToIndex`. If the user declines, the write is skipped. In PocketRisu the write that triggers the permission dialog is not applied either, because the data may have changed while the dialog was open: once the user allows it, that call rejects with an error so the plugin can read the data again and retry. Request `'dbWrite'` up front with `requestPluginPermission` to avoid that.
+
+### Embeddings and model requests
+
+`similaritySearchScored(query, documents)` ranks documents by similarity. To reuse an index, call `createEmbeddingIndex()`, then `addText(documents)` and `similaritySearchScored(query)` on the returned object. Both APIs require the `embedding` permission. The configured model may send text to a remote service. A denied request returns an empty result or a null index.
+
+`runLLMModel` accepts an optional `abortSignal`. Aborting it cancels the associated request, including while its response is streaming.
 
 ### Fetch Logs
 
