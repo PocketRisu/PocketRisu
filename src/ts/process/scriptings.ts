@@ -31,6 +31,8 @@ interface BasicScriptingEngineState {
     code?: string;
     mutex: Mutex;
     chat?: Chat;
+    char?: character | simpleCharacterArgument;
+    stopSending?: boolean;
     setVar?: (key:string, value:string) => boolean|void,
     getVar?: (key:string) => string,
     /**
@@ -91,6 +93,8 @@ export async function runScripted(code:string, arg:{
     return await ScriptingEngineState.mutex.runExclusive(async () => {
         ScriptingEngineState.moduleId = arg.moduleId
         ScriptingEngineState.chat = chat
+        ScriptingEngineState.char = char
+        ScriptingEngineState.stopSending = false
         ScriptingEngineState.setVar = setVar
         ScriptingEngineState.getVar = getVar
         if (code !== ScriptingEngineState.code) {
@@ -143,7 +147,7 @@ export async function runScripted(code:string, arg:{
                 if(!ScriptingSafeIds.has(id)){
                     return
                 }
-                stopSending = true
+                ScriptingEngineState.stopSending = true
             })
             declareAPI('alertError', (id:string, value:string) => {
                 if(!ScriptingSafeIds.has(id)){
@@ -457,7 +461,11 @@ export async function runScripted(code:string, arg:{
                 }
 
                 try {
-                    const gen = await generateAIImage(value, char as character, negValue, 'inlay', options)
+                    const activeChar = ScriptingEngineState.char as character | undefined
+                    if (!activeChar) {
+                        return 'Error: Image generation failed'
+                    }
+                    const gen = await generateAIImage(value, activeChar, negValue, 'inlay', options)
                     if(!gen){
                         return 'Error: Image generation failed'
                     }
@@ -753,7 +761,7 @@ export async function runScripted(code:string, arg:{
                 const db = getDatabase()
                 const selectedChar = get(selectedCharID)
                 const char =db.characters[selectedChar]
-                if(typeof data !== 'string'){
+                if(typeof desc !== 'string'){
                     throw('Invalid data type')
                 }
                 char.desc = desc
@@ -860,7 +868,8 @@ export async function runScripted(code:string, arg:{
                     return
                 }
 
-                if (char.type !== 'character') {
+                const activeChar = ScriptingEngineState.char
+                if (!activeChar || activeChar.type !== 'character') {
                     return
                 }
 
@@ -872,7 +881,7 @@ export async function runScripted(code:string, arg:{
                     secondKey = '',
                 } = options
 
-                const currentChat = char.chats[char.chatPage]
+                const currentChat = ScriptingEngineState.chat ?? activeChar.chats[activeChar.chatPage]
 
                 const newLocalLoreBooks = currentChat.localLore.filter((book) => book.comment !== name)
                 newLocalLoreBooks.push({
@@ -1219,7 +1228,7 @@ export async function runScripted(code:string, arg:{
                     }
                 }   
                 if(res === false){
-                    stopSending = true
+                    ScriptingEngineState.stopSending = true
                 }
             } catch (error) {
                 console.error(error)
@@ -1258,8 +1267,10 @@ export async function runScripted(code:string, arg:{
             }
         }
         ScriptingSafeIds.delete(accessKey)
+        ScriptingEditDisplayIds.delete(accessKey)
         ScriptingLowLevelIds.delete(accessKey)
         chat = ScriptingEngineState.chat
+        stopSending = ScriptingEngineState.stopSending ?? false
 
         return {
             stopSending, chat, res

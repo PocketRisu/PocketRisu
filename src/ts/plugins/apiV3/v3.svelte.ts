@@ -497,7 +497,11 @@ class SafeMutationObserver {
 
                 return {
                     type: mutation.type,
-                    target: new SafeElement(mutation.target as HTMLElement, pluginName),
+                    target: mutation.target instanceof HTMLElement
+                        ? new SafeElement(mutation.target, pluginName)
+                        : mutation.target.parentElement
+                            ? new SafeElement(mutation.target.parentElement, pluginName)
+                            : null,
                     addedNodes: elementMapHelper(mutation.addedNodes),
                     removedNodes: elementMapHelper(mutation.removedNodes)
                     
@@ -579,16 +583,24 @@ const unloadV3Plugin = async (pluginName: string) => {
         pluginUnloadCallbacks.delete(pluginName); 
         let promises: Promise<void>[] = [];
         for(const callback of callbacks){
-            const result = callback();
-            if(result instanceof Promise){
-                promises.push(result);
+            try {
+                const result = callback();
+                if(result instanceof Promise){
+                    promises.push(result.catch((error) => {
+                        console.error(`Error in unload callback for plugin ${pluginName}:`, error);
+                    }));
+                }
+            } catch (error) {
+                console.error(`Error in unload callback for plugin ${pluginName}:`, error);
             }
         }
 
-        await Promise.any([
-            Promise.all(promises),
-            sleep(1000) //timeout after 1 second
-        ])
+        if (promises.length > 0) {
+            await Promise.any([
+                Promise.all(promises),
+                sleep(1000) //timeout after 1 second
+            ])
+        }
     }
     for(let i = pluginEventListeners.length - 1; i >= 0; i--){
         const entry = pluginEventListeners[i];
@@ -600,6 +612,9 @@ const unloadV3Plugin = async (pluginName: string) => {
         instance?.host?.terminate();        
     } catch (error) {
         console.error(`Error terminating plugin ${pluginName}:`, error);
+    }
+    for (const frame of fullscreenPluginFrames) {
+        if (!frame.isConnected) fullscreenPluginFrames.delete(frame);
     }
 }
 
