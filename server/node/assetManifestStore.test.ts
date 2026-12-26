@@ -247,3 +247,24 @@ describe('resolveNames priority (v1.11.1 regression)', () => {
         expect([...fuzzy]).toEqual(['bg-02'])
     })
 })
+
+describe('clearAll', () => {
+    it('removes all manifest rows and clears the in-memory cache', () => {
+        const { store } = freshStore()
+        const desc = store.putManifest('module', 'mod-1', [['a', 'assets/a.png', 'png']])
+        expect(store.loadItems(desc.id)).toEqual([['a', 'assets/a.png', 'png']])
+        expect(store.stats().manifests).toBe(1)
+
+        store.clearAll()
+
+        expect(store.stats()).toMatchObject({
+            manifests: 0,
+            liveManifests: 0,
+            cacheEntries: 0,
+            cacheRawBytes: 0,
+        })
+        expect(store.loadItems(desc.id)).toBeNull()
+        expect(store.getLiveDescriptor('module', 'mod-1')).toBeNull()
+        expect(store.listMigrationState()).toEqual([])
+    })
+})
