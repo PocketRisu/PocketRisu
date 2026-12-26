@@ -11,7 +11,7 @@ const http = require('http');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { execSync } = require('child_process');
+const { execFileSync } = require('child_process');
 
 const REPO = 'PocketRisu/PocketRisu';
 const ROOT = path.resolve(__dirname, '..');
@@ -81,15 +81,28 @@ function readInstalledManifest() {
 
 const MAX_REDIRECTS = 10;
 
+function resolveRedirectUrl(location, baseUrl) {
+    const nextUrl = new URL(location, baseUrl);
+    if (baseUrl.startsWith('https:') && nextUrl.protocol !== 'https:') {
+        throw new Error(`Refusing insecure redirect from HTTPS to ${nextUrl.protocol}`);
+    }
+    return nextUrl.toString();
+}
+
 function httpsGet(url, redirectCount = 0) {
     return new Promise((resolve, reject) => {
         if (redirectCount > MAX_REDIRECTS) return reject(new Error('Too many redirects'));
         const get = url.startsWith('https') ? https.get : http.get;
         get(url, { headers: { 'User-Agent': 'PocketRisu-Updater' } }, (res) => {
             if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-                return httpsGet(res.headers.location, redirectCount + 1).then(resolve, reject);
+                res.resume();
+                let nextUrl;
+                try { nextUrl = resolveRedirectUrl(res.headers.location, url); }
+                catch (err) { return reject(err); }
+                return httpsGet(nextUrl, redirectCount + 1).then(resolve, reject);
             }
             if (res.statusCode !== 200) {
+                res.resume();
                 return reject(new Error(`HTTP ${res.statusCode}`));
             }
             const chunks = [];
@@ -103,18 +116,35 @@ function httpsGet(url, redirectCount = 0) {
 function downloadToFile(url, dest, redirectCount = 0) {
     return new Promise((resolve, reject) => {
         if (redirectCount > MAX_REDIRECTS) return reject(new Error('Too many redirects'));
-        const file = fs.createWriteStream(dest);
         const get = url.startsWith('https') ? https.get : http.get;
         get(url, { headers: { 'User-Agent': 'PocketRisu-Updater' } }, (res) => {
             if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-                file.close();
-                fs.unlinkSync(dest);
-                return downloadToFile(res.headers.location, dest, redirectCount + 1).then(resolve, reject);
+                res.resume();
+                let nextUrl;
+                try { nextUrl = resolveRedirectUrl(res.headers.location, url); }
+                catch (err) { return reject(err); }
+                return downloadToFile(nextUrl, dest, redirectCount + 1).then(resolve, reject);
             }
             if (res.statusCode !== 200) {
-                file.close();
+                res.resume();
                 return reject(new Error(`HTTP ${res.statusCode}`));
             }
+            const file = fs.createWriteStream(dest);
+            let settled = false;
+            const fail = (err) => {
+                if (settled) return;
+                settled = true;
+                const cleanup = () => {
+                    try { fs.rmSync(dest, { force: true }); } catch {}
+                    reject(err);
+                };
+                if (file.closed) {
+                    cleanup();
+                } else {
+                    file.once('close', cleanup);
+                    file.destroy();
+                }
+            };
             const total = parseInt(res.headers['content-length'] || '0', 10);
             let downloaded = 0;
             res.on('data', (chunk) => {
@@ -124,9 +154,17 @@ function downloadToFile(url, dest, redirectCount = 0) {
                     process.stdout.write(`\r[updater] Downloading... ${pct}%  `);
                 }
             });
+            res.on('error', fail);
+            res.on('aborted', () => fail(new Error('Download aborted')));
+            file.on('error', fail);
+            file.on('finish', () => { file.close(); });
+            file.on('close', () => {
+                if (settled) return;
+                settled = true;
+                process.stdout.write('\n');
+                resolve();
+            });
             res.pipe(file);
-            file.on('finish', () => { file.close(); process.stdout.write('\n'); resolve(); });
-            file.on('error', reject);
         }).on('error', reject);
     });
 }
@@ -146,28 +184,125 @@ function resolveExtractedRoot(extractedDir) {
     return extractedDir;
 }
 
-function validateExtractedRoot(extractedRoot) {
-    for (const entry of REQUIRED_ENTRIES) {
-        if (!fs.existsSync(path.join(extractedRoot, entry))) {
-            throw new Error(`Downloaded package is missing required entry: ${entry}`);
-        }
-    }
-    if (isWin) {
-        for (const entry of REQUIRED_WIN_ENTRIES) {
-            if (!fs.existsSync(path.join(extractedRoot, entry))) {
-                throw new Error(`Downloaded Windows package is missing required entry: ${entry}`);
-            }
-        }
-    }
-    for (const file of REQUIRED_DIST_FILES) {
-        if (!fs.existsSync(path.join(extractedRoot, 'dist', file))) {
-            throw new Error(`Downloaded package is missing dist/${file}`);
-        }
+function getBundledNodeRelPath() {
+    return path.join('bin', isWin ? 'node.exe' : 'node');
+}
+
+function getRequiredEntries() {
+    return isWin ? [...REQUIRED_ENTRIES, ...REQUIRED_WIN_ENTRIES] : [...REQUIRED_ENTRIES];
+}
+
+function getRequiredFiles() {
+    return [
+        getBundledNodeRelPath(),
+        path.join('server', 'node', 'server.cjs'),
+        ...REQUIRED_DIST_FILES.map(file => path.join('dist', file)),
+    ];
+}
+
+function isRegularFile(filePath) {
+    try {
+        return fs.statSync(filePath).isFile();
+    } catch {
+        return false;
     }
 }
 
+function hasExecutePermission(filePath) {
+    if (isWin) return true;
+    try {
+        fs.accessSync(filePath, fs.constants.X_OK);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function isRunnableFile(filePath) {
+    return isRegularFile(filePath) && hasExecutePermission(filePath);
+}
+
+function normalizePathForCompare(targetPath) {
+    const resolved = path.resolve(targetPath);
+    return isWin ? resolved.toLowerCase() : resolved;
+}
+
+function resolveRealPathOrNull(targetPath) {
+    try {
+        return fs.realpathSync(targetPath);
+    } catch {
+        return null;
+    }
+}
+
+function resolvesInsideDir(startPath, dirPath) {
+    if (!fs.existsSync(dirPath)) return false;
+    const realDir = fs.realpathSync(dirPath);
+    const normDir = normalizePathForCompare(realDir);
+    const dirPrefix = normDir.endsWith(path.sep) ? normDir : normDir + path.sep;
+    const isInside = (candidate) => {
+        const norm = normalizePathForCompare(candidate);
+        return norm === normDir || norm.startsWith(dirPrefix);
+    };
+
+    const seen = new Set();
+    let current = path.resolve(startPath);
+    for (let depth = 0; depth < 40; depth += 1) {
+        if (isInside(current)) return true;
+        const parentReal = resolveRealPathOrNull(path.dirname(current));
+        if (parentReal && isInside(path.join(parentReal, path.basename(current)))) {
+            return true;
+        }
+        const key = normalizePathForCompare(current);
+        if (seen.has(key)) return false;
+        seen.add(key);
+        let lst;
+        try {
+            lst = fs.lstatSync(current);
+        } catch {
+            return false;
+        }
+        if (!lst.isSymbolicLink()) break;
+        const linkTarget = fs.readlinkSync(current);
+        current = path.resolve(path.dirname(current), linkTarget);
+    }
+    const finalReal = resolveRealPathOrNull(startPath);
+    return finalReal ? isInside(finalReal) : false;
+}
+
+function findMissingRequiredPaths(rootDir) {
+    const missing = [];
+    for (const entry of getRequiredEntries()) {
+        if (!fs.existsSync(path.join(rootDir, entry))) {
+            missing.push(entry);
+        }
+    }
+    const nodeRelPath = getBundledNodeRelPath();
+    for (const relPath of getRequiredFiles()) {
+        const fullPath = path.join(rootDir, relPath);
+        if (!isRegularFile(fullPath)) {
+            missing.push(relPath);
+        } else if (relPath === nodeRelPath && !hasExecutePermission(fullPath)) {
+            missing.push(`${relPath} (not executable)`);
+        }
+    }
+    return missing;
+}
+
+function validateRequiredPaths(rootDir, context) {
+    const missing = findMissingRequiredPaths(rootDir);
+    if (missing.length > 0) {
+        throw new Error(`${context} is missing or has invalid required path(s): ${missing.join(', ')}`);
+    }
+}
+
+function validateExtractedRoot(extractedRoot) {
+    validateRequiredPaths(extractedRoot, 'Downloaded package');
+}
+
 function restoreBackupIntoRoot(backupDir, overwrite = true) {
-    if (!fs.existsSync(backupDir)) return;
+    const failed = [];
+    if (!fs.existsSync(backupDir)) return { ok: true, failed };
     for (const entry of fs.readdirSync(backupDir)) {
         const src = path.join(backupDir, entry);
         const dest = path.join(ROOT, entry);
@@ -177,9 +312,48 @@ function restoreBackupIntoRoot(backupDir, overwrite = true) {
             }
             if (!fs.existsSync(dest)) {
                 fs.renameSync(src, dest);
+            } else if (overwrite) {
+                throw new Error(`Destination still exists: ${dest}`);
             }
-        } catch { /* best effort */ }
+        } catch (err) {
+            failed.push({ entry, error: err && err.message ? err.message : String(err) });
+        }
     }
+    return { ok: failed.length === 0, failed };
+}
+
+function findMissingLiveFiles(backupDir, cleanupDir = backupDir) {
+    const missing = [];
+    const checkEntry = (relPath, existsFn = fs.existsSync, checkExec = false) => {
+        if (!existsFn(path.join(backupDir, relPath))) return;
+        const livePath = path.join(ROOT, relPath);
+        if (!existsFn(livePath)) {
+            missing.push(relPath);
+        } else if (resolvesInsideDir(livePath, cleanupDir)) {
+            missing.push(`${relPath} (resolves inside ${cleanupDir})`);
+        } else if (checkExec && !hasExecutePermission(livePath)) {
+            missing.push(`${relPath} (not executable)`);
+        }
+    };
+    const nodeRelPath = getBundledNodeRelPath();
+    for (const entry of getRequiredEntries()) {
+        checkEntry(entry);
+    }
+    for (const relPath of getRequiredFiles()) {
+        checkEntry(relPath, isRegularFile, relPath === nodeRelPath);
+    }
+    const backupSslDir = path.join(backupDir, 'server', 'node', 'ssl', 'certificate');
+    const liveSslDir = path.join(ROOT, 'server', 'node', 'ssl', 'certificate');
+    for (const relFile of listFilesRecursive(backupSslDir)) {
+        const liveCert = path.join(liveSslDir, relFile);
+        const relCert = path.join('server', 'node', 'ssl', 'certificate', relFile);
+        if (!isRegularFile(liveCert)) {
+            missing.push(relCert);
+        } else if (resolvesInsideDir(liveCert, cleanupDir)) {
+            missing.push(`${relCert} (resolves inside ${cleanupDir})`);
+        }
+    }
+    return missing;
 }
 
 function listFilesRecursive(dir, baseDir = dir, files = []) {
@@ -245,13 +419,34 @@ async function main() {
     }
 
     const tmpDir = path.join(ROOT, '.update-tmp');
+    const inProgressMarker = path.join(tmpDir, 'in-progress');
     if (fs.existsSync(tmpDir)) {
         const prevBackup = path.join(tmpDir, 'backup');
+        // Mirror server.cjs: only restore when the in-progress marker is still
+        // present, because a leftover locked backup/PocketRisu.exe can survive
+        // cleanup after a successful Windows update. Without a marker, preserve
+        // the backup whenever required live files or backup certs are missing.
         if (fs.existsSync(prevBackup)) {
-            log('Restoring files from previous interrupted update...');
-            restoreBackupIntoRoot(prevBackup, true);
+            if (fs.existsSync(inProgressMarker)) {
+                log('Restoring files from previous interrupted update...');
+                const restoreResult = restoreBackupIntoRoot(prevBackup, true);
+                if (!restoreResult.ok) {
+                    const details = restoreResult.failed.map(f => `${f.entry}: ${f.error}`).join('; ');
+                    error(`Failed to restore files from previous interrupted update (${details}). Backup preserved at: ${prevBackup}`);
+                }
+            } else {
+                let missing = [];
+                try {
+                    missing = findMissingLiveFiles(prevBackup, tmpDir);
+                } catch (err) {
+                    error(`Could not inspect previous update backup (${err.message}). Backup preserved at: ${prevBackup}`);
+                }
+                if (missing.length > 0) {
+                    error(`Previous update backup has no in-progress marker, but required live files are missing or unsafe (${missing.join(', ')}). Backup preserved at: ${prevBackup}`);
+                }
+            }
         }
-        fs.rmSync(tmpDir, { recursive: true });
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* locked leftovers tolerated */ }
     }
     fs.mkdirSync(tmpDir, { recursive: true });
 
@@ -263,9 +458,17 @@ async function main() {
     const extractedPath = path.join(tmpDir, 'extracted');
     fs.mkdirSync(extractedPath, { recursive: true });
     if (asset.name.endsWith('.zip')) {
-        execSync(`powershell -Command "Expand-Archive -Path '${downloadPath}' -DestinationPath '${extractedPath}' -Force"`, { stdio: 'inherit' });
+        try {
+            execFileSync('tar', ['-xf', downloadPath, '-C', extractedPath], { stdio: 'inherit' });
+        } catch {
+            execFileSync(
+                'powershell',
+                ['-NoProfile', '-Command', 'Expand-Archive -LiteralPath $env:PR_ZIP -DestinationPath $env:PR_DEST -Force'],
+                { stdio: 'inherit', env: { ...process.env, PR_ZIP: downloadPath, PR_DEST: extractedPath } },
+            );
+        }
     } else {
-        execSync(`tar -xzf "${downloadPath}" -C "${extractedPath}"`, { stdio: 'inherit' });
+        execFileSync('tar', ['-xzf', downloadPath, '-C', extractedPath], { stdio: 'inherit' });
     }
 
     const extractedDir = path.join(tmpDir, 'extracted');
@@ -275,6 +478,7 @@ async function main() {
     const newBin = path.join(extractedRoot, 'bin');
     const skipBinReplacement = fs.existsSync(currentBin)
         && fs.existsSync(newBin)
+        && isRunnableFile(path.join(currentBin, path.basename(getBundledNodeRelPath())))
         && areDirectoriesEquivalent(currentBin, newBin);
     if (skipBinReplacement) {
         log('Bundled Node unchanged; skipping bin/ replacement.');
@@ -304,6 +508,7 @@ async function main() {
     const managed = new Set([...newEntries, ...oldManifest.entries]);
     const backupDir = path.join(tmpDir, 'backup');
     fs.mkdirSync(backupDir, { recursive: true });
+    fs.writeFileSync(inProgressMarker, new Date().toISOString());
 
     // A user file whose name collides with an entry the new release introduces
     // would be overwritten in Phase 2 — evacuate it to backups/ instead of
@@ -333,7 +538,11 @@ async function main() {
         } catch (e) {
             log(`Error backing up ${entry}: ${e.message}`);
             log('Restoring files already moved to backup...');
-            restoreBackupIntoRoot(backupDir, true);
+            const restoreResult = restoreBackupIntoRoot(backupDir, true);
+            if (!restoreResult.ok) {
+                const details = restoreResult.failed.map(f => `${f.entry}: ${f.error}`).join('; ');
+                process.stderr.write(`[ERROR] Failed to restore some files (${details}). Backup preserved at: ${backupDir}\n`);
+            }
             error(isWin
                 ? 'Update failed because some files are in use. Close the running PocketRisu window/console first, then run update.bat again.'
                 : 'Update failed because some files are in use. Stop the running server first, then try again.');
@@ -362,21 +571,16 @@ async function main() {
             fs.renameSync(src, dest);
             moved.push(entry);
         }
-        for (const entry of REQUIRED_ENTRIES) {
-            if (!moved.includes(entry) && !fs.existsSync(path.join(ROOT, entry))) {
-                throw new Error(`Required entry was not installed: ${entry}`);
-            }
-        }
-        for (const file of REQUIRED_DIST_FILES) {
-            if (!fs.existsSync(path.join(ROOT, 'dist', file))) {
-                throw new Error(`Required file was not installed: dist/${file}`);
-            }
-        }
+        validateRequiredPaths(ROOT, 'Installed update');
     } catch (e) {
         // Restore from backup on failure
         log(`Error moving files: ${e.message}`);
         log('Restoring from backup...');
-        restoreBackupIntoRoot(backupDir, true);
+        const restoreResult = restoreBackupIntoRoot(backupDir, true);
+        if (!restoreResult.ok) {
+            const details = restoreResult.failed.map(f => `${f.entry}: ${f.error}`).join('; ');
+            process.stderr.write(`[ERROR] Failed to restore some files (${details}). Backup preserved at: ${backupDir}\n`);
+        }
         error('Update failed, previous version restored. Please try again.');
     }
 
@@ -397,8 +601,9 @@ async function main() {
 
     // Phase 4 (Windows): stage bin/ update for update.bat post-step
     if (isWin) {
-        if (!fs.existsSync(newBin)) {
-            error('Downloaded Windows package is missing bin/. Update aborted before version finalize.');
+        const nodeExeName = path.basename(getBundledNodeRelPath());
+        if (!isRegularFile(path.join(newBin, nodeExeName))) {
+            error(`Downloaded Windows package is missing ${path.join('bin', nodeExeName)}. Update aborted before version finalize.`);
         }
         const stagedBin = path.join(tmpDir, 'new-bin');
         const skipBinUpdate = path.join(tmpDir, 'skip-bin-update');
@@ -408,12 +613,25 @@ async function main() {
             fs.writeFileSync(skipBinUpdate, 'same');
         } else {
             fs.cpSync(newBin, stagedBin, { recursive: true });
+            if (!isRegularFile(path.join(stagedBin, nodeExeName))) {
+                error(`Staged Windows bin/ is missing ${nodeExeName}. Update aborted before version finalize.`);
+            }
             log('Staged bundled Node update (will be applied after updater exits).');
         }
     }
 
+    // Re-verify all required paths right before finalizing (updating version
+    // marker or clearing in-progress). On failure, leave in-progress and
+    // backup/ intact so the next run can restore the previous installation.
+    try {
+        validateRequiredPaths(ROOT, 'Installed update');
+    } catch (e) {
+        error(`${e.message}. Update aborted before finalization; backup preserved at: ${backupDir}`);
+    }
+
     // Write version marker after all file replacement is truly complete.
     // On Windows, update.bat finalizes this after bin/ replacement succeeds.
+    // Keep .update-tmp/in-progress (and backup/) until finalization finishes.
     if (isWin) {
         fs.writeFileSync(path.join(tmpDir, 'latest-version'), latest);
         log('Staged version marker update for post-step finalize.');
@@ -421,10 +639,12 @@ async function main() {
         fs.writeFileSync(path.join(ROOT, '.installed-version'), latest);
     }
 
-    // Cleanup
+    // Cleanup — on Windows, update.bat clears in-progress and .update-tmp
+    // after bin/ replacement and .installed-version copy succeed.
     if (isWin) {
-        log('Leaving .update-tmp for update.bat post-step cleanup.');
+        log('Leaving .update-tmp (including in-progress marker) for update.bat post-step cleanup.');
     } else {
+        try { fs.rmSync(inProgressMarker, { force: true }); } catch { /* noop */ }
         try { fs.rmSync(tmpDir, { recursive: true, force: true }); }
         catch { log('Warning: could not remove .update-tmp, you can delete it manually.'); }
     }

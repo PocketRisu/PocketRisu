@@ -172,6 +172,7 @@ jobs:
         with:
           script: |
             const owner = context.repo.owner;
+            const ownerLower = owner.toLowerCase();
             const pkg = context.repo.repo.toLowerCase();
 
             // Detect owner type — Organization vs User — to use the matching package API.
@@ -203,7 +204,7 @@ jobs:
             try {
               const basicAuth = Buffer.from(`${owner}:${process.env.GITHUB_TOKEN}`).toString('base64');
               const tokenResp = await fetch(
-                `https://ghcr.io/token?scope=repository:${owner}/${pkg}:pull`,
+                `https://ghcr.io/token?scope=repository:${ownerLower}/${pkg}:pull`,
                 { headers: { 'Authorization': `Basic ${basicAuth}` } }
               );
               if (!tokenResp.ok) throw new Error(`token endpoint returned ${tokenResp.status}`);
@@ -225,7 +226,7 @@ jobs:
             for (const v of tagged) {
               try {
                 const resp = await fetch(
-                  `https://ghcr.io/v2/${owner}/${pkg}/manifests/${v.name}`,
+                  `https://ghcr.io/v2/${ownerLower}/${pkg}/manifests/${v.name}`,
                   { headers: { 'Authorization': `Bearer ${token}`, 'Accept': acceptHeader } }
                 );
                 if (!resp.ok) {

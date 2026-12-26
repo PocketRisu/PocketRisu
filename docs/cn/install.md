@@ -131,13 +131,32 @@ docker compose up -d
 
 ### 更新
 
+> **新增 `risuai-backups` 卷时的一次性迁移**: 旧版 `docker-compose.yml` 将服务器备份保存在容器的可写层(`/app/backups`)中，重建容器时会丢失。在拉取挂载了 `risuai-backups:/app/backups` 的新版 `docker-compose.yml` 之前，请先将现有备份导出:
+>
+> ```bash
+> # 1. 将旧容器中的备份复制到宿主机临时目录
+> docker cp risuai-nodeonly:/app/backups ./backups-migration
+>
+> # 2. 更新 docker-compose.yml 并使用新卷重建容器
+> curl -L https://raw.githubusercontent.com/PocketRisu/PocketRisu/main/docker-compose.yml -o docker-compose.yml
+> docker compose pull && docker compose up -d
+>
+> # 3. 将备份复制回新的 risuai-backups 卷
+> docker cp ./backups-migration/. risuai-nodeonly:/app/backups/
+>
+> # 4. 删除 ./backups-migration 前先验证恢复的备份
+> docker exec risuai-nodeonly ls -la /app/backups
+> ```
+>
+> 如果你在容器内配置了自定义备份目录(记录在 `/app/save/__backup_path` 中)，请改为从该路径复制，并在 `docker-compose.yml` 中为其挂载卷。在应用内(设置 > System > Backups)确认已恢复的备份可以正常显示和读取之前，请勿删除临时目录(`./backups-migration`)。
+
 ```bash
 docker compose pull && docker compose up -d
 ```
 
 ### 数据位置
 
-所有数据(聊天、角色等)存储在 Docker 卷 `risuai-save` 中。更新时数据保留。
+所有数据(聊天、角色等)存储在 Docker 卷 `risuai-save`(`/app/save`)中，服务器备份存储在 `risuai-backups`(`/app/backups`)中。更新时数据保留。
 
 如需隐藏公开使用统计并停止获取数据，请设置服务器环境变量 `RISU_PUBLIC_STATS_CHECK=false` 后重启。更新检查由 `RISU_UPDATE_CHECK` 单独控制。
 

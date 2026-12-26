@@ -248,11 +248,15 @@ jobs:
               exit 1
           fi
           (sleep 2 && open "http://localhost:$PORT") &
-          osascript << ENDSCRIPT
-          tell application "Terminal"
-              activate
-              do script "cd '$PORTABLE_DIR' && PORT=$PORT exec ./bin/node server/node/server.cjs"
-          end tell
+          osascript - "$PORTABLE_DIR" "$PORT" << 'ENDSCRIPT'
+          on run argv
+              set pDir to item 1 of argv
+              set pPort to item 2 of argv
+              tell application "Terminal"
+                  activate
+                  do script "cd " & quoted form of pDir & " && PORT=" & quoted form of pPort & " exec ./bin/node server/node/server.cjs"
+              end tell
+          end run
           ENDSCRIPT
           LAUNCHER
           chmod +x "$APP/Contents/MacOS/PocketRisu"
@@ -261,7 +265,7 @@ jobs:
         if: matrix.platform == 'win'
         shell: bash
         run: |
-          printf '@echo off\r\n"%%~dp0bin\\node.exe" "%%~dp0scripts\\updater.cjs"\r\nif errorlevel 1 goto :fail\r\nif exist "%%~dp0.update-tmp" (\r\nif exist "%%~dp0.update-tmp\\new-bin\\" (\r\nxcopy /E /I /Y "%%~dp0.update-tmp\\new-bin\\*" "%%~dp0bin\\" >nul\r\nif errorlevel 1 goto :fail\r\n) else (\r\nif not exist "%%~dp0.update-tmp\\skip-bin-update" goto :fail\r\n)\r\nif not exist "%%~dp0.update-tmp\\latest-version" goto :fail\r\ncopy /Y "%%~dp0.update-tmp\\latest-version" "%%~dp0.installed-version" >nul\r\nif errorlevel 1 goto :fail\r\nrmdir /s /q "%%~dp0.update-tmp" 2>nul\r\n)\r\necho Update complete.\r\npause\r\nexit /b 0\r\n:fail\r\necho Update finalization failed. Existing installation was left in place where possible.\r\npause\r\nexit /b 1\r\n' > portable/update.bat
+          printf '@echo off\r\n(\r\n"%%~dp0bin\\node.exe" "%%~dp0scripts\\updater.cjs"\r\nif errorlevel 1 goto :fail\r\nif exist "%%~dp0.update-tmp\\latest-version" (\r\nif exist "%%~dp0.update-tmp\\new-bin\\" (\r\nif exist "%%~dp0.update-tmp\\old-bin\\" rmdir /s /q "%%~dp0.update-tmp\\old-bin" 2>nul\r\nxcopy /E /I /Y "%%~dp0bin\\*" "%%~dp0.update-tmp\\old-bin\\" >nul\r\nif errorlevel 1 goto :fail\r\nxcopy /E /I /Y "%%~dp0.update-tmp\\new-bin\\*" "%%~dp0bin\\" >nul\r\nif errorlevel 1 (\r\nxcopy /E /I /Y "%%~dp0.update-tmp\\old-bin\\*" "%%~dp0bin\\" >nul\r\ngoto :fail\r\n)\r\n) else (\r\nif not exist "%%~dp0.update-tmp\\skip-bin-update" goto :fail\r\n)\r\ncopy /Y "%%~dp0.update-tmp\\latest-version" "%%~dp0.installed-version" >nul\r\nif errorlevel 1 goto :fail\r\nif exist "%%~dp0.update-tmp\\in-progress" del /f /q "%%~dp0.update-tmp\\in-progress" >nul 2>nul\r\nrmdir /s /q "%%~dp0.update-tmp" 2>nul\r\n)\r\necho Update complete.\r\npause\r\nexit /b 0\r\n)\r\n:fail\r\necho Update finalization failed. Existing installation was left in place where possible.\r\npause\r\nexit /b 1\r\n' > portable/update.bat
 
       - name: Add launcher scripts (Unix)
         if: matrix.platform != 'win'
@@ -277,14 +281,13 @@ jobs:
           elif command -v open >/dev/null 2>&1; then
               open "http://localhost:$PORT" 2>/dev/null &
           fi
-          bin/node server/node/server.cjs
+          exec bin/node server/node/server.cjs
           EOF
           cat > portable/update.sh << 'EOF'
           #!/bin/bash
           SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
           cd "$SCRIPT_DIR"
-          bin/node scripts/updater.cjs
-          rm -rf .update-tmp 2>/dev/null
+          exec bin/node scripts/updater.cjs
           EOF
           chmod +x portable/start.sh portable/update.sh
 

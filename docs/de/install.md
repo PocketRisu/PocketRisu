@@ -131,13 +131,32 @@ docker compose up -d
 
 ### Aktualisieren
 
+> **Einmalige Migration beim Hinzufügen des Volumes `risuai-backups`**: Ältere `docker-compose.yml`-Konfigurationen speicherten Server-Backups in der beschreibbaren Schicht des Containers unter `/app/backups`, sodass sie beim Neuerstellen des Containers verloren gehen. Kopieren Sie vorhandene Backups heraus, bevor Sie die aktualisierte `docker-compose.yml` (mit `risuai-backups:/app/backups`) verwenden:
+>
+> ```bash
+> # 1. Vorhandene Backups aus dem alten Container in einen temporären Ordner kopieren
+> docker cp risuai-nodeonly:/app/backups ./backups-migration
+>
+> # 2. docker-compose.yml aktualisieren und den Container mit dem benannten Volume neu erstellen
+> curl -L https://raw.githubusercontent.com/PocketRisu/PocketRisu/main/docker-compose.yml -o docker-compose.yml
+> docker compose pull && docker compose up -d
+>
+> # 3. Gesicherte Backups in das neue Volume risuai-backups kopieren
+> docker cp ./backups-migration/. risuai-nodeonly:/app/backups/
+>
+> # 4. Wiederhergestellte Backups prüfen, bevor ./backups-migration gelöscht wird
+> docker exec risuai-nodeonly ls -la /app/backups
+> ```
+>
+> Wenn Sie im Container ein benutzerdefiniertes Backup-Verzeichnis konfiguriert haben (gespeichert in `/app/save/__backup_path`), kopieren Sie statt `/app/backups` aus diesem Pfad und binden Sie dafür ein eigenes Volume in `docker-compose.yml` ein. Löschen Sie den temporären Ordner (`./backups-migration`) erst, nachdem Sie in der App (Einstellungen > System > Backups) überprüft haben, dass die wiederhergestellten Backups vorhanden und lesbar sind.
+
 ```bash
 docker compose pull && docker compose up -d
 ```
 
 ### Datenstandort
 
-Alle Daten (Chats, Charaktere usw.) werden im Docker-Volume `risuai-save` gespeichert. Daten bleiben bei Updates erhalten.
+Alle Daten (Chats, Charaktere usw.) werden im Docker-Volume `risuai-save` (`/app/save`) und Server-Backups in `risuai-backups` (`/app/backups`) gespeichert. Daten bleiben bei Updates erhalten.
 
 Um öffentliche Nutzungsstatistiken auszublenden und deren Abruf zu stoppen, setzen Sie die Server-Umgebungsvariable `RISU_PUBLIC_STATS_CHECK=false` und starten Sie den Server neu. Die Updateprüfung steuern Sie separat mit `RISU_UPDATE_CHECK`.
 

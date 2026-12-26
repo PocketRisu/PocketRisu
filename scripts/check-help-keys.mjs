@@ -61,7 +61,7 @@ const asJson = args.includes('--json')
  */
 function extractKeys(source) {
     const keys = new Set()
-    const re = /^ {8}(?:"([^"]+)"|([A-Za-z_$][A-Za-z0-9_$]*))\s*:/
+    const re = /^ {4,8}(?:"([^"]+)"|([A-Za-z_$][A-Za-z0-9_$]*))\s*:/
     for (const line of source.split('\n')) {
         const m = re.exec(line)
         if (!m) continue
@@ -121,8 +121,8 @@ async function collectReferences() {
     const refs = new Map()
     for (const scanDir of SCAN_DIRS) {
         for await (const filePath of walkSource(join(ROOT, scanDir))) {
-            const rel = relative(ROOT, filePath)
-            if (SELF_FILES.has(rel)) continue
+            const rel = relative(ROOT, filePath).replaceAll('\\', '/')
+            if (SELF_FILES.has(rel) || /^src\/lang\/help\.[^/]+\.ts$/.test(rel)) continue
             const text = await readFile(filePath, 'utf8')
             const lines = text.split('\n')
             for (const pattern of REFERENCE_PATTERNS) {
