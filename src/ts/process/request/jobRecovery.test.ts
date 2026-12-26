@@ -1190,6 +1190,39 @@ describe('recoverTerminalJob continuation recovery', () => {
         expect(claims()).toEqual(['/api/model-jobs/job-cont/claim'])
     })
 
+    test.each([
+        { mode: 'JSON', job: { streaming: false, decoupledStreaming: false }, journal: OPENAI_JSON_HELLO },
+        { mode: 'decoupled streaming', job: { streaming: true, decoupledStreaming: true }, journal: OPENAI_SSE },
+        { mode: 'ordinary streaming', job: { streaming: true, decoupledStreaming: false }, journal: OPENAI_SSE },
+    ])('$mode second recovery pass is idempotent and leaves a single "Hi: Hello" copy', async ({ job, journal }) => {
+        const { recovery } = await loadModules()
+        const chat = makeChat({ message: [makeContinuationMessage('Hi: ')] })
+        const char = makeChar(chat)
+        mocks.db.characters = [char]
+        const after = vi.fn((t: string) => t)
+        mocks.replacerafterRequest.add(after)
+        setupServer({ journals: { 'job-cont': journal } })
+        const record = makeJob({
+            id: 'job-cont',
+            generationId: 'gen-2',
+            isContinue: true,
+            ...job,
+        }) as any
+
+        await recovery.recoverTerminalJob(record)
+        expect(chat.message[0].data).toBe('Hi: Hello')
+        expect(char.reloadKeys).toBe(1)
+
+        await recovery.recoverTerminalJob(record)
+        expect(chat.message).toHaveLength(1)
+        expect(chat.message[0].data).toBe('Hi: Hello')
+        expect(chat.message[0].generationInfo.continuation.applied).toBe(true)
+        expect(char.reloadKeys).toBe(1)
+        if (!job.streaming || job.decoupledStreaming) {
+            expect(after).toHaveBeenCalledTimes(1)
+        }
+    })
+
     test('JSON and decoupled continuations apply risuEscape and afterRequest to the suffix only', async () => {
         const { recovery } = await loadModules()
         const chat = makeChat({
