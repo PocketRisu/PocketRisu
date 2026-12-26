@@ -133,9 +133,28 @@ Open `http://localhost:6001` in your browser.
 docker compose pull && docker compose up -d
 ```
 
+> **One-time migration when adding the `risuai-backups` volume**: Older `docker-compose.yml` setups stored server backups in the container's writable layer at `/app/backups`, which is lost when the container is recreated. Before pulling the updated `docker-compose.yml` (which mounts `risuai-backups:/app/backups`), copy your existing backups out first:
+>
+> ```bash
+> # 1. Copy backups out of the old container to a temporary folder on the host
+> docker cp risuai-nodeonly:/app/backups ./backups-migration
+>
+> # 2. Update docker-compose.yml and recreate the container with the named volume
+> curl -L https://raw.githubusercontent.com/PocketRisu/PocketRisu/main/docker-compose.yml -o docker-compose.yml
+> docker compose pull && docker compose up -d
+>
+> # 3. Copy the saved backups into the new risuai-backups volume
+> docker cp ./backups-migration/. risuai-nodeonly:/app/backups/
+>
+> # 4. Verify the restored backups before deleting ./backups-migration
+> docker exec risuai-nodeonly ls -la /app/backups
+> ```
+>
+> If you configured a custom backup directory inside the container (recorded in `/app/save/__backup_path`), copy from that path instead of `/app/backups` and mount a volume for it in `docker-compose.yml`. Do not discard `./backups-migration` until you have verified that your restored backups appear and are readable in the app (Settings > Backup).
+
 ### Data Location
 
-All data (chats, characters, etc.) is stored in the Docker volume `risuai-save`. Data is preserved across updates.
+All data (chats, characters, etc.) is stored in the Docker volume `risuai-save` (`/app/save`), and server backups are stored in `risuai-backups` (`/app/backups`). Data is preserved across updates.
 
 To hide public usage statistics and stop fetching them, set the server environment variable `RISU_PUBLIC_STATS_CHECK=false` and restart. Update checks are controlled separately by `RISU_UPDATE_CHECK`.
 

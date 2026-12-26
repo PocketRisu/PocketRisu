@@ -135,9 +135,28 @@ Abre `http://localhost:6001` en tu navegador.
 docker compose pull && docker compose up -d
 ```
 
+> **Migración única al añadir el volumen `risuai-backups`**: Las configuraciones antiguas de `docker-compose.yml` guardaban las copias de seguridad del servidor en la capa escribible del contenedor (`/app/backups`), por lo que se pierden al recrear el contenedor. Antes de usar el `docker-compose.yml` actualizado (que monta `risuai-backups:/app/backups`), copia primero tus respaldos existentes:
+>
+> ```bash
+> # 1. Copia las copias de seguridad del contenedor antiguo a una carpeta temporal
+> docker cp risuai-nodeonly:/app/backups ./backups-migration
+>
+> # 2. Actualiza docker-compose.yml y recrea el contenedor con el volumen con nombre
+> curl -L https://raw.githubusercontent.com/PocketRisu/PocketRisu/main/docker-compose.yml -o docker-compose.yml
+> docker compose pull && docker compose up -d
+>
+> # 3. Copia las copias de seguridad al nuevo volumen risuai-backups
+> docker cp ./backups-migration/. risuai-nodeonly:/app/backups/
+>
+> # 4. Verifica las copias restauradas antes de borrar ./backups-migration
+> docker exec risuai-nodeonly ls -la /app/backups
+> ```
+>
+> Si configuraste un directorio de copias personalizado dentro del contenedor (registrado en `/app/save/__backup_path`), copia desde esa ruta en lugar de `/app/backups` y monta un volumen para ella en `docker-compose.yml`. No elimines la copia temporal (`./backups-migration`) hasta verificar en la aplicación (Ajustes > Copia de seguridad) que los respaldos restaurados aparecen y se pueden leer.
+
 ### Ubicación de los datos
 
-Todos los datos (chats, personajes, etc.) se almacenan en el volumen de Docker `risuai-save`. Los datos se conservan al actualizar.
+Todos los datos (chats, personajes, etc.) se almacenan en el volumen de Docker `risuai-save` (`/app/save`), y las copias de seguridad del servidor en `risuai-backups` (`/app/backups`). Los datos se conservan al actualizar.
 
 Para ocultar las estadísticas públicas de uso y dejar de consultarlas, configura la variable de entorno `RISU_PUBLIC_STATS_CHECK=false` y reinicia el servidor. La búsqueda de actualizaciones se controla por separado con `RISU_UPDATE_CHECK`.
 

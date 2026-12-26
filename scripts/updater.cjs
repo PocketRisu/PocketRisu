@@ -184,24 +184,46 @@ function resolveExtractedRoot(extractedDir) {
     return extractedDir;
 }
 
+function getBundledNodeRelPath() {
+    return path.join('bin', isWin ? 'node.exe' : 'node');
+}
+
+function getRequiredEntries() {
+    return isWin ? [...REQUIRED_ENTRIES, ...REQUIRED_WIN_ENTRIES] : [...REQUIRED_ENTRIES];
+}
+
+function getRequiredFiles() {
+    return [
+        getBundledNodeRelPath(),
+        path.join('server', 'node', 'server.cjs'),
+        ...REQUIRED_DIST_FILES.map(file => path.join('dist', file)),
+    ];
+}
+
+function findMissingRequiredPaths(rootDir) {
+    const missing = [];
+    for (const entry of getRequiredEntries()) {
+        if (!fs.existsSync(path.join(rootDir, entry))) {
+            missing.push(entry);
+        }
+    }
+    for (const relPath of getRequiredFiles()) {
+        if (!fs.existsSync(path.join(rootDir, relPath))) {
+            missing.push(relPath);
+        }
+    }
+    return missing;
+}
+
+function validateRequiredPaths(rootDir, context) {
+    const missing = findMissingRequiredPaths(rootDir);
+    if (missing.length > 0) {
+        throw new Error(`${context} is missing required path(s): ${missing.join(', ')}`);
+    }
+}
+
 function validateExtractedRoot(extractedRoot) {
-    for (const entry of REQUIRED_ENTRIES) {
-        if (!fs.existsSync(path.join(extractedRoot, entry))) {
-            throw new Error(`Downloaded package is missing required entry: ${entry}`);
-        }
-    }
-    if (isWin) {
-        for (const entry of REQUIRED_WIN_ENTRIES) {
-            if (!fs.existsSync(path.join(extractedRoot, entry))) {
-                throw new Error(`Downloaded Windows package is missing required entry: ${entry}`);
-            }
-        }
-    }
-    for (const file of REQUIRED_DIST_FILES) {
-        if (!fs.existsSync(path.join(extractedRoot, 'dist', file))) {
-            throw new Error(`Downloaded package is missing dist/${file}`);
-        }
-    }
+    validateRequiredPaths(extractedRoot, 'Downloaded package');
 }
 
 function restoreBackupIntoRoot(backupDir, overwrite = true) {
@@ -233,18 +255,12 @@ function findMissingLiveFiles(backupDir) {
             missing.push(relPath);
         }
     };
-    for (const entry of REQUIRED_ENTRIES) {
+    for (const entry of getRequiredEntries()) {
         checkEntry(entry);
     }
-    if (isWin) {
-        for (const entry of REQUIRED_WIN_ENTRIES) {
-            checkEntry(entry);
-        }
+    for (const relPath of getRequiredFiles()) {
+        checkEntry(relPath);
     }
-    for (const file of REQUIRED_DIST_FILES) {
-        checkEntry(path.join('dist', file));
-    }
-    checkEntry(path.join('server', 'node', 'server.cjs'));
     const backupSslDir = path.join(backupDir, 'server', 'node', 'ssl', 'certificate');
     const liveSslDir = path.join(ROOT, 'server', 'node', 'ssl', 'certificate');
     for (const relFile of listFilesRecursive(backupSslDir)) {
@@ -469,16 +485,7 @@ async function main() {
             fs.renameSync(src, dest);
             moved.push(entry);
         }
-        for (const entry of REQUIRED_ENTRIES) {
-            if (!moved.includes(entry) && !fs.existsSync(path.join(ROOT, entry))) {
-                throw new Error(`Required entry was not installed: ${entry}`);
-            }
-        }
-        for (const file of REQUIRED_DIST_FILES) {
-            if (!fs.existsSync(path.join(ROOT, 'dist', file))) {
-                throw new Error(`Required file was not installed: dist/${file}`);
-            }
-        }
+        validateRequiredPaths(ROOT, 'Installed update');
     } catch (e) {
         // Restore from backup on failure
         log(`Error moving files: ${e.message}`);
@@ -508,8 +515,9 @@ async function main() {
 
     // Phase 4 (Windows): stage bin/ update for update.bat post-step
     if (isWin) {
-        if (!fs.existsSync(newBin)) {
-            error('Downloaded Windows package is missing bin/. Update aborted before version finalize.');
+        const nodeExeName = path.basename(getBundledNodeRelPath());
+        if (!fs.existsSync(path.join(newBin, nodeExeName))) {
+            error(`Downloaded Windows package is missing ${path.join('bin', nodeExeName)}. Update aborted before version finalize.`);
         }
         const stagedBin = path.join(tmpDir, 'new-bin');
         const skipBinUpdate = path.join(tmpDir, 'skip-bin-update');
@@ -519,8 +527,20 @@ async function main() {
             fs.writeFileSync(skipBinUpdate, 'same');
         } else {
             fs.cpSync(newBin, stagedBin, { recursive: true });
+            if (!fs.existsSync(path.join(stagedBin, nodeExeName))) {
+                error(`Staged Windows bin/ is missing ${nodeExeName}. Update aborted before version finalize.`);
+            }
             log('Staged bundled Node update (will be applied after updater exits).');
         }
+    }
+
+    // Re-verify all required paths right before finalizing (updating version
+    // marker or clearing in-progress). On failure, leave in-progress and
+    // backup/ intact so the next run can restore the previous installation.
+    try {
+        validateRequiredPaths(ROOT, 'Installed update');
+    } catch (e) {
+        error(`${e.message}. Update aborted before finalization; backup preserved at: ${backupDir}`);
     }
 
     // Write version marker after all file replacement is truly complete.

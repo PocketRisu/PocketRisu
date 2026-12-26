@@ -135,9 +135,28 @@ Mở `http://localhost:6001` trong trình duyệt.
 docker compose pull && docker compose up -d
 ```
 
+> **Di chuyển một lần khi thêm volume `risuai-backups`**: Cấu hình `docker-compose.yml` cũ lưu bản sao lưu máy chủ trong lớp có thể ghi của container (`/app/backups`), nên sẽ bị mất khi tạo lại container. Trước khi cập nhật lên `docker-compose.yml` mới (gắn volume `risuai-backups:/app/backups`), hãy sao chép bản sao lưu hiện có ra ngoài trước:
+>
+> ```bash
+> # 1. Sao chép bản sao lưu từ container cũ ra thư mục tạm trên máy chủ
+> docker cp risuai-nodeonly:/app/backups ./backups-migration
+>
+> # 2. Cập nhật docker-compose.yml và tạo lại container với volume mới
+> curl -L https://raw.githubusercontent.com/PocketRisu/PocketRisu/main/docker-compose.yml -o docker-compose.yml
+> docker compose pull && docker compose up -d
+>
+> # 3. Sao chép bản sao lưu vào volume risuai-backups mới
+> docker cp ./backups-migration/. risuai-nodeonly:/app/backups/
+>
+> # 4. Kiểm tra các bản sao lưu đã khôi phục trước khi xóa ./backups-migration
+> docker exec risuai-nodeonly ls -la /app/backups
+> ```
+>
+> Nếu bạn đã cấu hình thư mục sao lưu tùy chỉnh bên trong container (được ghi trong `/app/save/__backup_path`), hãy sao chép từ đường dẫn đó thay vì `/app/backups` và gắn volume riêng cho nó trong `docker-compose.yml`. Không xóa bản sao tạm (`./backups-migration`) cho đến khi bạn xác minh trong ứng dụng (Cài đặt > Sao lưu) rằng các bản sao lưu đã khôi phục hiển thị và đọc được.
+
 ### Vị trí dữ liệu
 
-Tất cả dữ liệu (cuộc trò chuyện, nhân vật, v.v.) được lưu trong Docker volume `risuai-save`. Dữ liệu được bảo toàn khi cập nhật.
+Tất cả dữ liệu (cuộc trò chuyện, nhân vật, v.v.) được lưu trong Docker volume `risuai-save` (`/app/save`), còn bản sao lưu máy chủ được lưu trong `risuai-backups` (`/app/backups`). Dữ liệu được bảo toàn khi cập nhật.
 
 Để ẩn và ngừng truy vấn thống kê sử dụng công khai, hãy đặt biến môi trường `RISU_PUBLIC_STATS_CHECK=false` rồi khởi động lại máy chủ. Việc kiểm tra bản cập nhật được điều khiển riêng bằng `RISU_UPDATE_CHECK`.
 

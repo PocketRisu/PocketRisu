@@ -29,21 +29,29 @@ function getExpectedSuffix(platform: NodeJS.Platform): string {
   return `linux-${arch}`
 }
 
+function getBundledNodeRelPath(platform: NodeJS.Platform): string {
+  return path.join('bin', platform === 'win32' ? 'node.exe' : 'node')
+}
+
 function createFakeInstall(root: string, options: {
+  platform?: NodeJS.Platform
   version?: string
   serverContent?: string
   distContent?: string
   binContent?: string
   certContent?: string
+  withBin?: boolean
   withServer?: boolean
   withCert?: boolean
 } = {}): void {
   const {
+    platform = 'linux',
     version = 'v1.0.0',
     serverContent = 'server-v1',
     distContent = '<html>v1</html>',
     binContent = 'node-v1',
     certContent = 'cert-v1',
+    withBin = true,
     withServer = true,
     withCert = false,
   } = options
@@ -52,7 +60,12 @@ function createFakeInstall(root: string, options: {
   writeFile(path.join(root, '.installed-version'), version)
   writeFile(path.join(root, 'package.json'), JSON.stringify({ name: 'pocketrisu', version: version.replace(/^v/, '') }))
   writeFile(path.join(root, 'dist', 'index.html'), distContent)
-  writeFile(path.join(root, 'bin', 'node.bin'), binContent)
+  if (withBin) {
+    writeFile(path.join(root, getBundledNodeRelPath(platform)), binContent)
+  } else {
+    // Keep bin/ present with another file so tests catch missing node executable itself
+    writeFile(path.join(root, 'bin', platform === 'win32' ? 'cloudflared.exe' : 'cloudflared'), 'cf-v1')
+  }
   if (withServer) {
     writeFile(path.join(root, 'server', 'node', 'server.cjs'), serverContent)
   }
@@ -69,6 +82,9 @@ function createUpdateArchive(platform: NodeJS.Platform, version = 'v1.1.0', opti
   serverContent?: string
   distContent?: string
   binContent?: string
+  withBinNode?: boolean
+  withServerFile?: boolean
+  withDistIndex?: boolean
 } = {}): { archivePath: string; assetName: string } {
   const work = makeTempDir('risu-updater-pkg-')
   const pkgRoot = path.join(work, 'pkg')
@@ -76,12 +92,27 @@ function createUpdateArchive(platform: NodeJS.Platform, version = 'v1.1.0', opti
     serverContent = 'server-v2',
     distContent = '<html>v2</html>',
     binContent = 'node-v2',
+    withBinNode = true,
+    withServerFile = true,
+    withDistIndex = true,
   } = options
 
   writeFile(path.join(pkgRoot, 'package.json'), JSON.stringify({ name: 'pocketrisu', version: version.replace(/^v/, '') }))
-  writeFile(path.join(pkgRoot, 'dist', 'index.html'), distContent)
-  writeFile(path.join(pkgRoot, 'server', 'node', 'server.cjs'), serverContent)
-  writeFile(path.join(pkgRoot, 'bin', 'node.bin'), binContent)
+  if (withDistIndex) {
+    writeFile(path.join(pkgRoot, 'dist', 'index.html'), distContent)
+  } else {
+    writeFile(path.join(pkgRoot, 'dist', 'other.txt'), 'placeholder')
+  }
+  if (withServerFile) {
+    writeFile(path.join(pkgRoot, 'server', 'node', 'server.cjs'), serverContent)
+  } else {
+    writeFile(path.join(pkgRoot, 'server', 'node', 'other.txt'), 'placeholder')
+  }
+  if (withBinNode) {
+    writeFile(path.join(pkgRoot, getBundledNodeRelPath(platform)), binContent)
+  } else {
+    writeFile(path.join(pkgRoot, 'bin', platform === 'win32' ? 'cloudflared.exe' : 'cloudflared'), 'cf-v2')
+  }
   writeFile(path.join(pkgRoot, 'scripts', 'updater.cjs'), fs.readFileSync(UPDATER_SRC, 'utf-8'))
 
   const suffix = getExpectedSuffix(platform)
@@ -104,15 +135,20 @@ if (process.env.TEST_PLATFORM) {
   Object.defineProperty(process, 'platform', { value: process.env.TEST_PLATFORM });
 }
 
-if (process.env.TEST_FAIL_VERSION_WRITE === '1') {
+if (process.env.TEST_FAIL_VERSION_WRITE === '1' || process.env.TEST_DELETE_BEFORE_VERSION_FINALIZE) {
   const origWriteFileSync = fs.writeFileSync.bind(fs);
   fs.writeFileSync = (file, data, opts) => {
-    if (typeof file === 'string' && path.basename(file) === '.installed-version') {
+    if (process.env.TEST_FAIL_VERSION_WRITE === '1' && typeof file === 'string' && path.basename(file) === '.installed-version') {
       const err = new Error('EACCES: simulated .installed-version write failure');
       err.code = 'EACCES';
       throw err;
     }
-    return origWriteFileSync(file, data, opts);
+    const result = origWriteFileSync(file, data, opts);
+    if (process.env.TEST_DELETE_BEFORE_VERSION_FINALIZE && typeof file === 'string' && path.basename(file) === '.installed-manifest') {
+      const target = path.join(path.dirname(file), process.env.TEST_DELETE_BEFORE_VERSION_FINALIZE);
+      fs.rmSync(target, { force: true });
+    }
+    return result;
   };
 }
 
@@ -179,6 +215,7 @@ function runUpdater(root: string, options: {
   failDownload?: boolean
   failVersionWrite?: boolean
   failRestoreRename?: boolean
+  deleteBeforeVersionFinalize?: string
 }) {
   const preloadPath = writePreloadScript(makeTempDir('risu-updater-preload-'))
   return spawnSync(process.execPath, ['--require', preloadPath, path.join(root, 'scripts', 'updater.cjs')], {
@@ -193,6 +230,7 @@ function runUpdater(root: string, options: {
       TEST_FAIL_DOWNLOAD: options.failDownload ? '1' : '0',
       TEST_FAIL_VERSION_WRITE: options.failVersionWrite ? '1' : '0',
       TEST_FAIL_RESTORE_RENAME: options.failRestoreRename ? '1' : '0',
+      TEST_DELETE_BEFORE_VERSION_FINALIZE: options.deleteBeforeVersionFinalize ?? '',
     },
   })
 }
@@ -251,7 +289,7 @@ describe('scripts/updater.cjs recovery and finalization', () => {
 
   test('Windows staging keeps in-progress marker and backup alive until update.bat finishes', () => {
     const root = makeTempDir('risu-updater-win-')
-    createFakeInstall(root, { version: 'v1.0.0', serverContent: 'server-v1', binContent: 'node-v1' })
+    createFakeInstall(root, { platform: 'win32', version: 'v1.0.0', serverContent: 'server-v1', binContent: 'node-v1' })
     const { archivePath, assetName } = createUpdateArchive('win32', 'v1.1.0', {
       serverContent: 'server-v2',
       binContent: 'node-v2',
@@ -265,7 +303,7 @@ describe('scripts/updater.cjs recovery and finalization', () => {
     expect(run1.status).toBe(0)
     expect(fs.existsSync(path.join(root, '.update-tmp', 'in-progress'))).toBe(true)
     expect(fs.existsSync(path.join(root, '.update-tmp', 'backup', 'server', 'node', 'server.cjs'))).toBe(true)
-    expect(fs.existsSync(path.join(root, '.update-tmp', 'new-bin', 'node.bin'))).toBe(true)
+    expect(fs.existsSync(path.join(root, '.update-tmp', 'new-bin', 'node.exe'))).toBe(true)
     expect(fs.readFileSync(path.join(root, '.update-tmp', 'latest-version'), 'utf-8').trim()).toBe('v1.1.0')
     expect(fs.readFileSync(path.join(root, '.installed-version'), 'utf-8').trim()).toBe('v1.0.0')
 
@@ -308,12 +346,12 @@ describe('scripts/updater.cjs recovery and finalization', () => {
 
     // 2. Success clears in-progress even when a locked backup file survives rmdir
     const okRoot = makeTempDir('risu-update-bat-ok-')
-    writeFile(path.join(okRoot, 'bin', 'node.bin'), 'node-v1')
+    writeFile(path.join(okRoot, 'bin', 'node.exe'), 'node-v1')
     writeFile(path.join(okRoot, '.update-tmp', 'in-progress'), '2026-12-25T00:00:00.000Z')
     const lockedPath = path.join(okRoot, '.update-tmp', 'backup', 'PocketRisu.exe')
     writeFile(lockedPath, 'locked-exe')
     writeFile(path.join(okRoot, '.update-tmp', 'latest-version'), 'v1.1.0')
-    writeFile(path.join(okRoot, '.update-tmp', 'new-bin', 'node.bin'), 'node-v2')
+    writeFile(path.join(okRoot, '.update-tmp', 'new-bin', 'node.exe'), 'node-v2')
     const okBat = batBody.replace('"%~dp0bin\\node.exe" "%~dp0scripts\\updater.cjs"', 'ver >nul')
     writeFile(path.join(okRoot, 'update.bat'), okBat)
 
@@ -332,7 +370,7 @@ describe('scripts/updater.cjs recovery and finalization', () => {
       const okRes = spawnSync('cmd.exe', ['/c', path.join(okRoot, 'update.bat')], { cwd: okRoot, encoding: 'utf-8' })
       expect(okRes.status).toBe(0)
       expect(fs.readFileSync(path.join(okRoot, '.installed-version'), 'utf-8').trim()).toBe('v1.1.0')
-      expect(fs.readFileSync(path.join(okRoot, 'bin', 'node.bin'), 'utf-8')).toBe('node-v2')
+      expect(fs.readFileSync(path.join(okRoot, 'bin', 'node.exe'), 'utf-8')).toBe('node-v2')
       expect(fs.existsSync(path.join(okRoot, '.update-tmp', 'in-progress'))).toBe(false)
     } finally {
       locker.kill()
@@ -433,5 +471,93 @@ describe('scripts/updater.cjs recovery and finalization', () => {
     expect(fs.readFileSync(path.join(root, 'server', 'node', 'server.cjs'), 'utf-8')).toBe('server-v2')
     expect(fs.readFileSync(path.join(root, 'server', 'node', 'ssl', 'certificate', 'cert.pem'), 'utf-8')).toBe('live-cert-current')
     expect(fs.existsSync(path.join(root, '.update-tmp'))).toBe(false)
+  })
+
+  test.each([
+    { platform: 'darwin' as const, label: 'macOS (bin/node)' },
+    { platform: 'linux' as const, label: 'Linux (bin/node)' },
+    { platform: 'win32' as const, label: 'Windows (bin/node.exe)' },
+  ])('unmarked backup with only copy of bundled Node executable is preserved on $label', ({ platform }) => {
+    const root = makeTempDir(`risu-updater-missingnode-${platform}-`)
+    createFakeInstall(root, { platform, version: 'v1.0.0', withBin: false, withServer: true, withCert: true })
+    const backupDir = path.join(root, '.update-tmp', 'backup')
+    const nodeRel = getBundledNodeRelPath(platform)
+    writeFile(path.join(backupDir, nodeRel), 'only-node-copy')
+
+    const res = runUpdater(root, {
+      platform,
+      failDownload: true,
+    })
+    expect(res.status).not.toBe(0)
+    expect(res.stderr).toContain(backupDir)
+    expect(res.stderr).toContain(nodeRel)
+    expect(fs.readFileSync(path.join(backupDir, nodeRel), 'utf-8')).toBe('only-node-copy')
+  })
+
+  test.each([
+    { platform: 'darwin' as const, missing: 'bin/node', pkgOpts: { withBinNode: false } },
+    { platform: 'linux' as const, missing: 'bin/node', pkgOpts: { withBinNode: false } },
+    { platform: 'win32' as const, missing: 'bin/node.exe', pkgOpts: { withBinNode: false } },
+    { platform: 'linux' as const, missing: 'server/node/server.cjs', pkgOpts: { withServerFile: false } },
+    { platform: 'linux' as const, missing: 'dist/index.html', pkgOpts: { withDistIndex: false } },
+  ])('package missing $missing ($platform) is rejected before replacing live install', ({ platform, missing, pkgOpts }) => {
+    const root = makeTempDir(`risu-updater-pkgmiss-${platform}-`)
+    createFakeInstall(root, {
+      platform,
+      version: 'v1.0.0',
+      serverContent: 'server-v1',
+      distContent: '<html>v1</html>',
+      binContent: 'node-v1',
+    })
+    const { archivePath, assetName } = createUpdateArchive(platform, 'v1.1.0', pkgOpts)
+    const expectedPath = path.join(...missing.split('/'))
+
+    const res = runUpdater(root, {
+      platform,
+      archivePath,
+      assetName,
+    })
+    expect(res.status).not.toBe(0)
+    expect(res.stderr).toContain(expectedPath)
+    expect(fs.readFileSync(path.join(root, '.installed-version'), 'utf-8').trim()).toBe('v1.0.0')
+    expect(fs.readFileSync(path.join(root, 'server', 'node', 'server.cjs'), 'utf-8')).toBe('server-v1')
+    expect(fs.readFileSync(path.join(root, 'dist', 'index.html'), 'utf-8')).toBe('<html>v1</html>')
+    expect(fs.readFileSync(path.join(root, getBundledNodeRelPath(platform)), 'utf-8')).toBe('node-v1')
+    expect(fs.existsSync(path.join(root, '.update-tmp', 'in-progress'))).toBe(false)
+  })
+
+  test.each([
+    { platform: 'linux' as const, relTarget: path.join('bin', 'node') },
+    { platform: 'win32' as const, relTarget: path.join('bin', 'node.exe') },
+    { platform: 'linux' as const, relTarget: path.join('server', 'node', 'server.cjs') },
+    { platform: 'linux' as const, relTarget: path.join('dist', 'index.html') },
+  ])('missing $relTarget ($platform) before finalize aborts without updating version or clearing in-progress', ({ platform, relTarget }) => {
+    const root = makeTempDir(`risu-updater-prefinalize-${platform}-`)
+    createFakeInstall(root, {
+      platform,
+      version: 'v1.0.0',
+      serverContent: 'server-v1',
+      distContent: '<html>v1</html>',
+      binContent: 'node-v1',
+    })
+    const { archivePath, assetName } = createUpdateArchive(platform, 'v1.1.0', {
+      serverContent: 'server-v2',
+      distContent: '<html>v2</html>',
+      binContent: 'node-v2',
+    })
+
+    const res = runUpdater(root, {
+      platform,
+      archivePath,
+      assetName,
+      deleteBeforeVersionFinalize: relTarget,
+    })
+    expect(res.status).not.toBe(0)
+    expect(res.stderr).toContain(relTarget)
+    expect(res.stderr).toContain(path.join(root, '.update-tmp', 'backup'))
+    expect(fs.readFileSync(path.join(root, '.installed-version'), 'utf-8').trim()).toBe('v1.0.0')
+    expect(fs.existsSync(path.join(root, '.update-tmp', 'latest-version'))).toBe(false)
+    expect(fs.existsSync(path.join(root, '.update-tmp', 'in-progress'))).toBe(true)
+    expect(fs.readFileSync(path.join(root, '.update-tmp', 'backup', 'server', 'node', 'server.cjs'), 'utf-8')).toBe('server-v1')
   })
 })
