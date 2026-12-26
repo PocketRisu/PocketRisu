@@ -6793,15 +6793,25 @@ function restoreColdStorageCharacter(character) {
         return false;
     }
     try {
-        const coldData = entry.coldData;
-        if (coldData?.character) {
-            Object.assign(character, coldData.character);
-            delete character.coldstorage;
-            delete character.coldStoragedChats;
-        } else {
-            logger.error(`[ColdStorage] unexpected character cold data format for key: ${key}`);
+        const body = entry.coldData?.character;
+        if (!body || typeof body !== 'object' || Array.isArray(body) || body.chaId !== character.chaId) {
+            logger.error(`[ColdStorage] missing or mismatched character for key: ${key}`);
             return false;
         }
+        // Since upstream 2026.12.241 the list retains lastInteraction even
+        // when restoring from trash removes trashTime. Older stubs omitted
+        // both fields, so their body is the only record of the trash state.
+        const { lastInteraction, trashTime } = character;
+        const hasActivity = Number.isFinite(lastInteraction) && lastInteraction >= 0;
+        const hasTrashState = hasActivity || Object.hasOwn(character, 'trashTime');
+        Object.assign(character, body);
+        if (hasActivity) character.lastInteraction = lastInteraction;
+        if (hasTrashState) {
+            if (Number.isFinite(trashTime) && trashTime > 0) character.trashTime = trashTime;
+            else delete character.trashTime;
+        }
+        delete character.coldstorage;
+        delete character.coldStoragedChats;
         return true;
     } catch (err) {
         logger.error(`[ColdStorage] character restore failed for key ${key}:`, err.message);
@@ -6966,15 +6976,20 @@ function restoreColdStorageChat(chat) {
     }
     try {
         const coldData = entry.coldData;
-        if (Array.isArray(coldData)) {
-            chat.message = coldData;
-        } else if (coldData?.message) {
-            chat.message = coldData.message;
+        const messages = Array.isArray(coldData) ? coldData : coldData?.message;
+        if (!Array.isArray(messages)) return false;
+        chat.message = messages;
+        if (!Array.isArray(coldData)) {
             if (coldData.hypaV3Data) chat.hypaV3Data = coldData.hypaV3Data;
             if (coldData.scriptstate) chat.scriptstate = coldData.scriptstate;
             if (coldData.localLore) chat.localLore = coldData.localLore;
         }
-        chat.lastDate = Date.now();
+        // A read is not activity. Older cold chats can lack the list timestamp.
+        let lastDate = Number.isFinite(chat.lastDate) ? chat.lastDate : 0;
+        for (const msg of messages) {
+            if (Number.isFinite(msg?.time) && msg.time > lastDate) lastDate = msg.time;
+        }
+        if (lastDate > 0) chat.lastDate = lastDate;
         return true;
     } catch (err) {
         logger.error(`[ColdStorage] restore failed for key ${key}:`, err.message);
