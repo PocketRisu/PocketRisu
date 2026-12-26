@@ -14,46 +14,95 @@ export interface ManagerEntry {
     image: string
     chatCount: number
     lastInteraction: number
+    recentActivity: number | null
+    estimatedBytes: number | null
     creationDate: number
     archived: boolean
     hidden: boolean
+    pinned: boolean
     trashed: boolean
 }
 
-export type ManagerSort = 'order' | 'recent' | 'name' | 'created' | 'chats'
+export type ManagerSort = 'order' | 'recent' | 'name' | 'created' | 'chats' | 'size'
 export type ManagerFilter = 'all' | 'hidden' | 'archived'
+export type UnusedDays = 0 | 30 | 60 | 90 | 180 | 365
+export const UNUSED_DAY_OPTIONS: readonly UnusedDays[] = [0, 30, 60, 90, 180, 365] as const
 
-export function buildManagerEntries(db: Database): Map<string, ManagerEntry> {
+const MS_PER_DAY = 86_400_000
+
+export interface BuildManagerEntriesOptions {
+    activityById?: ReadonlyMap<string, number | null>
+    sizeById?: ReadonlyMap<string, number | null>
+}
+
+function validTimestamp(value: unknown): number {
+    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
+}
+
+function validByteSize(value: unknown): number | null {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
+}
+
+export function buildManagerEntries(db: Database, options?: BuildManagerEntriesOptions): Map<string, ManagerEntry> {
     const hidden = new Set(db.nodeOnlyHiddenCharacterIds ?? [])
+    const pinned = new Set(db.nodeOnlyPinnedCharacterIds ?? [])
+    const activityById = options?.activityById
+    const sizeById = options?.sizeById
     const out = new Map<string, ManagerEntry>()
     for (let i = 0; i < db.characters.length; i++) {
         const c = db.characters[i]
         if (!c?.chaId || c.chaId === '§temp' || c.chaId === '§playground') continue
+        const localLastInteraction = validTimestamp(c.lastInteraction)
+        let recentActivity: number | null = null
+        if (activityById && activityById.has(c.chaId)) {
+            const serverVal = activityById.get(c.chaId)
+            if (serverVal === null || serverVal === undefined) {
+                recentActivity = null
+            } else {
+                recentActivity = Math.max(localLastInteraction, validTimestamp(serverVal))
+            }
+        }
         out.set(c.chaId, {
             chaId: c.chaId,
             index: i,
             name: c.name || 'Unnamed',
             image: c.image ?? '',
             chatCount: c.chats?.length ?? 0,
-            lastInteraction: c.lastInteraction ?? 0,
+            lastInteraction: localLastInteraction,
+            recentActivity,
+            estimatedBytes: validByteSize(sizeById?.get(c.chaId)),
             creationDate: c.creation_date ?? 0,
             archived: false,
             hidden: hidden.has(c.chaId),
+            pinned: pinned.has(c.chaId),
             trashed: !!c.trashTime,
         })
     }
     for (const stub of db.nodeOnlyArchivedCharacters ?? []) {
         if (!stub?.chaId || out.has(stub.chaId)) continue
+        const localLastInteraction = validTimestamp(stub.lastInteraction)
+        let recentActivity: number | null = null
+        if (activityById && activityById.has(stub.chaId)) {
+            const serverVal = activityById.get(stub.chaId)
+            if (serverVal === null || serverVal === undefined) {
+                recentActivity = null
+            } else {
+                recentActivity = Math.max(localLastInteraction, validTimestamp(serverVal))
+            }
+        }
         out.set(stub.chaId, {
             chaId: stub.chaId,
             index: -1,
             name: stub.name || 'Unnamed',
             image: stub.image ?? '',
             chatCount: stub.chatCount ?? 0,
-            lastInteraction: stub.lastInteraction ?? 0,
+            lastInteraction: localLastInteraction,
+            recentActivity,
+            estimatedBytes: validByteSize(sizeById?.get(stub.chaId)),
             creationDate: stub.creation_date ?? 0,
             archived: true,
             hidden: hidden.has(stub.chaId),
+            pinned: pinned.has(stub.chaId),
             trashed: !!stub.trashedAt,
         })
     }
@@ -72,19 +121,62 @@ export function matchesFilter(entry: ManagerEntry, filter: ManagerFilter): boole
     return true
 }
 
+export function matchesUnused(
+    entry: ManagerEntry,
+    days: UnusedDays,
+    includeNoHistory: boolean,
+    now: number = Date.now(),
+): boolean {
+    if (days === 0) return true
+    if (entry.pinned || entry.trashed) return false
+    if (entry.recentActivity === null) return false
+    if (entry.recentActivity === 0) return Boolean(includeNoHistory)
+    return entry.recentActivity <= now - days * MS_PER_DAY
+}
+
+export function formatEstimatedBytes(bytes: number | null): string {
+    if (bytes === null || !Number.isFinite(bytes) || bytes < 0) return '—'
+    if (bytes < 1024) return `~${Math.round(bytes)} B`
+    const kb = bytes / 1024
+    if (kb < 1024) {
+        return kb >= 100 ? `~${Math.round(kb)} KB` : `~${kb.toFixed(1)} KB`
+    }
+    const mb = kb / 1024
+    if (mb < 1024) {
+        return mb >= 100 ? `~${Math.round(mb)} MB` : `~${mb.toFixed(1)} MB`
+    }
+    const gb = mb / 1024
+    return `~${gb.toFixed(2)} GB`
+}
+
 /** Flat sort for every mode except 'order' (which follows characterOrder). */
-export function sortEntries(entries: ManagerEntry[], sort: ManagerSort): ManagerEntry[] {
+export function sortEntries(entries: ManagerEntry[], sort: ManagerSort, activityLoaded = false): ManagerEntry[] {
     const list = [...entries]
     const byName = (a: ManagerEntry, b: ManagerEntry) => a.name.localeCompare(b.name)
+    const byId = (a: ManagerEntry, b: ManagerEntry) => a.chaId.localeCompare(b.chaId)
     switch (sort) {
         case 'recent':
-            return list.sort((a, b) => (b.lastInteraction - a.lastInteraction) || byName(a, b))
+            return list.sort((a, b) => {
+                const aKey = activityLoaded ? (a.recentActivity ?? -1) : a.lastInteraction
+                const bKey = activityLoaded ? (b.recentActivity ?? -1) : b.lastInteraction
+                return (bKey - aKey) || byName(a, b)
+            })
         case 'name':
             return list.sort(byName)
         case 'created':
             return list.sort((a, b) => (b.creationDate - a.creationDate) || byName(a, b))
         case 'chats':
             return list.sort((a, b) => (b.chatCount - a.chatCount) || byName(a, b))
+        case 'size':
+            return list.sort((a, b) => {
+                const aHas = a.estimatedBytes !== null
+                const bHas = b.estimatedBytes !== null
+                if (aHas && bHas) {
+                    return (b.estimatedBytes! - a.estimatedBytes!) || byName(a, b) || byId(a, b)
+                }
+                if (aHas !== bHas) return aHas ? -1 : 1
+                return byName(a, b) || byId(a, b)
+            })
         default:
             return list
     }
@@ -133,4 +225,41 @@ export function buildGridSections(
         start += s.items.length
         return out
     })
+}
+
+export interface SizeMembershipRow {
+    chaId: string
+    archivedAt?: number | null
+}
+
+/**
+ * Ordered active/archived membership signature used to validate whether a
+ * `/api/db/stats/characters?view=size` response matches the current DB state
+ * (including first-owner asset attribution order and archive version).
+ */
+export function buildMembershipSignature(db: Database): string {
+    const active = db.characters
+        .filter((c) => c?.chaId && c.chaId !== '§temp' && c.chaId !== '§playground')
+        .map((c) => c.chaId)
+        .join(',')
+    const archived = (db.nodeOnlyArchivedCharacters ?? [])
+        .filter((s) => s?.chaId && typeof s.archivedAt === 'number' && Number.isInteger(s.archivedAt) && s.archivedAt > 0)
+        .map((s) => `${s.chaId}@${s.archivedAt}`)
+        .join(',')
+    return `${active}|${archived}`
+}
+
+export function buildSizeResponseSignature(rows: readonly SizeMembershipRow[]): string {
+    const active: string[] = []
+    const archived: string[] = []
+    for (const row of rows) {
+        if (typeof row?.chaId !== 'string' || !row.chaId) continue
+        if (row.chaId === '§temp' || row.chaId === '§playground') continue
+        if (typeof row.archivedAt === 'number' && Number.isInteger(row.archivedAt) && row.archivedAt > 0) {
+            archived.push(`${row.chaId}@${row.archivedAt}`)
+        } else if (row.archivedAt == null) {
+            active.push(row.chaId)
+        }
+    }
+    return `${active.join(',')}|${archived.join(',')}`
 }

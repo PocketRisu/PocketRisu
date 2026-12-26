@@ -1,5 +1,6 @@
 import type { Database } from './database.svelte'
 import type { toSaveType } from './risuSave'
+import { prunePinnedCharacterIds } from '../characterOrder'
 
 /**
  * Merge the server's latest database with the changes this client still
@@ -65,7 +66,8 @@ export function mergeServerDbWithTrackedLocalChanges(
     for (const key in localDb) {
         if (
             key !== 'characters' && key !== 'botPresets' && key !== 'modules' &&
-            key !== 'plugins' && key !== 'pluginCustomStorage' && key !== 'nodeOnlyArchivedCharacters'
+            key !== 'plugins' && key !== 'pluginCustomStorage' && key !== 'nodeOnlyArchivedCharacters' &&
+            key !== 'nodeOnlyPinnedCharacterIds'
         ) {
             if (localRootWins(key)) (mergedDb as any)[key] = clone((localDb as any)[key])
         }
@@ -183,6 +185,74 @@ export function mergeServerDbWithTrackedLocalChanges(
         else mergedChar.chats.push(clone(localChat))
     }
     mergedDb.characters = mergedCharacters
+
+    // 3-way set-delta merge for protection pins: (server - localRemovals) ∪ localAdditions,
+    // preserving server order, appending local additions, and pruning against the final
+    // merged active + archived character set. When no baseline is available, preserve
+    // server pins and union local pins safely.
+    const hasPinnedField =
+        Array.isArray(latestDb.nodeOnlyPinnedCharacterIds) ||
+        Array.isArray(localDb.nodeOnlyPinnedCharacterIds) ||
+        Array.isArray(baselineDb?.nodeOnlyPinnedCharacterIds)
+    if (hasPinnedField) {
+        const cleanIds = (raw: unknown): string[] => {
+            if (!Array.isArray(raw)) return []
+            const out: string[] = []
+            const seen = new Set<string>()
+            for (const id of raw) {
+                if (typeof id !== 'string' || id.length === 0 || seen.has(id)) continue
+                seen.add(id)
+                out.push(id)
+            }
+            return out
+        }
+        const serverPinned = cleanIds(latestDb.nodeOnlyPinnedCharacterIds)
+        const localPinned = cleanIds(localDb.nodeOnlyPinnedCharacterIds)
+        const mergedPinned: string[] = []
+        const included = new Set<string>()
+
+        if (baselineDb) {
+            const baselineSet = new Set(cleanIds(baselineDb.nodeOnlyPinnedCharacterIds))
+            const localSet = new Set(localPinned)
+            const localRemovals = new Set<string>()
+            for (const id of baselineSet) {
+                if (!localSet.has(id)) localRemovals.add(id)
+            }
+            for (const id of serverPinned) {
+                if (localRemovals.has(id) || included.has(id)) continue
+                included.add(id)
+                mergedPinned.push(id)
+            }
+            for (const id of localPinned) {
+                if (baselineSet.has(id) || included.has(id)) continue
+                included.add(id)
+                mergedPinned.push(id)
+            }
+        } else {
+            for (const id of serverPinned) {
+                if (included.has(id)) continue
+                included.add(id)
+                mergedPinned.push(id)
+            }
+            for (const id of localPinned) {
+                if (included.has(id)) continue
+                included.add(id)
+                mergedPinned.push(id)
+            }
+        }
+
+        const knownIds = new Set<string>()
+        for (const char of mergedCharacters) {
+            const id = idOf(char)
+            if (id) knownIds.add(id)
+        }
+        for (const stub of mergedArchived) {
+            const id = idOf(stub)
+            if (id) knownIds.add(id)
+        }
+        mergedDb.nodeOnlyPinnedCharacterIds = prunePinnedCharacterIds(mergedPinned, knownIds)
+    }
+
     return { mergedDb, skippedArchivedCharIds }
 }
 

@@ -1669,6 +1669,10 @@ export interface Database{
     // the character manager still lists them). chaIds, kept at DB level so
     // the flag survives deactivation and never rides along in .charx exports.
     nodeOnlyHiddenCharacterIds?:string[]
+    // Characters protected from the unused-period filter (filter exclusion
+    // only; never blocks manual deletion or deactivation). chaIds kept at DB
+    // level so the pin survives deactivation and never rides along in .charx exports.
+    nodeOnlyPinnedCharacterIds?:string[]
     // Reopen the last active character on boot instead of landing on Home.
     // Default OFF — an unexpected jump into a chat surprises users who open
     // the app to browse. Toggled in accessibility settings (Others tab).
@@ -1915,6 +1919,7 @@ export interface character{
     lowLevelAccess?:boolean
     hideChatIcon?:boolean
     lastInteraction?:number
+    nodeOnlyLastOpenedAt?:number
     translatorNote?:string
     doNotChangeSeperateModels?:boolean
     escapeOutput?:boolean

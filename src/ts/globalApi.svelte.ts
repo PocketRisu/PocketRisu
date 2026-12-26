@@ -31,7 +31,7 @@ import { language } from "src/lang";
 import { startObserveDom } from "./observer.svelte";
 import { updateGuisize } from "./gui/guisize";
 import { deepTouch } from "./gui/deepTouch.svelte";
-import { pruneHiddenCharacterIds } from "./characterOrder";
+import { pruneHiddenCharacterIds, prunePinnedCharacterIds } from "./characterOrder";
 import { updateLorebooks, deselectCharacter } from "./characters";
 import { mergeServerDbWithTrackedLocalChanges, withTrackedCharacters, hasAmbiguousCharacterIds } from "./storage/rebaseMerge";
 import { generationStates, chatGenKey, notifyDatabaseRebased, abortGeneration } from "./process/generationState";
@@ -2450,9 +2450,11 @@ export function checkCharOrder() {
         }
     }
 
-    // Sidebar-hidden ids: drop only ids that exist nowhere any more (trashed
-    // characters keep their flag so restoring them restores the hidden state).
-    if (Array.isArray(db.nodeOnlyHiddenCharacterIds) && db.nodeOnlyHiddenCharacterIds.length > 0) {
+    // Sidebar-hidden and protected-pin ids: drop only ids that exist nowhere any
+    // more (trashed characters keep their flag so restoring them restores state).
+    const hasHidden = Array.isArray(db.nodeOnlyHiddenCharacterIds) && db.nodeOnlyHiddenCharacterIds.length > 0
+    const hasPinned = Array.isArray(db.nodeOnlyPinnedCharacterIds) && db.nodeOnlyPinnedCharacterIds.length > 0
+    if (hasHidden || hasPinned) {
         const known = new Set<string>(charIdSet)
         for (const char of db.characters) {
             if (char?.chaId) known.add(char.chaId)
@@ -2460,9 +2462,17 @@ export function checkCharOrder() {
         for (const stub of db.nodeOnlyArchivedCharacters ?? []) {
             if (stub?.chaId) known.add(stub.chaId)
         }
-        const pruned = pruneHiddenCharacterIds(db.nodeOnlyHiddenCharacterIds, known)
-        if (pruned.length !== db.nodeOnlyHiddenCharacterIds.length) {
-            db.nodeOnlyHiddenCharacterIds = pruned
+        if (hasHidden) {
+            const pruned = pruneHiddenCharacterIds(db.nodeOnlyHiddenCharacterIds!, known)
+            if (pruned.length !== db.nodeOnlyHiddenCharacterIds!.length) {
+                db.nodeOnlyHiddenCharacterIds = pruned
+            }
+        }
+        if (hasPinned) {
+            const pruned = prunePinnedCharacterIds(db.nodeOnlyPinnedCharacterIds!, known)
+            if (pruned.length !== db.nodeOnlyPinnedCharacterIds!.length) {
+                db.nodeOnlyPinnedCharacterIds = pruned
+            }
         }
     }
 }

@@ -85,12 +85,19 @@
   type sortTypeEntry = sortTypeNormal|sortTypeArchived
   type sortType =  sortTypeEntry|{type:'folder',folder:sortTypeEntry[],id:string, name:string, color:string, img?:string, icon?:string, display:FolderDisplayMode}
   let charImages: sortType[] = $state([]);
-  // Recently interacted characters for the home sidebar. Character-level
-  // `lastInteraction` is already in memory (no chat hydration needed), so this
-  // sort is cheap; the $derived is only read while on the home screen.
+  // Recently interacted or opened characters for the home sidebar. Character-level
+  // `lastInteraction` and `nodeOnlyLastOpenedAt` are already in memory (no chat
+  // hydration needed), so this sort is cheap; the $derived is only read while on
+  // the home screen.
   let recentChars = $derived(
     DBState.db.characters
-      .map((c, index) => ({ index, name: c.name, image: c.image, lastInteraction: c.lastInteraction ?? 0, trashTime: c.trashTime }))
+      .map((c, index) => ({
+        index,
+        name: c.name,
+        image: c.image,
+        lastInteraction: Math.max(c.lastInteraction ?? 0, c.nodeOnlyLastOpenedAt ?? 0),
+        trashTime: c.trashTime,
+      }))
       .filter((c) => c.lastInteraction > 0 && !c.trashTime)
       .sort((a, b) => b.lastInteraction - a.lastInteraction)
   );

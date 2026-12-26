@@ -1,0 +1,892 @@
+/**
+ * Compatibility E2E tests for Character Manager stats projections
+ * (`GET /api/db/stats/characters?view=activity|size`), canonical activity
+ * invariance across stub/hydrated/restart/deactivate/reactivate/cold-storage
+ * lifecycles, and settings-only export stripping of `nodeOnlyPinnedCharacterIds`.
+ */
+import { describe, test, expect, afterAll } from 'vitest'
+import { spawn, type ChildProcess } from 'node:child_process'
+import path from 'node:path'
+import zlib from 'node:zlib'
+import Database from 'better-sqlite3'
+import { Packr } from 'msgpackr'
+import { spawnServer, type ServerHandle } from './helpers/spawnServer.js'
+import { createClient, type RisuClient } from './helpers/client.js'
+import { encodeBackup } from './helpers/encode.js'
+import { decodeBackup } from './helpers/decode.js'
+import { decodeRisuDat } from './helpers/normalize.js'
+
+const utils = require('../../server/node/utils.cjs') as typeof import('../../server/node/utils.cjs')
+
+const PROJECT_ROOT = path.resolve(import.meta.dirname, '..', '..')
+const SERVER_SCRIPT = path.join(PROJECT_ROOT, 'server', 'node', 'server.cjs')
+
+const MAGIC_RAW = Buffer.from([0, 82, 73, 83, 85, 83, 65, 86, 69, 0, 7])
+const COLD_STORAGE_HEADER = '\uEF01COLDSTORAGE\uEF01'
+const DAY_MS = 24 * 60 * 60 * 1000
+const packr = new Packr({ useRecords: false })
+const encodeDb = (data: unknown) => Buffer.concat([MAGIC_RAW, packr.encode(data)])
+const hex = (s: string) => Buffer.from(s, 'utf-8').toString('hex')
+const DB_KEY_HEX = hex('database/database.bin')
+
+const servers: ServerHandle[] = []
+afterAll(async () => {
+  await Promise.allSettled(servers.map(s => s.cleanup()))
+})
+
+async function getFreePort(): Promise<number> {
+  const { createServer } = await import('node:net')
+  return new Promise((resolve, reject) => {
+    const srv = createServer()
+    srv.listen(0, () => {
+      const addr = srv.address()
+      if (addr && typeof addr === 'object') {
+        const port = addr.port
+        srv.close(() => resolve(port))
+      } else {
+        srv.close(() => reject(new Error('Unable to determine port')))
+      }
+    })
+    srv.on('error', reject)
+  })
+}
+
+async function stopProcessOnly(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null) return
+  child.kill('SIGTERM')
+  await new Promise<void>((resolve) => {
+    const t = setTimeout(() => {
+      if (child.exitCode === null) child.kill('SIGKILL')
+      resolve()
+    }, 3000)
+    child.once('exit', () => { clearTimeout(t); resolve() })
+  })
+}
+
+async function startServerInCwd(cwd: string, password: string, env: Record<string, string> = {}): Promise<ServerHandle> {
+  const port = await getFreePort()
+  const child = spawn(process.execPath, [SERVER_SCRIPT], {
+    cwd,
+    env: { ...process.env, PORT: String(port), NODE_ENV: 'test', ...env },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  let stderrBuf = ''
+  child.stderr?.on('data', (chunk: Buffer) => { stderrBuf += chunk.toString() })
+
+  await new Promise<void>((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error(`Server restart timeout\nstderr: ${stderrBuf}`)), 10_000)
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (chunk.toString().includes('[Server]') && chunk.toString().includes('server is running')) {
+        clearTimeout(timeout)
+        resolve()
+      }
+    })
+    child.on('error', (err) => { clearTimeout(timeout); reject(err) })
+    child.on('exit', (code) => { clearTimeout(timeout); reject(new Error(`Server exited early (${code})\nstderr: ${stderrBuf}`)) })
+  })
+
+  const handle: ServerHandle = {
+    port,
+    password,
+    cwd,
+    child,
+    cleanup: async () => { await stopProcessOnly(child) },
+  }
+  servers.push(handle)
+  return handle
+}
+
+function withSqlite<T>(cwd: string, fn: (db: Database.Database) => T): T {
+  const db = new Database(path.join(cwd, 'save', 'risuai.db'))
+  db.pragma('busy_timeout = 5000')
+  try {
+    return fn(db)
+  } finally {
+    db.close()
+  }
+}
+
+async function readDb(client: RisuClient) {
+  const res = await client.fetch('/api/read', { headers: { 'file-path': DB_KEY_HEX } })
+  expect(res.status).toBe(200)
+  const db = utils.normalizeJSON(await utils.decodeRisuSave(Buffer.from(await res.arrayBuffer()))) as any
+  return { db, hash: utils.calculateHash(db).toString(16) }
+}
+
+function sendPatch(client: RisuClient, patch: unknown[], expectedHash: string) {
+  return client.fetch('/api/patch', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'file-path': DB_KEY_HEX },
+    body: JSON.stringify({ patch, expectedHash }),
+  })
+}
+
+describe('character manager stats projections', () => {
+  test('handles empty DB and rejects invalid view query with 400 + no-store', async () => {
+    const srv = await spawnServer()
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+
+    const actRes = await client.fetch('/api/db/stats/characters?view=activity')
+    expect(actRes.status).toBe(200)
+    expect(actRes.headers.get('cache-control')).toBe('no-store')
+    expect(await actRes.json()).toEqual({ view: 'activity', characters: [] })
+
+    const sizeRes = await client.fetch('/api/db/stats/characters?view=size')
+    expect(sizeRes.status).toBe(200)
+    expect(sizeRes.headers.get('cache-control')).toBe('no-store')
+    expect(await sizeRes.json()).toEqual({ view: 'size', estimated: true, characters: [] })
+
+    const badRes = await client.fetch('/api/db/stats/characters?view=bogus')
+    expect(badRes.status).toBe(400)
+    expect(badRes.headers.get('cache-control')).toBe('no-store')
+    expect(await badRes.json()).toEqual({ error: 'Invalid stats view', code: 'INVALID_STATS_VIEW' })
+
+    const emptyViewRes = await client.fetch('/api/db/stats/characters?view=')
+    expect(emptyViewRes.status).toBe(400)
+    expect(emptyViewRes.headers.get('cache-control')).toBe('no-store')
+    expect(await emptyViewRes.json()).toEqual({ error: 'Invalid stats view', code: 'INVALID_STATS_VIEW' })
+  })
+
+  test('preserves exact millisecond recentActivity across pre-open, post-open, restart, deactivate, legacy archive, reactivate, and live chat post', async () => {
+    const now = Date.now()
+    const sixtyDaysAgo = now - 60 * DAY_MS
+    const yesterday = now - 1 * DAY_MS
+    const newerMsgTime = now - 60_000
+
+    const CHAR_ACTIVE = 'char-maintainer'
+    const CHAR_EMPTY = 'char-no-history'
+
+    const database = {
+      characters: [
+        {
+          chaId: CHAR_ACTIVE,
+          type: 'character',
+          name: 'Maintainer Case',
+          desc: 'Old lastInteraction but recent message',
+          firstMessage: 'hello',
+          image: '',
+          lastInteraction: sixtyDaysAgo,
+          chats: [
+            {
+              id: 'chat-m-0',
+              name: 'Main Chat',
+              lastDate: sixtyDaysAgo + 5_000,
+              localLore: [],
+              note: '',
+              message: [
+                { role: 'user', data: 'old prompt', time: sixtyDaysAgo + 1_000 },
+                { role: 'char', data: 'yesterday reply', time: yesterday },
+                { role: 'user', data: 'out-of-order older msg', time: sixtyDaysAgo + 2_000 },
+              ],
+            },
+          ],
+          chatPage: 0,
+        },
+        {
+          chaId: CHAR_EMPTY,
+          type: 'character',
+          name: 'Fresh Card',
+          desc: 'No history yet',
+          firstMessage: 'hi',
+          image: '',
+          lastInteraction: 0,
+          chats: [],
+          chatPage: 0,
+        },
+      ],
+      characterOrder: [CHAR_ACTIVE, CHAR_EMPTY],
+      apiType: 'openai',
+      personas: [{ name: 'Default', icon: '', personaPrompt: '' }],
+      botPresets: [],
+      botPresetsId: 0,
+    }
+
+    const seed = encodeBackup([{ name: 'database.risudat', data: encodeDb(database) }])
+    const srv = await spawnServer()
+    servers.push(srv)
+    let client = await createClient(srv.port, srv.password)
+    expect((await client.importBackup(seed)).ok).toBe(true)
+
+    const getActivityMap = async (c: RisuClient) => {
+      const res = await c.fetch('/api/db/stats/characters?view=activity')
+      expect(res.status).toBe(200)
+      expect(res.headers.get('cache-control')).toBe('no-store')
+      const body = await res.json() as { view: string; characters: Array<any> }
+      expect(body.view).toBe('activity')
+      return new Map(body.characters.map((row) => [row.chaId, row]))
+    }
+
+    // 1. Pre-open stub state (client reads stripped DB, has not opened chat body).
+    const initialDb = await readDb(client)
+    expect(initialDb.db.characters[0].chats[0]._stub).toBe(true)
+    const preOpen = await getActivityMap(client)
+    expect(preOpen.get(CHAR_ACTIVE)).toEqual({ chaId: CHAR_ACTIVE, archivedAt: null, recentActivity: yesterday })
+    expect(preOpen.get(CHAR_EMPTY)).toEqual({ chaId: CHAR_EMPTY, archivedAt: null, recentActivity: 0 })
+
+    // 2. Post-open hydrated chat (open via /api/chat-content).
+    const chatRes = await client.fetch(`/api/chat-content/${CHAR_ACTIVE}/0`, {
+      headers: { 'x-chat-id': 'chat-m-0' },
+    })
+    expect(chatRes.status).toBe(200)
+    const postOpen = await getActivityMap(client)
+    expect(postOpen.get(CHAR_ACTIVE)).toEqual({ chaId: CHAR_ACTIVE, archivedAt: null, recentActivity: yesterday })
+
+    // 3. Post-flush & server restart.
+    await client.exportBackup() // flushes pending persist to disk
+    await stopProcessOnly(srv.child)
+    const restarted = await startServerInCwd(srv.cwd, srv.password)
+    client = await createClient(restarted.port, restarted.password)
+    const postRestart = await getActivityMap(client)
+    expect(postRestart.get(CHAR_ACTIVE)).toEqual({ chaId: CHAR_ACTIVE, archivedAt: null, recentActivity: yesterday })
+
+    // 4. Post-deactivate (archive + patch): persisted in archive-meta and matches exact ms.
+    const archRes = await client.fetch(`/api/characters/${CHAR_ACTIVE}/archive`, { method: 'POST' })
+    expect(archRes.status).toBe(200)
+    const { stub } = await archRes.json() as { ok: boolean; stub: any }
+    const beforePatch = await readDb(client)
+    const idx = beforePatch.db.characters.findIndex((c: any) => c.chaId === CHAR_ACTIVE)
+    const patched = await sendPatch(client, [
+      { op: 'remove', path: `/characters/${idx}` },
+      { op: 'add', path: '/nodeOnlyArchivedCharacters', value: [stub] },
+    ], beforePatch.hash)
+    expect(patched.status).toBe(200)
+
+    const metaKey = `archive-meta/${CHAR_ACTIVE}/${stub.archivedAt}`
+    const storedMeta = withSqlite(srv.cwd, (db) => {
+      const row = db.prepare('SELECT value FROM kv WHERE key = ?').get(metaKey) as { value: Buffer }
+      return JSON.parse(row.value.toString('utf-8'))
+    })
+    expect(storedMeta.recentActivity).toBe(yesterday)
+
+    const postDeactivate = await getActivityMap(client)
+    expect(postDeactivate.get(CHAR_ACTIVE)).toEqual({
+      chaId: CHAR_ACTIVE,
+      archivedAt: stub.archivedAt,
+      recentActivity: yesterday,
+    })
+
+    // 5. Legacy archive fallback: strip `recentActivity` from archive-meta in SQLite.
+    // GET ?view=activity must compute exact value from archive payload without mutating KV.
+    const legacyMeta = { ...storedMeta }
+    delete legacyMeta.recentActivity
+    withSqlite(srv.cwd, (db) => {
+      db.prepare('UPDATE kv SET value = ? WHERE key = ?')
+        .run(Buffer.from(JSON.stringify(legacyMeta), 'utf-8'), metaKey)
+    })
+    const fromLegacy = await getActivityMap(client)
+    expect(fromLegacy.get(CHAR_ACTIVE)).toEqual({
+      chaId: CHAR_ACTIVE,
+      archivedAt: stub.archivedAt,
+      recentActivity: yesterday,
+    })
+    // Verify GET did NOT mutate KV.
+    const metaAfterGet = withSqlite(srv.cwd, (db) => {
+      const row = db.prepare('SELECT value FROM kv WHERE key = ?').get(metaKey) as { value: Buffer }
+      return JSON.parse(row.value.toString('utf-8'))
+    })
+    expect(metaAfterGet.recentActivity).toBeUndefined()
+
+    // 6. Post-reactivate (activate + patch): still exact millisecond equality.
+    const actRes = await client.fetch(`/api/characters/${CHAR_ACTIVE}/activate`, { method: 'POST' })
+    expect(actRes.status).toBe(200)
+    const { character: restoredChar } = await actRes.json() as { ok: boolean; character: any }
+    const beforeRestore = await readDb(client)
+    const restoredPatch = await sendPatch(client, [
+      { op: 'add', path: '/characters/-', value: restoredChar },
+      { op: 'replace', path: '/nodeOnlyArchivedCharacters', value: [] },
+    ], beforeRestore.hash)
+    expect(restoredPatch.status).toBe(200)
+
+    const postReactivate = await getActivityMap(client)
+    expect(postReactivate.get(CHAR_ACTIVE)).toEqual({
+      chaId: CHAR_ACTIVE,
+      archivedAt: null,
+      recentActivity: yesterday,
+    })
+
+    // 7. Live POST /api/chat-content with newer message immediately advances recentActivity before flush.
+    const liveChatRes = await client.fetch(`/api/chat-content/${CHAR_ACTIVE}/0`, {
+      headers: { 'x-chat-id': restoredChar.chats[0].id },
+    })
+    const liveChat = await utils.decodeRisuSave(Buffer.from(await liveChatRes.arrayBuffer())) as any
+    liveChat.message.push({ role: 'user', data: 'brand new message', time: newerMsgTime })
+    const saveRes = await client.fetch(`/api/chat-content/${CHAR_ACTIVE}/0`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/octet-stream', 'x-chat-id': restoredChar.chats[0].id },
+      body: new Uint8Array(encodeDb(liveChat)),
+    })
+    expect(saveRes.status).toBe(200)
+
+    const postLiveMsg = await getActivityMap(client)
+    expect(postLiveMsg.get(CHAR_ACTIVE)).toEqual({
+      chaId: CHAR_ACTIVE,
+      archivedAt: null,
+      recentActivity: newerMsgTime,
+    })
+  })
+
+  test('cold-storage chat activity is read-only and restoreColdStorageChat does not fabricate Date.now()', async () => {
+    const now = Date.now()
+    const historicalLastDate = now - 90 * DAY_MS
+    const historicalMsgTime = now - 45 * DAY_MS
+    const COLD_KEY_WITH_DATE = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+    const COLD_KEY_NO_DATE = '11111111-2222-4333-8444-555555555555'
+
+    const database = {
+      characters: [
+        {
+          chaId: 'cold-chat-char',
+          type: 'character',
+          name: 'Cold Chat Character',
+          desc: 'Has cold-storage sentinel chats',
+          firstMessage: 'hi',
+          image: '',
+          lastInteraction: now - 100 * DAY_MS,
+          chats: [
+            {
+              id: 'cold-chat-0',
+              name: 'Cold With Date',
+              lastDate: historicalLastDate,
+              localLore: [],
+              note: '',
+              message: [{ role: 'char', data: `${COLD_STORAGE_HEADER}${COLD_KEY_WITH_DATE}`, time: now }],
+            },
+            {
+              id: 'cold-chat-1',
+              name: 'Cold Without Date',
+              localLore: [],
+              note: '',
+              message: [{ role: 'char', data: `${COLD_STORAGE_HEADER}${COLD_KEY_NO_DATE}` }],
+            },
+          ],
+          chatPage: 0,
+        },
+      ],
+      characterOrder: ['cold-chat-char'],
+      apiType: 'openai',
+      personas: [{ name: 'Default', icon: '', personaPrompt: '' }],
+      botPresets: [],
+      botPresetsId: 0,
+    }
+
+    const srv = await spawnServer()
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+
+    // Write database.bin and legacy plain-JSON coldstorage/.json entries directly so
+    // we can also verify GET ?view=activity does not migrate legacy cold keys.
+    const coldPayload0 = {
+      message: [
+        { role: 'user', data: 'from long ago', time: historicalMsgTime },
+      ],
+    }
+    const coldPayload1 = [
+      { role: 'user', data: 'even older', time: now - 70 * DAY_MS },
+    ]
+    const writeRaw = (key: string, buf: Buffer) => client.fetch('/api/write', {
+      method: 'POST',
+      headers: { 'content-type': 'application/octet-stream', 'file-path': hex(key) },
+      body: new Uint8Array(buf),
+    })
+
+    expect((await writeRaw(`coldstorage/${COLD_KEY_WITH_DATE}.json`, Buffer.from(JSON.stringify(coldPayload0), 'utf-8'))).status).toBe(200)
+    expect((await writeRaw(`coldstorage/${COLD_KEY_NO_DATE}`, zlib.gzipSync(Buffer.from(JSON.stringify(coldPayload1), 'utf-8')))).status).toBe(200)
+    expect((await writeRaw('database/database.bin', encodeDb(database))).status).toBe(200)
+
+    // Pre-open ?view=activity: reads cold entries read-only, ignores sentinel `time: now`.
+    const preRes = await client.fetch('/api/db/stats/characters?view=activity')
+    expect(preRes.status).toBe(200)
+    const preBody = await preRes.json() as { view: string; characters: Array<any> }
+    expect(preBody.characters).toEqual([
+      { chaId: 'cold-chat-char', archivedAt: null, recentActivity: historicalMsgTime },
+    ])
+
+    // Legacy `.json` key must still exist untouched (read-only GET, migrateLegacy: false).
+    const legacyStillExists = withSqlite(srv.cwd, (db) =>
+      Boolean(db.prepare('SELECT 1 FROM kv WHERE key = ?').get(`coldstorage/${COLD_KEY_WITH_DATE}.json`)),
+    )
+    expect(legacyStillExists).toBe(true)
+
+    // Open both cold chats via /api/chat-content to trigger restoreColdStorageChat.
+    const open0 = await client.fetch('/api/chat-content/cold-chat-char/0', {
+      headers: { 'x-chat-id': 'cold-chat-0' },
+    })
+    expect(open0.status).toBe(200)
+    const restored0 = await utils.decodeRisuSave(Buffer.from(await open0.arrayBuffer())) as any
+    expect(restored0.message).toEqual(coldPayload0.message)
+    // Must preserve original historical lastDate instead of fabricating Date.now().
+    expect(restored0.lastDate).toBe(historicalLastDate)
+
+    const open1 = await client.fetch('/api/chat-content/cold-chat-char/1', {
+      headers: { 'x-chat-id': 'cold-chat-1' },
+    })
+    expect(open1.status).toBe(200)
+    const restored1 = await utils.decodeRisuSave(Buffer.from(await open1.arrayBuffer())) as any
+    expect(restored1.message).toEqual(coldPayload1)
+    // Must preserve absent lastDate key instead of fabricating Date.now().
+    expect('lastDate' in restored1).toBe(false)
+
+    // Post-restore ?view=activity must match pre-open down to the millisecond.
+    const postRes = await client.fetch('/api/db/stats/characters?view=activity')
+    expect(postRes.status).toBe(200)
+    const postBody = await postRes.json() as { view: string; characters: Array<any> }
+    expect(postBody.characters).toEqual([
+      { chaId: 'cold-chat-char', archivedAt: null, recentActivity: historicalMsgTime },
+    ])
+  })
+
+  test('?view=size includes stripped additionalAssetManifest assets, uses archive-meta without decoding archive payload, and keeps default endpoint unchanged', async () => {
+    const ADD_ASSET_BYTES = Buffer.alloc(12_345, 0x41)
+    const ARCH_ASSET_BYTES = Buffer.alloc(7_777, 0x42)
+    const SHARED_ASSET_BYTES = Buffer.alloc(3_333, 0x43)
+    const ORPHAN_ASSET_BYTES = Buffer.alloc(9_999, 0x44)
+
+    const database = {
+      characters: [
+        {
+          chaId: 'char-manifest',
+          type: 'character',
+          name: 'Manifest Owner',
+          desc: 'Has stripped additionalAssetManifest',
+          firstMessage: 'hi',
+          image: 'assets/shared.png',
+          additionalAssets: [['bg-big', 'assets/manifest-big.png', 'png']],
+          chats: [{ id: 'cm-0', name: 'Chat', localLore: [], note: '', message: [{ role: 'user', data: 'hello' }] }],
+          chatPage: 0,
+        },
+        {
+          chaId: 'char-archived',
+          type: 'character',
+          name: 'Archived Target',
+          desc: 'Will be deactivated',
+          firstMessage: 'bye',
+          image: 'assets/shared.png',
+          additionalAssets: [['arch-bg', 'assets/arch-big.png', 'png']],
+          chats: [{ id: 'ca-0', name: 'Chat', localLore: [], note: '', message: [{ role: 'user', data: 'archived hello' }] }],
+          chatPage: 0,
+        },
+      ],
+      characterOrder: ['char-manifest', 'char-archived'],
+      nodeOnlyPinnedCharacterIds: ['char-manifest', 'char-archived'],
+      apiType: 'openai',
+      personas: [{ name: 'Default', icon: '', personaPrompt: '' }],
+      botPresets: [],
+      botPresetsId: 0,
+    }
+
+    const seed = encodeBackup([
+      { name: 'database.risudat', data: encodeDb(database) },
+      { name: 'manifest-big.png', data: ADD_ASSET_BYTES },
+      { name: 'arch-big.png', data: ARCH_ASSET_BYTES },
+      { name: 'shared.png', data: SHARED_ASSET_BYTES },
+      { name: 'orphan-unused.png', data: ORPHAN_ASSET_BYTES },
+    ])
+
+    const srv = await spawnServer()
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+    expect((await client.importBackup(seed)).ok).toBe(true)
+
+    // Warm dbCache via /api/read and verify additionalAssets was stripped to additionalAssetManifest.
+    const loaded = await readDb(client)
+    const manifestChar = loaded.db.characters.find((c: any) => c.chaId === 'char-manifest')
+    expect(manifestChar.additionalAssets).toBeUndefined()
+    expect(manifestChar.additionalAssetManifest?.id).toBeTruthy()
+
+    // Deactivate char-archived.
+    const archRes = await client.fetch('/api/characters/char-archived/archive', { method: 'POST' })
+    expect(archRes.status).toBe(200)
+    const { stub } = await archRes.json() as { ok: boolean; stub: any }
+    const idx = loaded.db.characters.findIndex((c: any) => c.chaId === 'char-archived')
+    expect((await sendPatch(client, [
+      { op: 'remove', path: `/characters/${idx}` },
+      { op: 'add', path: '/nodeOnlyArchivedCharacters', value: [stub] },
+    ], loaded.hash)).status).toBe(200)
+
+    // Flush pending persist so default GET /api/db/stats/characters (which reads
+    // database.bin from disk) observes the same deactivated state as warm dbCache.
+    await client.exportBackup()
+
+    // Verify default GET /api/db/stats/characters (no view) keeps backward-compatible shape.
+    const defaultRes = await client.fetch('/api/db/stats/characters')
+    expect(defaultRes.status).toBe(200)
+    const defaultBody = await defaultRes.json() as any
+    expect(defaultBody.view).toBeUndefined()
+    expect(defaultBody.chatBytesNote).toBeTypeOf('string')
+    expect(defaultBody.orphan).toMatchObject({ available: true, count: 1, totalSize: ORPHAN_ASSET_BYTES.length })
+    const defaultArchived = defaultBody.characters.find((c: any) => c.chaId === 'char-archived')
+    expect(defaultArchived.archived).toBe(true)
+
+    // Verify ?view=size returns estimated view without orphan block, includes stripped
+    // additionalAssetManifest asset bytes, and attributes shared.png only to first owner.
+    const sizeRes = await client.fetch('/api/db/stats/characters?view=size')
+    expect(sizeRes.status).toBe(200)
+    expect(sizeRes.headers.get('cache-control')).toBe('no-store')
+    const sizeBody = await sizeRes.json() as any
+    expect(sizeBody.view).toBe('size')
+    expect(sizeBody.estimated).toBe(true)
+    expect(sizeBody.orphan).toBeUndefined()
+
+    const manifestRow = sizeBody.characters.find((c: any) => c.chaId === 'char-manifest')
+    const archivedRow = sizeBody.characters.find((c: any) => c.chaId === 'char-archived')
+    expect(manifestRow.archivedAt).toBeNull()
+    expect(manifestRow.totalBytes).toBeGreaterThanOrEqual(ADD_ASSET_BYTES.length + SHARED_ASSET_BYTES.length)
+    expect(archivedRow).toEqual({
+      chaId: 'char-archived',
+      archivedAt: stub.archivedAt,
+      totalBytes: defaultArchived.totalBytes,
+    })
+
+    // Settings-only export must clear nodeOnlyPinnedCharacterIds.
+    const settingsRes = await client.fetch('/api/backup/export?mode=settings')
+    expect(settingsRes.status).toBe(200)
+    const settingsEntries = decodeBackup(Buffer.from(await settingsRes.arrayBuffer()))
+    const settingsDb = decodeRisuDat(settingsEntries.find((e) => e.name === 'database.risudat')!.data) as any
+    expect(settingsDb.nodeOnlyPinnedCharacterIds).toEqual([])
+
+    // Corrupt archive payload bytes (keep non-empty row) -> ?view=size must still succeed
+    // using archive-meta without decoding archive payload!
+    const archivePayloadKey = `archive/char-archived/${stub.archivedAt}`
+    withSqlite(srv.cwd, (db) => {
+      db.prepare('UPDATE kv SET value = ? WHERE key = ?')
+        .run(Buffer.from('not-a-valid-risusave-payload'), archivePayloadKey)
+    })
+    const sizeNoDecodeRes = await client.fetch('/api/db/stats/characters?view=size')
+    expect(sizeNoDecodeRes.status).toBe(200)
+    const sizeNoDecodeBody = await sizeNoDecodeRes.json() as any
+    expect(sizeNoDecodeBody.characters.find((c: any) => c.chaId === 'char-archived')).toEqual({
+      chaId: 'char-archived',
+      archivedAt: stub.archivedAt,
+      totalBytes: defaultArchived.totalBytes,
+    })
+
+    // Delete archive payload row -> ?view=size must fail closed with ARCHIVE_UNAVAILABLE.
+    withSqlite(srv.cwd, (db) => {
+      db.prepare('DELETE FROM kv WHERE key = ?').run(archivePayloadKey)
+    })
+    const sizeMissingArch = await (await client.fetch('/api/db/stats/characters?view=size')).json() as any
+    expect(sizeMissingArch.characters.find((c: any) => c.chaId === 'char-archived')).toEqual({
+      chaId: 'char-archived',
+      archivedAt: stub.archivedAt,
+      totalBytes: null,
+      unavailable: 'ARCHIVE_UNAVAILABLE',
+    })
+
+    // Corrupt SQLite asset_manifests row -> ?view=size must fail closed with ASSET_MANIFEST_UNAVAILABLE.
+    withSqlite(srv.cwd, (db) => {
+      db.prepare('DELETE FROM asset_manifest_live').run()
+      db.prepare('DELETE FROM asset_manifests').run()
+    })
+    const sizeMissingManifest = await (await client.fetch('/api/db/stats/characters?view=size')).json() as any
+    expect(sizeMissingManifest.characters.find((c: any) => c.chaId === 'char-manifest')).toEqual({
+      chaId: 'char-manifest',
+      archivedAt: null,
+      totalBytes: null,
+      unavailable: 'ASSET_MANIFEST_UNAVAILABLE',
+    })
+  })
+
+  test('cold-cache ?view=activity and ?view=size reflect POSTed chat overlay with zero KV writes', async () => {
+    const now = Date.now()
+    const initialTime = now - 30 * DAY_MS
+    const postedTime = now - 5_000
+    const CHAR_ID = 'cold-overlay-char'
+    const CHAT_ID = 'cold-overlay-chat-0'
+
+    const database = {
+      characters: [
+        {
+          chaId: CHAR_ID,
+          type: 'character',
+          name: 'Cold Overlay Char',
+          desc: 'Test cold-path read-only projection',
+          firstMessage: 'hi',
+          image: '',
+          lastInteraction: initialTime,
+          chats: [
+            {
+              id: CHAT_ID,
+              name: 'Chat 0',
+              lastDate: initialTime,
+              localLore: [],
+              note: '',
+              message: [{ role: 'user', data: 'initial', time: initialTime }],
+            },
+          ],
+          chatPage: 0,
+        },
+      ],
+      characterOrder: [CHAR_ID],
+      apiType: 'openai',
+      personas: [{ name: 'Default', icon: '', personaPrompt: '' }],
+      botPresets: [],
+      botPresetsId: 0,
+    }
+
+    const seed = encodeBackup([{ name: 'database.risudat', data: encodeDb(database) }])
+    const srv = await spawnServer()
+    servers.push(srv)
+    let client = await createClient(srv.port, srv.password)
+    expect((await client.importBackup(seed)).ok).toBe(true)
+    await client.exportBackup()
+
+    // Restart so dbCache is completely cold (do NOT call /api/read before stats).
+    await stopProcessOnly(srv.child)
+    const restarted = await startServerInCwd(srv.cwd, srv.password)
+    client = await createClient(restarted.port, restarted.password)
+
+    // Snapshot kv before POST + cold stats.
+    const beforePost = withSqlite(srv.cwd, (db) => {
+      const row = db.prepare('SELECT value, updated_at FROM kv WHERE key = ?').get('database/database.bin') as { value: Buffer; updated_at: number }
+      return { updatedAt: row.updated_at, value: Buffer.from(row.value) }
+    })
+
+    // POST a much larger, newer chat body while dbCache is still cold (schedules debounced save timer).
+    // Intentionally set posted `lastDate` (postedTime) higher than the newest message time
+    // (postedTime - 1) so cold projection and warm projection after `/api/read` are verified
+    // to both respect the authoritative persisted `lastDate` (`initialTime`) and return the
+    // exact same canonical timestamp (`postedTime - 1`).
+    const bigPayload = 'X'.repeat(8192)
+    const msgTime = postedTime - 1
+    const updatedChat = {
+      id: CHAT_ID,
+      name: 'Chat 0',
+      lastDate: postedTime,
+      localLore: [],
+      note: '',
+      message: [
+        { role: 'user', data: 'initial', time: initialTime },
+        { role: 'char', data: bigPayload, time: msgTime },
+      ],
+    }
+    const postRes = await client.fetch(`/api/chat-content/${CHAR_ID}/0`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/octet-stream', 'x-chat-id': CHAT_ID },
+      body: new Uint8Array(encodeDb(updatedChat)),
+    })
+    expect(postRes.status).toBe(200)
+
+    // Snapshot kv right after POST (debounced save timer has NOT flushed yet).
+    const afterPost = withSqlite(srv.cwd, (db) => {
+      const row = db.prepare('SELECT value, updated_at FROM kv WHERE key = ?').get('database/database.bin') as { value: Buffer; updated_at: number }
+      return { updatedAt: row.updated_at, value: Buffer.from(row.value) }
+    })
+    expect(afterPost.updatedAt).toBe(beforePost.updatedAt)
+    expect(afterPost.value.equals(beforePost.value)).toBe(true)
+
+    // Cold GET ?view=activity and ?view=size must reflect the POSTed chat overlay...
+    const actRes = await client.fetch('/api/db/stats/characters?view=activity')
+    expect(actRes.status).toBe(200)
+    expect(await actRes.json()).toEqual({
+      view: 'activity',
+      characters: [{ chaId: CHAR_ID, archivedAt: null, recentActivity: msgTime }],
+    })
+
+    const sizeRes = await client.fetch('/api/db/stats/characters?view=size')
+    expect(sizeRes.status).toBe(200)
+    const sizeBody = await sizeRes.json() as { view: string; estimated: boolean; characters: Array<any> }
+    expect(sizeBody.characters).toHaveLength(1)
+    expect(sizeBody.characters[0].chaId).toBe(CHAR_ID)
+    expect(sizeBody.characters[0].totalBytes).toBeGreaterThanOrEqual(bigPayload.length)
+
+    // ...and must perform ZERO KV writes (database.bin blob & updated_at unchanged, pending timer not flushed).
+    const afterStats = withSqlite(srv.cwd, (db) => {
+      const row = db.prepare('SELECT value, updated_at FROM kv WHERE key = ?').get('database/database.bin') as { value: Buffer; updated_at: number }
+      return { updatedAt: row.updated_at, value: Buffer.from(row.value) }
+    })
+    expect(afterStats.updatedAt).toBe(afterPost.updatedAt)
+    expect(afterStats.value.equals(afterPost.value)).toBe(true)
+
+    // Warm the stripped DB cache via /api/read and prove warm projection returns
+    // the exact same millisecond timestamp as the cold projection.
+    const readRes = await client.fetch('/api/read', {
+      headers: { 'file-path': Buffer.from('database/database.bin', 'utf-8').toString('hex') },
+    })
+    expect(readRes.status).toBe(200)
+    const warmActRes = await client.fetch('/api/db/stats/characters?view=activity')
+    expect(warmActRes.status).toBe(200)
+    expect(await warmActRes.json()).toEqual({
+      view: 'activity',
+      characters: [{ chaId: CHAR_ID, archivedAt: null, recentActivity: msgTime }],
+    })
+  })
+
+  test('archived character with cold-storage chat evaluates live and matches post-reactivation after /api/remove deletes cold storage', async () => {
+    const now = Date.now()
+    const historicalMsgTime = now - 25 * DAY_MS
+    const CHAR_ID = 'arch-cold-char'
+    const COLD_KEY = '22222222-3333-4444-8555-666666666666'
+
+    const database = {
+      characters: [
+        {
+          chaId: CHAR_ID,
+          type: 'character',
+          name: 'Archived Cold Char',
+          desc: 'Deactivated while referencing cold storage',
+          firstMessage: 'hi',
+          image: '',
+          lastInteraction: now - 80 * DAY_MS,
+          chats: [
+            {
+              id: 'arch-cold-chat-0',
+              name: 'Cold Chat',
+              lastDate: now - 60 * DAY_MS,
+              localLore: [],
+              note: '',
+              message: [{ role: 'char', data: `${COLD_STORAGE_HEADER}${COLD_KEY}` }],
+            },
+          ],
+          chatPage: 0,
+        },
+      ],
+      characterOrder: [CHAR_ID],
+      apiType: 'openai',
+      personas: [{ name: 'Default', icon: '', personaPrompt: '' }],
+      botPresets: [],
+      botPresetsId: 0,
+    }
+
+    const srv = await spawnServer()
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+
+    const writeRaw = (key: string, buf: Buffer) => client.fetch('/api/write', {
+      method: 'POST',
+      headers: { 'content-type': 'application/octet-stream', 'file-path': hex(key) },
+      body: new Uint8Array(buf),
+    })
+
+    const coldPayload = { message: [{ role: 'user', data: 'cold history', time: historicalMsgTime }] }
+    expect((await writeRaw(`coldstorage/${COLD_KEY}`, zlib.gzipSync(Buffer.from(JSON.stringify(coldPayload), 'utf-8')))).status).toBe(200)
+    expect((await writeRaw('database/database.bin', encodeDb(database))).status).toBe(200)
+
+    // Deactivate character (archive + patch).
+    const archRes = await client.fetch(`/api/characters/${CHAR_ID}/archive`, { method: 'POST' })
+    expect(archRes.status).toBe(200)
+    const { stub } = await archRes.json() as { ok: boolean; stub: any }
+    const beforePatch = await readDb(client)
+    expect((await sendPatch(client, [
+      { op: 'remove', path: '/characters/0' },
+      { op: 'add', path: '/nodeOnlyArchivedCharacters', value: [stub] },
+    ], beforePatch.hash)).status).toBe(200)
+
+    // Verify archive-meta records coldStorageKeys and omits persisted recentActivity.
+    const metaKey = `archive-meta/${CHAR_ID}/${stub.archivedAt}`
+    const storedMeta = withSqlite(srv.cwd, (db) => {
+      const row = db.prepare('SELECT value FROM kv WHERE key = ?').get(metaKey) as { value: Buffer }
+      return JSON.parse(row.value.toString('utf-8'))
+    })
+    expect(storedMeta.coldStorageKeys).toEqual([COLD_KEY])
+    expect(storedMeta.recentActivity).toBeUndefined()
+
+    // While cold-storage entry exists, archived ?view=activity returns exact historical timestamp.
+    const liveRes = await client.fetch('/api/db/stats/characters?view=activity')
+    expect(liveRes.status).toBe(200)
+    expect(await liveRes.json()).toEqual({
+      view: 'activity',
+      characters: [{ chaId: CHAR_ID, archivedAt: stub.archivedAt, recentActivity: historicalMsgTime }],
+    })
+
+    // Delete cold-storage entry via /api/remove -> archived ?view=activity must immediately fail closed.
+    const delRes = await client.fetch('/api/remove', {
+      headers: { 'file-path': hex(`coldstorage/${COLD_KEY}`) },
+    })
+    expect(delRes.status).toBe(200)
+
+    const afterRemoveArchived = await client.fetch('/api/db/stats/characters?view=activity')
+    expect(afterRemoveArchived.status).toBe(200)
+    expect(await afterRemoveArchived.json()).toEqual({
+      view: 'activity',
+      characters: [{
+        chaId: CHAR_ID,
+        archivedAt: stub.archivedAt,
+        recentActivity: null,
+        unavailable: 'COLD_STORAGE_UNAVAILABLE',
+      }],
+    })
+
+    // Reactivate character (activate + patch) -> active ?view=activity must match identically.
+    const actRes = await client.fetch(`/api/characters/${CHAR_ID}/activate`, { method: 'POST' })
+    expect(actRes.status).toBe(200)
+    const { character: restoredChar } = await actRes.json() as { ok: boolean; character: any }
+    const beforeRestore = await readDb(client)
+    expect((await sendPatch(client, [
+      { op: 'add', path: '/characters/-', value: restoredChar },
+      { op: 'replace', path: '/nodeOnlyArchivedCharacters', value: [] },
+    ], beforeRestore.hash)).status).toBe(200)
+
+    const afterReactivate = await client.fetch('/api/db/stats/characters?view=activity')
+    expect(afterReactivate.status).toBe(200)
+    expect(await afterReactivate.json()).toEqual({
+      view: 'activity',
+      characters: [{
+        chaId: CHAR_ID,
+        archivedAt: null,
+        recentActivity: null,
+        unavailable: 'COLD_STORAGE_UNAVAILABLE',
+      }],
+    })
+  })
+
+  test('?view=size reserves first owner shared asset bytes in DB order even when first owner fails with CHAT_MISSING', async () => {
+    const SHARED_IMG = Buffer.alloc(24_000, 0x55)
+    const database = {
+      characters: [
+        {
+          chaId: 'owner-a-broken-chat',
+          type: 'character',
+          name: 'Owner A',
+          desc: 'First owner with missing/null chat slot',
+          firstMessage: 'hi',
+          image: 'assets/shared-b5.png',
+          chats: [null],
+          chatPage: 0,
+        },
+        {
+          chaId: 'owner-b-valid',
+          type: 'character',
+          name: 'Owner B',
+          desc: 'Second owner sharing the same image',
+          firstMessage: 'hi',
+          image: 'assets/shared-b5.png',
+          chats: [{ id: 'b-chat-0', name: 'Chat', localLore: [], note: '', message: [{ role: 'user', data: 'ok' }] }],
+          chatPage: 0,
+        },
+      ],
+      characterOrder: ['owner-a-broken-chat', 'owner-b-valid'],
+      apiType: 'openai',
+      personas: [{ name: 'Default', icon: '', personaPrompt: '' }],
+      botPresets: [],
+      botPresetsId: 0,
+    }
+
+    const seed = encodeBackup([
+      { name: 'database.risudat', data: encodeDb(database) },
+      { name: 'shared-b5.png', data: SHARED_IMG },
+    ])
+
+    const srv = await spawnServer()
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+    expect((await client.importBackup(seed)).ok).toBe(true)
+
+    const sizeRes = await client.fetch('/api/db/stats/characters?view=size')
+    expect(sizeRes.status).toBe(200)
+    const sizeBody = await sizeRes.json() as { view: string; estimated: boolean; characters: Array<any> }
+    const rowA = sizeBody.characters.find((c) => c.chaId === 'owner-a-broken-chat')
+    const rowB = sizeBody.characters.find((c) => c.chaId === 'owner-b-valid')
+
+    expect(rowA).toEqual({
+      chaId: 'owner-a-broken-chat',
+      archivedAt: null,
+      totalBytes: null,
+      unavailable: 'CHAT_MISSING',
+    })
+    expect(rowB.archivedAt).toBeNull()
+    expect(typeof rowB.totalBytes).toBe('number')
+    // Owner B must NOT absorb Owner A's 24 KB shared image bytes.
+    expect(rowB.totalBytes).toBeLessThan(SHARED_IMG.length)
+  })
+})

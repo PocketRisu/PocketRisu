@@ -48,6 +48,7 @@ const {
     characterOwnerId,
     personaOwnerId,
 } = require('./assetManifestMigration.cjs');
+const { computeCharacterRecentActivity, collectColdStorageKeys } = require('./characterActivity.cjs');
 const { spawn, execSync, execFileSync } = require('child_process');
 const os = require('os');
 const { Readable, Transform } = require('stream');
@@ -81,6 +82,34 @@ let fullChatStore = null; // Map<chaId, Map<chatId, chatObject>> — lazy-initia
 // `characters` the client has not saved yet. Their chats live only in
 // fullChatStore until then, so initChatStore carries them over (see there).
 const pendingActivations = new Map();
+// Scalar-only cache of computed recentActivity for legacy archived characters
+// whose archive-meta row lacks persisted `recentActivity`. Keyed by
+// `${chaId}/${archivedAt}` so decoded archive payloads are never retained.
+const archiveActivityCache = new Map();
+function invalidateArchiveActivityForChar(chaId) {
+    if (!chaId) return;
+    const prefix = `${chaId}/`;
+    for (const key of archiveActivityCache.keys()) {
+        if (key.startsWith(prefix)) archiveActivityCache.delete(key);
+    }
+}
+function invalidateArchiveActivityForKey(key) {
+    if (typeof key !== 'string') return;
+    if (key.startsWith('coldstorage/') || key.startsWith('cold/') || key.startsWith('coldstorage_')) {
+        archiveActivityCache.clear();
+        return;
+    }
+    const prefix = key.startsWith('archive/')
+        ? 'archive/'
+        : (key.startsWith('archive-meta/') ? 'archive-meta/' : null);
+    if (!prefix) return;
+    const parsed = parseArchiveRowKey(key, prefix);
+    if (parsed) {
+        archiveActivityCache.delete(parsed.rowId);
+    } else {
+        archiveActivityCache.clear();
+    }
+}
 const databasePatchHashCache = createPatchHashCache(calculateHash);
 
 // ETag for database.bin
@@ -514,6 +543,7 @@ function invalidateDbCache() {
     fullChatStore = null;
     pendingActivations.clear();
     unlistedChatPosts.clear();
+    archiveActivityCache.clear();
     if (saveTimers[DB_HEX_KEY]) {
         clearTimeout(saveTimers[DB_HEX_KEY]);
         delete saveTimers[DB_HEX_KEY];
@@ -4729,6 +4759,7 @@ app.get('/api/remove', async (req, res, next) => {
             return res.send({ success: true });
         }
         kvDel(key);
+        invalidateArchiveActivityForKey(key);
         res.send({ success: true });
     } catch (error) {
         next(error);
@@ -5030,6 +5061,7 @@ app.post('/api/write', async (req, res, next) => {
                 }
             } else {
                 kvSet(key, fileContent);
+                invalidateArchiveActivityForKey(key);
             }
 
             // Update ETag, backup, and invalidate cache after database.bin write
@@ -5044,6 +5076,7 @@ app.post('/api/write', async (req, res, next) => {
                 } else {
                     delete dbCache[DB_HEX_KEY];
                 }
+                archiveActivityCache.clear();
                 if (saveTimers[DB_HEX_KEY]) {
                     clearTimeout(saveTimers[DB_HEX_KEY]);
                     delete saveTimers[DB_HEX_KEY];
@@ -5677,6 +5710,7 @@ function stripToSettingsOnly(dbObj) {
         characters: [],
         characterOrder: [],
         nodeOnlyArchivedCharacters: [],
+        nodeOnlyPinnedCharacterIds: [],
     };
 }
 
@@ -6715,7 +6749,6 @@ function restoreColdStorageChat(chat) {
             if (coldData.scriptstate) chat.scriptstate = coldData.scriptstate;
             if (coldData.localLore) chat.localLore = coldData.localLore;
         }
-        chat.lastDate = Date.now();
         return true;
     } catch (err) {
         logger.error(`[ColdStorage] restore failed for key ${key}:`, err.message);
@@ -6853,6 +6886,7 @@ app.post('/api/chat-content/:chaId/:chatIndex', async (req, res, next) => {
             }
             fullChatStore.get(chaId).set(expectedChatId, chatData);
             recordChatPost(chaId, expectedChatId);
+            invalidateArchiveActivityForChar(chaId);
 
             // Schedule debounced persist through the unified storage-queued timer.
             scheduleDatabasePersist('chat-content');
@@ -7335,6 +7369,8 @@ function purgeOrphanArchiveRows(dbObj) {
         for (const it of orphan.payloads) kvDel(it.key);
         for (const key of orphan.metas) kvDel(key);
     })();
+    for (const it of orphan.payloads) invalidateArchiveActivityForKey(it.key);
+    for (const key of orphan.metas) invalidateArchiveActivityForKey(key);
     return { deleted: orphan.payloads.length, metas: orphan.metas.length, bytes: orphan.bytes };
 }
 
@@ -7671,6 +7707,8 @@ async function writeArchiveRow(db, chaId, { acceptLostChats = false } = {}) {
         return { ok: false, status: 500, error: `Archive verification failed: ${err?.message || err}`, code: 'ARCHIVE_VERIFY_FAILED' };
     }
     const { chats: fullChats, ...card } = full;
+    const coldStorageKeys = collectColdStorageKeys(full);
+    const activityResult = computeCharacterRecentActivity(full, (chat) => chat, readColdStorageJsonEntry);
     const meta = {
         v: ARCHIVE_FORMAT_VERSION,
         chaId,
@@ -7682,6 +7720,10 @@ async function writeArchiveRow(db, chaId, { acceptLostChats = false } = {}) {
         chatIds: (Array.isArray(fullChats) ? fullChats : []).map((c) => c?.id).filter((id) => typeof id === 'string'),
         cardBytes: jsonLength(card),
         chatBytes: jsonLength(fullChats),
+        coldStorageKeys,
+        ...(typeof activityResult.recentActivity === 'number' && coldStorageKeys.length === 0
+            ? { recentActivity: activityResult.recentActivity }
+            : {}),
         // Same walker as the live sweep, so the two can never disagree
         // about which fields hold asset references.
         assetRefs: Array.from(buildUncleanableSet({ characters: [full] })),
@@ -7690,6 +7732,7 @@ async function writeArchiveRow(db, chaId, { acceptLostChats = false } = {}) {
         inlayRefsVersion: INLAY_REFS_VERSION,
     };
     kvSet(archiveMetaKey(chaId, archivedAt), Buffer.from(JSON.stringify(meta), 'utf-8'));
+    invalidateArchiveActivityForChar(chaId);
     logger.info(`[Archive] deactivated ${chaId}@${archivedAt} (${encoded.length} bytes, ${meta.chatCount} chats, ${meta.assetRefs.length} asset refs)`);
     return { ok: true, stub: buildArchivedCharacterStub(full, { archivedAt, bytes: encoded.length }) };
 }
@@ -7827,6 +7870,7 @@ app.post('/api/characters/:chaId/activate', async (req, res, next) => {
             }
             fullChatStore.set(chaId, charChats);
             pendingActivations.set(chaId, archivedAt);
+            invalidateArchiveActivityForChar(chaId);
             // Client view: chats as stubs, asset array as a manifest descriptor.
             // `reconcile` reuses the live manifest when the content is unchanged.
             const clientView = stripDatabaseForClient({ characters: [full] }, { reconcileManifests: true }).characters[0];
@@ -7906,6 +7950,7 @@ app.delete('/api/characters/:chaId/archive', async (req, res, next) => {
                 for (const key of payloadKeys) kvDel(key);
                 for (const key of metaKeys) kvDel(key);
             })();
+            invalidateArchiveActivityForChar(chaId);
             return { ok: true, deleted: payloadKeys.length, metas: metaKeys.length, bytes };
         });
         if (result.error) return res.status(result.status).json({ error: result.error, code: result.code });
@@ -8469,9 +8514,367 @@ app.get('/api/db/stats', async (req, res, next) => {
     } catch (err) { next(err); }
 });
 
+const STATS_YIELD_CHUNK = 16;
+const yieldEventLoop = () => new Promise((resolve) => setImmediate(resolve));
+
+function resolveActiveChatForStats(chat, charChats) {
+    if (!chat || typeof chat !== 'object') return null;
+    if (chat._stub === true) {
+        return chat.id ? (charChats?.get(chat.id) ?? null) : null;
+    }
+    if (chat.id && charChats?.has(chat.id)) {
+        return charChats.get(chat.id);
+    }
+    return Array.isArray(chat.message) ? chat : null;
+}
+
+function resolveCharacterManifestItemsForStats(cha) {
+    const descriptor = cha?.additionalAssetManifest;
+    if (!descriptor || typeof descriptor !== 'object') {
+        return { ok: true, items: null, rawBytes: 0 };
+    }
+    if (typeof descriptor.id !== 'string' || !descriptor.id) {
+        return { ok: false, items: null, rawBytes: 0 };
+    }
+    try {
+        const verified = assetManifestStore.verifyManifest(descriptor.id);
+        if (!verified.ok) return { ok: false, items: null, rawBytes: 0 };
+        if (descriptor.version !== undefined && verified.version !== descriptor.version) return { ok: false, items: null, rawBytes: 0 };
+        if (descriptor.count !== undefined && verified.count !== descriptor.count) return { ok: false, items: null, rawBytes: 0 };
+        if (descriptor.sha256 && verified.sha256 !== descriptor.sha256) return { ok: false, items: null, rawBytes: 0 };
+        if (descriptor.ownerKind && verified.ownerKind !== descriptor.ownerKind) return { ok: false, items: null, rawBytes: 0 };
+        if (descriptor.ownerId && verified.ownerId !== descriptor.ownerId) return { ok: false, items: null, rawBytes: 0 };
+        const items = assetManifestStore.loadItems(descriptor.id);
+        if (!Array.isArray(items)) return { ok: false, items: null, rawBytes: 0 };
+        return { ok: true, items, rawBytes: typeof verified.rawBytes === 'number' ? verified.rawBytes : 0 };
+    } catch {
+        return { ok: false, items: null, rawBytes: 0 };
+    }
+}
+
+async function handleCharacterStatsView(view, res) {
+    const captured = await queueStorageOperation(async () => {
+        const dbSnapshot = dbCache[DB_HEX_KEY];
+        if (dbSnapshot && typeof dbSnapshot === 'object') {
+            await ensureChatStore();
+            const rawChars = Array.isArray(dbSnapshot.characters) ? dbSnapshot.characters : [];
+            const activeList = rawChars.map((c) => (
+                c && typeof c === 'object'
+                    ? { ...c, chats: Array.isArray(c.chats) ? c.chats.slice() : c.chats }
+                    : c
+            ));
+            const archivedList = archivedStubsOf(dbSnapshot).map((s) => ({ ...s }));
+            const chatMapSnapshot = new Map();
+            if (fullChatStore) {
+                for (const cha of activeList) {
+                    if (!cha?.chaId || chatMapSnapshot.has(cha.chaId)) continue;
+                    const charChats = fullChatStore.get(cha.chaId);
+                    if (charChats) chatMapSnapshot.set(cha.chaId, new Map(charChats));
+                }
+            }
+            return { kind: 'warm', activeList, archivedList, chatMapSnapshot };
+        }
+
+        // Cold path: strictly read-only — never call loadDbCacheIfMissing(),
+        // never flush saveTimers, and never trigger KV migrations.
+        const raw = kvGet(DB_BLOB_KEY);
+        if (!raw) return null;
+        const inMemoryChatSnapshot = new Map();
+        if (fullChatStore) {
+            for (const [chaId, charChats] of fullChatStore.entries()) {
+                if (charChats) inMemoryChatSnapshot.set(chaId, new Map(charChats));
+            }
+        }
+        return { kind: 'cold', raw, inMemoryChatSnapshot };
+    });
+
+    if (!captured) {
+        if (view === 'activity') {
+            return res.json({ view: 'activity', characters: [] });
+        }
+        return res.json({ view: 'size', estimated: true, characters: [] });
+    }
+
+    let activeList;
+    let archivedList;
+    let chatMapSnapshot;
+
+    if (captured.kind === 'warm') {
+        activeList = captured.activeList;
+        archivedList = captured.archivedList;
+        chatMapSnapshot = captured.chatMapSnapshot;
+    } else {
+        const decoded = await decodeRisuSave(captured.raw);
+        if (!decoded || typeof decoded !== 'object') {
+            if (view === 'activity') {
+                return res.json({ view: 'activity', characters: [] });
+            }
+            return res.json({ view: 'size', estimated: true, characters: [] });
+        }
+        const rawChars = Array.isArray(decoded.characters) ? decoded.characters : [];
+        // Keep decoded chat entries intact as the authoritative metadata (stub)
+        // input; resolveActiveChatForStats() overlays in-memory POSTed bodies
+        // from chatMapSnapshot without overwriting persisted `lastDate` metadata.
+        activeList = rawChars.map((c) => (
+            c && typeof c === 'object'
+                ? { ...c, chats: Array.isArray(c.chats) ? c.chats.slice() : c.chats }
+                : c
+        ));
+        archivedList = archivedStubsOf(decoded).map((s) => ({ ...s }));
+        chatMapSnapshot = captured.inMemoryChatSnapshot;
+    }
+
+    if (view === 'activity') {
+        const characters = [];
+        let processed = 0;
+
+        for (const cha of activeList) {
+            if (!cha) continue;
+            const charChats = chatMapSnapshot.get(cha.chaId);
+            const result = computeCharacterRecentActivity(
+                cha,
+                (chat) => resolveActiveChatForStats(chat, charChats),
+                readColdStorageJsonEntry,
+            );
+            if (result.recentActivity === null) {
+                characters.push({
+                    chaId: cha.chaId || '',
+                    archivedAt: null,
+                    recentActivity: null,
+                    unavailable: result.unavailable,
+                });
+            } else {
+                characters.push({
+                    chaId: cha.chaId || '',
+                    archivedAt: null,
+                    recentActivity: result.recentActivity,
+                });
+            }
+            if (++processed % STATS_YIELD_CHUNK === 0) await yieldEventLoop();
+        }
+
+        for (const stub of archivedList) {
+            if (!hasArchivePayload(stub.chaId, stub.archivedAt)) {
+                characters.push({
+                    chaId: stub.chaId,
+                    archivedAt: stub.archivedAt,
+                    recentActivity: null,
+                    unavailable: 'ARCHIVE_UNAVAILABLE',
+                });
+            } else {
+                let meta = null;
+                try { meta = readArchiveMeta(stub.chaId, stub.archivedAt); } catch { meta = null; }
+                const metaHasColdDeps = Array.isArray(meta?.coldStorageKeys) && meta.coldStorageKeys.length > 0;
+                if (meta && !metaHasColdDeps && typeof meta.recentActivity === 'number' && Number.isFinite(meta.recentActivity) && meta.recentActivity >= 0) {
+                    characters.push({
+                        chaId: stub.chaId,
+                        archivedAt: stub.archivedAt,
+                        recentActivity: meta.recentActivity,
+                    });
+                } else {
+                    const cacheKey = archiveRowId(stub.chaId, stub.archivedAt);
+                    let cached = archiveActivityCache.get(cacheKey);
+                    if (!cached) {
+                        let decoded = null;
+                        try { decoded = await decodeArchivePayload(stub.chaId, stub.archivedAt); } catch { decoded = null; }
+                        if (!decoded) {
+                            cached = { recentActivity: null, unavailable: 'ARCHIVE_UNAVAILABLE' };
+                        } else {
+                            const archivedChar = decoded.payload.character;
+                            const coldKeys = collectColdStorageKeys(archivedChar);
+                            const computed = computeCharacterRecentActivity(
+                                archivedChar,
+                                (chat) => chat,
+                                readColdStorageJsonEntry,
+                            );
+                            // Release decoded payload reference immediately; cache only safe scalar results.
+                            decoded = null;
+                            cached = computed.recentActivity === null
+                                ? { recentActivity: null, unavailable: computed.unavailable }
+                                : { recentActivity: computed.recentActivity };
+                            if (
+                                typeof cached.recentActivity === 'number'
+                                && Number.isFinite(cached.recentActivity)
+                                && !cached.unavailable
+                                && coldKeys.length === 0
+                            ) {
+                                archiveActivityCache.set(cacheKey, cached);
+                            }
+                        }
+                        await yieldEventLoop();
+                    }
+                    if (cached.recentActivity === null) {
+                        characters.push({
+                            chaId: stub.chaId,
+                            archivedAt: stub.archivedAt,
+                            recentActivity: null,
+                            unavailable: cached.unavailable || 'ARCHIVE_UNAVAILABLE',
+                        });
+                    } else {
+                        characters.push({
+                            chaId: stub.chaId,
+                            archivedAt: stub.archivedAt,
+                            recentActivity: cached.recentActivity,
+                        });
+                    }
+                }
+            }
+            if (++processed % STATS_YIELD_CHUNK === 0) await yieldEventLoop();
+        }
+
+        return res.json({ view: 'activity', characters });
+    }
+
+    // view === 'size': estimated per-character storage footprint without the
+    // global orphan asset scan or archive payload decoding.
+    const assetSize = new Map();
+    for (const it of kvListWithSizes('assets/')) {
+        assetSize.set(statsBasename(it.key), it.size);
+    }
+    const remoteSize = new Map();
+    for (const it of kvListWithSizes('remotes/')) {
+        const bn = statsBasename(it.key).replace(/\.meta$/, '');
+        const chaId = bn.replace(/\.local\.bin$/, '');
+        if (chaId) remoteSize.set(chaId, (remoteSize.get(chaId) || 0) + it.size);
+    }
+
+    const claimed = new Set();
+    const characters = [];
+    let processed = 0;
+
+    for (const cha of activeList) {
+        if (!cha) continue;
+        const manifestRes = resolveCharacterManifestItemsForStats(cha);
+
+        // Claim independently resolvable shared asset refs in DB order BEFORE
+        // exiting on unavailable manifest or chat so later characters never
+        // absorb an earlier owner's shared assets.
+        const refs = [];
+        const collect = (v) => { if (v) refs.push(statsBasename(v)); };
+        collect(cha.image);
+        if (Array.isArray(cha.emotionImages)) for (const em of cha.emotionImages) collect(em?.[1]);
+        if (Array.isArray(cha.additionalAssets)) for (const em of cha.additionalAssets) collect(em?.[1]);
+        if (manifestRes.ok && Array.isArray(manifestRes.items)) for (const em of manifestRes.items) collect(em?.[1]);
+        if (cha.vits?.files) for (const k of Object.keys(cha.vits.files)) collect(cha.vits.files[k]);
+        if (Array.isArray(cha.ccAssets)) for (const a of cha.ccAssets) collect(a?.uri);
+        collect(cha.gptSoVitsConfig?.ref_audio_data?.assetId);
+
+        let imgBytes = 0;
+        for (const bn of refs) {
+            if (!bn || claimed.has(bn)) continue;
+            const sz = assetSize.get(bn);
+            if (sz != null) {
+                imgBytes += sz;
+                claimed.add(bn);
+            }
+        }
+
+        if (!manifestRes.ok) {
+            characters.push({
+                chaId: cha.chaId || '',
+                archivedAt: null,
+                totalBytes: null,
+                unavailable: 'ASSET_MANIFEST_UNAVAILABLE',
+            });
+            if (++processed % STATS_YIELD_CHUNK === 0) await yieldEventLoop();
+            continue;
+        }
+
+        const charChats = chatMapSnapshot.get(cha.chaId);
+        const chatList = Array.isArray(cha.chats) ? cha.chats : [];
+        let chatBytes = 0;
+        let chatMissing = false;
+        for (let i = 0; i < chatList.length; i++) {
+            const chat = chatList[i];
+            if (!chat || typeof chat !== 'object') {
+                chatMissing = true;
+                break;
+            }
+            const fullChat = resolveActiveChatForStats(chat, charChats);
+            if (!fullChat) {
+                chatMissing = true;
+                break;
+            }
+            try { chatBytes += JSON.stringify(fullChat).length; } catch { /* skip un-serializable */ }
+        }
+        if (chatMissing) {
+            characters.push({
+                chaId: cha.chaId || '',
+                archivedAt: null,
+                totalBytes: null,
+                unavailable: 'CHAT_MISSING',
+            });
+            if (++processed % STATS_YIELD_CHUNK === 0) await yieldEventLoop();
+            continue;
+        }
+
+        const remoteBytes = remoteSize.get(cha.chaId) || 0;
+
+        let cardBytes = 0;
+        try {
+            const { chats: _drop, ...body } = cha;
+            cardBytes = JSON.stringify(body).length + manifestRes.rawBytes;
+        } catch { /* skip un-serializable */ }
+
+        characters.push({
+            chaId: cha.chaId || '',
+            archivedAt: null,
+            totalBytes: cardBytes + imgBytes + remoteBytes + chatBytes,
+        });
+        if (++processed % STATS_YIELD_CHUNK === 0) await yieldEventLoop();
+    }
+
+    for (const stub of archivedList) {
+        let meta = null;
+        try { meta = readArchiveMeta(stub.chaId, stub.archivedAt); } catch { meta = null; }
+        let imgBytes = remoteSize.get(stub.chaId) || 0;
+        if (meta && Array.isArray(meta.assetRefs)) {
+            for (const ref of meta.assetRefs) {
+                const bn = statsBasename(ref);
+                if (!bn || claimed.has(bn)) continue;
+                const sz = assetSize.get(bn);
+                if (sz != null) {
+                    imgBytes += sz;
+                    claimed.add(bn);
+                }
+            }
+        }
+        if (!meta || !hasArchivePayload(stub.chaId, stub.archivedAt)) {
+            characters.push({
+                chaId: stub.chaId,
+                archivedAt: stub.archivedAt,
+                totalBytes: null,
+                unavailable: 'ARCHIVE_UNAVAILABLE',
+            });
+            if (++processed % STATS_YIELD_CHUNK === 0) await yieldEventLoop();
+            continue;
+        }
+        const cardBytes = typeof meta.cardBytes === 'number' && Number.isFinite(meta.cardBytes) ? meta.cardBytes : 0;
+        const chatBytes = typeof meta.chatBytes === 'number' && Number.isFinite(meta.chatBytes) ? meta.chatBytes : 0;
+        characters.push({
+            chaId: stub.chaId,
+            archivedAt: stub.archivedAt,
+            totalBytes: cardBytes + imgBytes + chatBytes,
+        });
+        if (++processed % STATS_YIELD_CHUNK === 0) await yieldEventLoop();
+    }
+
+    return res.json({ view: 'size', estimated: true, characters });
+}
+
 app.get('/api/db/stats/characters', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     try {
+        const rawView = req.query?.view;
+        const hasView = rawView !== undefined;
+        if (hasView) {
+            res.setHeader('Cache-Control', 'no-store');
+            if (rawView !== 'activity' && rawView !== 'size') {
+                return res.status(400).json({ error: 'Invalid stats view', code: 'INVALID_STATS_VIEW' });
+            }
+            return await handleCharacterStatsView(rawView, res);
+        }
+
         await ensureChatStore();
         const raw = kvGet(DB_BLOB_KEY);
         if (!raw) {
