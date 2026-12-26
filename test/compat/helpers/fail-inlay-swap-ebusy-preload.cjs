@@ -12,19 +12,31 @@
 // - `fail-inlay-cp-ebusy`: makes the rollback fs.cp(backupInlayDir, inlayDir)
 //   throw EBUSY so tests can confirm backupInlayDir is preserved safely.
 // - `crash-after-inlay-marker`: exits immediately after writing
-//   `save/inlays/.migrated_to_fs` (after inlay swap, before SQLite commits).
+//   `.migrated_to_fs` (inside `save/inlays_import_*/next/` or `save/inlays/`,
+//   before SQLite commits).
+// - `crash-between-renames`: exits immediately after renaming `save/inlays` to
+//   `save/inlays_import_*/previous` (before moving `next` into place).
+// - `crash-before-commit`: exits immediately after renaming `next` to
+//   `save/inlays` (before SQLite commits).
+// - `crash-after-commit`: exits immediately after SQLite commits (at
+//   `sessionLock.revokeAll()`).
 // - `crash-before-backup-rm`: exits immediately before removing
-//   `save/inlays_import_backup` (after SQLite commits).
+//   `save/inlays_import_*` (after SQLite commits).
+// - `pause-after-inlay-marker`: writes `inlay-marker-written` and waits right
+//   after writing `.migrated_to_fs` until the flag file is removed.
+// - `pause-export`: writes `export-reading-inlay` and waits while reading
+//   `shared.png` until the flag file is removed.
 // - `fail-migration-marker-write`: throws EACCES when writing
 //   `save/.migrated_to_sqlite` (after all data is committed and installed).
 const path = require('node:path');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
+const session = require('../../../server/node/session-lock.cjs');
 
-const INLAY_DIR = path.join(process.cwd(), 'save', 'inlays');
-const INLAY_MARKER_PATH = path.join(INLAY_DIR, '.migrated_to_fs');
-const BACKUP_INLAY_DIR = path.join(process.cwd(), 'save', 'inlays_import_backup');
-const SQLITE_MARKER_PATH = path.join(process.cwd(), 'save', '.migrated_to_sqlite');
+const SAVE_DIR = path.join(process.cwd(), 'save');
+const INLAY_DIR = path.join(SAVE_DIR, 'inlays');
+const BACKUP_INLAY_DIR = path.join(SAVE_DIR, 'inlays_import_backup');
+const SQLITE_MARKER_PATH = path.join(SAVE_DIR, '.migrated_to_sqlite');
 // The clear-retry loop inside the importer attempts rm at most three times;
 // every armed rm within that window throws, the rollback's rm (fourth) does not.
 const ARMED_RM_ATTEMPTS = 3;
@@ -51,11 +63,16 @@ function isOldInlayDir(target) {
 }
 
 function isBackupInlayDir(target) {
-    return typeof target === 'string' && path.resolve(target) === BACKUP_INLAY_DIR;
+    if (typeof target !== 'string') return false;
+    const resolved = path.resolve(target);
+    return resolved === BACKUP_INLAY_DIR
+        || (path.dirname(resolved) === SAVE_DIR && path.basename(resolved).startsWith('inlays_import_'));
 }
 
 function isInlayMigrationMarker(target) {
-    return typeof target === 'string' && path.resolve(target) === INLAY_MARKER_PATH;
+    if (typeof target !== 'string') return false;
+    const resolved = path.resolve(target);
+    return path.basename(resolved) === '.migrated_to_fs' && resolved.startsWith(SAVE_DIR + path.sep);
 }
 
 function isSqliteMigrationMarker(target) {
@@ -95,7 +112,7 @@ function shouldFailRm(target) {
 
 const originalRm = fsp.rm;
 fsp.rm = async function wrappedRm(target, ...rest) {
-    if (flagExists('crash-before-backup-rm') && isBackupInlayDir(target) && fs.existsSync(BACKUP_INLAY_DIR)) {
+    if (flagExists('crash-before-backup-rm') && isBackupInlayDir(target) && fs.existsSync(target)) {
         process.exit(99);
     }
     if (shouldFailRm(target)) throw ebusy('rm');
@@ -105,10 +122,42 @@ fsp.rm = async function wrappedRm(target, ...rest) {
 const originalWriteFile = fsp.writeFile;
 fsp.writeFile = async function wrappedWriteFile(target, ...rest) {
     const result = await originalWriteFile(target, ...rest);
-    if (flagExists('crash-after-inlay-marker') && isInlayMigrationMarker(target)) {
-        process.exit(99);
+    if (isInlayMigrationMarker(target)) {
+        if (flagExists('crash-after-inlay-marker')) {
+            process.exit(99);
+        }
+        if (flagExists('pause-after-inlay-marker')) {
+            originalWriteFileSync(path.join(process.cwd(), 'inlay-marker-written'), '1', 'utf-8');
+            while (flagExists('pause-after-inlay-marker')) {
+                await new Promise((resolve) => setTimeout(resolve, 10));
+            }
+        }
     }
     return result;
+};
+
+const originalReadFile = fsp.readFile;
+fsp.readFile = async function wrappedReadFile(target, ...rest) {
+    if (typeof target === 'string' && path.basename(target) === 'shared.png' && flagExists('pause-export')) {
+        originalWriteFileSync(path.join(process.cwd(), 'export-reading-inlay'), '1', 'utf-8');
+        while (flagExists('pause-export')) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+    }
+    return originalReadFile(target, ...rest);
+};
+
+const originalCreateSessionLock = session.createSessionLock;
+session.createSessionLock = function wrappedCreateSessionLock(...args) {
+    const lock = originalCreateSessionLock(...args);
+    const originalRevokeAll = lock.revokeAll;
+    lock.revokeAll = () => {
+        if (flagExists('crash-after-commit')) {
+            process.exit(99);
+        }
+        return originalRevokeAll();
+    };
+    return lock;
 };
 
 const originalWriteFileSync = fs.writeFileSync;
@@ -141,7 +190,16 @@ fsp.rename = async function wrappedRename(from, to, ...rest) {
 const originalRenameSync = fs.renameSync;
 fs.renameSync = function wrappedRenameSync(from, to, ...rest) {
     if ((armed() || persistentArmed()) && isOldInlayDir(from)) throw ebusy('rename');
-    return originalRenameSync(from, to, ...rest);
+    const result = originalRenameSync(from, to, ...rest);
+    const movingOld = typeof to === 'string' && path.basename(to) === 'previous';
+    const installing = typeof from === 'string' && path.basename(from) === 'next';
+    if (movingOld && flagExists('crash-between-renames')) {
+        process.exit(99);
+    }
+    if (installing && flagExists('crash-before-commit')) {
+        process.exit(99);
+    }
+    return result;
 };
 
 const originalCp = fsp.cp;

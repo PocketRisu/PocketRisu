@@ -25,7 +25,8 @@ const getVips = () => {
     return _vipsPromise
 }
 const { kvGet, kvSet, kvDel, kvList,
-        kvDelPrefix, kvListWithSizes, kvSize, kvGetUpdatedAt, kvCopyValue, clearEntities, checkpointWal,
+        kvDelPrefix, kvListWithSizes, kvSize, kvGetUpdatedAt, kvCopyValue, clearEntities,
+        markSaveMigrationCompleted, checkpointWal,
         gcChunks, reclaimableChunkBytes, isDbBlobChunked, snapshotFootprint, db: sqliteDb } = require('./db.cjs');
 const {
     addLogBatch, queryLogs, clearLogs, countLogs,
@@ -1645,19 +1646,24 @@ let backupCommitPending = false;
 // These operations read both SQLite and inlay files across awaits. Holding
 // the storage queue for an entire download would also block ordinary saves.
 let backupSourceUsers = 0;
+let inlayCompressUsers = 0;
 
-function reserveBackupSource(res) {
+function reserveBackupSource(res, { yieldToImport = false } = {}) {
     if (importInProgress) {
         res.status(409).json({ error: 'A restore is in progress. Try again after it finishes.' });
         return false;
     }
     backupSourceUsers++;
+    if (yieldToImport) inlayCompressUsers++;
     return true;
 }
 
-function backupImportConflict() {
+function backupImportConflict({ allowYieldingCompress = false } = {}) {
     if (importInProgress) return { error: 'Another import is already in progress' };
-    if (backupSourceUsers) return { error: 'Wait for the current backup or inlay operation to finish before restoring.' };
+    const blockingUsers = allowYieldingCompress
+        ? backupSourceUsers - inlayCompressUsers
+        : backupSourceUsers;
+    if (blockingUsers > 0) return { error: 'Wait for the current backup or inlay operation to finish before restoring.' };
     const backupInlayDir = path.join(savePath, 'inlays_import_backup');
     if (existsSync(backupInlayDir)) {
         return {
@@ -2245,51 +2251,6 @@ function readFileIfPresent(fullPath) {
         return readFileSync(fullPath);
     } catch {
         return null;
-    }
-}
-
-// Undoes a partially applied inlay swap: drops the staged directory and puts
-// the parked old directory back. When persistent EBUSY leaves `inlayDir`
-// non-empty so rename fails with ENOTEMPTY/EEXIST/EPERM, falls back to
-// recursive copy with force to restore any partially deleted unlocked files,
-// removing `backupInlayDir` only once recovery succeeds.
-async function rollbackInlaySwap({ stagingDir, backupInlayDir, backupReady = true, swappedInlays = false }) {
-    await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
-    if (!backupReady) {
-        // Backup copy failed before the old directory was cleared; keep
-        // inlayDir untouched unless a fresh swap already landed on an empty dir.
-        await fs.rm(backupInlayDir, { recursive: true, force: true }).catch(() => {});
-        if (swappedInlays) {
-            await fs.rm(inlayDir, { recursive: true, force: true }).catch(() => {});
-        }
-        return;
-    }
-    if (!existsSync(backupInlayDir)) return;
-    if (existsSync(inlayDir)) {
-        await fs.rm(inlayDir, { recursive: true, force: true }).catch(() => {});
-    }
-    try {
-        await fs.rename(backupInlayDir, inlayDir);
-    } catch (renameError) {
-        try {
-            await fs.cp(backupInlayDir, inlayDir, { recursive: true, force: true });
-            await fs.rm(backupInlayDir, { recursive: true, force: true }).catch((rmError) => {
-                logger.warn(`[Import] restored inlay directory by copy, but could not remove backup at ${backupInlayDir}: ${rmError?.message || rmError}`);
-            });
-        } catch (copyError) {
-            const preservedPath = `${backupInlayDir}.unrecovered-${Date.now()}-${process.pid}`;
-            let finalBackupPath = backupInlayDir;
-            try {
-                await fs.rename(backupInlayDir, preservedPath);
-                finalBackupPath = preservedPath;
-            } catch {
-                // Keep backupInlayDir in place if moving it aside fails;
-                // replaceWithHexImport refuses to overwrite an existing backup.
-            }
-            logger.error(
-                `[Import] could not restore the old inlay directory (rename: ${renameError?.message || renameError}; copy: ${copyError?.message || copyError}); backup preserved at ${finalBackupPath}`
-            );
-        }
     }
 }
 
@@ -3708,6 +3669,7 @@ async function importBackupFromSourceUnguarded(dataSource, restore, { maxBytes =
                 applyPendingKvBatch();
                 kvSet('database/database.bin', pendingDatabase);
                 kvSet(BACKUP_ASSET_VERSION_KEY, nodeCrypto.randomBytes(16));
+                markSaveMigrationCompleted(stamp);
                 // Backup = full replace, same as assets/. The .bin carries plugin
                 // storage inside database.risudat (export reassembles it there, never
                 // as kv entries), so decodeDatabaseWithPersistentChatIds below
@@ -7228,83 +7190,47 @@ function clearExistingData() {
 
 async function replaceWithHexImport(dbValue, writeRows, inlaySource = []) {
     await assertBackupDatabaseDecodable(dbValue);
+    if (backupSourceUsers > 0) {
+        throw backupImportError(
+            'Wait for the current backup or inlay operation to finish before restoring.',
+            'BACKUP_OPERATION_ACTIVE',
+            409
+        );
+    }
+    assertNoPendingInlayBackup(path.join(savePath, 'inlays_import_backup'));
+    const restore = await inlayRestore.begin();
     let imported = 0;
-    const stagingDir = path.join(savePath, 'inlays_import_staging');
-    const backupInlayDir = path.join(savePath, 'inlays_import_backup');
     try {
         await queueStorageOperation(async () => {
             await flushPendingDb();
-            assertNoPendingInlayBackup(backupInlayDir);
             preImportSnapshotKey = createBackupAndRotate({ force: true }) ?? null;
+        });
 
-            // Phase 1: stage, validate, and swap incoming inlays BEFORE
-            // touching SQLite. Any failure here leaves every SQLite table and
-            // KV prefix (assets/*, coldstorage/*, remotes/*, drafts/*, etc.)
-            // completely untouched.
-            let stagedIds;
-            let backupReady = false;
-            let swappedInlays = false;
-            try {
-                await fs.rm(stagingDir, { recursive: true, force: true });
-                await fs.mkdir(stagingDir, { recursive: true });
-                stagedIds = await stageInlaysForImport(stagingDir, inlaySource);
-
-                // Park the old inlay directory: rename when possible; when it
-                // is busy (EBUSY/EPERM on an open handle), keep a copy aside
-                // and clear it in place with retries.
-                if (existsSync(inlayDir)) {
-                    try {
-                        await fs.rename(inlayDir, backupInlayDir);
-                        backupReady = true;
-                    } catch (parkError) {
-                        await fs.cp(inlayDir, backupInlayDir, { recursive: true });
-                        backupReady = true;
-                        let clearError = null;
-                        for (let attempt = 0; attempt < 3; attempt++) {
-                            try {
-                                await fs.rm(inlayDir, { recursive: true, force: true });
-                                clearError = null;
-                                break;
-                            } catch (error) {
-                                clearError = error;
-                                await new Promise((resolve) => setTimeout(resolve, 30 * (attempt + 1)));
-                            }
-                        }
-                        if (clearError) throw clearError;
-                    }
-                }
-                await fs.rename(stagingDir, inlayDir);
-                swappedInlays = true;
-                await fs.writeFile(inlayMigrationMarker, new Date().toISOString(), 'utf-8');
-            } catch (fileError) {
-                await rollbackInlaySwap({ stagingDir, backupInlayDir, backupReady, swappedInlays });
-                throw fileError;
-            }
-
-            // Phase 2: commit all SQLite rows atomically (dropping staged
-            // inlay/ rows inside the transaction). If this throws, SQLite
-            // rolls back all tables/prefixes atomically and we undo the swap.
-            try {
+        const stagedIds = await stageInlaysForImport(restore.staging, inlaySource);
+        // Fence new writes before writing the install marker and queuing the
+        // final replacement so an old tab cannot queue behind revokeAll() and
+        // overwrite imported inlays.
+        backupCommitPending = true;
+        const stamp = await restore.prepare();
+        await queueStorageOperation(() => {
+            assertNoPendingInlayBackup(path.join(savePath, 'inlays_import_backup'));
+            restore.commit(stamp, () => {
                 const insert = sqliteDb.prepare(
                     `INSERT OR REPLACE INTO kv (key, value, updated_at) VALUES (?, ?, ?)`
                 );
                 const now = Date.now();
-                sqliteDb.transaction(() => {
-                    clearExistingData();
-                    imported = writeRows(insert, now, stagedIds);
-                })();
-            } catch (dbError) {
-                await rollbackInlaySwap({ stagingDir, backupInlayDir, backupReady, swappedInlays });
-                throw dbError;
-            }
-
-            // Both phases succeeded: discard the backup and invalidate caches.
-            await fs.rm(backupInlayDir, { recursive: true, force: true }).catch(() => {});
+                clearExistingData();
+                imported = writeRows(insert, now, stagedIds);
+                kvSet(BACKUP_ASSET_VERSION_KEY, nodeCrypto.randomBytes(16));
+                markSaveMigrationCompleted(stamp);
+            });
             invalidateDbCache();
             sessionLock.revokeAll();
         });
     } finally {
+        backupCommitPending = false;
         preImportSnapshotKey = null;
+        await restore.cleanup();
     }
 
     let migrationMarkerWritten = true;
@@ -7450,9 +7376,10 @@ app.post('/api/migrate/save-folder/scan', async (req, res, next) => {
 
 app.post('/api/migrate/save-folder/execute', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
-    if (!checkActiveSession(req, res)) return;
-    if (importInProgress) {
-        res.status(409).json({ error: 'Another import is already in progress' });
+    if (!checkActiveSession(req, res, { replacesData: true })) return;
+    const conflict = backupImportConflict();
+    if (conflict) {
+        res.status(409).json(conflict);
         return;
     }
     importInProgress = true;
@@ -7482,9 +7409,9 @@ app.post('/api/migrate/save-folder/execute', async (req, res, next) => {
             res.json({ ok: true, imported: result.imported });
         }
     } catch (error) {
-        const status = error?.code === 'INLAY_BACKUP_PENDING' ? 409 : 400;
+        const status = error?.status || (error?.code === 'INLAY_BACKUP_PENDING' ? 409 : 400);
         const body = { error: error.message || 'Import failed' };
-        if (error?.code === 'INLAY_BACKUP_PENDING') body.code = error.code;
+        if (error?.code === 'INLAY_BACKUP_PENDING' || error?.code === 'BACKUP_OPERATION_ACTIVE') body.code = error.code;
         res.status(status).json(body);
     } finally {
         importInProgress = false;
@@ -7628,8 +7555,9 @@ function validateZipLocalFileHeaders(zipBuffer, maxUnzippedBytes) {
 app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res, { replacesData: true })) return;
-    if (importInProgress) {
-        res.status(409).json({ error: 'Another import is already in progress' });
+    const conflict = backupImportConflict({ allowYieldingCompress: true });
+    if (conflict) {
+        res.status(409).json(conflict);
         return;
     }
     importInProgress = true;
@@ -7821,9 +7749,9 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
             res.json({ ok: true, imported: result.imported });
         }
     } catch (error) {
-        const status = error?.code === 'INLAY_BACKUP_PENDING' ? 409 : 400;
+        const status = error?.status || (error?.code === 'INLAY_BACKUP_PENDING' ? 409 : 400);
         const body = { error: error.message || 'Import failed' };
-        if (error?.code === 'INLAY_BACKUP_PENDING') body.code = error.code;
+        if (error?.code === 'INLAY_BACKUP_PENDING' || error?.code === 'BACKUP_OPERATION_ACTIVE') body.code = error.code;
         res.status(status).json(body);
     } finally {
         stall.stop();
@@ -9775,7 +9703,7 @@ const COMPRESS_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'bmp']);
 
 app.post('/api/inlays/compress', sessionAuthMiddleware, async (req, res) => {
     if (!checkActiveSession(req, res)) return;
-    if (!reserveBackupSource(res)) return;
+    if (!reserveBackupSource(res, { yieldToImport: true })) return;
     const rawQuality = req.body?.quality;
     const quality = typeof rawQuality === 'number' && Number.isFinite(rawQuality)
         ? Math.min(100, Math.max(1, Math.round(rawQuality)))
@@ -9850,6 +9778,7 @@ app.post('/api/inlays/compress', sessionAuthMiddleware, async (req, res) => {
         send({ type: 'error', message: err?.message || 'Unknown error' });
     } finally {
         backupSourceUsers--;
+        inlayCompressUsers--;
     }
 
     res.end();
