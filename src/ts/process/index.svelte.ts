@@ -1571,12 +1571,18 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     }
 
     // Continue writes into the previous reply: stamp it with THIS
-    // generation's id up front so recovery attributes a mid-continue death to
-    // the continued message (fill/skip) instead of inserting a duplicate.
+    // generation's id and starting text up front so recovery can apply the
+    // suffix exactly once instead of dropping the prefix or duplicating it.
     if(arg.continue && !arg.preview && !arg.previewPrompt){
         const contMsgs = DBState.db.characters[selectedChar].chats[selectedChat].message
         if(contMsgs.length > 0){
-            contMsgs[contMsgs.length - 1].generationInfo = generationInfo
+            const targetMessage = contMsgs[contMsgs.length - 1]
+            generationInfo.continuation = {
+                generationId,
+                baseText: targetMessage.data ?? '',
+                applied: false,
+            }
+            targetMessage.generationInfo = generationInfo
         }
     }
 
@@ -1813,6 +1819,12 @@ async function runSendChat(chatProcessIndex = -1,arg:{
             if (realChatId) clearPendingSend(realChatId)
             return false
         }
+        if(arg.continue){
+            const targetCont = DBState.db.characters[selectedChar]?.chats?.[selectedChat]?.message?.[msgIndex]?.generationInfo?.continuation
+            if(targetCont && targetCont.generationId === generationId){
+                targetCont.applied = true
+            }
+        }
 
         DBState.db.characters[selectedChar].chats[selectedChat] = runCurrentChatFunction(DBState.db.characters[selectedChar].chats[selectedChat])
         currentChat = DBState.db.characters[selectedChar].chats[selectedChat]        
@@ -1873,6 +1885,9 @@ async function runSendChat(chatProcessIndex = -1,arg:{
             result = inlayResult.text
             emoChanged = result2.emoChanged
             if(i === 0 && arg.continue){
+                if(generationInfo.continuation?.generationId === generationId){
+                    generationInfo.continuation.applied = true
+                }
                 // In place, keeping the original chatId — see the continue restamp note.
                 writeContinuedMessage(DBState.db.characters[selectedChar].chats[selectedChat].message, msgIndex, {
                     role: 'char',

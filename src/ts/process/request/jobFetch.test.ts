@@ -23,6 +23,7 @@ function streamOf(...chunks: string[]): ReadableStream<Uint8Array> {
 }
 
 interface ServerBehavior {
+    jobId?: string
     create?: { status: number, body?: unknown }
     createReject?: Error
     streamChunks?: string[]
@@ -42,13 +43,15 @@ interface ServerBehavior {
      *  x-model-job-* headers) before serving — for gateway-timeout tests. */
     streamIntermediaryTimes?: number
     /** GET /api/model-jobs/:id after the stream ends. */
-    job?: { status: string, error?: string }
+    job?: { status: string, error?: string, bytes?: number }
     /** Successive GET /api/model-jobs/:id responses (last repeats). Overrides job. */
     jobQueue?: { status: string, error?: string }[]
     jobReject?: Error
 }
 
 function setupServer(behavior: ServerBehavior) {
+    const jobId = behavior.jobId ?? 'job-1'
+    const encodedJobId = encodeURIComponent(jobId)
     const calls: { url: string, init?: RequestInit }[] = []
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
         const url = String(input)
@@ -56,10 +59,10 @@ function setupServer(behavior: ServerBehavior) {
         const method = init?.method ?? 'GET'
         if (url === '/api/model-jobs' && method === 'POST') {
             if (behavior.createReject) throw behavior.createReject
-            const c = behavior.create ?? { status: 200, body: { jobId: 'job-1' } }
+            const c = behavior.create ?? { status: 200, body: { jobId } }
             return new Response(JSON.stringify(c.body ?? {}), { status: c.status })
         }
-        if (url === '/api/model-jobs/job-1/stream') {
+        if (url === `/api/model-jobs/${encodedJobId}/stream`) {
             if (behavior.streamRejectTimes && behavior.streamRejectTimes > 0) {
                 behavior.streamRejectTimes -= 1
                 throw new TypeError('Failed to fetch')
@@ -71,7 +74,7 @@ function setupServer(behavior: ServerBehavior) {
             }
             const headers = behavior.streamHeaders ?? {
                 'content-type': 'text/event-stream',
-                'x-model-job-id': 'job-1',
+                'x-model-job-id': jobId,
                 'x-model-job-upstream-status': '200',
             }
             let chunks = behavior.streamChunks ?? []
@@ -85,10 +88,10 @@ function setupServer(behavior: ServerBehavior) {
                 : streamOf(...chunks)
             return new Response(body, { status: behavior.streamHttpStatus ?? 200, headers })
         }
-        if (url === '/api/model-jobs/job-1' && method === 'DELETE') {
+        if (url === `/api/model-jobs/${encodedJobId}` && method === 'DELETE') {
             return new Response('{"success":true}', { status: 200 })
         }
-        if (url === '/api/model-jobs/job-1' && method === 'GET') {
+        if (url === `/api/model-jobs/${encodedJobId}` && method === 'GET') {
             if (behavior.jobReject) throw behavior.jobReject
             let job = behavior.job ?? { status: 'done' }
             if (behavior.jobQueue && behavior.jobQueue.length > 0) {
@@ -96,7 +99,7 @@ function setupServer(behavior: ServerBehavior) {
             }
             return new Response(JSON.stringify(job), { status: 200 })
         }
-        if (url === '/api/model-jobs/job-1/claim' && method === 'POST') {
+        if (url === `/api/model-jobs/${encodedJobId}/claim` && method === 'POST') {
             return new Response('{"success":true}', { status: 200 })
         }
         throw new Error(`unexpected fetch: ${method} ${url}`)
@@ -457,6 +460,124 @@ describe('makeJobFetch', () => {
             signal: controller.signal,
         })).rejects.toThrow('aborted')
         expect(opts.fallbackFetch).not.toHaveBeenCalled()
+    })
+
+    test('pre-header failed job claims the job before throwing TypeError', async () => {
+        const { calls } = setupServer({
+            streamHeaders: { 'content-type': 'text/plain', 'x-model-job-status': 'failed' },
+        })
+        await expect(makeJobFetch(makeOpts())('https://provider.example/v1/chat', { method: 'POST', body: '{}' }))
+            .rejects.toThrow(TypeError)
+        await new Promise((r) => setTimeout(r, 10))
+        expect(callsFor(calls, '/api/model-jobs/job-1/claim', 'POST')).toHaveLength(1)
+    })
+
+    test('truncated done stream is not claimed and errors with ModelJobConnectionLostError', async () => {
+        const { calls } = setupServer({
+            streamChunks: ['short'],
+            job: { status: 'done', bytes: 500 },
+        })
+        const res = await makeJobFetch(makeOpts({ reconnectBaseDelayMs: 1 }))('https://provider.example/v1/chat', { method: 'POST', body: '{}' })
+        await expect(drain(res)).rejects.toThrow(ModelJobConnectionLostError)
+        expect(callsFor(calls, '/api/model-jobs/job-1/claim', 'POST')).toHaveLength(0)
+    })
+
+    test('forwards escapeOutput, decoupledStreaming, and isContinue on job creation', async () => {
+        const { calls } = setupServer({
+            streamChunks: ['ok'],
+            job: { status: 'done' },
+        })
+        const res = await makeJobFetch(makeOpts({ escapeOutput: true, decoupledStreaming: true, isContinue: true }))('https://provider.example/v1/chat', {
+            method: 'POST',
+            body: '{}',
+        })
+        await drain(res)
+        const createCall = callsFor(calls, '/api/model-jobs', 'POST')[0]
+        const body = JSON.parse(String(createCall.init?.body))
+        expect(body.escapeOutput).toBe(true)
+        expect(body.decoupledStreaming).toBe(true)
+        expect(body.isContinue).toBe(true)
+    })
+
+    test('URL-encodes jobId with special path characters across stream, reattach, status, claim, and abort DELETE', async () => {
+        const specialId = 'job/1?a=b#c'
+        const encoded = encodeURIComponent(specialId)
+        const { calls } = setupServer({
+            jobId: specialId,
+            streamChunksQueue: [['hel'], ['hello']],
+            jobQueue: [{ status: 'running' }, { status: 'done' }],
+        })
+        const res = await makeJobFetch(makeOpts({ reconnectBaseDelayMs: 1 }))('https://provider.example/v1/chat', {
+            method: 'POST',
+            body: '{}',
+        })
+        expect(await res.text()).toBe('hello')
+        expect(callsFor(calls, `/api/model-jobs/${encoded}/stream`, 'GET')).toHaveLength(2)
+        expect(callsFor(calls, `/api/model-jobs/${encoded}`, 'GET')).toHaveLength(2)
+        await vi.waitFor(() => {
+            expect(callsFor(calls, `/api/model-jobs/${encoded}/claim`, 'POST')).toHaveLength(1)
+        })
+
+        const abortServer = setupServer({ jobId: specialId, streamNeverEnds: true })
+        const controller = new AbortController()
+        const abortRes = await makeJobFetch(makeOpts())('https://provider.example/v1/chat', {
+            method: 'POST',
+            body: '{}',
+            signal: controller.signal,
+        })
+        void abortRes.body!.getReader().read().catch(() => {})
+        controller.abort()
+        await vi.waitFor(() => {
+            expect(callsFor(abortServer.calls, `/api/model-jobs/${encoded}`, 'DELETE')).toHaveLength(1)
+        })
+    })
+
+    test('URL-encodes own.id with special path characters in cancelCreatedJobByGenId DELETE', async () => {
+        const specialId = 'job/1?a=b#c'
+        const encoded = encodeURIComponent(specialId)
+        const { calls, fetchMock } = setupServer({ jobId: specialId, streamNeverEnds: true })
+        const controller = new AbortController()
+        vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = String(input)
+            const method = init?.method ?? 'GET'
+            if (url === '/api/model-jobs' && method === 'POST') {
+                calls.push({ url, init })
+                const body = new ReadableStream<Uint8Array>({
+                    start(c) { init?.signal?.addEventListener('abort', () => c.error(new DOMException('The operation was aborted.', 'AbortError'))) },
+                })
+                setTimeout(() => controller.abort(), 5)
+                return new Response(body, { status: 200 })
+            }
+            if (url === '/api/model-jobs?active=1') {
+                calls.push({ url, init })
+                return new Response(JSON.stringify({ jobs: [
+                    { id: specialId, chatId: 'chat-1', generationId: 'gen-1' },
+                ] }), { status: 200 })
+            }
+            return fetchMock(input, init)
+        })
+        await expect(makeJobFetch(makeOpts())('https://provider.example/v1/chat', {
+            method: 'POST', body: '{}', signal: controller.signal,
+        })).rejects.toMatchObject({ name: 'AbortError' })
+        await vi.waitFor(() => {
+            expect(callsFor(calls, `/api/model-jobs/${encoded}`, 'DELETE')).toHaveLength(1)
+        })
+    })
+
+    test('URL-encodes jobId with special path characters in pre-header failed POST claim', async () => {
+        const specialId = 'job/1?a=b#c'
+        const encoded = encodeURIComponent(specialId)
+        const { calls } = setupServer({
+            jobId: specialId,
+            streamHeaders: { 'content-type': 'text/plain', 'x-model-job-status': 'failed' },
+        })
+        await expect(makeJobFetch(makeOpts({ reconnectBaseDelayMs: 1 }))('https://provider.example/v1/chat', {
+            method: 'POST',
+            body: '{}',
+        })).rejects.toThrow(TypeError)
+        await vi.waitFor(() => {
+            expect(callsFor(calls, `/api/model-jobs/${encoded}/claim`, 'POST')).toHaveLength(1)
+        })
     })
 
     test('encodes jobId in all model-job URLs', async () => {
