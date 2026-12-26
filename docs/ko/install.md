@@ -129,10 +129,6 @@ docker compose up -d
 
 ### 업데이트
 
-```bash
-docker compose pull && docker compose up -d
-```
-
 > **`risuai-backups` 볼륨 추가 시 1회성 마이그레이션**: 이전 `docker-compose.yml` 구성에서는 서버 백업이 컨테이너의 쓰기 가능한 계층(`/app/backups`)에 저장되어 컨테이너를 재생성하면 사라집니다. `risuai-backups:/app/backups` 볼륨이 추가된 새 `docker-compose.yml`로 업데이트하기 전에 기존 백업을 먼저 복사해 두세요.
 >
 > ```bash
@@ -151,6 +147,10 @@ docker compose pull && docker compose up -d
 > ```
 >
 > 컨테이너 안에서 사용자 지정 백업 경로(`/app/save/__backup_path`에 기록됨)를 사용 중이라면 `/app/backups` 대신 해당 경로에서 복사하고, `docker-compose.yml`에 별도 볼륨을 마운트하세요. 앱(설정 > 시스템 > 백업)에서 복원된 백업이 정상적으로 보이고 읽히는지 확인하기 전에는 임시 폴더(`./backups-migration`)를 삭제하지 마세요.
+
+```bash
+docker compose pull && docker compose up -d
+```
 
 ### 데이터 위치
 

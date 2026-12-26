@@ -208,6 +208,68 @@ function isRegularFile(filePath) {
     }
 }
 
+function hasExecutePermission(filePath) {
+    if (isWin) return true;
+    try {
+        fs.accessSync(filePath, fs.constants.X_OK);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function isRunnableFile(filePath) {
+    return isRegularFile(filePath) && hasExecutePermission(filePath);
+}
+
+function normalizePathForCompare(targetPath) {
+    const resolved = path.resolve(targetPath);
+    return isWin ? resolved.toLowerCase() : resolved;
+}
+
+function resolveRealPathOrNull(targetPath) {
+    try {
+        return fs.realpathSync(targetPath);
+    } catch {
+        return null;
+    }
+}
+
+function resolvesInsideDir(startPath, dirPath) {
+    if (!fs.existsSync(dirPath)) return false;
+    const realDir = fs.realpathSync(dirPath);
+    const normDir = normalizePathForCompare(realDir);
+    const dirPrefix = normDir.endsWith(path.sep) ? normDir : normDir + path.sep;
+    const isInside = (candidate) => {
+        const norm = normalizePathForCompare(candidate);
+        return norm === normDir || norm.startsWith(dirPrefix);
+    };
+
+    const seen = new Set();
+    let current = path.resolve(startPath);
+    for (let depth = 0; depth < 40; depth += 1) {
+        if (isInside(current)) return true;
+        const parentReal = resolveRealPathOrNull(path.dirname(current));
+        if (parentReal && isInside(path.join(parentReal, path.basename(current)))) {
+            return true;
+        }
+        const key = normalizePathForCompare(current);
+        if (seen.has(key)) return false;
+        seen.add(key);
+        let lst;
+        try {
+            lst = fs.lstatSync(current);
+        } catch {
+            return false;
+        }
+        if (!lst.isSymbolicLink()) break;
+        const linkTarget = fs.readlinkSync(current);
+        current = path.resolve(path.dirname(current), linkTarget);
+    }
+    const finalReal = resolveRealPathOrNull(startPath);
+    return finalReal ? isInside(finalReal) : false;
+}
+
 function findMissingRequiredPaths(rootDir) {
     const missing = [];
     for (const entry of getRequiredEntries()) {
@@ -215,9 +277,13 @@ function findMissingRequiredPaths(rootDir) {
             missing.push(entry);
         }
     }
+    const nodeRelPath = getBundledNodeRelPath();
     for (const relPath of getRequiredFiles()) {
-        if (!isRegularFile(path.join(rootDir, relPath))) {
+        const fullPath = path.join(rootDir, relPath);
+        if (!isRegularFile(fullPath)) {
             missing.push(relPath);
+        } else if (relPath === nodeRelPath && !hasExecutePermission(fullPath)) {
+            missing.push(`${relPath} (not executable)`);
         }
     }
     return missing;
@@ -226,7 +292,7 @@ function findMissingRequiredPaths(rootDir) {
 function validateRequiredPaths(rootDir, context) {
     const missing = findMissingRequiredPaths(rootDir);
     if (missing.length > 0) {
-        throw new Error(`${context} is missing required path(s): ${missing.join(', ')}`);
+        throw new Error(`${context} is missing or has invalid required path(s): ${missing.join(', ')}`);
     }
 }
 
@@ -256,24 +322,35 @@ function restoreBackupIntoRoot(backupDir, overwrite = true) {
     return { ok: failed.length === 0, failed };
 }
 
-function findMissingLiveFiles(backupDir) {
+function findMissingLiveFiles(backupDir, cleanupDir = backupDir) {
     const missing = [];
-    const checkEntry = (relPath, existsFn = fs.existsSync) => {
-        if (existsFn(path.join(backupDir, relPath)) && !existsFn(path.join(ROOT, relPath))) {
+    const checkEntry = (relPath, existsFn = fs.existsSync, checkExec = false) => {
+        if (!existsFn(path.join(backupDir, relPath))) return;
+        const livePath = path.join(ROOT, relPath);
+        if (!existsFn(livePath)) {
             missing.push(relPath);
+        } else if (resolvesInsideDir(livePath, cleanupDir)) {
+            missing.push(`${relPath} (resolves inside ${cleanupDir})`);
+        } else if (checkExec && !hasExecutePermission(livePath)) {
+            missing.push(`${relPath} (not executable)`);
         }
     };
+    const nodeRelPath = getBundledNodeRelPath();
     for (const entry of getRequiredEntries()) {
         checkEntry(entry);
     }
     for (const relPath of getRequiredFiles()) {
-        checkEntry(relPath, isRegularFile);
+        checkEntry(relPath, isRegularFile, relPath === nodeRelPath);
     }
     const backupSslDir = path.join(backupDir, 'server', 'node', 'ssl', 'certificate');
     const liveSslDir = path.join(ROOT, 'server', 'node', 'ssl', 'certificate');
     for (const relFile of listFilesRecursive(backupSslDir)) {
-        if (!isRegularFile(path.join(liveSslDir, relFile))) {
-            missing.push(path.join('server', 'node', 'ssl', 'certificate', relFile));
+        const liveCert = path.join(liveSslDir, relFile);
+        const relCert = path.join('server', 'node', 'ssl', 'certificate', relFile);
+        if (!isRegularFile(liveCert)) {
+            missing.push(relCert);
+        } else if (resolvesInsideDir(liveCert, cleanupDir)) {
+            missing.push(`${relCert} (resolves inside ${cleanupDir})`);
         }
     }
     return missing;
@@ -360,12 +437,12 @@ async function main() {
             } else {
                 let missing = [];
                 try {
-                    missing = findMissingLiveFiles(prevBackup);
+                    missing = findMissingLiveFiles(prevBackup, tmpDir);
                 } catch (err) {
                     error(`Could not inspect previous update backup (${err.message}). Backup preserved at: ${prevBackup}`);
                 }
                 if (missing.length > 0) {
-                    error(`Previous update backup has no in-progress marker, but required live files are missing (${missing.join(', ')}). Backup preserved at: ${prevBackup}`);
+                    error(`Previous update backup has no in-progress marker, but required live files are missing or unsafe (${missing.join(', ')}). Backup preserved at: ${prevBackup}`);
                 }
             }
         }
@@ -401,6 +478,7 @@ async function main() {
     const newBin = path.join(extractedRoot, 'bin');
     const skipBinReplacement = fs.existsSync(currentBin)
         && fs.existsSync(newBin)
+        && isRunnableFile(path.join(currentBin, path.basename(getBundledNodeRelPath())))
         && areDirectoriesEquivalent(currentBin, newBin);
     if (skipBinReplacement) {
         log('Bundled Node unchanged; skipping bin/ replacement.');
@@ -524,7 +602,7 @@ async function main() {
     // Phase 4 (Windows): stage bin/ update for update.bat post-step
     if (isWin) {
         const nodeExeName = path.basename(getBundledNodeRelPath());
-        if (!fs.existsSync(path.join(newBin, nodeExeName))) {
+        if (!isRegularFile(path.join(newBin, nodeExeName))) {
             error(`Downloaded Windows package is missing ${path.join('bin', nodeExeName)}. Update aborted before version finalize.`);
         }
         const stagedBin = path.join(tmpDir, 'new-bin');
@@ -535,7 +613,7 @@ async function main() {
             fs.writeFileSync(skipBinUpdate, 'same');
         } else {
             fs.cpSync(newBin, stagedBin, { recursive: true });
-            if (!fs.existsSync(path.join(stagedBin, nodeExeName))) {
+            if (!isRegularFile(path.join(stagedBin, nodeExeName))) {
                 error(`Staged Windows bin/ is missing ${nodeExeName}. Update aborted before version finalize.`);
             }
             log('Staged bundled Node update (will be applied after updater exits).');

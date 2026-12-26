@@ -131,10 +131,6 @@ Mở `http://localhost:6001` trong trình duyệt.
 
 ### Cập nhật
 
-```bash
-docker compose pull && docker compose up -d
-```
-
 > **Di chuyển một lần khi thêm volume `risuai-backups`**: Cấu hình `docker-compose.yml` cũ lưu bản sao lưu máy chủ trong lớp có thể ghi của container (`/app/backups`), nên sẽ bị mất khi tạo lại container. Trước khi cập nhật lên `docker-compose.yml` mới (gắn volume `risuai-backups:/app/backups`), hãy sao chép bản sao lưu hiện có ra ngoài trước:
 >
 > ```bash
@@ -153,6 +149,10 @@ docker compose pull && docker compose up -d
 > ```
 >
 > Nếu bạn đã cấu hình thư mục sao lưu tùy chỉnh bên trong container (được ghi trong `/app/save/__backup_path`), hãy sao chép từ đường dẫn đó thay vì `/app/backups` và gắn volume riêng cho nó trong `docker-compose.yml`. Không xóa bản sao tạm (`./backups-migration`) cho đến khi bạn xác minh trong ứng dụng (Cài đặt > System > Backups) rằng các bản sao lưu đã khôi phục hiển thị và đọc được.
+
+```bash
+docker compose pull && docker compose up -d
+```
 
 ### Vị trí dữ liệu
 

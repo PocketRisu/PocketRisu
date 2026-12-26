@@ -131,10 +131,6 @@ Abre `http://localhost:6001` en tu navegador.
 
 ### Actualizar
 
-```bash
-docker compose pull && docker compose up -d
-```
-
 > **Migración única al añadir el volumen `risuai-backups`**: Las configuraciones antiguas de `docker-compose.yml` guardaban las copias de seguridad del servidor en la capa escribible del contenedor (`/app/backups`), por lo que se pierden al recrear el contenedor. Antes de usar el `docker-compose.yml` actualizado (que monta `risuai-backups:/app/backups`), copia primero tus respaldos existentes:
 >
 > ```bash
@@ -153,6 +149,10 @@ docker compose pull && docker compose up -d
 > ```
 >
 > Si configuraste un directorio de copias personalizado dentro del contenedor (registrado en `/app/save/__backup_path`), copia desde esa ruta en lugar de `/app/backups` y monta un volumen para ella en `docker-compose.yml`. No elimines la copia temporal (`./backups-migration`) hasta verificar en la aplicación (Configuración > System > Backups) que los respaldos restaurados aparecen y se pueden leer.
+
+```bash
+docker compose pull && docker compose up -d
+```
 
 ### Ubicación de los datos
 

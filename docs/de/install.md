@@ -131,10 +131,6 @@ docker compose up -d
 
 ### Aktualisieren
 
-```bash
-docker compose pull && docker compose up -d
-```
-
 > **Einmalige Migration beim Hinzufügen des Volumes `risuai-backups`**: Ältere `docker-compose.yml`-Konfigurationen speicherten Server-Backups in der beschreibbaren Schicht des Containers unter `/app/backups`, sodass sie beim Neuerstellen des Containers verloren gehen. Kopieren Sie vorhandene Backups heraus, bevor Sie die aktualisierte `docker-compose.yml` (mit `risuai-backups:/app/backups`) verwenden:
 >
 > ```bash
@@ -153,6 +149,10 @@ docker compose pull && docker compose up -d
 > ```
 >
 > Wenn Sie im Container ein benutzerdefiniertes Backup-Verzeichnis konfiguriert haben (gespeichert in `/app/save/__backup_path`), kopieren Sie statt `/app/backups` aus diesem Pfad und binden Sie dafür ein eigenes Volume in `docker-compose.yml` ein. Löschen Sie den temporären Ordner (`./backups-migration`) erst, nachdem Sie in der App (Einstellungen > System > Backups) überprüft haben, dass die wiederhergestellten Backups vorhanden und lesbar sind.
+
+```bash
+docker compose pull && docker compose up -d
+```
 
 ### Datenstandort
 

@@ -129,10 +129,6 @@ Open `http://localhost:6001` in your browser.
 
 ### Update
 
-```bash
-docker compose pull && docker compose up -d
-```
-
 > **One-time migration when adding the `risuai-backups` volume**: Older `docker-compose.yml` setups stored server backups in the container's writable layer at `/app/backups`, which is lost when the container is recreated. Before pulling the updated `docker-compose.yml` (which mounts `risuai-backups:/app/backups`), copy your existing backups out first:
 >
 > ```bash
@@ -151,6 +147,10 @@ docker compose pull && docker compose up -d
 > ```
 >
 > If you configured a custom backup directory inside the container (recorded in `/app/save/__backup_path`), copy from that path instead of `/app/backups` and mount a volume for it in `docker-compose.yml`. Do not discard `./backups-migration` until you have verified that your restored backups appear and are readable in the app (Settings > System > Backups).
+
+```bash
+docker compose pull && docker compose up -d
+```
 
 ### Data Location
 

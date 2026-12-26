@@ -152,6 +152,80 @@ if (process.env.TEST_FAIL_VERSION_WRITE === '1' || process.env.TEST_DELETE_BEFOR
   };
 }
 
+if (process.env.TEST_NON_EXEC_PATHS) {
+  const blocked = new Set(JSON.parse(process.env.TEST_NON_EXEC_PATHS).map((p) => path.resolve(p).toLowerCase()));
+  const clearReplaced = (target) => {
+    if (typeof target !== 'string') return;
+    const norm = path.resolve(target).toLowerCase();
+    const prefix = norm.endsWith(path.sep) ? norm : norm + path.sep;
+    for (const entry of [...blocked]) {
+      if (entry === norm || entry.startsWith(prefix)) {
+        blocked.delete(entry);
+      }
+    }
+  };
+  const origAccessSync = fs.accessSync.bind(fs);
+  fs.accessSync = (file, mode) => {
+    const isExecCheck = typeof mode === 'number' && (mode & fs.constants.X_OK) !== 0;
+    if (isExecCheck && typeof file === 'string' && blocked.has(path.resolve(file).toLowerCase())) {
+      const err = new Error('EACCES: permission denied, access ' + file);
+      err.code = 'EACCES';
+      throw err;
+    }
+    return origAccessSync(file, mode);
+  };
+  const origRenameForExec = fs.renameSync.bind(fs);
+  fs.renameSync = (src, dest) => {
+    const result = origRenameForExec(src, dest);
+    // Once a mocked non-executable path (or its parent dir) is moved away, the
+    // replacement inode placed there afterwards represents the new package file.
+    clearReplaced(src);
+    return result;
+  };
+}
+
+if (process.env.TEST_SYMLINKS) {
+  const linkMap = new Map(
+    Object.entries(JSON.parse(process.env.TEST_SYMLINKS)).map(([k, v]) => [path.resolve(k).toLowerCase(), String(v)]),
+  );
+  const origLstatSync = fs.lstatSync.bind(fs);
+  const origReadlinkSync = fs.readlinkSync.bind(fs);
+  const origStatSync = fs.statSync.bind(fs);
+  const origRealpathSync = fs.realpathSync.bind(fs);
+  const origAccessSync = fs.accessSync.bind(fs);
+  const origExistsSync = fs.existsSync.bind(fs);
+  const keyOf = (p) => path.resolve(String(p)).toLowerCase();
+  const resolveVirtual = (p) => {
+    let cur = path.resolve(String(p));
+    for (let i = 0; i < 40; i += 1) {
+      const target = linkMap.get(keyOf(cur));
+      if (!target) return cur;
+      cur = path.resolve(path.dirname(cur), target);
+    }
+    const err = new Error('ELOOP: too many symbolic links encountered');
+    err.code = 'ELOOP';
+    throw err;
+  };
+  fs.lstatSync = (file, opts) => {
+    if (typeof file === 'string' && linkMap.has(keyOf(file))) {
+      return { isSymbolicLink: () => true, isFile: () => false, isDirectory: () => false };
+    }
+    return origLstatSync(file, opts);
+  };
+  fs.readlinkSync = (file, opts) => {
+    if (typeof file === 'string' && linkMap.has(keyOf(file))) {
+      return linkMap.get(keyOf(file));
+    }
+    return origReadlinkSync(file, opts);
+  };
+  fs.statSync = (file, opts) => origStatSync(resolveVirtual(file), opts);
+  fs.realpathSync = Object.assign((file, opts) => origRealpathSync(resolveVirtual(file), opts), origRealpathSync);
+  fs.accessSync = (file, mode) => origAccessSync(resolveVirtual(file), mode);
+  fs.existsSync = (file) => {
+    try { return origExistsSync(resolveVirtual(file)); } catch { return false; }
+  };
+}
+
 if (process.env.TEST_FAIL_RESTORE_RENAME === '1') {
   const origRenameSync = fs.renameSync.bind(fs);
   fs.renameSync = (src, dest) => {
@@ -187,7 +261,7 @@ https.get = (url, opts, cb) => {
     if (String(url).startsWith('https://fake.local/')) {
       if (process.env.TEST_FAIL_DOWNLOAD === '1') {
         const res = new Readable({ read() { this.push(null); } });
-        res.statusCode = 500;
+        res.statusCode = Number(process.env.TEST_DOWNLOAD_STATUS || '500');
         res.headers = {};
         cb(res);
         return;
@@ -213,9 +287,12 @@ function runUpdater(root: string, options: {
   assetName?: string
   latestVersion?: string
   failDownload?: boolean
+  downloadStatus?: number
   failVersionWrite?: boolean
   failRestoreRename?: boolean
   deleteBeforeVersionFinalize?: string
+  nonExecPaths?: string[]
+  symlinks?: Record<string, string>
 }) {
   const preloadPath = writePreloadScript(makeTempDir('risu-updater-preload-'))
   return spawnSync(process.execPath, ['--require', preloadPath, path.join(root, 'scripts', 'updater.cjs')], {
@@ -228,11 +305,26 @@ function runUpdater(root: string, options: {
       TEST_ASSET_NAME: options.assetName ?? `PocketRisu-v1.1.0-${getExpectedSuffix(options.platform)}.tar.gz`,
       TEST_LATEST_VERSION: options.latestVersion ?? 'v1.1.0',
       TEST_FAIL_DOWNLOAD: options.failDownload ? '1' : '0',
+      TEST_DOWNLOAD_STATUS: options.downloadStatus ? String(options.downloadStatus) : '',
       TEST_FAIL_VERSION_WRITE: options.failVersionWrite ? '1' : '0',
       TEST_FAIL_RESTORE_RENAME: options.failRestoreRename ? '1' : '0',
       TEST_DELETE_BEFORE_VERSION_FINALIZE: options.deleteBeforeVersionFinalize ?? '',
+      TEST_NON_EXEC_PATHS: options.nonExecPaths ? JSON.stringify(options.nonExecPaths) : '',
+      TEST_SYMLINKS: options.symlinks ? JSON.stringify(options.symlinks) : '',
     },
   })
+}
+
+function tryCreateFileSymlink(target: string, linkPath: string): boolean {
+  try {
+    fs.symlinkSync(target, linkPath, 'file')
+    return true
+  } catch (err: unknown) {
+    if (process.platform === 'win32' && (err as NodeJS.ErrnoException)?.code === 'EPERM') {
+      return false
+    }
+    throw err
+  }
 }
 
 function extractUpdateBatFromWorkflow(): string {
@@ -600,5 +692,244 @@ describe('scripts/updater.cjs recovery and finalization', () => {
     expect(pkgRes.stderr).toContain(nodeRel)
     expect(fs.readFileSync(path.join(pkgRoot, '.installed-version'), 'utf-8').trim()).toBe('v1.0.0')
     expect(fs.readFileSync(path.join(pkgRoot, 'server', 'node', 'server.cjs'), 'utf-8')).toBe('server-v1')
+  })
+
+  test('unmarked backup is preserved on POSIX when live bin/node lacks execute permission', () => {
+    const root = makeTempDir('risu-updater-noexec-live-')
+    createFakeInstall(root, { platform: 'linux', version: 'v1.0.0', withBin: true, withServer: true, withCert: true })
+    const nodeRel = getBundledNodeRelPath('linux')
+    const liveNode = path.join(root, nodeRel)
+    const backupDir = path.join(root, '.update-tmp', 'backup')
+    const backupNode = path.join(backupDir, nodeRel)
+    writeFile(backupNode, 'runnable-backup-node')
+    if (process.platform !== 'win32') {
+      fs.chmodSync(liveNode, 0o644)
+      fs.chmodSync(backupNode, 0o755)
+    }
+
+    const res = runUpdater(root, {
+      platform: 'linux',
+      failDownload: true,
+      downloadStatus: 503,
+      nonExecPaths: process.platform === 'win32' ? [liveNode] : undefined,
+    })
+    expect(res.status).not.toBe(0)
+    expect(res.stderr).toContain(backupDir)
+    expect(res.stderr).toContain(nodeRel)
+    expect(res.stderr).toContain('not executable')
+    expect(fs.readFileSync(backupNode, 'utf-8')).toBe('runnable-backup-node')
+  })
+
+  test('package with non-executable bin/node on POSIX is rejected before replacing live files or bumping version', () => {
+    const root = makeTempDir('risu-updater-noexec-pkg-')
+    createFakeInstall(root, {
+      platform: 'linux',
+      version: 'v1.0.0',
+      serverContent: 'server-v1',
+      distContent: '<html>v1</html>',
+      binContent: 'node-v1',
+    })
+    const { archivePath, assetName } = createUpdateArchive('linux', 'v1.1.0', {
+      serverContent: 'server-v2',
+      distContent: '<html>v2</html>',
+      binContent: 'node-v2',
+    })
+    if (process.platform !== 'win32') {
+      // Rewrite archive with mode 0644 on bin/node
+      const work = makeTempDir('risu-updater-noexec-tar-')
+      execFileSync('tar', ['-xzf', archivePath, '-C', work])
+      fs.chmodSync(path.join(work, 'bin', 'node'), 0o644)
+      execFileSync('tar', ['-czf', archivePath, '-C', work, '.'])
+    }
+    const extractedNode = path.join(root, '.update-tmp', 'extracted', 'bin', 'node')
+    const res = runUpdater(root, {
+      platform: 'linux',
+      archivePath,
+      assetName,
+      nonExecPaths: process.platform === 'win32' ? [extractedNode] : undefined,
+    })
+    expect(res.status).not.toBe(0)
+    expect(res.stderr).toContain(path.join('bin', 'node'))
+    expect(res.stderr).toContain('not executable')
+    expect(fs.readFileSync(path.join(root, '.installed-version'), 'utf-8').trim()).toBe('v1.0.0')
+    expect(fs.readFileSync(path.join(root, 'server', 'node', 'server.cjs'), 'utf-8')).toBe('server-v1')
+    expect(fs.readFileSync(path.join(root, 'dist', 'index.html'), 'utf-8')).toBe('<html>v1</html>')
+    expect(fs.readFileSync(path.join(root, 'bin', 'node'), 'utf-8')).toBe('node-v1')
+    expect(fs.existsSync(path.join(root, '.update-tmp', 'in-progress'))).toBe(false)
+  })
+
+  test('unmarked backup is preserved when live bin/node symlink resolves inside .update-tmp/backup (direct or nested)', () => {
+    const root = makeTempDir('risu-updater-symlink-inside-')
+    createFakeInstall(root, { platform: 'linux', version: 'v1.0.0', withBin: false, withServer: true, withCert: true })
+    const nodeRel = getBundledNodeRelPath('linux')
+    const liveNode = path.join(root, nodeRel)
+    const backupDir = path.join(root, '.update-tmp', 'backup')
+    const backupNode = path.join(backupDir, nodeRel)
+    writeFile(backupNode, 'only-node-in-backup')
+    if (process.platform !== 'win32') {
+      fs.chmodSync(backupNode, 0o755)
+    }
+
+    // Relative symlink: bin/node -> ../.update-tmp/backup/bin/node
+    // On Windows without Developer Mode, file symlinks return EPERM; fall back to preload simulation.
+    const directTarget = path.join('..', '.update-tmp', 'backup', 'bin', 'node')
+    const usedRealDirect = tryCreateFileSymlink(directTarget, liveNode)
+    const directRes = runUpdater(root, {
+      platform: 'linux',
+      failDownload: true,
+      downloadStatus: 503,
+      symlinks: usedRealDirect ? undefined : { [liveNode]: directTarget },
+    })
+    expect(directRes.status).not.toBe(0)
+    expect(directRes.stderr).toContain(backupDir)
+    expect(directRes.stderr).toContain(nodeRel)
+    expect(directRes.stderr).toContain('resolves inside')
+    expect(fs.readFileSync(backupNode, 'utf-8')).toBe('only-node-in-backup')
+    if (usedRealDirect) {
+      expect(fs.readFileSync(liveNode, 'utf-8')).toBe('only-node-in-backup')
+    }
+
+    // Nested symlink chain: bin/node -> node-hop -> ../.update-tmp/backup/bin/node
+    const hopPath = path.join(root, 'bin', 'node-hop')
+    if (usedRealDirect) {
+      fs.unlinkSync(liveNode)
+    }
+    const usedRealHop = usedRealDirect && tryCreateFileSymlink(directTarget, hopPath)
+    const usedRealNested = usedRealHop && tryCreateFileSymlink('node-hop', liveNode)
+    const nestedRes = runUpdater(root, {
+      platform: 'linux',
+      failDownload: true,
+      downloadStatus: 503,
+      symlinks: usedRealNested ? undefined : { [liveNode]: 'node-hop', [hopPath]: directTarget },
+    })
+    expect(nestedRes.status).not.toBe(0)
+    expect(nestedRes.stderr).toContain(backupDir)
+    expect(nestedRes.stderr).toContain('resolves inside')
+    expect(fs.readFileSync(backupNode, 'utf-8')).toBe('only-node-in-backup')
+    if (usedRealNested) {
+      expect(fs.readFileSync(liveNode, 'utf-8')).toBe('only-node-in-backup')
+    }
+  })
+
+  test('live bin/node symlink outside .update-tmp (including prefix-similar sibling) allows stale backup cleanup', () => {
+    const root = makeTempDir('risu-updater-symlink-outside-')
+    createFakeInstall(root, { platform: 'linux', version: 'v1.0.0', withBin: false, withServer: true, withCert: true })
+    const nodeRel = getBundledNodeRelPath('linux')
+    const liveNode = path.join(root, nodeRel)
+    const backupDir = path.join(root, '.update-tmp', 'backup')
+    const backupNode = path.join(backupDir, nodeRel)
+    writeFile(backupNode, 'stale-backup-node')
+    // Prefix-similar sibling directory: .update-tmp-external must NOT match .update-tmp
+    const externalDir = path.join(root, '.update-tmp-external')
+    const externalNode = path.join(externalDir, 'node')
+    writeFile(externalNode, 'external-node')
+    if (process.platform !== 'win32') {
+      fs.chmodSync(backupNode, 0o755)
+      fs.chmodSync(externalNode, 0o755)
+    }
+
+    const externalTarget = path.join('..', '.update-tmp-external', 'node')
+    const usedReal = tryCreateFileSymlink(externalTarget, liveNode)
+    const res = runUpdater(root, {
+      platform: 'linux',
+      failDownload: true,
+      downloadStatus: 503,
+      symlinks: usedReal ? undefined : { [liveNode]: externalTarget },
+    })
+    expect(res.status).not.toBe(0)
+    expect(fs.existsSync(backupDir)).toBe(false)
+    expect(fs.readFileSync(externalNode, 'utf-8')).toBe('external-node')
+    if (usedReal) {
+      expect(fs.readFileSync(liveNode, 'utf-8')).toBe('external-node')
+    }
+  })
+
+  test('real directory symlink/junction for bin/ enforces backup containment and allows outside sibling', () => {
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir'
+    // 1. Inside .update-tmp/backup (uppercase on Windows to verify case-insensitive matching)
+    const insideRoot = makeTempDir('risu-updater-junction-in-')
+    createFakeInstall(insideRoot, { platform: process.platform, version: 'v1.0.0', withBin: false, withServer: true, withCert: true })
+    fs.rmSync(path.join(insideRoot, 'bin'), { recursive: true, force: true })
+    const nodeRel = getBundledNodeRelPath(process.platform)
+    const backupDir = path.join(insideRoot, '.update-tmp', 'backup')
+    const backupBin = path.join(backupDir, 'bin')
+    const backupNode = path.join(backupDir, nodeRel)
+    writeFile(backupNode, 'junction-backup-node')
+    if (process.platform !== 'win32') {
+      fs.chmodSync(backupNode, 0o755)
+    }
+    const junctionTarget = process.platform === 'win32'
+      ? path.join(insideRoot, '.UPDATE-TMP', 'BACKUP', 'bin')
+      : backupBin
+    fs.symlinkSync(junctionTarget, path.join(insideRoot, 'bin'), linkType)
+    const insideRes = runUpdater(insideRoot, {
+      platform: process.platform,
+      failDownload: true,
+      downloadStatus: 503,
+    })
+    expect(insideRes.status).not.toBe(0)
+    expect(insideRes.stderr).toContain(backupDir)
+    expect(insideRes.stderr).toContain('resolves inside')
+    expect(fs.readFileSync(backupNode, 'utf-8')).toBe('junction-backup-node')
+    expect(fs.readFileSync(path.join(insideRoot, nodeRel), 'utf-8')).toBe('junction-backup-node')
+
+    // 2. Outside .update-tmp (prefix-similar sibling .update-tmp-external)
+    const outsideRoot = makeTempDir('risu-updater-junction-out-')
+    createFakeInstall(outsideRoot, { platform: process.platform, version: 'v1.0.0', withBin: false, withServer: true, withCert: true })
+    fs.rmSync(path.join(outsideRoot, 'bin'), { recursive: true, force: true })
+    const outBackupDir = path.join(outsideRoot, '.update-tmp', 'backup')
+    const outBackupNode = path.join(outBackupDir, nodeRel)
+    writeFile(outBackupNode, 'stale-backup-node')
+    const extBin = path.join(outsideRoot, '.update-tmp-external')
+    const extNode = path.join(extBin, path.basename(nodeRel))
+    writeFile(extNode, 'external-junction-node')
+    if (process.platform !== 'win32') {
+      fs.chmodSync(outBackupNode, 0o755)
+      fs.chmodSync(extNode, 0o755)
+    }
+    fs.symlinkSync(extBin, path.join(outsideRoot, 'bin'), linkType)
+    const outsideRes = runUpdater(outsideRoot, {
+      platform: process.platform,
+      failDownload: true,
+      downloadStatus: 503,
+    })
+    expect(outsideRes.status).not.toBe(0)
+    expect(fs.existsSync(outBackupDir)).toBe(false)
+    expect(fs.readFileSync(extNode, 'utf-8')).toBe('external-junction-node')
+    expect(fs.readFileSync(path.join(outsideRoot, nodeRel), 'utf-8')).toBe('external-junction-node')
+  })
+
+  test('non-executable live bin/node with identical bytes is not skipped during update replacement', () => {
+    const root = makeTempDir('risu-updater-repair-exec-')
+    createFakeInstall(root, {
+      platform: 'linux',
+      version: 'v1.0.0',
+      serverContent: 'server-v1',
+      distContent: '<html>v1</html>',
+      binContent: 'same-node-bytes',
+    })
+    const liveNode = path.join(root, 'bin', 'node')
+    const { archivePath, assetName } = createUpdateArchive('linux', 'v1.1.0', {
+      serverContent: 'server-v2',
+      distContent: '<html>v2</html>',
+      binContent: 'same-node-bytes',
+    })
+    if (process.platform !== 'win32') {
+      fs.chmodSync(liveNode, 0o644)
+      const work = makeTempDir('risu-updater-exec-tar-')
+      execFileSync('tar', ['-xzf', archivePath, '-C', work])
+      fs.chmodSync(path.join(work, 'bin', 'node'), 0o755)
+      execFileSync('tar', ['-czf', archivePath, '-C', work, '.'])
+    }
+    const res = runUpdater(root, {
+      platform: 'linux',
+      archivePath,
+      assetName,
+      nonExecPaths: process.platform === 'win32' ? [liveNode] : undefined,
+    })
+    expect(res.status).toBe(0)
+    expect(res.stdout).not.toContain('skipping bin/ replacement')
+    expect(fs.readFileSync(path.join(root, '.installed-version'), 'utf-8').trim()).toBe('v1.1.0')
+    expect(fs.readFileSync(path.join(root, 'server', 'node', 'server.cjs'), 'utf-8')).toBe('server-v2')
   })
 })

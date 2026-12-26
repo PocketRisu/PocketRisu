@@ -131,10 +131,6 @@ docker compose up -d
 
 ### 更新
 
-```bash
-docker compose pull && docker compose up -d
-```
-
 > **新增 `risuai-backups` 卷时的一次性迁移**: 旧版 `docker-compose.yml` 将服务器备份保存在容器的可写层(`/app/backups`)中，重建容器时会丢失。在拉取挂载了 `risuai-backups:/app/backups` 的新版 `docker-compose.yml` 之前，请先将现有备份导出:
 >
 > ```bash
@@ -153,6 +149,10 @@ docker compose pull && docker compose up -d
 > ```
 >
 > 如果你在容器内配置了自定义备份目录(记录在 `/app/save/__backup_path` 中)，请改为从该路径复制，并在 `docker-compose.yml` 中为其挂载卷。在应用内(设置 > System > Backups)确认已恢复的备份可以正常显示和读取之前，请勿删除临时目录(`./backups-migration`)。
+
+```bash
+docker compose pull && docker compose up -d
+```
 
 ### 数据位置
 
