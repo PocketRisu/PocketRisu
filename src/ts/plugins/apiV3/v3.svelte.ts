@@ -1339,7 +1339,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             )
             return {id: menuId};
         },
-        registerBodyIntercepter: async (callback: (body: any, type: string) => any) => {
+        registerBodyIntercepter: async (callback: (body: any, type: string) => any, options?: { nativeBody?: 'json' | 'text' }) => {
 
             if(await getPermission('replacer') === false){
                 return null;
@@ -1348,7 +1348,8 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             const id = v4();
             bodyIntercepterStore.push({
                 id,
-                callback
+                callback,
+                nativeBody: options?.nativeBody === 'json' ? 'json' : 'text',
             })
             addPluginUnloadCallback(plugin.name, () => {
                 const index = bodyIntercepterStore.findIndex(item => item.id === id);

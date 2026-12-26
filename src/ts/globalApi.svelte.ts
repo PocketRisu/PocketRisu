@@ -1,3 +1,4 @@
+import { interceptBody } from "./process/request/bodyInterceptors"
 import { reloadAfterConfirmation } from "./leaveGuard"
 import { changeFullscreen, checkNullish, sleep } from "./util"
 import { v4 as uuidv4, v4 } from 'uuid';
@@ -2822,7 +2823,6 @@ async function fetchNativeRaw(url: string, arg: FetchNativeArgs, hooks?: {
     onRealBody?: (body: string) => void,
     onRoute?: (route: RequestLogRoute) => void,
 }): Promise<Response> {
-    const useInterceptor = !!arg.interceptor
     if (arg.body === undefined && (arg.method === 'POST' || arg.method === 'PUT')) {
         throw new Error('Body is required for POST and PUT requests')
     }
@@ -2836,17 +2836,9 @@ async function fetchNativeRaw(url: string, arg: FetchNativeArgs, hooks?: {
         realBody = undefined
     }
     else if (typeof arg.body === 'string') {
-        let body: string = arg.body
-        if(useInterceptor) {
-            for (const interceptor of bodyIntercepterStore) {
-                try {
-                    body = await interceptor.callback(body, arg.interceptor) || body
-                }
-                catch (e) {
-                    console.error(e)
-                }
-            }
-        }
+        const body = arg.interceptor && bodyIntercepterStore.length
+            ? await interceptBody(arg.body, arg.interceptor, bodyIntercepterStore, arg.signal)
+            : arg.body
         realBody = new TextEncoder().encode(body)
     }
     else if (arg.body instanceof Uint8Array) {

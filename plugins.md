@@ -1178,15 +1178,22 @@ await Risuai.unregisterMCP('plugin:my-tools');
 
 ### Body Interceptors
 
-Intercept and modify HTTP request bodies sent to LLM APIs (sensitive fields like API keys are stripped before your callback):
+A plugin with the `replacer` permission can read and modify LLM request bodies. Return the edited body from your callback. PocketRisu calls each interceptor once per outgoing chat request, before it chooses between a server job and direct delivery. A transport fallback reuses that edit. A new model attempt or tool turn gets its own call. Previews and cache maintenance skip the interceptor.
+
+`globalFetch` and model presets pass an object. On PocketRisu, `{ nativeBody: 'json' }` also requests an object for native JSON requests such as classic streaming. Omitting it keeps the original native text input. If a callback throws, PocketRisu skips it without replaying it with another input type.
+
+Preset tags are `preset_openai-compatible`, `preset_anthropic-messages` and `preset_google-gemini`. The adapter controls the model, streaming, tool selection and cache reference. The callback receives the body and tag only. Preset credentials in headers or the URL stay outside the callback. Treat all prompt content as private.
 
 ```javascript
 const interceptor = await Risuai.registerBodyIntercepter(async (body, type) => {
-  // Modify request body before it's sent
-  body.temperature = 0.7;
-  body.stream = true;
+  if (type === 'preset_google-gemini') {
+    body.generationConfig ??= {};
+    body.generationConfig.temperature = 0.7;
+  } else if (type === 'preset_openai-compatible' || type === 'openai_streaming') {
+    body.temperature = 0.7;
+  }
   return body;
-});
+}, { nativeBody: 'json' });
 
 // Returns null if user denies permission
 if (interceptor) {

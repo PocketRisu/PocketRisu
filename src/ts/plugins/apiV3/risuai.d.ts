@@ -2144,11 +2144,15 @@ interface RisuaiPluginAPI {
     // ========== Body Interceptors ==========
 
     /**
-     * Registers a body interceptor that can read and replace HTTP request bodies on LLM requests.
-     * Sensitive fields like API keys are excluded from the body passed to the callback.
-     * Requires 'replacer' permission.
+     * Intercepts LLM request bodies with the replacer permission.
+     * PocketRisu passes objects for globalFetch and model presets. Native requests
+     * keep their legacy string input unless you select nativeBody 'json'.
+     * For presets, the type is preset_openai-compatible, preset_anthropic-messages
+     * or preset_google-gemini. An internal transport fallback reuses the edited body.
+     * Headers and the request URL are never callback arguments.
      *
-     * @param callback - Function that receives the request body and request type, and returns the modified body
+     * @param callback - Return the modified body. A thrown callback is skipped without replay.
+     * @param options - Set nativeBody to 'json' for parsed native JSON objects. Defaults to 'text'.
      * @returns Object with an `id` for later unregistration, or null if permission was denied
      *
      * @example
@@ -2156,7 +2160,7 @@ interface RisuaiPluginAPI {
      * const interceptor = await risuai.registerBodyIntercepter(async (body, type) => {
      *   body.temperature = 0.5;
      *   return body;
-     * });
+     * }, { nativeBody: 'json' });
      *
      * // Later, unregister:
      * if (interceptor) {
@@ -2165,7 +2169,8 @@ interface RisuaiPluginAPI {
      * ```
      */
     registerBodyIntercepter(
-        callback: (body: any, type: string) => any
+        callback: (body: any, type: string) => any,
+        options?: { nativeBody?: 'json' | 'text' }
     ): Promise<{ id: string } | null>;
 
     /**
