@@ -22,6 +22,8 @@ export interface ColdStorageCharacterSpec {
   name: string
   /** Cold storage UUID key. */
   coldKey: string
+  /** Metadata retained on the character list by newer upstream versions. */
+  skeleton?: { lastInteraction?: number; trashTime?: number | null }
   /** The full character data to store in the cold storage entry (null = omit KV entry to simulate failure). */
   fullData: Record<string, unknown> | null
 }
@@ -113,6 +115,7 @@ export function createSeedBackup(opts: SeedOptions = {}): Buffer {
       chatPage: 0,
       firstMsgIndex: 0,
       coldstorage: cs.coldKey,
+      ...cs.skeleton,
     })
   }
 

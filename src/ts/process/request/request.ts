@@ -3,7 +3,7 @@ import { language } from "../../../lang";
 import { globalFetch, fetchNative } from "../../globalApi.svelte";
 import { getModelInfo, LLMFlags, LLMFormat, type LLMModel } from "../../model/modellist";
 import { risuChatParser, risuEscape, risuUnescape } from "../../parser/parser.svelte";
-import { pluginProcess, pluginV2 } from "../../plugins/plugins.svelte";
+import { pluginProcess, pluginV2, type PluginV2ProviderResult } from "../../plugins/plugins.svelte";
 import { getCurrentCharacter, getCurrentChat, getDatabase, type character, type MessageGenerationInfo } from "../../storage/database.svelte";
 import { tokenizeNum, encodeWithTokenizer } from "../../tokenizer";
 import { v4 as uuidv4 } from "uuid";
@@ -20,7 +20,7 @@ import { runTrigger } from "../triggers";
 import { requestClaude } from './anthropic';
 import { requestGoogleCloudVertex } from './google';
 import { requestOpenAI, requestOpenAILegacyInstruct, requestOpenAIResponseAPI } from "./openAI/requests";
-import { applyParameters, collectStreamingText, type ModelModeExtended } from './shared';
+import { applyParameters, collectStreamingReply, type ModelModeExtended } from './shared';
 import {
     sendChatRequest, streamChatRequest, previewChatRequest,
     sendAnthropicChatRequest, streamAnthropicChatRequest, previewAnthropicChatRequest,
@@ -107,6 +107,7 @@ export interface RequestDataArgumentExtended extends requestDataArgument{
 }
 
 export type requestDataResponse = {
+    finishReason?: string
     type: 'success'|'fail'
     result: string
     noRetry?: boolean,
@@ -921,11 +922,11 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
         // streaming tool_call assembly is a later stage. Status is NOT reported
         // for the tool path in v1 (it bypasses the pump); see the toast infra note.
         if (tools) {
-            const { result, toolsExecuted } = await runModelPresetToolLoop(arg, preset, kind, credential, fetchImpl, messages, tools, abortSignal)
+            const { result, toolsExecuted, finishReason } = await runModelPresetToolLoop(arg, preset, kind, credential, fetchImpl, messages, tools, abortSignal)
             // The tool loop issues one request per turn; each is its own log
             // entry and all of them flush together here.
             void logScope.close()
-            return { type: 'success', result, model: wireModel, modelLabel: preset.name, toolExecuted: toolsExecuted }
+            return { type: 'success', result, model: wireModel, modelLabel: preset.name, toolExecuted: toolsExecuted, finishReason }
         }
 
         const useStreaming = resolvePresetStreaming(preset, arg)
@@ -993,8 +994,8 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
             // sendModelPreset return byte-for-byte — the chat renderer paints it
             // once instead of token-by-token.
             if(preset.decoupledStreaming){
-                const text = await collectStreamingText(stream)
-                return { type: 'success', result: text, model: wireModel, modelLabel: preset.name }
+                const { text, finishReason } = await collectStreamingReply(stream)
+                return { type: 'success', result: text, finishReason, model: wireModel, modelLabel: preset.name }
             }
             // endStatus fires from the pump's onFinish once the consumer drains
             // the stream — NOT here, because the stream outlives this return.
@@ -1018,7 +1019,7 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
                 })
             })
         }
-        return { type: 'success', result: formatPresetReasoning(response.reasoning) + response.text, model: wireModel, modelLabel: preset.name }
+        return { type: 'success', result: formatPresetReasoning(response.reasoning) + response.text, finishReason: response.finishReason, model: wireModel, modelLabel: preset.name }
     } catch (err) {
         console.error('[ModelPreset] request failed', describeModelPresetError(err))
         // A throw before the stream started (or instead of it) means onFinish
@@ -1091,9 +1092,10 @@ async function runModelPresetToolLoop(
     messages: AdapterChatMessage[],
     tools: AdapterToolDef[],
     abortSignal: AbortSignal | null,
-): Promise<{ result: string; toolsExecuted: boolean }> {
+): Promise<{ result: string; toolsExecuted: boolean; finishReason?: string }> {
     // Tracks whether any tool actually ran, so the caller can block outer
     // success-path retries that would otherwise re-execute side-effecting tools.
+    let finishReason: string | undefined
     let toolsExecuted = false
     const result = await runToolLoop(messages, {
         maxSteps: MODEL_PRESET_MAX_TOOL_STEPS,
@@ -1108,7 +1110,10 @@ async function runModelPresetToolLoop(
                 anthropicCache1h: getDatabase().claude1HourCaching === true,
             },
             credential,
-        ),
+        ).then(response => {
+            finishReason = response.finishReason
+            return response
+        }),
         executeTool: async (call) => {
             toolsExecuted = true
             const executed = await executeModelPresetTool(arg, call)
@@ -1130,7 +1135,7 @@ async function runModelPresetToolLoop(
             return { text: executed.text, encoded }
         },
     })
-    return { result, toolsExecuted }
+    return { result, toolsExecuted, finishReason }
 }
 
 async function executeModelPresetTool(
@@ -1545,7 +1550,7 @@ async function requestPlugin(arg:RequestDataArgumentExtended):Promise<requestDat
             frequency_penalty: (db.frequencyPenalty / 100)
         }
         providerArgForLog = providerArg
-        const d = v2Function ? (await v2Function(providerArg as any, arg.abortSignal)) : await pluginProcess(providerArg)
+        const d: PluginV2ProviderResult = v2Function ? (await v2Function(providerArg as any, arg.abortSignal)) : await pluginProcess(providerArg)
     
         if(!d){
             writeLog(model, providerArg, language.errors.unknownModel, false, false)
@@ -1561,6 +1566,7 @@ async function requestPlugin(arg:RequestDataArgumentExtended):Promise<requestDat
             return {
                 type: 'fail',
                 result: content,
+                noRetry: d.noRetry === true,
                 model: responseModel
             }
         }

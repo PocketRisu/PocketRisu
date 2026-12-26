@@ -163,7 +163,8 @@ export const helpEn = {
             "You can enable modules by putting the module namespace in the module intergartion sections. if you want to enable multiple modules, you can seperate them by comma. for example, `module1,module2,module3`. this is for advanced users, who wants to vary the use of modules by presets.",
         customCSS: "Custom CSS for styling.",
         betaMobileGUI: "If enabled, it will use beta mobile GUI on small (less than 800px) screens. requires refresh.",
-        enableScrollToActiveChar: "If enabled, pressing the hotkey or holding Ctrl while dragging a character will scroll to the currently active character. Folders will be opened automatically if closed.",
+        useLegacyMacOSCtrlHotkeys: "If enabled, stored Ctrl hotkeys use the Control key instead of Command on macOS. Leave this off for standard macOS shortcuts.",
+        enableScrollToActiveChar: "If enabled, pressing the hotkey or holding Ctrl (Command by default on macOS) while dragging a character will scroll to the currently active character. Folders will be opened automatically if closed.",
         unrecommended: "This is a unrecommended setting. it is not recommended to use this setting.",
         jsonSchema:
             "This is a JSON Schema that will be sent to the AI model if AI model supports JSON Schema.\n\nHowever, since JSON Schema is hard to learn, In PocketRisu, you can use subset of TypeScript interface instead of JSON Schema. PocketRisu will convert it in runtime." +
@@ -236,6 +237,7 @@ export const helpEn = {
             "- **Via Sound**: Loops an inaudible low-frequency tone to keep the session alive. This method is known as most compatible and effective in most browsers. On Android, a media notification is shown while it is active, and other music apps may pause.\n",
         reSummarizationPrompt:
             "The prompt used when merging multiple selected summaries into one via bulk edit. If blank, the default prompt is used. The summary output is split by double newlines (\\n\\n) into chunks for similarity search.",
+        hypaV3MaxMemoryTokensRatio: "Estimated maximum value for Memory Tokens Ratio. It subtracts the fixed prompt overhead implied by current settings (prompt template, character, persona, lorebook budget) and the recent chats HypaV3 never summarizes, measured from the selected chat; when the chat has fewer messages than Query Chat Count, each missing slot counts as Max Response Size. Regex scripts, triggers, and per-turn dynamic lorebook activation are not included.",
         hypaV3MemoryTokensRatio:
             "The fraction of the max context size allocated to the long-term memory block {{slot}} in the prompt.",
         hypaV3ExtraSummarizationRatio:

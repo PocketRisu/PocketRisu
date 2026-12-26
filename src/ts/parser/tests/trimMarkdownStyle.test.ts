@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest'
 import { writable } from 'svelte/store'
-import { ParseMarkdown } from '../parser.svelte'
+import { ParseMarkdown, applyMarkdownToNode } from '../parser.svelte'
 
 //#region module mocks
 
@@ -150,4 +150,15 @@ describe('trimMarkdown style handling', () => {
             expect(body.querySelector('[onmouseover]')).toBeNull()
         }
     })
+})
+
+it('keeps Markdown inline when re-translating text inside a paragraph', () => {
+    const root = document.createElement('div')
+    root.innerHTML = '<p style="color: red">before **bold** after</p>'
+    applyMarkdownToNode(root)
+    applyMarkdownToNode(root)
+    expect(root.querySelectorAll('p')).toHaveLength(1)
+    expect(root.querySelector('strong')?.textContent).toBe('bold')
+    expect(root.querySelector('span')?.style.color).toBe('red')
+    expect(root.textContent).toBe('before bold after')
 })

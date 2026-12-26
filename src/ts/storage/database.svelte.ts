@@ -5,7 +5,7 @@ import { DEFAULT_CHAT_LOAD_ADDITIONAL_PAGES, DEFAULT_CHAT_LOAD_INITIAL_PAGES, no
 import type { RisuPlugin } from '../plugins/plugins.svelte';
 import type {triggerscript as triggerscriptMain} from '../process/triggers';
 import { downloadFile, saveAsset as saveImageGlobal } from '../globalApi.svelte';
-import { defaultAutoSuggestPrompt, defaultJailbreak, defaultMainPrompt } from './defaultPrompts';
+import { defaultAutoSuggestPrompt, defaultJailbreak, defaultMainPrompt, legacyAutoSuggestPrompt } from './defaultPrompts';
 import { notifySuccess, notifyWarning } from '../alert';
 import type { NAISettings } from '../process/models/nai';
 import { prebuiltNAIpresets, prebuiltPresets } from '../process/templates/templates';
@@ -415,8 +415,12 @@ export function setDatabase(data:Database){
     data.sendKeyPC ??= 'enter'
     data.sendKeyMobile ??= 'ctrl-enter'
     data.autoSuggestPrompt ??= defaultAutoSuggestPrompt
+    if (data.autoSuggestPrompt === legacyAutoSuggestPrompt) {
+        data.autoSuggestPrompt = defaultAutoSuggestPrompt
+    }
     data.autoSuggestPrefix ??= ""
     data.OAIPrediction ??= ''
+    data.requestLocation ??= ''
     data.autoSuggestClean ??= true
     data.imageCompression ??= true
     data.inlayImageLossless ??= false
@@ -559,6 +563,9 @@ export function setDatabase(data:Database){
     }
     if (data.botPresets) {
         for (const preset of data.botPresets) {
+            if(preset.autoSuggestPrompt === legacyAutoSuggestPrompt){
+                preset.autoSuggestPrompt = defaultAutoSuggestPrompt
+            }
             if(Array.isArray(preset.promptTemplate)){
                 preset.promptTemplate = normalizePromptTemplate(preset.promptTemplate)
             }
@@ -699,6 +706,8 @@ export function setDatabase(data:Database){
     data.seperateModelsForAxModels ??= false
     data.seperateModels ??= { memory: '', emotion: '', translate: '', otherAx: '' }
     data.modelTools ??= []
+    data.confirmOnLeave ??= false
+    data.useLegacyMacOSCtrlHotkeys ??= false
     data.enableScrollToActiveChar ??= true
     
     // Merge existing hotkeys with new default hotkeys
@@ -1623,6 +1632,8 @@ export interface Database{
     ImagenImageSize:string
     ImagenAspectRatio:string
     ImagenPersonGeneration:string,
+    confirmOnLeave?: boolean
+    useLegacyMacOSCtrlHotkeys?: boolean
     enableScrollToActiveChar:boolean
     openaiCompatImage: {
         url: string
@@ -2144,6 +2155,7 @@ export interface folder{
     data:string[]
     color:string
     id:string
+    icon?: string
     imgFile?:string
     img?:string
     // NodeOnly additive fields (ignored by upstream). How the rail slot is
@@ -2416,10 +2428,13 @@ export interface MessageGenerationInfo{
     model?: string
     modelId?: string
     generationId?: string
+    stopReason?: string
+    truncated?: boolean
     continuation?: MessageContinuationState
     inputTokens?: number
     outputTokens?: number
     maxContext?: number
+    tokenBreakdown?: PromptTokenBreakdown
     stageTiming?: {
         stage1?: number
         stage2?: number
@@ -2427,6 +2442,11 @@ export interface MessageGenerationInfo{
         stage4?: number
     }
 }
+
+export type PromptTokenSource = 'prompt'|'description'|'persona'|'authorNote'|'lorebook'|'memory'|'chat'|'postEverything'|'other'
+
+// Input tokens per prompt block. Zero entries are omitted to keep chat saves small.
+export type PromptTokenBreakdown = Partial<Record<PromptTokenSource, number>>
 
 export interface MessagePresetInfo{
     promptName?: string,

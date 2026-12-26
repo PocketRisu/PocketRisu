@@ -1,6 +1,29 @@
 import { helpKo } from "./help.ko";
 
 export const languageKorean = {
+  webuiApiFlagWarning: "WebUI를 --api 옵션으로 실행해 주세요.",
+  "sortByMessageOrder": "메시지 순서로 정렬",
+  "sortByAddedOrder": "추가한 순서로 정렬",
+  "insertSuggestionToInput": "입력창에 넣기",
+  confirmOnLeave: "페이지를 나갈 때 확인 (뒤로가기 포함)",
+  confirmLeavePage: "이 페이지에서 나가시겠습니까?",
+  "tokenBreakdownOther": "기타",
+  "useLegacyMacOSCtrlHotkeys": "macOS에서 기존 Ctrl 단축키 사용",
+  webuiAgplWarning: "AGPL 라이선스 내용을 확인하려면 AGPL 라이선스가 없는 WebUI를 사용하거나, 수정되지 않은 버전에 AGPL 라이선스를 적용해서 사용해야 합니다.",
+  comfyFirstImageNote: "프롬프트로 생성된 첫 번째 이미지가 선택됩니다.",
+  leaveBlankForDefaultImage: "캐릭터의 기본 이미지를 사용하려면 비워 두세요.",
+  useCharacterDefaultImage: "캐릭터의 기본 이미지를 사용합니다.",
+  modelImageInputUnsupported: "모델이 이미지 입력을 지원하지 않습니다. 모델 목록을 새로고침하여 모델 상태를 업데이트해 주세요.",
+  selectAModel: "모델 선택...",
+  notAllowed: "허용되지 않습니다",
+  ttsAutoImportWarning: "Auto로 설정하지 않으면 다른 OS나 브라우저에서 가져올 때 제대로 작동하지 않을 수 있습니다.",
+  elevenLabsKeyLocationHint: "\"전역 설정 → 봇 설정 → 기타 → ElevenLabs API 키\"에서 ElevenLabs API 키를 설정해 주세요",
+  modelFetchError: "모델을 가져오는 중 오류가 발생했습니다.",
+  tokenEstimateDisclaimer: "이는 추정치이며 실제 토큰 수와 다를 수 있습니다.",
+  promptDiffCardsChanged: "변경된 카드:",
+  promptDiffNoBodyContent: "본문 내용 없음",
+  promptDiffNotComputedYet: "아직 차이점이 계산되지 않았습니다.",
+  promptDiffNoChanges: "변경 사항 없음",
   formating: {
     main: "메인 프롬프트",
     jailbreak: "탈옥 프롬프트",
@@ -824,6 +847,8 @@ export const languageKorean = {
   unrecommended: "비권장",
   chatNotes: "채팅 노트",
   showUnrecommended: "비권장 설정 보이기",
+  truncated: "응답 잘림",
+  truncatedMessage: "토큰 한도에 도달해 응답이 중간에 끝났습니다.",
   streamingDisplayOptimizationMode: "스트리밍 표시 최적화",
   streamingDisplayOptimizationOff: "끄기 (매 토큰 갱신)",
   streamingDisplayOptimizationOffDesc: "토큰이 올 때마다 화면을 갱신하고 스크립트를 처리합니다",
@@ -864,6 +889,9 @@ export const languageKorean = {
   presetNew: "새 프리셋",
   presetManage: "프리셋 관리",
   moduleManage: "모듈 관리",
+  pluginLoadOrder: "플러그인 로드 순서",
+  pluginLoadOrderDesc: "위에 있는 플러그인부터 로드됩니다. 끌어서 순서를 바꾸고 적용하면 플러그인을 다시 불러옵니다.",
+  pluginLoadOrderPinned: "2.1 플러그인은 항상 먼저 로드됩니다.",
   pluginImport: "플러그인 임포트",
   pluginDevTools: "개발자 도구",
   presetDelete: "삭제하기",
@@ -1178,7 +1206,7 @@ export const languageKorean = {
   inputTokens: "입력 토큰",
   outputTokens: "출력 토큰",
   tokenWarning:
-    "토큰 계산은 정확하지 않을 수 있습니다. 참고용으로만 사용해주세요.",
+    "입력 토큰은 전송 전 추정치입니다. 캐시된 부분도 포함하므로 제공자가 집계한 사용량이나 과금 기준과 다를 수 있습니다.",
   log: "로그",
   popularityLevelDesc:
     "인기도는 이 캐릭터가 얼마나 인기 있는지를 나타냅니다. 여러가지 요소가 영향을 미칩니다.",
@@ -1500,6 +1528,7 @@ export const languageKorean = {
     descriptionLabel:
       "HypaMemory V3는 요약과 벡터 검색을 모두 사용하는 장기 기억 시스템입니다.",
     supaMemoryPromptPlaceHolder: "기본값을 사용하려면 비워두세요",
+    maxMemoryTokensRatioNoCharacter: "캐릭터를 선택하면 추정치가 표시됩니다.",
     maxMemoryTokensRatioLabel: "최대 메모리 토큰 비율 (추정)",
     maxMemoryTokensRatioError: "최대 메모리 토큰 비율을 계산할 수 없습니다",
     memoryTokensRatioLabel: "메모리 토큰 비율",
@@ -1513,6 +1542,19 @@ export const languageKorean = {
     preserveOrphanedMemoryLabel: "고아 메모리 보존",
     applyRegexScriptWhenRerollingLabel: "재생성 시 정규식 스크립트 적용",
     doNotSummarizeUserMessageLabel: "유저 메시지 요약하지 않기",
+    overheadBreakdownLabel: "컨텍스트 사용량 내역 (추정)",
+    overheadTotalLabel: "합계",
+    overheadItems: {
+        promptTemplate: "프롬프트 템플릿",
+        description: "캐릭터 설명",
+        persona: "페르소나",
+        authorNote: "작가의 말",
+        lorebook: "로어북 예산",
+        exampleMessages: "예시 대화",
+        postExtras: "후행 지시문",
+        slack: "안전 마진",
+        recentChats: "최근 채팅 (쿼리 채팅 수)",
+    },
   },
   hypaV3Modal: {
     titleLabel: "HypaV3",
@@ -1758,6 +1800,7 @@ export const languageKorean = {
     webcam: "웹캠 토글",
     focusInput: "입력창 포커스",
     scrollToActiveChar: "활성 캐릭터로 스크롤",
+    popupEditor: "팝업 편집기",
   },
   screenTooSmall: "화면이 너무 작아서 인터페이스를 표시할 수 없습니다.",
   advancedModelSettings: "고급 모델 설정",
@@ -1887,6 +1930,7 @@ export const languageKorean = {
     "플러그인 {} 이(가) Provider 접근 권한을 요청합니다. 무단 API 호출이 발생할 수 있습니다. 허용하시겠습니까?",
   inlayPermissionConsent:
     "플러그인 {}이(가) 인레이에 접근할 권한을 요청하고 있습니다. 인레이 내용을 읽거나 쓰거나 수정할 수 있습니다. 허용하시겠습니까?",
+  embeddingConsent: "플러그인 {}이(가) 임베딩/유사도 검색 기능을 사용하려고 합니다. 설정한 모델에 따라 문장이 외부 API로 전송될 수 있습니다. 허용하시겠습니까?",
   dbWriteConsent:
     "플러그인 {}이(가) 캐릭터, 채팅, 모듈, 설정 등 데이터베이스를 수정할 권한을 요청하고 있습니다. 허용하시겠습니까?",
   dbWriteAllowedNextWrite:

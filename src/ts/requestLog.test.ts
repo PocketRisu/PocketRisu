@@ -206,6 +206,72 @@ describe('createRequestLogScope', () => {
     // than that was posted with no response body at all — the exact defect this
     // system exists to fix. fetchNative calls close() from a `finally` that runs
     // as soon as headers arrive, which is what this reproduces.
+    it('cancels the provider and settles a partial log when the consumer cancels without a signal', async () => {
+        const cancel = vi.fn()
+        const stream = new ReadableStream({
+            start(c) { c.enqueue(new TextEncoder().encode('partial')) },
+            cancel,
+        })
+        const scope = createRequestLogScope({ category: 'llm', source: 'main', streaming: true })
+        const res = await scope.wrap(async () => new Response(stream))('https://x.test/v1')
+        const reader = res.body!.getReader()
+        await reader.read()
+        const closing = scope.close()
+        const cancelled = reader.cancel('stop')
+        await new Promise(resolve => setTimeout(resolve, 10))
+        expect(cancel).toHaveBeenCalledWith('stop')
+        await Promise.all([closing, cancelled])
+        expect(posted[0][0]).toMatchObject({ aborted: true, success: false, responseBody: 'partial' })
+    })
+
+    it('keeps response logs isolated when two requests finish out of order, including a 204', async () => {
+        const scope = createRequestLogScope({ category: 'llm', source: 'main' })
+        const wrapped = scope.wrap(async input => String(input).endsWith('1')
+            ? new Response(streamOf(['first'])) : new Response(null, { status: 204 }))
+        const first = await wrapped('https://x.test/1')
+        const second = await wrapped('https://x.test/2')
+        expect(second.body).toBeNull()
+        expect(await first.text()).toBe('first')
+        await scope.close()
+        expect(posted[0][0].responseBody).toBe('first')
+        expect(posted[0][1].status).toBe(204)
+        expect(posted[0][1].responseBody).toBeUndefined()
+    })
+
+    it('propagates a read error and only logs the delivered prefix as failed', async () => {
+        let sent = false
+        const stream = new ReadableStream({
+            pull(c) {
+                if (sent) throw new Error('stream closed early')
+                c.enqueue(new TextEncoder().encode('partial'))
+                sent = true
+            },
+        })
+        const scope = createRequestLogScope({ category: 'llm', source: 'main', streaming: true })
+        const res = await scope.wrap(async () => new Response(stream))('https://x.test/v1')
+        await expect(res.text()).rejects.toThrow('stream closed early')
+        await scope.close()
+        expect(posted[0][0]).toMatchObject({ success: false, responseBody: 'partial', errorMessage: 'stream closed early' })
+    })
+
+    it('assembles split UTF-8 without eagerly draining an unread response', async () => {
+        const bytes = new TextEncoder().encode('가나다라')
+        let index = 0
+        const stream = new ReadableStream({
+            pull(c) {
+                if (index === bytes.length) return c.close()
+                c.enqueue(bytes.subarray(index, ++index))
+            },
+        })
+        const scope = createRequestLogScope({ category: 'llm', source: 'main' })
+        const res = await scope.wrap(async () => new Response(stream))('https://x.test/v1')
+        await new Promise(resolve => setTimeout(resolve, 10))
+        expect(index).toBeLessThan(bytes.length)
+        expect(await res.text()).toBe('가나다라')
+        await scope.close()
+        expect(posted[0][0].responseBody).toBe('가나다라')
+    })
+
     it('waits for a slow stream instead of posting an empty body', async () => {
         let push: (chunk: string) => void = () => {}
         let finish: () => void = () => {}

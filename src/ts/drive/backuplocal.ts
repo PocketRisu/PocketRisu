@@ -106,7 +106,7 @@ export async function SaveLocalBackupForUpstream(){
  * Differences from SaveLocalBackup:
  * - Only includes profile images for characters/groups (excludes emotion images, additional assets, VITS files, CC assets)
  * - Additionally includes: persona icons, folder images, bot preset images
- * - Processes only assets in assetMap (selective) instead of all .png files in assets folder
+ * - Processes only assets in assetMap, regardless of their file extension
  * - Faster and more efficient for quick backups
  * - Ideal for backing up core visual identity without bulk data
  */
@@ -213,7 +213,7 @@ export async function SavePartialLocalBackup(){
         }
         alertWait(message)
 
-        if(!key || !key.endsWith('.png')){
+        if(!key || !key.startsWith('assets/')){
             continue
         }
 

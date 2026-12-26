@@ -68,8 +68,8 @@
             }}
             onkeydown={async (e) => {
                 if(
-                    (e.ctrlKey || e.shiftKey || e.altKey)
-                    && hotkeyMatches((DBState.db.hotkeys ?? []).find(hk => hk.action === 'popupEditor'), e)
+                    hasAnyHotkeyModifier(e, modifierOptions)
+                    && hotkeyMatches((DBState.db.hotkeys ?? []).find(hk => hk.action === 'popupEditor'), e, modifierOptions)
                 ){
                     e.preventDefault()
                     popUpEditorStore.value = value
@@ -96,8 +96,8 @@
         bind:textContent={value}
         onkeydown={async (e) => {
             if(
-                (e.ctrlKey || e.shiftKey || e.altKey)
-                && hotkeyMatches((DBState.db.hotkeys ?? []).find(hk => hk.action === 'popupEditor'), e)
+                hasAnyHotkeyModifier(e, modifierOptions)
+                && hotkeyMatches((DBState.db.hotkeys ?? []).find(hk => hk.action === 'popupEditor'), e, modifierOptions)
             ){
                 e.preventDefault()
                 popUpEditorStore.value = value
@@ -162,11 +162,14 @@
     import { onDestroy, onMount } from 'svelte';
   import { DBState, disableHighlight, popUpEditorStore } from 'src/ts/stores.svelte';
   import { isMobile } from 'src/ts/platform'
+    import { hasAnyHotkeyModifier } from 'src/ts/hotkeyModifiers'
     import { hotkeyMatches } from 'src/ts/hotkey';
     import { Maximize2, CopyIcon, CheckIcon, RefreshCwIcon } from '@lucide/svelte'
     import { alertConfirm } from 'src/ts/alert'
     import { isSecureContext } from 'src/ts/secureContext'
     import { language } from 'src/lang'
+    const modifierOptions = $derived({ useLegacyMacOSCtrlHotkeys: DBState.db?.useLegacyMacOSCtrlHotkeys })
+
     interface Props {
         size?: 'xs'|'sm'|'md'|'lg'|'xl'|'default';
         autocomplete?: 'on'|'off';

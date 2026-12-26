@@ -258,3 +258,34 @@ describe('CharXImporter 50 MiB asset size limit', () => {
         expect(saveAsset).not.toHaveBeenCalled()
     })
 })
+
+describe('CharXImporter upload flow', () => {
+    beforeEach(() => { saveAsset.mockClear() })
+
+    it('pauses reading above the queue budget and signals completion after the save', async () => {
+        const size = 33 * CHUNK_BYTES
+        const zip = buildZipWithKnownHeaderSize('assets/large.bin', size)
+        const importer = new CharXImporter()
+        importer.hashSignal = 'complete'
+        let release!: (name: string) => void
+        saveAsset.mockImplementationOnce(() => new Promise<string>(resolve => { release = resolve }))
+        let parsed = false
+        const parsing = importer.parse(zip).then(() => { parsed = true })
+        await vi.waitFor(() => expect(saveAsset).toHaveBeenCalledTimes(1))
+        expect(parsed).toBe(false)
+        release('assets/large.bin')
+        await parsing
+        await importer.done()
+        expect(saveAsset).toHaveBeenCalledTimes(2)
+        expect(new TextDecoder().decode(saveAsset.mock.calls[1][0])).toBe('complete')
+    })
+
+    it('reports upload failure without marking an incomplete archive as saved', async () => {
+        saveAsset.mockRejectedValueOnce(new Error('upload failed'))
+        const importer = new CharXImporter()
+        importer.hashSignal = 'incomplete'
+        await importer.parse(buildZipWithKnownHeaderSize('assets/a.png', 24))
+        await expect(importer.done()).rejects.toThrow('upload failed')
+        expect(saveAsset).toHaveBeenCalledTimes(1)
+    })
+})

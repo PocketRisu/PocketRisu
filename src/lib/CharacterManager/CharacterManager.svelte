@@ -484,7 +484,7 @@
                                 {@const shown = section.items.slice(0, gridShown - section.start)}
                                 {#if section.folder}
                                     {@const f = section.folder}
-                                    {@const FolderGlyph = (folderDisplayMode(f) === 'icon' ? folderIconComponent(f.nodeOnlyIcon) : undefined) ?? FolderIcon}
+                                    {@const FolderGlyph = (folderDisplayMode(f) === 'icon' ? folderIconComponent(f.nodeOnlyIcon ?? f.icon) : undefined) ?? FolderIcon}
                                     <section class="rounded-md border border-darkborderc">
                                         <div class="flex items-center gap-2 px-2 py-2 text-textcolor">
                                             <span class="shrink-0 h-4 w-4 rounded-sm border border-darkborderc {FOLDER_COLOR_CLASS[f.color] ?? 'bg-bgcolor'}"></span>

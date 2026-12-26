@@ -8,7 +8,8 @@ import { describe, test, expect, afterAll } from 'vitest'
 import { spawnServer, type ServerHandle } from './helpers/spawnServer.js'
 import { createClient } from './helpers/client.js'
 import { createSeedBackup } from './helpers/seed.js'
-import { normalizeBackup } from './helpers/normalize.js'
+import { decodeRisuDat, normalizeBackup } from './helpers/normalize.js'
+import { decodeBackup } from './helpers/decode.js'
 
 const servers: ServerHandle[] = []
 afterAll(async () => {
@@ -16,6 +17,94 @@ afterAll(async () => {
 })
 
 describe('character cold storage migration', () => {
+  test('the current list owns trash state, but a pre-2026.12.241 list may omit all timestamps', async () => {
+    const srv = await spawnServer()
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+    const old = 1700000000000
+    const recent = old + 4 * 86400000
+    const specs = [
+      { key: 'restored', skeleton: { lastInteraction: recent }, expected: undefined },
+      { key: 'redeleted', skeleton: { lastInteraction: old, trashTime: recent }, expected: recent },
+      { key: 'legacy', skeleton: {}, expected: old },
+      { key: 'legacy-trash', skeleton: { trashTime: recent }, expected: recent },
+      { key: 'explicit-clear', skeleton: { trashTime: null }, expected: undefined },
+    ]
+    const seed = createSeedBackup({
+      characterCount: 0,
+      coldStorageCharacters: specs.map(({ key, skeleton }) => ({
+        name: key, coldKey: key, skeleton,
+        fullData: { character: {
+          name: key, chaId: `cold-char-${key}`, desc: 'body', type: 'character',
+          trashTime: old, lastInteraction: old, chats: [{ message: [{ role: 'user', data: 'kept' }] }],
+        } },
+      })),
+    })
+    expect((await client.importBackup(seed)).ok).toBe(true)
+    for (const target of ['', '?target=upstream']) {
+      const response = await client.fetch('/api/backup/export' + target)
+      expect(response.status).toBe(200)
+      const { raw } = normalizeBackup(Buffer.from(await response.arrayBuffer()))
+      const characters = raw.characters as Array<Record<string, unknown>>
+      for (const { key, skeleton, expected } of specs) {
+        const char = characters.find(c => c.chaId === `cold-char-${key}`)!
+        expect(char.desc).toBe('body')
+        expect(char.trashTime, key).toBe(expected)
+        expect(char.lastInteraction).toBe(skeleton.lastInteraction ?? old)
+      }
+    }
+  })
+
+  test('a mismatched cold character cannot replace the list identity and remains recoverable', async () => {
+    const srv = await spawnServer()
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+    const key = '7a1c3a2e-4444-4c4c-8a8a-000000000004'
+    const seed = createSeedBackup({ characterCount: 0, coldStorageCharacters: [{
+      name: 'Original', coldKey: key,
+      fullData: { character: { chaId: 'different', name: 'Wrong', chats: [] } },
+    }] })
+    const result = await client.importBackup(seed)
+    expect(result.coldStorageFailed).toBe(1)
+    const exported = await client.exportBackup()
+    const chars = normalizeBackup(exported).raw.characters as Array<Record<string, unknown>>
+    expect(chars).toMatchObject([{ chaId: `cold-char-${key}`, name: 'Original', desc: expect.stringContaining(key) }])
+    const saved = decodeBackup(exported).find(entry => entry.name.includes(key))
+    expect(saved?.data.toString()).toContain('different')
+  })
+
+  test('opening cold chats preserves the latest real activity, never the marker or read time', async () => {
+    const srv = await spawnServer()
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+    const old = 1700000000000
+    const cases = [
+      { key: 'recent-stub', lastDate: old + 100, expected: old + 100 },
+      { key: 'legacy-array', lastDate: old - 100, expected: old },
+      { key: 'undated', lastDate: undefined, expected: undefined },
+    ]
+    const seed = createSeedBackup({
+      characterCount: 0,
+      coldStorageCharacters: [{ name: 'Cold', coldKey: 'parent', fullData: { character: {
+        name: 'Cold', chaId: 'cold-char-parent', type: 'character',
+        chats: cases.map(({ key, lastDate }) => ({
+          id: key, lastDate, message: [{ time: Date.now(), data: '\uEF01COLDSTORAGE\uEF01' + key, role: 'char' }],
+        })),
+      } } }],
+      coldStorageEntries: {
+        'recent-stub': { message: [{ role: 'user', data: 'a', time: old }] },
+        'legacy-array': [{ role: 'user', data: 'b', time: old }, { role: 'char', data: 'c', time: old - 200 }],
+        undated: { message: [{ role: 'user', data: 'd' }] },
+      },
+    })
+    expect((await client.importBackup(seed)).ok).toBe(true)
+    for (const [i, { key, expected }] of cases.entries()) {
+      const response = await client.fetch('/api/chat-content/cold-char-parent/' + i, { headers: { 'x-chat-id': key } })
+      expect(response.status).toBe(200)
+      const chat = decodeRisuDat(Buffer.from(await response.arrayBuffer()))
+      expect(chat.lastDate, key).toBe(expected)
+    }
+  })
 
   test('restores cold storage character from upstream backup', async () => {
     const srv = await spawnServer()

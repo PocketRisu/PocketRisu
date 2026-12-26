@@ -37,7 +37,8 @@
         $folderSettingsTarget ? findFolder(DBState.db.characterOrder, $folderSettingsTarget) : undefined
     );
     let mode: FolderDisplayMode = $derived(target ? folderDisplayMode(target) : 'icon');
-    let PreviewIcon = $derived(folderIconComponent(target?.nodeOnlyIcon));
+    const currentIcon = $derived(target?.nodeOnlyIcon ?? target?.icon);
+    let PreviewIcon = $derived(folderIconComponent(currentIcon));
 
     function apply(patch: Partial<Omit<folder, 'id' | 'data'>>) {
         const id = $folderSettingsTarget;
@@ -63,7 +64,7 @@
         {#snippet title()}{language.folderSettings}{/snippet}
         <div class="flex flex-col gap-4">
             <div class="flex justify-center">
-                {#key target.color + target.name + (target.imgFile ?? '') + (target.nodeOnlyIcon ?? '') + mode}
+                {#key target.color + target.name + (target.imgFile ?? '') + (currentIcon ?? '') + mode}
                     <SidebarAvatar
                         src="slot"
                         size="56"
@@ -124,20 +125,20 @@
                     <div class="grid grid-cols-8 gap-1 max-h-40 overflow-y-auto rounded-md border border-darkborderc p-1">
                         <button
                             type="button"
-                            class="flex h-8 items-center justify-center rounded-md text-xs transition-colors {!target.nodeOnlyIcon ? 'bg-selected text-textcolor' : 'text-textcolor2 hover:bg-selected/50'}"
+                            class="flex h-8 items-center justify-center rounded-md text-xs transition-colors {!currentIcon ? 'bg-selected text-textcolor' : 'text-textcolor2 hover:bg-selected/50'}"
                             title={language.defaultLabel}
-                            aria-pressed={!target.nodeOnlyIcon}
-                            onclick={() => apply({ nodeOnlyIcon: undefined })}
+                            aria-pressed={!currentIcon}
+                            onclick={() => apply({ nodeOnlyIcon: undefined, icon: undefined })}
                         >{language.defaultLabel}</button>
                         {#each FOLDER_ICON_NAMES as iconName (iconName)}
                             {@const Icon = FOLDER_ICONS[iconName]}
                             <button
                                 type="button"
-                                class="flex h-8 items-center justify-center rounded-md transition-colors {target.nodeOnlyIcon === iconName ? 'bg-selected text-textcolor' : 'text-textcolor2 hover:bg-selected/50'}"
+                                class="flex h-8 items-center justify-center rounded-md transition-colors {currentIcon === iconName ? 'bg-selected text-textcolor' : 'text-textcolor2 hover:bg-selected/50'}"
                                 title={iconName}
                                 aria-label={iconName}
-                                aria-pressed={target.nodeOnlyIcon === iconName}
-                                onclick={() => apply({ nodeOnlyIcon: iconName })}
+                                aria-pressed={currentIcon === iconName}
+                                onclick={() => apply({ nodeOnlyIcon: iconName, icon: iconName })}
                             ><Icon size={18} /></button>
                         {/each}
                     </div>

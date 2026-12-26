@@ -1,3 +1,4 @@
+import { firstReplyText } from './generationFinish'
 import { getDatabase } from 'src/ts/storage/database.svelte'
 
 export type LLMParameter =
@@ -126,23 +127,23 @@ export function applyAdditionalParameters<T extends Record<string, any>>(
 // Used by callers that requested a streaming wire request but want a single
 // string result (trigger/Lua collectors, per-preset decoupled streaming).
 export async function collectStreamingText(stream: ReadableStream<{ [key: string]: string }>): Promise<string> {
+    return (await collectStreamingReply(stream)).text
+}
+
+export async function collectStreamingReply(stream: ReadableStream<Record<string, string>>) {
     const reader = stream.getReader()
-    let lastChunk = ''
-
-    while (true) {
-        const { done, value } = await reader.read()
-        if (value) {
-            const firstKey = Object.keys(value)[0]
-            if (firstKey) {
-                lastChunk = value[firstKey] ?? lastChunk
-            }
+    let text = ''
+    let finishReason: string | undefined
+    try {
+        while (true) {
+            const { done, value } = await reader.read()
+            if (done) return { text, finishReason }
+            text = firstReplyText(value) ?? text
+            finishReason = value.__finish_reason ?? finishReason
         }
-        if (done) {
-            break
-        }
+    } finally {
+        reader.releaseLock()
     }
-
-    return lastChunk
 }
 
 export function applyParameters(

@@ -85,27 +85,23 @@ self.addEventListener('fetch', (event) => {
 
 
 async function checkCache(url){
-    const cache = await caches.open('risuCache')
-
-    if(url.pathname.startsWith("/sw/check")) {
-        url.pathname = "/sw/img" + url.pathname.slice(9);
-        return new Response(JSON.stringify({
-            "able": !!(await cache.match(url))
-        }))
+    if(url.pathname.startsWith("/sw/check/")) {
+        url.pathname = "/sw/img/" + url.pathname.slice("/sw/check/".length)
     }
-
-    return new Response(JSON.stringify({
-        "able": !!(await cache.match(url))
-    }))
+    return new Response(JSON.stringify({ able: !!(await getSource(url)) }))
 }
 
 async function getSource(url){
     const cache = await caches.open('risuCache')
-    return await cache.match(url)
-}
-
-async function check(){
-
+    const response = await cache.match(url)
+    // Do not purge unrelated entries such as files queued by the share target.
+    if (response && url.pathname.startsWith('/sw/img/')) {
+        if (!response.ok || !(Number(response.headers.get('content-length')) > 0 || (await response.clone().blob()).size > 0)) {
+            await cache.delete(url)
+            return undefined
+        }
+    }
+    return response
 }
 
 async function registerCache(urlr, buffer, noContentType = false){
@@ -117,8 +113,15 @@ async function registerCache(urlr, buffer, noContentType = false){
         url.pathname = path.join('/')
     }
     const buf = new Uint8Array(await buffer)
+    if(buf.byteLength === 0){
+        // Usually a missing file; caching it would keep the asset broken after the file comes back
+        return new Response(JSON.stringify({
+            "done": false
+        }), { status: 400 })
+    }
     let headers = {
         "cache-control": "max-age=604800",
+        "content-length": String(buf.byteLength),
         "content-type": "image/png"
     }
     if(noContentType){

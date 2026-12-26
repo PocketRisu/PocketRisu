@@ -180,6 +180,16 @@ afterEach(() => {
 // --- journal decoding -------------------------------------------------------
 
 describe('journal decoding', () => {
+    test('keeps provider finish metadata when recovering both stream and JSON jobs', async () => {
+        const { recovery } = await loadModules()
+        const journal = 'data: {"choices":[{"delta":{"content":"hello"}}]}\n\ndata: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'
+        expect(await recovery.decodeStreamingJournalDetailed('openai-compatible', sseStream(journal)))
+            .toMatchObject({ text: 'hello', finishReason: 'length' })
+        const json = '{"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"MAX_TOKENS"}]}'
+        expect(recovery.decodeJsonJournalDetailed('google-gemini', json))
+            .toMatchObject({ text: 'hi', finishReason: 'MAX_TOKENS' })
+    })
+
     test('openai-compatible SSE journal accumulates deltas and stops at [DONE]', async () => {
         const { recovery } = await loadModules()
         const text = await recovery.decodeStreamingJournal('openai-compatible', sseStream(OPENAI_SSE))

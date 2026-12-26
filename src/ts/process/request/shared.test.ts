@@ -6,7 +6,8 @@ vi.mock('src/ts/storage/database.svelte', () => ({
     getDatabase: () => ({}),
 }))
 
-import { collectStreamingText } from './shared'
+import { collectStreamingText, collectStreamingReply } from './shared'
+import { generationFinish } from './generationFinish'
 
 // collectStreamingText underpins per-preset decoupled streaming: the wire stays
 // SSE, but the stream is drained to a single string. Every chunk carries the
@@ -43,4 +44,16 @@ describe('collectStreamingText', () => {
         const stream = streamOf([])
         expect(await collectStreamingText(stream)).toBe('')
     })
+})
+
+test('ignores metadata-only frames and keeps the last visible reply and finish reason', async () => {
+    const parts = [{ __tool_calls: '[]', answer: 'hello' }, { __finish_reason: 'length' }, { __usage: '1' }]
+    expect(await collectStreamingReply(streamOf(parts))).toEqual({ text: 'hello', finishReason: 'length' })
+    expect(await collectStreamingText(streamOf([{ __finish_reason: 'length' }]))).toBe('')
+})
+
+test.each(['length', 'max_tokens', 'MAX_TOKENS'])('marks only a provider limit as truncation (%s)', reason => {
+    expect(generationFinish(reason)).toEqual({ stopReason: reason, truncated: true })
+    expect(generationFinish('stop')).toEqual({ stopReason: 'stop', truncated: false })
+    expect(generationFinish(undefined)).toEqual({})
 })
