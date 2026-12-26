@@ -11,7 +11,7 @@ import { getGenerationModelString } from 'src/ts/process/models/modelString'
 import { risuEscape } from 'src/ts/parser/parser.svelte'
 import { pluginV2 } from 'src/ts/plugins/plugins.svelte'
 import { clearStatus, endStatus, startStatus } from 'src/ts/status/requestStatus'
-import { authHeader } from './jobFetch'
+import { authHeader, isShortJobBody } from './jobFetch'
 import { clearPendingSend, listPendingSends, markResumable, resumableSends, type PendingSendRecord } from './pendingSends'
 import { parseSseStream } from 'src/ts/preset/adapter/sse'
 import { parseChatCompletion, parseChatStreamDelta } from 'src/ts/preset/adapter/openaiCompatible'
@@ -70,6 +70,8 @@ export interface ModelJobRecord {
     isContinue?: boolean
     status: 'running' | 'done' | 'failed' | 'aborted'
     upstreamStatus?: number | null
+    /** Final raw journal byte length recorded by the server. */
+    bytes?: number
     error?: string
 }
 
@@ -407,6 +409,56 @@ function recordJobRecoveryLog(
     })
 }
 
+function expectedJobBytes(job: ModelJobRecord, res: Response): number | null {
+    if (typeof job.bytes === 'number' && Number.isFinite(job.bytes) && job.bytes >= 0) {
+        return job.bytes
+    }
+    const contentEncoding = res.headers.get('content-encoding')?.trim().toLowerCase()
+    if (contentEncoding && contentEncoding !== 'identity') return null
+    const contentLength = res.headers.get('content-length')?.trim()
+    if (contentLength && /^\d+$/.test(contentLength)) {
+        const parsed = Number(contentLength)
+        if (Number.isSafeInteger(parsed) && parsed >= 0) return parsed
+    }
+    return null
+}
+
+async function readAllJobBytes(res: Response, expectedBytes: number | null): Promise<Uint8Array> {
+    const reader = res.body!.getReader()
+    const chunks: Uint8Array[] = []
+    let totalBytes = 0
+    try {
+        while (true) {
+            const { value, done } = await reader.read()
+            if (done) break
+            if (!value || value.byteLength === 0) continue
+            chunks.push(value)
+            totalBytes += value.byteLength
+        }
+    } finally {
+        reader.releaseLock()
+    }
+    if (isShortJobBody(totalBytes, expectedBytes)) {
+        throw new Error(`model job journal incomplete (received ${totalBytes} of ${expectedBytes} bytes)`)
+    }
+    const out = new Uint8Array(totalBytes)
+    let offset = 0
+    for (const chunk of chunks) {
+        out.set(chunk, offset)
+        offset += chunk.byteLength
+    }
+    return out
+}
+
+function streamFromBytes(bytes: Uint8Array): ReadableStream<Uint8Array> {
+    return new ReadableStream<Uint8Array>({
+        start(controller) {
+            if (bytes.byteLength > 0) controller.enqueue(bytes)
+            controller.close()
+        },
+    })
+}
+
 async function readJobResult(job: ModelJobRecord): Promise<{ ok: true, text: string, usage?: AdapterUsage } | { ok: false, error: string }> {
     const res = await fetch(`/api/model-jobs/${encodeURIComponent(job.id)}/stream`, { headers: await authHeader() })
     if (!res.ok || !res.body) {
@@ -421,10 +473,14 @@ async function readJobResult(job: ModelJobRecord): Promise<{ ok: true, text: str
         } catch { /* status alone is enough */ }
         return { ok: false, error: extractErrorMessage(bodyText) ?? `HTTP ${upstreamStatus ?? 'error'}` }
     }
+    // Read and byte-verify the complete journal before decoding so a dropped
+    // connection or short read throws (deferring mutation and /claim) rather
+    // than turning into a decode error or partial continuation apply.
+    const rawBytes = await readAllJobBytes(res, expectedJobBytes(job, res))
     try {
         const decoded = job.streaming
-            ? await decodeStreamingJournalDetailed(job.adapterKind, res.body)
-            : decodeJsonJournalDetailed(job.adapterKind, await res.text())
+            ? await decodeStreamingJournalDetailed(job.adapterKind, streamFromBytes(rawBytes))
+            : decodeJsonJournalDetailed(job.adapterKind, new TextDecoder('utf-8').decode(rawBytes))
         if (decoded.text.trim().length === 0) {
             return { ok: false, error: 'Recovered response was empty' }
         }

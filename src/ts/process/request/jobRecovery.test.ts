@@ -99,6 +99,8 @@ interface ServerBehavior {
     journals?: Record<string, string>
     /** override the stream endpoint's HTTP status per job id */
     streamStatus?: Record<string, number>
+    /** optional per-job stream response factory (for dropped/short/replay tests) */
+    streamHandlers?: Record<string, () => Response>
     /** successive GET /api/model-jobs/:id responses (last one repeats) */
     jobStates?: Record<string, any[]>
     /** make GET /api/model-jobs/:id reject (status endpoint unreachable) */
@@ -129,6 +131,8 @@ function setupServer(behavior: ServerBehavior) {
         const streamMatch = url.match(/^\/api\/model-jobs\/([^/]+)\/stream$/)
         if (streamMatch) {
             const id = decodeURIComponent(streamMatch[1])
+            const handler = behavior.streamHandlers?.[id]
+            if (handler) return handler()
             const status = behavior.streamStatus?.[id] ?? 200
             if (status !== 200) return new Response('down', { status })
             return new Response(sseStream(behavior.journals?.[id] ?? ''), {
@@ -1399,5 +1403,214 @@ describe('recoverTerminalJob continuation recovery', () => {
         expect(chat.message[0].generationInfo.continuation.applied).toBe(false)
         expect(mocks.saveChatToServer).not.toHaveBeenCalled()
         expect(claims()).toEqual([])
+    })
+
+    const OPENAI_SSE_FIRST_EVENT = 'data: {"choices":[{"delta":{"content":"Hel"}}]}\n\n'
+    const byteLen = (s: string) => new TextEncoder().encode(s).byteLength
+
+    function droppedStream(partial: string, error: Error = new TypeError('connection dropped')): ReadableStream<Uint8Array> {
+        const enc = new TextEncoder()
+        return new ReadableStream({
+            start(controller) {
+                controller.enqueue(enc.encode(partial))
+                controller.error(error)
+            },
+        })
+    }
+
+    test.each([
+        { mode: 'JSON', job: { streaming: false, decoupledStreaming: false }, partial: '{"choices":[{"message":{"con', full: OPENAI_JSON_HELLO, contentType: 'application/json' },
+        { mode: 'decoupled streaming', job: { streaming: true, decoupledStreaming: true }, partial: OPENAI_SSE_FIRST_EVENT, full: OPENAI_SSE, contentType: 'text/event-stream' },
+        { mode: 'ordinary streaming', job: { streaming: true, decoupledStreaming: false }, partial: OPENAI_SSE_FIRST_EVENT, full: OPENAI_SSE, contentType: 'text/event-stream' },
+    ])('$mode dropped HTTP 200 body defers mutation and claim until complete replay', async ({ job, partial, full, contentType }) => {
+        const { recovery } = await loadModules()
+        const chat = makeChat({ message: [makeContinuationMessage('Hi: ')] })
+        const char = makeChar(chat)
+        mocks.db.characters = [char]
+        const after = vi.fn((t: string) => t)
+        mocks.replacerafterRequest.add(after)
+        let attempt = 0
+        const { claims } = setupServer({
+            streamHandlers: {
+                'job-cont': () => {
+                    attempt += 1
+                    const body = attempt === 1 ? droppedStream(partial) : sseStream(full)
+                    return new Response(body, {
+                        status: 200,
+                        headers: { 'content-type': contentType, 'x-model-job-upstream-status': '200' },
+                    })
+                },
+            },
+        })
+        const record = makeJob({
+            id: 'job-cont',
+            generationId: 'gen-2',
+            isContinue: true,
+            bytes: byteLen(full),
+            ...job,
+        }) as any
+
+        await expect(recovery.recoverTerminalJob(record)).rejects.toThrow('connection dropped')
+        expect(chat.message).toHaveLength(1)
+        expect(chat.message[0].data).toBe('Hi: ')
+        expect(chat.message[0].generationInfo.continuation.applied).toBe(false)
+        expect(char.reloadKeys).toBe(0)
+        expect(after).not.toHaveBeenCalled()
+        expect(mocks.saveChatToServer).not.toHaveBeenCalled()
+        expect(claims()).toEqual([])
+
+        await recovery.recoverTerminalJob(record)
+        expect(chat.message).toHaveLength(1)
+        expect(chat.message[0].data).toBe('Hi: Hello')
+        expect(chat.message[0].generationInfo.continuation.applied).toBe(true)
+        expect(char.reloadKeys).toBe(1)
+        expect(mocks.saveChatToServer).toHaveBeenCalledTimes(1)
+        expect(claims()).toEqual(['/api/model-jobs/job-cont/claim'])
+    })
+
+    test.each([
+        { mode: 'decoupled streaming', job: { streaming: true, decoupledStreaming: true } },
+        { mode: 'ordinary streaming', job: { streaming: true, decoupledStreaming: false } },
+    ])('$mode clean EOF after partial SSE event shorter than job.bytes defers mutation and claim until replay', async ({ job }) => {
+        const { recovery } = await loadModules()
+        const chat = makeChat({ message: [makeContinuationMessage('Hi: ')] })
+        const char = makeChar(chat)
+        mocks.db.characters = [char]
+        const after = vi.fn((t: string) => t)
+        mocks.replacerafterRequest.add(after)
+        const fullBytes = byteLen(OPENAI_SSE)
+        expect(byteLen(OPENAI_SSE_FIRST_EVENT)).toBeLessThan(fullBytes)
+        let attempt = 0
+        const { claims } = setupServer({
+            streamHandlers: {
+                'job-cont': () => {
+                    attempt += 1
+                    const body = attempt === 1 ? sseStream(OPENAI_SSE_FIRST_EVENT) : sseStream(OPENAI_SSE)
+                    return new Response(body, {
+                        status: 200,
+                        headers: { 'content-type': 'text/event-stream', 'x-model-job-upstream-status': '200' },
+                    })
+                },
+            },
+        })
+        const record = makeJob({
+            id: 'job-cont',
+            generationId: 'gen-2',
+            isContinue: true,
+            bytes: fullBytes,
+            ...job,
+        }) as any
+
+        await expect(recovery.recoverTerminalJob(record)).rejects.toThrow('incomplete')
+        expect(chat.message).toHaveLength(1)
+        expect(chat.message[0].data).toBe('Hi: ')
+        expect(chat.message[0].generationInfo.continuation.applied).toBe(false)
+        expect(char.reloadKeys).toBe(0)
+        expect(after).not.toHaveBeenCalled()
+        expect(mocks.saveChatToServer).not.toHaveBeenCalled()
+        expect(claims()).toEqual([])
+
+        await recovery.recoverTerminalJob(record)
+        expect(chat.message).toHaveLength(1)
+        expect(chat.message[0].data).toBe('Hi: Hello')
+        expect(chat.message[0].generationInfo.continuation.applied).toBe(true)
+        expect(char.reloadKeys).toBe(1)
+        expect(mocks.saveChatToServer).toHaveBeenCalledTimes(1)
+        expect(claims()).toEqual(['/api/model-jobs/job-cont/claim'])
+    })
+
+    test.each([
+        { label: 'job.bytes', withJobBytes: true, withContentLength: false },
+        { label: 'Content-Length header', withJobBytes: false, withContentLength: true },
+    ])('truncated JSON body shorter than $label defers mutation and claim until complete replay', async ({ withJobBytes, withContentLength }) => {
+        const { recovery } = await loadModules()
+        const chat = makeChat({ message: [makeContinuationMessage('Hi: ')] })
+        const char = makeChar(chat)
+        mocks.db.characters = [char]
+        const after = vi.fn((t: string) => t)
+        mocks.replacerafterRequest.add(after)
+        const truncated = OPENAI_JSON_HELLO.slice(0, 18)
+        const fullBytes = byteLen(OPENAI_JSON_HELLO)
+        expect(byteLen(truncated)).toBeLessThan(fullBytes)
+        let attempt = 0
+        const { claims } = setupServer({
+            streamHandlers: {
+                'job-cont': () => {
+                    attempt += 1
+                    const headers: Record<string, string> = {
+                        'content-type': 'application/json',
+                        'x-model-job-upstream-status': '200',
+                    }
+                    if (withContentLength) headers['content-length'] = String(fullBytes)
+                    const body = attempt === 1 ? sseStream(truncated) : sseStream(OPENAI_JSON_HELLO)
+                    return new Response(body, { status: 200, headers })
+                },
+            },
+        })
+        const record = makeJob({
+            id: 'job-cont',
+            generationId: 'gen-2',
+            isContinue: true,
+            streaming: false,
+            decoupledStreaming: false,
+            ...(withJobBytes ? { bytes: fullBytes } : {}),
+        }) as any
+
+        await expect(recovery.recoverTerminalJob(record)).rejects.toThrow('incomplete')
+        expect(chat.message).toHaveLength(1)
+        expect(chat.message[0].data).toBe('Hi: ')
+        expect(chat.message[0].generationInfo.continuation.applied).toBe(false)
+        expect(char.reloadKeys).toBe(0)
+        expect(after).not.toHaveBeenCalled()
+        expect(mocks.saveChatToServer).not.toHaveBeenCalled()
+        expect(claims()).toEqual([])
+
+        await recovery.recoverTerminalJob(record)
+        expect(chat.message).toHaveLength(1)
+        expect(chat.message[0].data).toBe('Hi: Hello')
+        expect(chat.message[0].generationInfo.continuation.applied).toBe(true)
+        expect(char.reloadKeys).toBe(1)
+        expect(mocks.saveChatToServer).toHaveBeenCalledTimes(1)
+        expect(claims()).toEqual(['/api/model-jobs/job-cont/claim'])
+    })
+
+    test('short body during recoverModelJobs schedules bounded retry and recovers on replay', async () => {
+        vi.useFakeTimers()
+        const { recovery } = await loadModules()
+        const chat = makeChat({ message: [makeContinuationMessage('Hi: ')] })
+        mocks.db.characters = [makeChar(chat)]
+        const fullBytes = byteLen(OPENAI_SSE)
+        let attempt = 0
+        const { claims } = setupServer({
+            unclaimed: [makeJob({
+                id: 'job-cont',
+                generationId: 'gen-2',
+                isContinue: true,
+                streaming: true,
+                decoupledStreaming: false,
+                bytes: fullBytes,
+            })],
+            active: [],
+            streamHandlers: {
+                'job-cont': () => {
+                    attempt += 1
+                    const body = attempt === 1 ? sseStream(OPENAI_SSE_FIRST_EVENT) : sseStream(OPENAI_SSE)
+                    return new Response(body, {
+                        status: 200,
+                        headers: { 'content-type': 'text/event-stream', 'x-model-job-upstream-status': '200' },
+                    })
+                },
+            },
+        })
+
+        await recovery.recoverModelJobs()
+        expect(chat.message[0].data).toBe('Hi: ')
+        expect(chat.message[0].generationInfo.continuation.applied).toBe(false)
+        expect(claims()).toEqual([])
+
+        await vi.advanceTimersByTimeAsync(3000)
+        expect(chat.message[0].data).toBe('Hi: Hello')
+        expect(chat.message[0].generationInfo.continuation.applied).toBe(true)
+        expect(claims()).toEqual(['/api/model-jobs/job-cont/claim'])
     })
 })

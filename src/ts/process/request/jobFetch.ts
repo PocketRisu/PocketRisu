@@ -92,6 +92,11 @@ export async function authHeader(): Promise<Record<string, string>> {
     return { 'risu-auth': await forageStorage.createAuth() }
 }
 
+/** True when a job records an expected byte count and fewer bytes arrived. */
+export function isShortJobBody(bytesRead: number, expectedBytes: unknown): boolean {
+    return typeof expectedBytes === 'number' && Number.isFinite(expectedBytes) && bytesRead < expectedBytes
+}
+
 export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
     return (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
         const url = typeof input === 'string' ? input : input.toString()
@@ -363,7 +368,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                     }
                     if (job?.status === 'done') {
                         const incomplete = skipRemaining > 0
-                            || (typeof job.bytes === 'number' && bytesDelivered < job.bytes)
+                            || isShortJobBody(bytesDelivered, job.bytes)
                         if (!incomplete) {
                             detach()
                             controller.close()
