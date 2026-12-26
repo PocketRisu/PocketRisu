@@ -102,7 +102,17 @@ const DB_BLOB_KEY = 'database/database.bin';
 const chunkThreshold = process.env.POCKETRISU_CHUNK_THRESHOLD
     ? Number(process.env.POCKETRISU_CHUNK_THRESHOLD)
     : undefined;
-const chunkStore = createChunkStore(db, { threshold: chunkThreshold });
+function parseChunkGcBatchSize(raw) {
+    if (raw == null || raw === '') return undefined;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 1) return undefined;
+    return Math.min(1024, Math.max(1, Math.floor(n)));
+}
+const chunkGcBatchSize = parseChunkGcBatchSize(process.env.POCKETRISU_CHUNK_GC_BATCH_SIZE);
+const chunkStore = createChunkStore(db, {
+    threshold: chunkThreshold,
+    gcChunkBatchSize: chunkGcBatchSize,
+});
 
 migrateFromSaveDir();
 
@@ -215,6 +225,15 @@ function gcChunks() {
     return chunkStore.gc();
 }
 
+// Incremental PK-cursor chunk GC for manual cleanup without VACUUM.
+function beginChunkGc() {
+    return chunkStore.beginChunkGc();
+}
+
+function gcChunkBatch(cursor, opts) {
+    return chunkStore.gcChunkBatch(cursor, opts);
+}
+
 // Bytes the next gc() would reclaim (true orphans + chunks held only by stale
 // manifests). Drives the Optimize button so self-healable leaks can be cleared.
 function reclaimableChunkBytes() {
@@ -250,6 +269,8 @@ module.exports = {
     clearEntities,
     checkpointWal,
     gcChunks,
+    beginChunkGc,
+    gcChunkBatch,
     reclaimableChunkBytes,
     isDbBlobChunked,
     snapshotFootprint,

@@ -46,12 +46,23 @@ function cdcSplit(buf) {
 // equals this 13-byte sentinel, so reads stay backward-compatible.
 const CHUNK_MARKER = Buffer.from('\x00RISUCHUNKED\x00', 'binary');
 const DEFAULT_THRESHOLD = 16 * 1024 * 1024; // values larger than this get chunked
+const DEFAULT_GC_MANIFEST_BATCH = 256;
+const DEFAULT_GC_CHUNK_BATCH = 128;
+
+function clampBatchSize(value, fallback) {
+    if (value == null) return fallback;
+    const n = Number(value);
+    if (!Number.isFinite(n) || n < 1) return fallback;
+    return Math.max(1, Math.floor(n));
+}
 
 // Bind chunk-aware get/put to a specific better-sqlite3 instance. db.cjs wires
 // the real DB; tests wire a :memory: DB. The kv table must already exist (it is
 // db.cjs's schema); this creates only the chunk/manifest tables.
 function createChunkStore(db, opts = {}) {
     const threshold = opts.threshold ?? DEFAULT_THRESHOLD;
+    const defaultManifestBatch = clampBatchSize(opts.gcManifestBatchSize, DEFAULT_GC_MANIFEST_BATCH);
+    const defaultChunkBatch = clampBatchSize(opts.gcChunkBatchSize, DEFAULT_GC_CHUNK_BATCH);
 
     db.exec(`
         CREATE TABLE IF NOT EXISTS chunks (
@@ -101,6 +112,38 @@ function createChunkStore(db, opts = {}) {
     // snapshot/backup) is the live set; anything else is unreachable. Recomputed
     // from manifest_chunks each run — stateless, self-healing, can't over-delete.
     const gcSweep = db.prepare('DELETE FROM chunks WHERE hash NOT IN (SELECT hash FROM manifest_chunks)');
+    // Bounded PK-cursor statements for incremental manual GC: each batch scans
+    // a fixed key window and commits in its own IMMEDIATE transaction so normal
+    // saves can interleave between batches without long write locks.
+    const selManifestBatch = db.prepare(
+        `SELECT manifest_key, seq FROM manifest_chunks
+         WHERE (manifest_key, seq) > (?, ?)
+         ORDER BY manifest_key, seq
+         LIMIT ?`,
+    );
+    const delStaleManifestBatch = db.prepare(
+        `DELETE FROM manifest_chunks
+         WHERE (manifest_key, seq) > (?, ?)
+           AND (manifest_key, seq) <= (?, ?)
+           AND NOT EXISTS (
+             SELECT 1 FROM kv
+             WHERE kv.key = manifest_chunks.manifest_key
+               AND LENGTH(kv.value) = ${CHUNK_MARKER.length}
+               AND kv.value = ?
+           )`,
+    );
+    const selChunkBatch = db.prepare(
+        `SELECT MAX(hash) AS lastHash, COUNT(*) AS scanned
+         FROM (SELECT hash FROM chunks WHERE hash > ? ORDER BY hash LIMIT ?)`,
+    );
+    const delOrphanChunkBatch = db.prepare(
+        `DELETE FROM chunks
+         WHERE hash > ? AND hash <= ?
+           AND NOT EXISTS (
+             SELECT 1 FROM manifest_chunks m WHERE m.hash = chunks.hash
+           )
+         RETURNING LENGTH(data) AS bytes`,
+    );
     // Bytes gc would reclaim right now: chunks referenced by no marker-backed
     // (live) manifest. Counts true orphans + chunks held only by stale manifests.
     // The kv check is correlated on key (PK lookup per manifest key, ~6 keys), NOT
@@ -190,6 +233,86 @@ function createChunkStore(db, opts = {}) {
         return gcSweep.run().changes;
     }
 
+    // PK-cursor initial state for bounded two-phase manual GC. Uses primary keys
+    // exclusively (never rowid) so progress stays valid even across VACUUM.
+    function beginChunkGc() {
+        return { phase: 'manifests', afterKey: '', afterSeq: -1, afterHash: '' };
+    }
+
+    const gcManifestBatchTx = db.transaction((cursor, limit) => {
+        const rows = selManifestBatch.all(cursor.afterKey, cursor.afterSeq, limit);
+        if (rows.length === 0) {
+            return {
+                cursor: { phase: 'chunks', afterKey: cursor.afterKey, afterSeq: cursor.afterSeq, afterHash: '' },
+                scanned: 0,
+                staleManifestRows: 0,
+                deleted: 0,
+                bytes: 0,
+            };
+        }
+        const last = rows[rows.length - 1];
+        const res = delStaleManifestBatch.run(
+            cursor.afterKey, cursor.afterSeq,
+            last.manifest_key, last.seq,
+            CHUNK_MARKER,
+        );
+        return {
+            cursor: { phase: 'manifests', afterKey: last.manifest_key, afterSeq: last.seq, afterHash: '' },
+            scanned: rows.length,
+            staleManifestRows: res.changes,
+            deleted: 0,
+            bytes: 0,
+        };
+    });
+
+    const gcChunkBatchTx = db.transaction((cursor, limit) => {
+        const win = selChunkBatch.get(cursor.afterHash, limit);
+        if (!win || !win.scanned) {
+            return {
+                cursor: { ...cursor, phase: 'done' },
+                scanned: 0,
+                staleManifestRows: 0,
+                deleted: 0,
+                bytes: 0,
+            };
+        }
+        const removed = delOrphanChunkBatch.all(cursor.afterHash, win.lastHash);
+        let bytes = 0;
+        for (let i = 0; i < removed.length; i++) bytes += removed[i].bytes;
+        return {
+            cursor: { ...cursor, afterHash: win.lastHash },
+            scanned: win.scanned,
+            staleManifestRows: 0,
+            deleted: removed.length,
+            bytes,
+        };
+    });
+
+    // Execute one bounded GC batch and return a new immutable cursor after commit.
+    function gcChunkBatch(cursor, batchOpts = {}) {
+        if (!cursor || typeof cursor !== 'object') {
+            throw new TypeError('Invalid chunk GC cursor');
+        }
+        if (cursor.phase === 'done') {
+            return {
+                cursor: { ...cursor },
+                scanned: 0,
+                staleManifestRows: 0,
+                deleted: 0,
+                bytes: 0,
+            };
+        }
+        if (cursor.phase === 'manifests') {
+            const limit = clampBatchSize(batchOpts.manifestBatchSize, defaultManifestBatch);
+            return gcManifestBatchTx.immediate(cursor, limit);
+        }
+        if (cursor.phase === 'chunks') {
+            const limit = clampBatchSize(batchOpts.chunkBatchSize, defaultChunkBatch);
+            return gcChunkBatchTx.immediate(cursor, limit);
+        }
+        throw new TypeError(`Unknown chunk GC phase: ${String(cursor.phase)}`);
+    }
+
     function reclaimableBytes() {
         return selReclaimable.get(CHUNK_MARKER).b;
     }
@@ -202,7 +325,10 @@ function createChunkStore(db, opts = {}) {
         return !!row && isChunked(row.value);
     }
 
-    return { putValue, getValue, sizeValue, snapshotCost, snapshotValue, dropValue, gc, reclaimableBytes, isChunkedKey };
+    return {
+        putValue, getValue, sizeValue, snapshotCost, snapshotValue, dropValue,
+        gc, beginChunkGc, gcChunkBatch, reclaimableBytes, isChunkedKey,
+    };
 }
 
-module.exports = { cdcSplit, createChunkStore, CHUNK_MARKER };
+module.exports = { cdcSplit, createChunkStore, CHUNK_MARKER, DEFAULT_GC_MANIFEST_BATCH, DEFAULT_GC_CHUNK_BATCH };

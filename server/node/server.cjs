@@ -26,7 +26,7 @@ const getVips = () => {
 }
 const { kvGet, kvSet, kvDel, kvList,
         kvDelPrefix, kvListWithSizes, kvSize, kvGetUpdatedAt, kvCopyValue, clearEntities, checkpointWal,
-        gcChunks, reclaimableChunkBytes, isDbBlobChunked, snapshotFootprint, db: sqliteDb } = require('./db.cjs');
+        gcChunks, beginChunkGc, gcChunkBatch, reclaimableChunkBytes, isDbBlobChunked, snapshotFootprint, db: sqliteDb } = require('./db.cjs');
 const {
     addLogBatch, queryLogs, clearLogs, countLogs,
     logger, installProcessHandlers, expressErrorMiddleware,
@@ -8702,9 +8702,20 @@ app.post('/api/db/assets/auto-sweep', async (req, res, next) => {
     } catch (err) { next(err); }
 });
 
+// Shared maintenance lock for /api/db/optimize and /api/db/chunks/purge-orphans.
+// Acquired synchronously before any await so the two never overlap.
+let dbMaintenance = null; // null | 'chunk-gc' | 'optimize'
+
 app.post('/api/db/optimize', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res, { changesData: false })) return;
+    if (dbMaintenance) {
+        return res.status(409).json({
+            error: 'Another database maintenance operation is running',
+            code: 'DB_MAINTENANCE_BUSY',
+        });
+    }
+    dbMaintenance = 'optimize';
     try {
         const saveDir = path.join(process.cwd(), 'save');
         const dbFilePath = path.join(saveDir, 'risuai.db');
@@ -8757,6 +8768,125 @@ app.post('/api/db/optimize', async (req, res, next) => {
         });
         res.json(result);
     } catch (err) { next(err); }
+    finally {
+        dbMaintenance = null;
+    }
+});
+
+// Manual batched orphan chunk cleanup decoupled from VACUUM. Each batch runs
+// inside its own short storage-queue slice with an explicit event-loop yield
+// between batches so normal saves and reads interleave cleanly.
+app.post('/api/db/chunks/purge-orphans', async (req, res) => {
+    if (!await checkAuth(req, res)) return;
+    if (!checkActiveSession(req, res, { changesData: false })) return;
+    if (dbMaintenance) {
+        return res.status(409).json({
+            error: 'Another database maintenance operation is running',
+            code: 'DB_MAINTENANCE_BUSY',
+        });
+    }
+    dbMaintenance = 'chunk-gc';
+
+    let aborted = false;
+    const onClose = () => {
+        if (!res.writableEnded) aborted = true;
+    };
+    res.on('close', onClose);
+
+    const t0 = Date.now();
+    let deleted = 0;
+    let bytes = 0;
+    let staleManifestRows = 0;
+    let scanned = 0;
+
+    try {
+        let cursor = await queueStorageOperation(() => beginChunkGc());
+        let blockedByImport = false;
+
+        while (cursor.phase !== 'done') {
+            if (aborted) break;
+            if (risuAccountImport.isBlocking()) {
+                blockedByImport = true;
+                break;
+            }
+            const batch = await queueStorageOperation(() => {
+                if (aborted) return { stopped: 'aborted' };
+                if (risuAccountImport.isBlocking()) return { stopped: 'import' };
+                return gcChunkBatch(cursor);
+            });
+            if (batch.stopped === 'aborted') break;
+            if (batch.stopped === 'import') {
+                blockedByImport = true;
+                break;
+            }
+            deleted += batch.deleted;
+            bytes += batch.bytes;
+            staleManifestRows += batch.staleManifestRows;
+            scanned += batch.scanned;
+            cursor = batch.cursor;
+
+            if (cursor.phase !== 'done') {
+                await new Promise((resolve) => setImmediate(resolve));
+            }
+        }
+
+        const elapsedMs = Date.now() - t0;
+
+        if (blockedByImport) {
+            if (!res.writableEnded && !res.headersSent) {
+                return res.status(423).json({
+                    error: 'A RisuAI account import is in progress',
+                    code: 'ACCOUNT_IMPORT_ACTIVE',
+                    partial: { deleted, bytes, staleManifestRows, elapsedMs },
+                });
+            }
+            return;
+        }
+
+        if (aborted || res.writableEnded) {
+            logger.info(`[ChunkGC] stopped early (client disconnected): deleted=${deleted}, bytes=${bytes}, staleManifestRows=${staleManifestRows}, scanned=${scanned}, elapsedMs=${elapsedMs}`);
+            return;
+        }
+
+        logger.info(`[ChunkGC] purged deleted=${deleted}, bytes=${bytes}, staleManifestRows=${staleManifestRows}, scanned=${scanned}, elapsedMs=${elapsedMs}`);
+        return res.json({
+            ok: true,
+            deleted,
+            bytes,
+            staleManifestRows,
+            elapsedMs,
+        });
+    } catch (err) {
+        const elapsedMs = Date.now() - t0;
+        const partial = { deleted, bytes, staleManifestRows, elapsedMs };
+        const code = typeof err?.code === 'string' ? err.code : '';
+        logger.error('[ChunkGC] failed:', err?.message || err);
+
+        if (aborted || res.writableEnded || res.headersSent) return;
+
+        if (code.startsWith('SQLITE_BUSY') || code.startsWith('SQLITE_LOCKED')) {
+            return res.status(503).json({
+                error: 'Database is busy; please try again shortly',
+                code: 'CHUNK_GC_BUSY',
+                partial,
+            });
+        }
+        if (code.startsWith('SQLITE_FULL')) {
+            return res.status(507).json({
+                error: 'Not enough disk space to continue chunk cleanup',
+                code: 'CHUNK_GC_DISK_FULL',
+                partial,
+            });
+        }
+        return res.status(500).json({
+            error: 'Chunk cleanup failed',
+            code: 'CHUNK_GC_FAILED',
+            partial,
+        });
+    } finally {
+        res.off('close', onClose);
+        dbMaintenance = null;
+    }
 });
 
 app.post('/api/db/wal-checkpoint', async (req, res, next) => {
