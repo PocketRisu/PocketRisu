@@ -234,3 +234,76 @@ describe('mergeServerDbWithTrackedLocalChanges — deactivated-character list', 
         expect(untouched.plugins).toEqual([{ name: 'server-plugin' }])
     })
 })
+
+describe('mergeServerDbWithTrackedLocalChanges — protection pins (nodeOnlyPinnedCharacterIds)', () => {
+    const stub = (chaId: string) => ({ chaId, name: chaId.toUpperCase(), archivedAt: 1 })
+
+    test('3-way merges concurrent local pin add and server pin removal/addition while preserving server order', () => {
+        const chars = [chr('a'), chr('b'), chr('c'), chr('d')]
+        const baseline = { characters: chars, nodeOnlyPinnedCharacterIds: ['a', 'b'] } as any
+        const server = { characters: chars, nodeOnlyPinnedCharacterIds: ['c', 'b'] } as any
+        const local = { characters: chars, nodeOnlyPinnedCharacterIds: ['a', 'b', 'd'] } as any
+
+        const { mergedDb } = mergeServerDbWithTrackedLocalChanges(
+            server, local, toSave() as any, clone, passChats, new Set(), baseline,
+        )
+        expect(mergedDb.nodeOnlyPinnedCharacterIds).toEqual(['c', 'b', 'd'])
+        expect(server.nodeOnlyPinnedCharacterIds).toEqual(['c', 'b'])
+        expect(local.nodeOnlyPinnedCharacterIds).toEqual(['a', 'b', 'd'])
+    })
+
+    test('3-way merges local pin removal with concurrent server pin addition', () => {
+        const chars = [chr('a'), chr('b'), chr('c')]
+        const baseline = { characters: chars, nodeOnlyPinnedCharacterIds: ['a', 'b'] } as any
+        const server = { characters: chars, nodeOnlyPinnedCharacterIds: ['a', 'b', 'c'] } as any
+        const local = { characters: chars, nodeOnlyPinnedCharacterIds: ['b'] } as any
+
+        const { mergedDb } = mergeServerDbWithTrackedLocalChanges(
+            server, local, toSave() as any, clone, passChats, new Set(), baseline,
+        )
+        expect(mergedDb.nodeOnlyPinnedCharacterIds).toEqual(['b', 'c'])
+    })
+
+    test('prunes pins for characters removed from merged active and archived sets while keeping archived pins', () => {
+        const baseline = {
+            characters: [chr('a'), chr('gone')],
+            nodeOnlyArchivedCharacters: [stub('arch')],
+            nodeOnlyPinnedCharacterIds: ['a', 'gone', 'arch'],
+        } as any
+        const server = {
+            characters: [chr('a')],
+            nodeOnlyArchivedCharacters: [stub('arch')],
+            nodeOnlyPinnedCharacterIds: ['a', 'gone', 'arch'],
+        } as any
+        const local = {
+            characters: [chr('a'), chr('gone')],
+            nodeOnlyArchivedCharacters: [stub('arch')],
+            nodeOnlyPinnedCharacterIds: ['a', 'gone', 'arch', 'missing-everywhere'],
+        } as any
+
+        const { mergedDb } = mergeServerDbWithTrackedLocalChanges(
+            server, local, toSave() as any, clone, passChats, new Set(), baseline,
+        )
+        expect(mergedDb.nodeOnlyPinnedCharacterIds).toEqual(['a', 'arch'])
+    })
+
+    test('unions server and local pins safely when baselineDb is absent and preserves server order', () => {
+        const chars = [chr('a'), chr('b'), chr('c')]
+        const server = { characters: chars, nodeOnlyPinnedCharacterIds: ['c', 'a'] } as any
+        const local = { characters: chars, nodeOnlyPinnedCharacterIds: ['a', 'b', 'deleted'] } as any
+
+        const { mergedDb } = mergeServerDbWithTrackedLocalChanges(
+            server, local, toSave() as any, clone, passChats, new Set(), null,
+        )
+        expect(mergedDb.nodeOnlyPinnedCharacterIds).toEqual(['c', 'a', 'b'])
+    })
+
+    test('leaves nodeOnlyPinnedCharacterIds undefined on legacy DBs that lack the field', () => {
+        const server = { characters: [chr('a')] } as any
+        const local = { characters: [chr('a')] } as any
+        const { mergedDb } = mergeServerDbWithTrackedLocalChanges(
+            server, local, toSave() as any, clone, passChats, new Set(), { characters: [chr('a')] } as any,
+        )
+        expect(mergedDb.nodeOnlyPinnedCharacterIds).toBeUndefined()
+    })
+})
