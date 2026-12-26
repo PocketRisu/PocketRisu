@@ -385,6 +385,29 @@ function runUpdater(root: string, options: {
   })
 }
 
+function isCaseInsensitiveDir(dir: string): boolean {
+  const token = `probe-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`
+  const probeLower = path.join(dir, '.case-probe-check')
+  const probeUpper = path.join(dir, '.CASE-PROBE-CHECK')
+  try {
+    fs.writeFileSync(probeLower, token, 'utf-8')
+    const lowerStat = fs.statSync(probeLower)
+    try {
+      const upperStat = fs.statSync(probeUpper)
+      const upperContent = fs.readFileSync(probeUpper, 'utf-8')
+      const zeroIno = typeof lowerStat.ino === 'bigint' ? 0n : 0
+      return upperContent === token
+        && lowerStat.ino !== zeroIno
+        && lowerStat.dev === upperStat.dev
+        && lowerStat.ino === upperStat.ino
+    } catch {
+      return false
+    }
+  } finally {
+    try { fs.unlinkSync(probeLower) } catch { /* noop */ }
+  }
+}
+
 function tryCreateFileSymlink(target: string, linkPath: string): boolean {
   try {
     fs.symlinkSync(target, linkPath, 'file')
@@ -1085,9 +1108,15 @@ describe('scripts/updater.cjs recovery and finalization', () => {
     }
   })
 
-  test('unmarked backup is preserved for case-mismatch symlink pointing inside .update-tmp/backup', () => {
-    const platform = process.platform === 'win32' ? 'win32' : 'linux'
+  test('unmarked backup is preserved for case-mismatch symlink pointing inside .update-tmp/backup (case-insensitive FS)', (ctx) => {
+    const platform: NodeJS.Platform = process.platform
     const root = makeTempDir('risu-updater-symlink-case-')
+    if (!isCaseInsensitiveDir(root)) {
+      // Case-sensitive filesystems (e.g. Linux ext4 / APFS-CS) treat .UPDATE-TMP
+      // as a distinct path from .update-tmp; covered by the sibling test below.
+      ctx.skip()
+      return
+    }
     createFakeInstall(root, { platform, version: 'v1.0.0', withBin: false, withServer: true, withCert: true })
     const nodeRel = getBundledNodeRelPath(platform)
     const liveNode = path.join(root, nodeRel)
@@ -1098,7 +1127,6 @@ describe('scripts/updater.cjs recovery and finalization', () => {
 
     // Case-mismatch relative symlink: bin/node(.exe) -> ../.UPDATE-TMP/backup/bin/node(.exe)
     // On Windows without Developer Mode, file symlinks return EPERM; fall back to preload simulation.
-    // On macOS/Linux case-sensitive filesystems this still catches the path case-insensitively on win32/darwin.
     const upperTarget = path.join('..', '.UPDATE-TMP', 'backup', nodeRel)
     const usedReal = tryCreateFileSymlink(upperTarget, liveNode)
     const res = runUpdater(root, {
@@ -1115,6 +1143,167 @@ describe('scripts/updater.cjs recovery and finalization', () => {
     if (usedReal) {
       expect(fs.readFileSync(liveNode, 'utf-8')).toBe(backupContent)
     }
+  })
+
+  test('case-sensitive filesystem does not falsely treat distinct-case .UPDATE-TMP sibling as .update-tmp', (ctx) => {
+    const root = makeTempDir('risu-updater-symlink-case-sensitive-')
+    if (isCaseInsensitiveDir(root)) {
+      ctx.skip()
+      return
+    }
+    const platform: NodeJS.Platform = process.platform
+    createFakeInstall(root, { platform, version: 'v1.0.0', withBin: false, withServer: true, withCert: true })
+    const nodeRel = getBundledNodeRelPath(platform)
+    const liveNode = path.join(root, nodeRel)
+    const backupDir = path.join(root, '.update-tmp', 'backup')
+    const backupNode = path.join(backupDir, nodeRel)
+    const distinctDir = path.join(root, '.UPDATE-TMP', 'bin')
+    const distinctNode = path.join(distinctDir, path.basename(nodeRel))
+    const distinctContent = makeHealthyNodeContent('distinct-case-live-node')
+    writeExecutableFile(backupNode, makeHealthyNodeContent('stale-backup-node'))
+    writeExecutableFile(distinctNode, distinctContent)
+
+    const upperTarget = path.join('..', '.UPDATE-TMP', 'bin', path.basename(nodeRel))
+    fs.symlinkSync(upperTarget, liveNode, 'file')
+    const res = runUpdater(root, {
+      platform,
+      failDownload: true,
+      downloadStatus: 503,
+      mockNodeProbe: false,
+    })
+    expect(res.status).not.toBe(0)
+    expect(fs.existsSync(backupDir)).toBe(false)
+    expect(fs.readFileSync(distinctNode, 'utf-8')).toBe(distinctContent)
+    expect(fs.readFileSync(liveNode, 'utf-8')).toBe(distinctContent)
+  })
+
+  test('partial unmarked backup without backup/bin/node still preserves .update-tmp when live bin crosses it', () => {
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir'
+    const root = makeTempDir('risu-updater-partial-relay-')
+    createFakeInstall(root, { platform: process.platform, version: 'v1.0.0', withBin: false, withServer: true, withCert: true })
+    fs.rmSync(path.join(root, 'bin'), { recursive: true, force: true })
+
+    const tmpDir = path.join(root, '.update-tmp')
+    const backupDir = path.join(tmpDir, 'backup')
+    const nodeRel = getBundledNodeRelPath(process.platform)
+    const nodeName = path.basename(nodeRel)
+    const independentDir = path.join(root, 'independent')
+    const independentNode = path.join(independentDir, nodeName)
+
+    // Partial backup: ONLY dist/index.html is in backupDir (no backupDir/bin/node).
+    writeFile(path.join(backupDir, 'dist', 'index.html'), '<html>v1</html>')
+    if (process.platform === 'win32') {
+      linkOrCopyRealNode(independentNode)
+    } else {
+      writeExecutableFile(independentNode, makeHealthyNodeContent('independent-node'))
+    }
+
+    // Chain: bin -> relay -> .update-tmp/outside -> independent
+    const outsideHop = path.join(tmpDir, 'outside')
+    const relayDir = path.join(root, 'relay')
+    const liveBin = path.join(root, 'bin')
+    fs.symlinkSync(independentDir, outsideHop, linkType)
+    fs.symlinkSync(outsideHop, relayDir, linkType)
+    fs.symlinkSync(relayDir, liveBin, linkType)
+
+    const liveNode = path.join(root, nodeRel)
+    const res = runUpdater(root, {
+      platform: process.platform,
+      failDownload: true,
+      downloadStatus: 503,
+      mockNodeProbe: false,
+    })
+    expect(res.status).not.toBe(0)
+    expect(res.stderr).toContain(backupDir)
+    expect(res.stderr).toContain('resolves inside')
+    expect(fs.existsSync(tmpDir)).toBe(true)
+    expect(fs.existsSync(outsideHop)).toBe(true)
+    expect(execFileSync(liveNode, ['--version'], { encoding: 'utf-8', windowsHide: true }).trim()).toMatch(/^v\d+\.\d+\.\d+/)
+  })
+
+  test('pre-download .update-tmp without backup dir is preserved when live bin traverses it', () => {
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir'
+    const root = makeTempDir('risu-updater-nobackup-relay-')
+    createFakeInstall(root, { platform: process.platform, version: 'v1.0.0', withBin: false, withServer: true, withCert: true })
+    fs.rmSync(path.join(root, 'bin'), { recursive: true, force: true })
+
+    const tmpDir = path.join(root, '.update-tmp')
+    const nodeRel = getBundledNodeRelPath(process.platform)
+    const nodeName = path.basename(nodeRel)
+    const independentDir = path.join(root, 'independent')
+    const independentNode = path.join(independentDir, nodeName)
+    if (process.platform === 'win32') {
+      linkOrCopyRealNode(independentNode)
+    } else {
+      writeExecutableFile(independentNode, makeHealthyNodeContent('independent-node'))
+    }
+
+    // No backup/ subdirectory exists in .update-tmp at all.
+    const outsideHop = path.join(tmpDir, 'outside')
+    fs.mkdirSync(tmpDir, { recursive: true })
+    fs.symlinkSync(independentDir, outsideHop, linkType)
+    fs.symlinkSync(outsideHop, path.join(root, 'bin'), linkType)
+
+    const liveNode = path.join(root, nodeRel)
+    const res = runUpdater(root, {
+      platform: process.platform,
+      failDownload: true,
+      downloadStatus: 503,
+      mockNodeProbe: false,
+    })
+    expect(res.status).not.toBe(0)
+    expect(res.stderr).toContain(tmpDir)
+    expect(res.stderr).toContain('resolves inside')
+    expect(fs.existsSync(tmpDir)).toBe(true)
+    expect(fs.existsSync(outsideHop)).toBe(true)
+    expect(execFileSync(liveNode, ['--version'], { encoding: 'utf-8', windowsHide: true }).trim()).toMatch(/^v\d+\.\d+\.\d+/)
+  })
+
+  test('non-cyclic symlink chain exceeding MAX_SYMLINK_HOPS fails closed and preserves backup', () => {
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir'
+    const root = makeTempDir('risu-updater-symlink-hops-')
+    createFakeInstall(root, { platform: process.platform, version: 'v1.0.0', withBin: false, withServer: true, withCert: true })
+    fs.rmSync(path.join(root, 'bin'), { recursive: true, force: true })
+
+    const backupDir = path.join(root, '.update-tmp', 'backup')
+    const nodeRel = getBundledNodeRelPath(process.platform)
+    const nodeName = path.basename(nodeRel)
+    const backupNode = path.join(backupDir, nodeRel)
+    const independentDir = path.join(root, 'independent')
+    const independentNode = path.join(independentDir, nodeName)
+    if (process.platform === 'win32') {
+      linkOrCopyRealNode(backupNode)
+      linkOrCopyRealNode(independentNode)
+    } else {
+      writeExecutableFile(backupNode, makeHealthyNodeContent('hops-backup-node'))
+      writeExecutableFile(independentNode, makeHealthyNodeContent('independent-node'))
+    }
+
+    // Build a valid non-cyclic 42-hop chain (> MAX_SYMLINK_HOPS = 40):
+    // bin -> hop-41 -> hop-40 -> ... -> hop-0 -> independent
+    // Note: on Linux/macOS where OS SYMLOOP_MAX is 40, realpathSync fails with ELOOP
+    // at 40 hops, while symlinkChainTouchesDir's step-by-step lstat/readlink walk
+    // trips MAX_SYMLINK_HOPS at hop 41 regardless (and NTFS allows up to 63 hops).
+    const hopsDir = path.join(root, 'hops')
+    fs.mkdirSync(hopsDir, { recursive: true })
+    let prevTarget = independentDir
+    for (let i = 0; i < 42; i += 1) {
+      const hopPath = path.join(hopsDir, `hop-${i}`)
+      fs.symlinkSync(prevTarget, hopPath, linkType)
+      prevTarget = hopPath
+    }
+    fs.symlinkSync(prevTarget, path.join(root, 'bin'), linkType)
+
+    const res = runUpdater(root, {
+      platform: process.platform,
+      failDownload: true,
+      downloadStatus: 503,
+      mockNodeProbe: false,
+    })
+    expect(res.status).not.toBe(0)
+    expect(res.stderr).toContain(backupDir)
+    expect(fs.existsSync(backupNode)).toBe(true)
+    expect(fs.existsSync(independentNode)).toBe(true)
   })
 
   test('intermediate directory symlink chain crossing .update-tmp preserves .update-tmp and keeps live Node working', () => {

@@ -123,8 +123,26 @@ custom_backup_keep_entry() {
         const realpath = typeof fs.realpathSync.native === "function"
             ? fs.realpathSync.native
             : fs.realpathSync;
-        const isCaseInsensitive = process.platform === "win32" || process.platform === "darwin";
         const MANAGED = new Set(["server", "dist", "scripts", "bin", "node_modules", ".update-tmp"]);
+
+        function detectCaseInsensitive(markerPath) {
+            try {
+                const dir = path.dirname(markerPath);
+                const base = path.basename(markerPath);
+                const parent = path.dirname(dir);
+                const dirBase = path.basename(dir);
+                const altDir = dirBase === dirBase.toUpperCase() ? dirBase.toLowerCase() : dirBase.toUpperCase();
+                const altBase = base === base.toUpperCase() ? base.toLowerCase() : base.toUpperCase();
+                const altPath = path.join(parent, altDir, altBase);
+                if (altPath === markerPath) return false;
+                const a = fs.statSync(markerPath);
+                const b = fs.statSync(altPath);
+                const zeroIno = typeof a.ino === "bigint" ? 0n : 0;
+                return a.ino !== zeroIno && a.dev === b.dev && a.ino === b.ino;
+            } catch {
+                return false;
+            }
+        }
 
         function fail(msg) {
             process.stderr.write(msg + "\n");
@@ -191,6 +209,7 @@ custom_backup_keep_entry() {
             fail("custom backup path is not absolute: " + raw);
         }
 
+        const isCaseInsensitive = process.platform === "win32" || process.platform === "darwin" || detectCaseInsensitive(markerPath);
         const resolvedBase = resolvePhysical(baseInput);
         const resolvedBackup = resolvePhysical(raw);
 
@@ -209,13 +228,14 @@ custom_backup_keep_entry() {
             fail("could not safely determine relative custom backup path for: " + raw);
         }
         const top = rel.split(/[\\/]/)[0];
-        if (!top || top === "." || top === "..") {
+        if (!top || top === "." || top === ".." || /[\r\n]/.test(top)) {
             fail("could not safely determine top-level custom backup directory for: " + raw);
         }
-        if (MANAGED.has(top)) {
+        const cmpTop = isCaseInsensitive ? top.toLowerCase() : top;
+        if (MANAGED.has(cmpTop)) {
             fail("custom backup path is inside managed app directory \"" + top + "\": " + raw);
         }
-        if (top === "save" || top === "backups") {
+        if (cmpTop === "save" || cmpTop === "backups") {
             process.exit(0);
         }
         process.stdout.write(top);

@@ -326,7 +326,7 @@ function symlinkChainTouchesDir(startPath, protectedDirs) {
         if (!dirPath) continue;
         let exists;
         try {
-            exists = fs.existsSync(dirPath);
+            exists = fs.existsSync(dirPath) || Boolean(getLstatOrNull(dirPath));
         } catch {
             return true;
         }
@@ -493,15 +493,77 @@ function restoreBackupIntoRoot(backupDir, overwrite = true) {
     return { ok: failed.length === 0, failed };
 }
 
+function listEntriesRecursiveSafe(dir, baseDir = dir, files = []) {
+    if (!fs.existsSync(dir)) return files;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const fullPath = path.join(dir, entry.name);
+        if (entry.isSymbolicLink()) {
+            files.push(path.relative(baseDir, fullPath));
+            continue;
+        }
+        if (entry.isDirectory()) {
+            listEntriesRecursiveSafe(fullPath, baseDir, files);
+            continue;
+        }
+        files.push(path.relative(baseDir, fullPath));
+    }
+    files.sort();
+    return files;
+}
+
+function findLiveDependenciesInDir(cleanupDir, protectedDirs = [cleanupDir]) {
+    const issues = [];
+    const seen = new Set();
+    const checkPath = (relPath) => {
+        if (seen.has(relPath)) return;
+        const livePath = path.join(ROOT, relPath);
+        if (!getLstatOrNull(livePath)) return;
+        if (resolvesInsideDir(livePath, protectedDirs)) {
+            seen.add(relPath);
+            issues.push(`${relPath} (resolves inside or depends on ${cleanupDir})`);
+        }
+    };
+    for (const entry of getRequiredEntries()) {
+        checkPath(entry);
+    }
+    checkPath('bin');
+    for (const relPath of getRequiredFiles()) {
+        checkPath(relPath);
+    }
+    const sslRelRoot = path.join('server', 'node', 'ssl', 'certificate');
+    checkPath(sslRelRoot);
+    if (!seen.has(sslRelRoot)) {
+        for (const relFile of listEntriesRecursiveSafe(path.join(ROOT, sslRelRoot))) {
+            checkPath(path.join(sslRelRoot, relFile));
+        }
+    }
+    return issues;
+}
+
 function findMissingLiveFiles(backupDir, cleanupDir = backupDir) {
     const missing = [];
+    const seenUnsafe = new Set();
     const protectedDirs = cleanupDir === backupDir ? [backupDir] : [backupDir, cleanupDir];
+    const checkUnsafe = (relPath, livePath) => {
+        if (seenUnsafe.has(relPath)) return false;
+        if (!getLstatOrNull(livePath)) return false;
+        if (resolvesInsideDir(livePath, protectedDirs)) {
+            seenUnsafe.add(relPath);
+            missing.push(`${relPath} (resolves inside or depends on ${cleanupDir})`);
+            return true;
+        }
+        return false;
+    };
     const checkEntry = (relPath, existsFn = fs.existsSync, checkRunnable = false) => {
-        if (!existsFn(path.join(backupDir, relPath))) return;
         const livePath = path.join(ROOT, relPath);
+        if (!existsFn(path.join(backupDir, relPath))) {
+            checkUnsafe(relPath, livePath);
+            return;
+        }
         if (!existsFn(livePath)) {
             missing.push(relPath);
         } else if (resolvesInsideDir(livePath, protectedDirs)) {
+            seenUnsafe.add(relPath);
             missing.push(`${relPath} (resolves inside or depends on ${cleanupDir})`);
         } else if (checkRunnable) {
             const check = checkNodeRunnable(livePath);
@@ -514,18 +576,27 @@ function findMissingLiveFiles(backupDir, cleanupDir = backupDir) {
     for (const entry of getRequiredEntries()) {
         checkEntry(entry);
     }
+    checkUnsafe('bin', path.join(ROOT, 'bin'));
     for (const relPath of getRequiredFiles()) {
         checkEntry(relPath, isRegularFile, relPath === nodeRelPath);
     }
-    const backupSslDir = path.join(backupDir, 'server', 'node', 'ssl', 'certificate');
-    const liveSslDir = path.join(ROOT, 'server', 'node', 'ssl', 'certificate');
+    const sslRelRoot = path.join('server', 'node', 'ssl', 'certificate');
+    const backupSslDir = path.join(backupDir, sslRelRoot);
+    const liveSslDir = path.join(ROOT, sslRelRoot);
+    checkUnsafe(sslRelRoot, liveSslDir);
     for (const relFile of listFilesRecursive(backupSslDir)) {
         const liveCert = path.join(liveSslDir, relFile);
-        const relCert = path.join('server', 'node', 'ssl', 'certificate', relFile);
+        const relCert = path.join(sslRelRoot, relFile);
         if (!isRegularFile(liveCert)) {
             missing.push(relCert);
         } else if (resolvesInsideDir(liveCert, protectedDirs)) {
+            seenUnsafe.add(relCert);
             missing.push(`${relCert} (resolves inside or depends on ${cleanupDir})`);
+        }
+    }
+    if (!seenUnsafe.has(sslRelRoot)) {
+        for (const relFile of listEntriesRecursiveSafe(liveSslDir)) {
+            checkUnsafe(path.join(sslRelRoot, relFile), path.join(liveSslDir, relFile));
         }
     }
     return missing;
@@ -597,11 +668,12 @@ async function main() {
     const inProgressMarker = path.join(tmpDir, 'in-progress');
     if (fs.existsSync(tmpDir)) {
         const prevBackup = path.join(tmpDir, 'backup');
+        const hasPrevBackup = fs.existsSync(prevBackup);
         // Mirror server.cjs: only restore when the in-progress marker is still
         // present, because a leftover locked backup/PocketRisu.exe can survive
         // cleanup after a successful Windows update. Without a marker, preserve
         // the backup whenever required live files or backup certs are missing.
-        if (fs.existsSync(prevBackup)) {
+        if (hasPrevBackup) {
             if (fs.existsSync(inProgressMarker)) {
                 log('Restoring files from previous interrupted update...');
                 const restoreResult = restoreBackupIntoRoot(prevBackup, true);
@@ -620,6 +692,17 @@ async function main() {
                     error(`Previous update backup has no in-progress marker, but required live files are missing or unsafe (${missing.join(', ')}). Backup preserved at: ${prevBackup}`);
                 }
             }
+        }
+        // Always check live-path symlink dependencies on .update-tmp before removing it,
+        // even when backup/ is absent, partial, or just finished restoring.
+        let deps = [];
+        try {
+            deps = findLiveDependenciesInDir(tmpDir, hasPrevBackup ? [prevBackup, tmpDir] : [tmpDir]);
+        } catch (err) {
+            error(`Could not inspect previous update temp directory (${err.message}). Preserved at: ${hasPrevBackup ? prevBackup : tmpDir}`);
+        }
+        if (deps.length > 0) {
+            error(`Previous update temp directory is still referenced by live files or could not be verified (${deps.join(', ')}). Preserved at: ${hasPrevBackup ? prevBackup : tmpDir}`);
         }
         try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* locked leftovers tolerated */ }
     }
