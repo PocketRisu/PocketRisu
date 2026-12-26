@@ -49,6 +49,11 @@ export class AutoStorage{
         return this.realStorage.getSessionId()
     }
 
+    async authFetch(input: RequestInfo | URL, init: RequestInit = {}, retry = true, transientRetry = true): Promise<Response> {
+        await this.Init()
+        return this.realStorage.authFetch(input, init, retry, transientRetry)
+    }
+
     async downloadBackupExport(opts?: ExportBackupOptions) {
         await this.Init()
         return this.realStorage.downloadBackupExport(opts)

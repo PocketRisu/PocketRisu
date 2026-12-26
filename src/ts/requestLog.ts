@@ -381,10 +381,11 @@ export async function fetchRequestLogStats(): Promise<RequestLogStorageStats | n
 /** Clears stored request bodies. Usage statistics are kept unless `withUsage`. */
 export async function clearRequestLogs(withUsage = false): Promise<boolean> {
     try {
-        const res = await fetch(`/api/request-logs${withUsage ? '?usage=1' : ''}`, {
-            method: 'DELETE',
-            headers: await authHeaders(),
-        })
+        const { forageStorage } = await import('./globalApi.svelte')
+        const url = `/api/request-logs${withUsage ? '?usage=1' : ''}`
+        const res = typeof forageStorage.authFetch === 'function'
+            ? await forageStorage.authFetch(url, { method: 'DELETE' }, true, false)
+            : await fetch(url, { method: 'DELETE', headers: await authHeaders() })
         return res.ok
     } catch {
         return false

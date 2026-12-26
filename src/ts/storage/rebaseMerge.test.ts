@@ -219,4 +219,18 @@ describe('mergeServerDbWithTrackedLocalChanges — deactivated-character list', 
         expect(mergedDb.nodeOnlyArchivedCharacters.map((s: any) => s.chaId)).toEqual(['p', 'q'])
         expect(server.nodeOnlyArchivedCharacters).toHaveLength(2)
     })
+
+    test('preserves local plugins edits when toSave.plugins is true', () => {
+        const server = { characters: [], plugins: [{ name: 'server-plugin' }] } as any
+        const local = { characters: [], plugins: [{ name: 'server-plugin' }, { name: 'local-plugin' }] } as any
+        const { mergedDb: kept } = mergeServerDbWithTrackedLocalChanges(
+            server, local, { ...toSave(), plugins: true } as any, clone, passChats,
+        )
+        expect(kept.plugins).toEqual([{ name: 'server-plugin' }, { name: 'local-plugin' }])
+
+        const { mergedDb: untouched } = mergeServerDbWithTrackedLocalChanges(
+            server, local, toSave() as any, clone, passChats,
+        )
+        expect(untouched.plugins).toEqual([{ name: 'server-plugin' }])
+    })
 })

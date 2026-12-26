@@ -1203,7 +1203,12 @@ export async function saveDb() {
         // their own.
         const mergeLatest = () => {
             const generating = generatingCharacters(db)
-            toSave = withTrackedCharacters(toSave, [...generating.keys(), ...changeTracker.character])
+            toSave = withTrackedCharacters({
+                ...toSave,
+                botPreset: toSave.botPreset || changeTracker.botPreset,
+                modules: toSave.modules || changeTracker.modules,
+                plugins: toSave.plugins || changeTracker.plugins,
+            }, [...generating.keys(), ...changeTracker.character])
             const merged = mergeServerDbWithTrackedLocalChanges(
                 latestDb, db, toSave, safeStructuredClone, convertStubsToPlaceholders, syncedArchivedIds, syncedBaselineDb, normalizeJSON,
                 changeTracker.chat,
@@ -1560,6 +1565,11 @@ export async function saveDb() {
                 timing.patchRequestMs = lap()
                 timing.server = patchResult.serverTimings
                 saved = patchResult.success
+                if (!saved && gotChannel) {
+                    // Server returned 423 and handed off this tab while patching:
+                    // skip the full-write fallback so the handoff modal opens promptly.
+                    return 'noop'
+                }
                 if (saved) {
                     // No full encode on a patch save: estimate the full-write
                     // payload from the patcher's per-entry JSON instead.
@@ -1758,7 +1768,7 @@ export async function saveDb() {
                     }
                 } else if (result === 'noop' && hasTrackedChanges(toSave)) {
                     requeueTrackedChanges(toSave)
-                    changed = true
+                    if (!gotChannel) changed = true
                 }
             } catch (error) {
                 recordSample('error')
@@ -1769,13 +1779,16 @@ export async function saveDb() {
                 lastAttemptTimedOut = isRequestTimeout(error)
                 requeueTrackedChanges(toSave)
                 if (error instanceof SaveRejectedError) {
-                    // Deterministic rejection: the generic backoff below would
-                    // only repeat the download/replay cycle (up to 30 full
-                    // downloads before this alert used to appear). Surface it
-                    // now; the changes stay queued for the next edit.
+                    // Deterministic rejection: stop retrying immediately until
+                    // the next user edit, while keeping edits made during the
+                    // rejected attempt queued to save.
                     console.error(error)
                     alertError(error)
                     savetrys = 0
+                    changed = !gotChannel && editSeq > editSeqAtStart
+                    return
+                }
+                if (gotChannel) {
                     return
                 }
                 savetrys += 1
