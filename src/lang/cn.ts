@@ -529,6 +529,7 @@ export const languageChinese = {
     "activationKeys": "关键词",
     "activationKeysInfo": "使用逗号分隔",
     "prompt": "提示词",
+    "loreBookScanGreeting": "在第一条消息中搜索世界书关键词",
     "loreBookDepth": "世界书搜索深度",
     "loreBookToken": "世界书最大 Token 数",
     "removeCharacter": "删除角色",

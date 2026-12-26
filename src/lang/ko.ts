@@ -637,6 +637,7 @@ export const languageKorean = {
   activationKeys: "활성화 키",
   activationKeysInfo: '","로 나눠주세요',
   prompt: "프롬프트",
+  loreBookScanGreeting: "첫 메시지에서도 로어북 키 검색",
   loreBookDepth: "로어북 검색 깊이",
   loreBookToken: "로어북 최대 토큰",
   chatLoadInitialPages: "채팅 초기 로딩 개수",

@@ -1038,6 +1038,7 @@ function convertCharbook(arg:{
             scanDepth:charbook.scan_depth,
             recursiveScanning: charbook.recursive_scanning,
             fullWordMatching: charbook?.extensions?.risu_fullWordMatching ?? false,
+            nodeOnlyScanGreeting: charbook.extensions?.nodeOnlyScanGreeting === true,
         }
     }
 
@@ -1134,6 +1135,16 @@ function convertCharbook(arg:{
 
 
 
+// Export current settings without modifying the live card or reviving a
+// previously imported option that the user has since switched off.
+function loreBookExtensions(char: character) {
+    return {
+        ...char.loreExt,
+        risu_fullWordMatching: char.loreSettings?.fullWordMatching ?? false,
+        nodeOnlyScanGreeting: char.loreSettings?.nodeOnlyScanGreeting === true || undefined,
+    }
+}
+
 function createBaseV2(char:character) {
     
     let charBook:charBookEntry[] = []
@@ -1167,9 +1178,6 @@ function createBaseV2(char:character) {
             folder: lore.folder,
         })
     }
-    char.loreExt ??= {}
-
-    char.loreExt.risu_fullWordMatching = char.loreSettings?.fullWordMatching ?? false
 
     const card:CharacterCardV2Risu = {
         spec: "chara_card_v2",
@@ -1189,7 +1197,7 @@ function createBaseV2(char:character) {
                 scan_depth: char.loreSettings?.scanDepth,
                 token_budget: char.loreSettings?.tokenBudget,
                 recursive_scanning: char.loreSettings?.recursiveScanning,
-                extensions: char.loreExt ?? {},
+                extensions: loreBookExtensions(char),
                 entries: charBook
             },
             tags: char.tags ?? [],
@@ -1582,9 +1590,6 @@ export function createBaseV3(char:character){
             folder: lore.folder,
         })
     }
-    char.loreExt ??= {}
-
-    char.loreExt.risu_fullWordMatching = char.loreSettings?.fullWordMatching ?? false
 
     const card:CharacterCardV3 = {
         spec: "chara_card_v3",
@@ -1604,7 +1609,7 @@ export function createBaseV3(char:character){
                 scan_depth: char.loreSettings?.scanDepth,
                 token_budget: char.loreSettings?.tokenBudget,
                 recursive_scanning: char.loreSettings?.recursiveScanning,
-                extensions: char.loreExt ?? {},
+                extensions: loreBookExtensions(char),
                 entries: charBook
             },
             tags: char.tags ?? [],

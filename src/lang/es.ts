@@ -529,6 +529,7 @@ export const languageSpanish = {
     "activationKeys": "Claves de Activación",
     "activationKeysInfo": "Separado por comas",
     "prompt": "Prompt",
+    "loreBookScanGreeting": "Buscar claves del libro de lore en el primer mensaje",
     "loreBookDepth": "Profundidad de Búsqueda del Libro de Lore",
     "loreBookToken": "Máximo de Tokens del Libro de Lore",
     "removeCharacter": "Eliminar Personaje",

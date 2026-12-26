@@ -7,6 +7,7 @@
  */
 
 export const helpKo = {
+        "loreBookScanGreeting": "현재 채팅에서 선택한 첫 메시지를 가장 오래된 한 건으로 셉니다. 검색 깊이가 5라면 일반 메시지가 4개일 때까지 포함합니다. 비활성화했거나 이전 메시지와 함께 제외한 첫 메시지는 검색하지 않습니다.",
         "model": "채팅의 메인 LLM 모델입니다. 모든 응답 생성에 사용됩니다.\n\n현재 메인 모델이 OpenAI/Claude/Gemini/오픈소스인지에 따라 아래 표시되는 API 키, URL, 파라미터 영역이 바뀝니다.",
         "submodel": "보조 모델은 메인 응답이 아닌 부가 작업(감정 이미지 분석, 자동 응답 제안, 번역, 요약 등)에 사용됩니다. 메인 모델보다 가볍고 저렴한 모델을 선택하면 비용 절감이 큽니다.",
         "oaiapikey": "OpenAI용 API 키입니다. https://platform.openai.com/account/api-keys에서 구하실 수 있습니다.",

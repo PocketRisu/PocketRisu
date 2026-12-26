@@ -529,6 +529,7 @@ export const languageVietnamese = {
     "activationKeys": "Phím kích hoạt",
     "activationKeysInfo": "Được phân tách bằng dấu phẩy",
     "prompt": "Lời nhắc",
+    "loreBookScanGreeting": "Tìm từ khóa Lorebook trong tin nhắn đầu tiên",
     "loreBookDepth": "Độ sâu tìm kiếm Lorebook",
     "loreBookToken": "Token tối đa của Lorebook",
     "removeCharacter": "Xóa ký tự",

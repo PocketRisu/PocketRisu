@@ -1945,6 +1945,7 @@ export interface loreSettings{
     scanDepth:number
     recursiveScanning: boolean
     fullWordMatching?: boolean
+    nodeOnlyScanGreeting?: boolean
 }
 
 

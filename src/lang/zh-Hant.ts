@@ -556,6 +556,7 @@ export const languageChineseTraditional = {
     "activationKeys": "啟用關鍵字",
     "activationKeysInfo": "以逗號分隔",
     "prompt": "提示詞",
+    "loreBookScanGreeting": "在第一則訊息中搜尋 Lorebook 關鍵字",
     "loreBookDepth": "Lorebook 搜尋深度",
     "loreBookToken": "Lorebook 最大 Token",
     "chatLoadInitialPages": "初始對話載入數量",

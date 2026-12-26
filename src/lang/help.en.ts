@@ -11,6 +11,7 @@
  */
 
 export const helpEn = {
+        loreBookScanGreeting: "Counts this chat’s selected greeting as the oldest message within the search depth. A depth of 5 includes it until there are 5 other messages. Disabled or excluded greetings are skipped.",
         model: "Model option is a main model used in chat.",
         submodel: "Auxiliary Model is a model that used in analyzing emotion images and auto suggestions and etc. gpt3.5 is recommended.",
         oaiapikey: "API key for OpenAI. you can get it in https://platform.openai.com/account/api-keys",

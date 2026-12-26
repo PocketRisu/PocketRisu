@@ -529,6 +529,7 @@ export const languageGerman = {
     "activationKeys": "Aktivierungsschlüssel",
     "activationKeysInfo": "Kommagetrennt",
     "prompt": "Anweisung",
+    "loreBookScanGreeting": "Erste Nachricht nach Lorebuch-Schlüsselwörtern durchsuchen",
     "loreBookDepth": "Lorebuch-Suchtiefe",
     "loreBookToken": "Lorebuch maximal Tokens",
     "removeCharacter": "Charakter entfernen",

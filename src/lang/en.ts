@@ -563,6 +563,7 @@ export const languageEnglish = {
     activationKeys: "Activation keys",
     activationKeysInfo: "Comma seperated",
     prompt: "Prompt",
+    loreBookScanGreeting: "Scan the first message for lorebook keys",
     loreBookDepth: "Lorebook Search Depth",
     loreBookToken: "Lorebook Max Tokens",
     chatLoadInitialPages: "Initial Chat Load Count",
