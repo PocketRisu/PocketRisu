@@ -10,7 +10,7 @@
     import { alertConfirm } from "src/ts/alert";
     import { language } from "src/lang";
     import { getUserName, replacePlaceholders } from "../../ts/util";
-    import { onDestroy } from 'svelte';
+    import { onDestroy, untrack } from 'svelte';
     import { ParseMarkdown } from "src/ts/parser/parser.svelte";
     import {defaultAutoSuggestPrompt} from "../../ts/storage/defaultPrompts.js";
 
@@ -24,18 +24,26 @@
     let suggestMessagesTranslated:string[] = $state()
     let toggleTranslate:boolean = $state(DBState.db.autoTranslate)
     let progress:boolean = $state();
-    let progressChatPage=-1;
+    let progressChaId = '';
+    let progressChatId: string | undefined;
+    let progressChatPage = -1;
     let abortController:AbortController;
     let chatPage:number = $state()
 
     const updateSuggestions = () => {
         if($selectedCharID > -1 && !$doingChat) {
-            if(progressChatPage > 0 && progressChatPage != chatPage){
-                progress=false
-                abortController?.abort()
-            }
             let currentChar = DBState.db.characters[$selectedCharID];
-            suggestMessages = currentChar?.chats[currentChar.chatPage].suggestMessages
+            const currentChat = currentChar?.chats?.[currentChar.chatPage]
+            const inProgress = untrack(() => progress)
+            if(inProgress){
+                if(progressChaId !== (currentChar?.chaId ?? '') || progressChatId !== currentChat?.id || progressChatPage !== currentChar.chatPage){
+                    progress=false
+                    abortController?.abort()
+                } else {
+                    return
+                }
+            }
+            suggestMessages = currentChat?.suggestMessages
         }
     }
     
@@ -48,9 +56,14 @@
         }
         if(!v && $selectedCharID > -1 && (!suggestMessages || suggestMessages.length === 0) && !progress){
             let currentChar:character = DBState.db.characters[$selectedCharID];
+            const startChat = currentChar?.chats?.[currentChar.chatPage]
+            if(!startChat) return
+            const startChaId = currentChar.chaId
+            const startChatId = startChat.id
+            const startChatPage = currentChar.chatPage
             let messages:Message[] = []
             
-            messages = [...messages, ...currentChar.chats[currentChar.chatPage].message];
+            messages = [...messages, ...startChat.message];
             let lastMessages:Message[] = messages.slice(Math.max(messages.length - 10, 0));
             if(lastMessages.length === 0)
                 return
@@ -80,20 +93,28 @@
             }
 
             progress = true
-            progressChatPage = chatPage
+            progressChaId = startChaId
+            progressChatId = startChatId
+            progressChatPage = startChatPage
             abortController = new AbortController()
+            const myController = abortController
             requestChatData({
                 formated: promptbody,
                 bias: {},
                 currentChar : currentChar as character
-            }, 'submodel', abortController.signal).then(rq2=>{
-                if(rq2.type !== 'fail' && rq2.type !== 'streaming' && rq2.type !== 'multiline' && progress){
-                    var suggestMessagesNew = rq2.result.split('\n').filter(msg => msg.startsWith('-')).map(msg => msg.replace('-','').trim())
-                    const db:Database = DBState.db;
-                    db.characters[$selectedCharID].chats[currentChar.chatPage].suggestMessages = suggestMessagesNew
-                    suggestMessages = suggestMessagesNew
+            }, 'submodel', myController.signal).then(rq2=>{
+                if(rq2.type !== 'fail' && rq2.type !== 'streaming' && rq2.type !== 'multiline' && progress && !myController.signal.aborted){
+                    const liveChar = DBState.db.characters[$selectedCharID]
+                    const liveChat = liveChar?.chats?.[liveChar.chatPage]
+                    if(liveChar?.chaId === startChaId && liveChat?.id === startChatId && liveChar?.chatPage === startChatPage){
+                        const suggestMessagesNew = rq2.result.split('\n').filter(msg => msg.startsWith('-')).map(msg => msg.replace('-','').trim())
+                        liveChat.suggestMessages = suggestMessagesNew
+                        suggestMessages = suggestMessagesNew
+                    }
                 }
-                progress = false
+                if (abortController === myController) progress = false
+            }).catch(() => {
+                if (abortController === myController) progress = false
             })
             }
     })

@@ -615,6 +615,7 @@
     node.addEventListener('touchcancel', onTouchDragCancel)
     return {
       destroy() {
+        cleanupTouchDrag()
         node.removeEventListener('touchmove', onTouchDragMove)
         node.removeEventListener('touchend', onTouchDragEnd)
         node.removeEventListener('touchcancel', onTouchDragCancel)

@@ -542,6 +542,7 @@
     {#if editMode}
         <AutoresizeArea bind:value={message} handleLongPress={() => {
             editMode = false
+            edit()
         }} />
     {:else if isComment}
         <div class="w-full flex justify-center text-textcolor2 italic mb-12">
@@ -756,8 +757,9 @@
                                     reader.onerror = reject
                                     reader.readAsDataURL(b)
                                 }))
-                                await new Promise((resolve) => {
+                                await new Promise((resolve, reject) => {
                                     imgElement.onload = resolve
+                                    imgElement.onerror = reject
                                 })
                                 canvas.width = imgElement.width
                                 canvas.height = imgElement.height

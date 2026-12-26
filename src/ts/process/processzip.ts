@@ -338,14 +338,35 @@ export class CharXImporter{
      */
     #handleFile(file: fflate.UnzipFile) {
         const assetIndex = file.name
-        this.assetBuffers[assetIndex] = new AppendableBuffer()
 
-        file.ondata = (_err, dat, final) => this.#handleFileData(assetIndex, dat, final)
-
-        // Only process files smaller than MAX_ASSET_SIZE_BYTES (50MB)
-        if(file.originalSize ?? 0 < MAX_ASSET_SIZE_BYTES){
-            file.start()
+        // Reject files exceeding MAX_ASSET_SIZE_BYTES (50 MiB) before allocating a buffer
+        if((file.originalSize ?? 0) > MAX_ASSET_SIZE_BYTES){
+            this.excludedFiles.push(assetIndex)
+            return
         }
+
+        this.assetBuffers[assetIndex] = new AppendableBuffer()
+        let receivedBytes = 0
+        let aborted = false
+
+        file.ondata = (_err, dat, final) => {
+            if(aborted){
+                return
+            }
+            if(dat){
+                receivedBytes += dat.byteLength
+                if(receivedBytes > MAX_ASSET_SIZE_BYTES){
+                    aborted = true
+                    this.excludedFiles.push(assetIndex)
+                    delete this.assetBuffers[assetIndex]
+                    file.terminate?.()
+                    return
+                }
+            }
+            this.#handleFileData(assetIndex, dat, final)
+        }
+
+        file.start()
     }
 
     /**
