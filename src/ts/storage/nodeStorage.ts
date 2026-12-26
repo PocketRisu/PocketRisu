@@ -9,6 +9,7 @@ import { language } from "src/lang"
 import { alertInput, waitAlert, notifyError } from "../alert"
 import { decodeRisuSave, encodeRisuSaveLegacy } from "./risuSave"
 import { normalizeChat } from "./database.svelte"
+import { setAssetVersion } from "./assetUrl"
 import type { PatchServerTimings } from "./saveMetrics"
 
 const AUTH_FETCH_TRANSIENT_MAX_RETRIES = 3
@@ -401,14 +402,15 @@ export class NodeStorage{
 
     private async _doInitSession() {
         try {
-            const ok = await authRequest('/api/session', {
+            const version = await authRequest('/api/session', {
                 method: 'POST',
                 headers: {
                     'risu-auth': await this.createAuth(),
                     'x-session-id': NodeStorage.sessionId,
                 },
-            }, async (res) => res.ok)
-            if (ok) {
+            }, async (res) => res.ok ? res.headers.get('x-asset-version') : undefined)
+            if (version !== undefined) {
+                setAssetVersion(version)
                 NodeStorage.sessionInitialized = true
             }
             // Non-ok (400/401/500): will retry on next checkAuth() call.
@@ -1192,7 +1194,10 @@ export class NodeStorage{
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ size }),
         })
-        if (da.status === 409) throw new Error('Another import is already in progress')
+        if (da.status === 409) {
+            const body = await da.json().catch(() => ({}))
+            throw new Error(body.error || 'Another import is already in progress')
+        }
         if (da.status === 413) throw new Error('Backup file is too large')
         if (da.status === 507) {
             const body = await da.json().catch(() => ({}))
@@ -1344,7 +1349,6 @@ export class NodeStorage{
             body: JSON.stringify({ filename }),
         })
         if (da.status === 404) throw new Error('Backup file not found')
-        if (da.status === 409) throw new Error('Another import is already in progress')
         if (da.status < 200 || da.status >= 300) {
             const body = await da.json().catch(() => ({}))
             throw new Error(body.error || `server backup restore error: ${da.status}`)

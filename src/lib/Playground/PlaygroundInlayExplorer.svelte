@@ -6,6 +6,7 @@
   import SelectInput from "src/lib/UI/GUI/SelectInput.svelte";
   import OptionInput from "src/lib/UI/GUI/OptionInput.svelte";
   import { alertConfirm, notifyError, notifyInfo } from 'src/ts/alert'
+  import { assetUrl } from 'src/ts/storage/assetUrl'
   import {
     getCharacterChatIndex,
     listInlayExplorerItems,
@@ -384,7 +385,7 @@
 
           <div class="mb-3">
             {#if item.type === 'image'}
-              <img alt={item.name} class="w-full h-40 object-contain rounded bg-black/20" src={`/api/asset/${Buffer.from('inlay_thumb/' + item.id, 'utf-8').toString('hex')}`} loading="lazy" />
+              <img alt={item.name} class="w-full h-40 object-contain rounded bg-black/20" src={assetUrl('inlay_thumb/' + item.id)} loading="lazy" />
             {:else}
               <div class="w-full h-40 rounded bg-black/20 border border-darkborderc/50 flex items-center justify-center text-sm text-textcolor2">
                 {item.type === 'audio' ? language.playground.inlayAudioAsset : item.type === 'video' ? language.playground.inlayVideoAsset : item.type === 'signature' ? language.playground.inlaySignatureAsset : language.playground.inlayOriginalLoadNeeded}

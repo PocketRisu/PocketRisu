@@ -4,6 +4,7 @@ import { appVer, getCurrentCharacter, getDatabase, type Database, type character
 import { DBState, selIdState } from '../stores.svelte';
 import { aiWatermarkingLawApplies, getFileSrc, prefetchAssetManifests, resolvePrioritizedAssetManifestNames } from '../globalApi.svelte';
 import { hydrateAssetListsForCbs } from './assetListHydration';
+import { assetUrl } from '../storage/assetUrl';
 import { isNodeServer } from "src/ts/platform"
 import { getChatVar, setChatVar, getGlobalChatVar } from './chatVar.svelte';
 import { processScriptFull } from '../process/scripts';
@@ -717,11 +718,6 @@ type InlayDimensions = { width: number; height: number }
 
 const blobUrlCache = new Map<string, InlayCacheEntry>()
 const inlayImageExts = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif']
-
-/** Build a direct-serve URL for a KV key via /api/asset/ */
-function assetUrl(kvKey: string): string {
-    return `/api/asset/${Buffer.from(kvKey, 'utf-8').toString('hex')}`
-}
 
 function getInlayDimensions(source: { width?: number; height?: number } | undefined): InlayDimensions | undefined {
     const width = Math.round(source?.width ?? 0)
