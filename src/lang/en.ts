@@ -2183,6 +2183,19 @@ export const languageEnglish = {
         `Reclaimed ${(reclaimed / 1024 / 1024).toFixed(1)} MB in ${(ms / 1000).toFixed(1)}s.`,
     storageOptimizeFailed: "Cleanup failed",
 
+    storageChunkCleanupHeader: (bytes: number) =>
+        `Unreferenced storage chunks: ${bytes > 0 && bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`}`,
+    storageChunkCleanupDesc:
+        "Removes chunks no longer referenced after earlier saves or snapshot rotation in small batches. Reclaimed bytes become space the database can reuse for future writes; the database file on disk does not shrink immediately. Active data, snapshots, and deactivated characters remain protected, and normal saving continues to work during cleanup.",
+    storageChunkCleanup: "Clean up chunks",
+    storageChunkCleaning: "Cleaning up...",
+    storageChunkCleanupConfirm: (bytes: number) =>
+        `Clean up unreferenced storage chunks (${bytes > 0 && bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`})? Reclaimed space can be reused by the database for future writes, while the database file size on disk does not shrink immediately. Active data, snapshots, and deactivated characters stay intact.`,
+    storageChunkCleanupDone: (deleted: number, bytes: number) =>
+        `Cleaned up ${deleted.toLocaleString()} unreferenced chunk(s), freeing about ${bytes > 0 && bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`} of space the database can reuse for future writes. (The database file size on disk does not shrink immediately.)`,
+    storageChunkCleanupBusy: "Another database cleanup operation is already in progress.",
+    storageChunkCleanupFailed: "Chunk cleanup failed",
+
     storageCleanup: "Clean up SQLite overhead",
 
     storageOrphan: "Orphan media",

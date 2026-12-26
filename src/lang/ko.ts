@@ -2389,6 +2389,19 @@ export const languageKorean = {
     `${(reclaimed / 1024 / 1024).toFixed(1)} MB 회수 (${(ms / 1000).toFixed(1)}초).`,
   storageOptimizeFailed: "정리 실패",
 
+  storageChunkCleanupHeader: (bytes: number) =>
+    `미참조 저장 청크: ${bytes > 0 && bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`}`,
+  storageChunkCleanupDesc:
+    "이전 저장이나 스냅샷 교체 뒤 더 이상 참조되지 않는 청크만 소량씩 정리합니다. 정리된 용량은 DB가 이후 쓰기에 다시 사용할 수 있는 공간으로 확보되며, 디스크의 DB 파일 크기는 바로 줄어들지 않습니다. 활성 DB·스냅샷·비활성화된 캐릭터는 보호되며 정리 중에도 일반 저장이 가능합니다.",
+  storageChunkCleanup: "미참조 청크 정리",
+  storageChunkCleaning: "청크 정리 중...",
+  storageChunkCleanupConfirm: (bytes: number) =>
+    `미참조 저장 청크(${bytes > 0 && bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`})를 정리할까요? 정리된 용량은 DB가 이후 쓰기에 다시 사용할 수 있는 공간으로 확보되며, 디스크 파일 크기는 바로 줄어들지 않습니다. 활성 DB·스냅샷·비활성화된 캐릭터는 그대로 유지됩니다.`,
+  storageChunkCleanupDone: (deleted: number, bytes: number) =>
+    `미참조 청크 ${deleted.toLocaleString()}개를 정리했습니다. DB가 이후 쓰기에 다시 사용할 수 있는 공간 약 ${bytes > 0 && bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`}를 확보했습니다. (디스크 파일 크기는 바로 줄어들지 않습니다)`,
+  storageChunkCleanupBusy: "다른 DB 정리 작업이 이미 진행 중입니다.",
+  storageChunkCleanupFailed: "미참조 청크 정리 실패",
+
   storageCleanup: "SQLite 오버헤드 정리",
 
   storageOrphan: "고아 미디어",

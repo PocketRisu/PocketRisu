@@ -3,11 +3,27 @@ import { randomBytes } from 'node:crypto'
 import Database from 'better-sqlite3'
 import pkg from './chunkStore.cjs'
 
-const { cdcSplit, createChunkStore } = pkg as {
+type ChunkGcCursor = {
+    phase: 'manifests' | 'chunks' | 'done'
+    afterKey: string
+    afterSeq: number
+    afterHash: string
+}
+
+type ChunkGcBatchResult = {
+    cursor: ChunkGcCursor
+    scanned: number
+    staleManifestRows: number
+    deleted: number
+    bytes: number
+}
+
+const { cdcSplit, createChunkStore, CHUNK_MARKER } = pkg as {
     cdcSplit: (buf: Buffer) => { hash: string; data: Buffer }[]
+    CHUNK_MARKER: Buffer
     createChunkStore: (
         db: any,
-        opts?: { threshold?: number },
+        opts?: { threshold?: number; gcManifestBatchSize?: number; gcChunkBatchSize?: number },
     ) => {
         putValue: (key: string, value: Buffer) => void
         getValue: (key: string) => Buffer | null
@@ -16,6 +32,11 @@ const { cdcSplit, createChunkStore } = pkg as {
         snapshotValue: (srcKey: string, dstKey: string) => void
         dropValue: (key: string) => void
         gc: () => number
+        beginChunkGc: () => ChunkGcCursor
+        gcChunkBatch: (
+            cursor: ChunkGcCursor,
+            opts?: { manifestBatchSize?: number; chunkBatchSize?: number },
+        ) => ChunkGcBatchResult
         isChunkedKey: (key: string) => boolean
         reclaimableBytes: () => number
     }
@@ -384,5 +405,440 @@ describe('gc — mark-sweep (참조 없는 조각만 삭제)', () => {
         expect(countManifest(db, 'snap')).toBe(0)
         expect(countChunks(db)).toBeLessThan(before)
         expect((store.getValue('live') as Buffer).length).toBeGreaterThan(0)
+    })
+})
+
+describe('beginChunkGc / gcChunkBatch — bounded PK-cursor two-phase GC', () => {
+    const T = { threshold: 1024 }
+
+    function runBatchedGc(
+        store: ReturnType<typeof createChunkStore>,
+        opts?: { manifestBatchSize?: number; chunkBatchSize?: number },
+        onAfterBatch?: (step: ChunkGcBatchResult, batchIndex: number) => void,
+    ) {
+        let cursor = store.beginChunkGc()
+        let batches = 0
+        let deleted = 0
+        let bytes = 0
+        let staleManifestRows = 0
+        let scanned = 0
+        while (cursor.phase !== 'done') {
+            const snapshot = { ...cursor }
+            const res = store.gcChunkBatch(cursor, opts)
+            // Cursor must never be mutated in place.
+            expect(cursor).toEqual(snapshot)
+            batches++
+            deleted += res.deleted
+            bytes += res.bytes
+            staleManifestRows += res.staleManifestRows
+            scanned += res.scanned
+            cursor = res.cursor
+            onAfterBatch?.(res, batches)
+        }
+        return { cursor, batches, deleted, bytes, staleManifestRows, scanned }
+    }
+
+    it('G01: empty DB terminates cleanly with 0 deletions and done cursor is idempotent', () => {
+        const db = freshDb()
+        const store = createChunkStore(db, T)
+        const summary = runBatchedGc(store, { manifestBatchSize: 2, chunkBatchSize: 2 })
+        expect(summary.cursor.phase).toBe('done')
+        expect(summary.deleted).toBe(0)
+        expect(summary.bytes).toBe(0)
+        expect(summary.staleManifestRows).toBe(0)
+
+        const again = store.gcChunkBatch(summary.cursor)
+        expect(again.cursor.phase).toBe('done')
+        expect(again.deleted).toBe(0)
+        expect(again.bytes).toBe(0)
+        expect(again.scanned).toBe(0)
+    })
+
+    it('G02: raw-only DB (below threshold) terminates with 0 deletions and preserves values', () => {
+        const db = freshDb()
+        const store = createChunkStore(db, T)
+        const a = seededBytes(300, 11)
+        const b = seededBytes(400, 12)
+        store.putValue('k1', a)
+        store.putValue('k2', b)
+
+        const summary = runBatchedGc(store, { manifestBatchSize: 2, chunkBatchSize: 2 })
+        expect(summary.deleted).toBe(0)
+        expect(summary.bytes).toBe(0)
+        expect((store.getValue('k1') as Buffer).equals(a)).toBe(true)
+        expect((store.getValue('k2') as Buffer).equals(b)).toBe(true)
+    })
+
+    it('G03: all-live DB preserves every chunk with 0 deletions', () => {
+        const db = freshDb()
+        const store = createChunkStore(db, T)
+        const live = seededBytes(220_000, 21)
+        store.putValue('database/database.bin', live)
+        const beforeCount = countChunks(db)
+
+        const summary = runBatchedGc(store, { manifestBatchSize: 3, chunkBatchSize: 3 })
+        expect(summary.deleted).toBe(0)
+        expect(summary.bytes).toBe(0)
+        expect(countChunks(db)).toBe(beforeCount)
+        expect((store.getValue('database/database.bin') as Buffer).equals(live)).toBe(true)
+    })
+
+    it('G04: multi-batch deletion matches exact deleted count, exact removed bytes, and single-shot gc() state', () => {
+        const dbA = freshDb()
+        const storeA = createChunkStore(dbA, T)
+        const dbB = freshDb()
+        const storeB = createChunkStore(dbB, T)
+
+        const v1 = seededBytes(220_000, 31)
+        const v2 = seededBytes(220_000, 32)
+        for (const s of [storeA, storeB]) {
+            s.putValue('database/database.bin', v1)
+            s.putValue('database/database.bin', v2)
+        }
+
+        const expectedOrphanBytes = storeA.reclaimableBytes()
+        expect(expectedOrphanBytes).toBeGreaterThan(0)
+        const beforeBytes = countChunkBytes(dbA)
+        const beforeCount = countChunks(dbA)
+
+        const batched = runBatchedGc(storeA, { manifestBatchSize: 2, chunkBatchSize: 2 })
+        const singleDeleted = storeB.gc()
+
+        expect(batched.batches).toBeGreaterThan(3)
+        expect(batched.deleted).toBe(singleDeleted)
+        expect(batched.bytes).toBe(expectedOrphanBytes)
+        expect(beforeCount - countChunks(dbA)).toBe(batched.deleted)
+        expect(beforeBytes - countChunkBytes(dbA)).toBe(batched.bytes)
+        expect(countChunks(dbA)).toBe(countChunks(dbB))
+        expect(countChunkBytes(dbA)).toBe(countChunkBytes(dbB))
+        expect(storeA.reclaimableBytes()).toBe(0)
+        expect((storeA.getValue('database/database.bin') as Buffer).equals(v2)).toBe(true)
+    })
+
+    it('G05: long live prefix followed by orphan hashes advances cursor across zero-deletion batches', () => {
+        const db = freshDb()
+        const store = createChunkStore(db, T)
+
+        // Insert 10 live chunks with low lexicographical hashes ('0000...'..'0009...')
+        // and 5 orphan chunks with high hashes ('ffff0'..'ffff4').
+        const insChunk = db.prepare('INSERT INTO chunks (hash, data) VALUES (?, ?)')
+        const insManifest = db.prepare('INSERT INTO manifest_chunks (manifest_key, seq, hash) VALUES (?, ?, ?)')
+        db.prepare('INSERT INTO kv (key, value, updated_at) VALUES (?, ?, 0)').run('live', CHUNK_MARKER)
+
+        for (let i = 0; i < 10; i++) {
+            const hash = `00000000000000000000000000000000000000000000000000000000000000${String(i).padStart(2, '0')}`
+            insChunk.run(hash, Buffer.alloc(100 + i, i))
+            insManifest.run('live', i, hash)
+        }
+        let expectedOrphanBytes = 0
+        for (let i = 0; i < 5; i++) {
+            const hash = `ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff${String(i).padStart(2, '0')}`
+            const data = Buffer.alloc(200 + i * 10, 0xaa)
+            insChunk.run(hash, data)
+            expectedOrphanBytes += data.length
+        }
+
+        let zeroDeleteChunkBatches = 0
+        const prevHashes: string[] = []
+        const summary = runBatchedGc(store, { manifestBatchSize: 3, chunkBatchSize: 2 }, (step) => {
+            if (step.cursor.phase === 'chunks' && step.scanned > 0) {
+                if (prevHashes.length > 0) {
+                    expect(step.cursor.afterHash > prevHashes[prevHashes.length - 1]).toBe(true)
+                }
+                prevHashes.push(step.cursor.afterHash)
+                if (step.deleted === 0) zeroDeleteChunkBatches++
+            }
+        })
+
+        expect(zeroDeleteChunkBatches).toBeGreaterThanOrEqual(4)
+        expect(summary.deleted).toBe(5)
+        expect(summary.bytes).toBe(expectedOrphanBytes)
+        expect(countChunks(db)).toBe(10)
+        expect(store.reclaimableBytes()).toBe(0)
+    })
+
+    it('G06: protects active DB, snapshots (dbbackup-*), and deactivated characters (archive/*)', () => {
+        const db = freshDb()
+        const store = createChunkStore(db, T)
+
+        const sharedPrefix = seededBytes(100_000, 41)
+        const v1 = Buffer.concat([sharedPrefix, seededBytes(100_000, 42)])
+        const v2 = Buffer.concat([sharedPrefix, seededBytes(100_000, 43)])
+        const v3 = Buffer.concat([sharedPrefix, seededBytes(100_000, 44)])
+        const archivedChar = Buffer.concat([sharedPrefix, seededBytes(90_000, 45)])
+
+        store.putValue('database/database.bin', v1)
+        store.snapshotValue('database/database.bin', 'database/dbbackup-1000.bin')
+        store.putValue('archive/char-1/v1', archivedChar)
+
+        // Write v2 (not snapshotted), then overwrite with v3 -> v2-only chunks become orphans.
+        store.putValue('database/database.bin', v2)
+        store.putValue('database/database.bin', v3)
+
+        const expectedOrphans = store.reclaimableBytes()
+        expect(expectedOrphans).toBeGreaterThan(0)
+
+        const summary = runBatchedGc(store, { manifestBatchSize: 3, chunkBatchSize: 3 })
+        expect(summary.deleted).toBeGreaterThan(0)
+        expect(summary.bytes).toBe(expectedOrphans)
+        expect(store.reclaimableBytes()).toBe(0)
+
+        // All three live roots reconstruct byte-for-byte.
+        expect((store.getValue('database/database.bin') as Buffer).equals(v3)).toBe(true)
+        expect((store.getValue('database/dbbackup-1000.bin') as Buffer).equals(v1)).toBe(true)
+        expect((store.getValue('archive/char-1/v1') as Buffer).equals(archivedChar)).toBe(true)
+    })
+
+    it('G07: sweeps stale manifests left by direct kv prefix deletes in bounded Phase A batches', () => {
+        const db = freshDb()
+        const store = createChunkStore(db, T)
+
+        const live = seededBytes(150_000, 51)
+        const stale1 = seededBytes(150_000, 52)
+        const stale2 = seededBytes(150_000, 53)
+        store.putValue('database/database.bin', live)
+        store.putValue('database/dbbackup-1.bin', stale1)
+        store.putValue('database/dbbackup-2.bin', stale2)
+
+        const expectedStaleRows =
+            countManifest(db, 'database/dbbackup-1.bin') + countManifest(db, 'database/dbbackup-2.bin')
+        expect(expectedStaleRows).toBeGreaterThan(4)
+
+        // Simulate kvDelPrefix bypassing dropValue: kv rows gone, manifests remain.
+        db.prepare("DELETE FROM kv WHERE key >= 'database/dbbackup-' AND key < 'database/dbbackup.'").run()
+        const expectedReclaimable = store.reclaimableBytes()
+        expect(expectedReclaimable).toBeGreaterThan(0)
+
+        let phaseABatches = 0
+        const summary = runBatchedGc(store, { manifestBatchSize: 2, chunkBatchSize: 2 }, (step) => {
+            if (step.cursor.phase === 'manifests' && step.scanned > 0) phaseABatches++
+        })
+
+        expect(phaseABatches).toBeGreaterThan(2)
+        expect(summary.staleManifestRows).toBe(expectedStaleRows)
+        expect(summary.deleted).toBeGreaterThan(0)
+        expect(summary.bytes).toBe(expectedReclaimable)
+        expect(countManifest(db, 'database/dbbackup-1.bin')).toBe(0)
+        expect(countManifest(db, 'database/dbbackup-2.bin')).toBe(0)
+        expect(store.reclaimableBytes()).toBe(0)
+        expect((store.getValue('database/database.bin') as Buffer).equals(live)).toBe(true)
+    })
+
+    it('G08: sweeps stale manifests whose kv row was overwritten with a raw non-marker value', () => {
+        const db = freshDb()
+        const store = createChunkStore(db, T)
+
+        const live = seededBytes(150_000, 61)
+        const oldChunked = seededBytes(150_000, 62)
+        const rawReplacement = Buffer.from('raw-value-without-marker')
+        store.putValue('live', live)
+        store.putValue('snap', oldChunked)
+
+        const staleRows = countManifest(db, 'snap')
+        db.prepare("UPDATE kv SET value = ? WHERE key = 'snap'").run(rawReplacement)
+
+        const expectedBytes = store.reclaimableBytes()
+        expect(expectedBytes).toBeGreaterThan(0)
+
+        const summary = runBatchedGc(store, { manifestBatchSize: 2, chunkBatchSize: 2 })
+        expect(summary.staleManifestRows).toBe(staleRows)
+        expect(summary.bytes).toBe(expectedBytes)
+        expect(countManifest(db, 'snap')).toBe(0)
+        expect((store.getValue('snap') as Buffer).equals(rawReplacement)).toBe(true)
+        expect((store.getValue('live') as Buffer).equals(live)).toBe(true)
+    })
+
+    it('G09: re-referencing an orphan chunk via putValue() between Phase B batches preserves it', () => {
+        const db = freshDb()
+        const store = createChunkStore(db, T)
+
+        const resurrected = seededBytes(180_000, 71)
+        const otherOrphan = seededBytes(180_000, 72)
+        const live = seededBytes(120_000, 73)
+
+        store.putValue('temp1', resurrected)
+        store.putValue('temp2', otherOrphan)
+        store.putValue('live', live)
+        store.dropValue('temp1')
+        store.dropValue('temp2')
+
+        let didResurrect = false
+        let cursor = store.beginChunkGc()
+        while (cursor.phase !== 'done') {
+            // Advance through Phase A and the first Phase B batch, then re-insert
+            // `resurrected` under a new key so its remaining (and all) chunks are
+            // referenced again before later Phase B batches reach them.
+            const step = store.gcChunkBatch(cursor, { manifestBatchSize: 3, chunkBatchSize: 1 })
+            cursor = step.cursor
+            if (!didResurrect && cursor.phase === 'chunks' && step.scanned > 0) {
+                store.putValue('resurrected', resurrected)
+                didResurrect = true
+            }
+        }
+
+        expect(didResurrect).toBe(true)
+        expect((store.getValue('resurrected') as Buffer).equals(resurrected)).toBe(true)
+        expect((store.getValue('live') as Buffer).equals(live)).toBe(true)
+    })
+
+    it('G10: snapshot creation and rotation between batches preserves surviving snapshots and terminates', () => {
+        const db = freshDb()
+        const store = createChunkStore(db, T)
+
+        const v1 = seededBytes(160_000, 81)
+        const v2 = seededBytes(160_000, 82)
+        const v3 = seededBytes(160_000, 83)
+        store.putValue('live', v1)
+        store.snapshotValue('live', 'snap-old')
+        store.putValue('live', v2)
+
+        let rotated = false
+        const summary = runBatchedGc(store, { manifestBatchSize: 2, chunkBatchSize: 2 }, (step) => {
+            if (!rotated && step.cursor.phase === 'chunks' && step.scanned > 0) {
+                store.snapshotValue('live', 'snap-mid')
+                store.putValue('live', v3)
+                store.dropValue('snap-old')
+                rotated = true
+            }
+        })
+
+        expect(rotated).toBe(true)
+        expect(summary.cursor.phase).toBe('done')
+        expect((store.getValue('snap-mid') as Buffer).equals(v2)).toBe(true)
+        expect((store.getValue('live') as Buffer).equals(v3)).toBe(true)
+
+        // A second pass cleanly reclaims chunks orphaned by the mid-run rotation.
+        const second = runBatchedGc(store, { manifestBatchSize: 2, chunkBatchSize: 2 })
+        expect(second.cursor.phase).toBe('done')
+        expect(store.reclaimableBytes()).toBe(0)
+        expect((store.getValue('snap-mid') as Buffer).equals(v2)).toBe(true)
+        expect((store.getValue('live') as Buffer).equals(v3)).toBe(true)
+    })
+
+    it('G11: VACUUM between batches does not break PK-cursor progress', () => {
+        const db = freshDb()
+        const store = createChunkStore(db, T)
+
+        const v1 = seededBytes(200_000, 91)
+        const v2 = seededBytes(200_000, 92)
+        store.putValue('live', v1)
+        store.putValue('live', v2)
+        const expectedBytes = store.reclaimableBytes()
+        expect(expectedBytes).toBeGreaterThan(0)
+
+        let vacuumed = false
+        const summary = runBatchedGc(store, { manifestBatchSize: 2, chunkBatchSize: 2 }, (step) => {
+            if (!vacuumed && step.cursor.phase === 'chunks' && step.deleted > 0) {
+                db.exec('VACUUM')
+                vacuumed = true
+            }
+        })
+
+        expect(vacuumed).toBe(true)
+        expect(summary.bytes).toBe(expectedBytes)
+        expect(store.reclaimableBytes()).toBe(0)
+        expect((store.getValue('live') as Buffer).equals(v2)).toBe(true)
+    })
+
+    it('G12: mid-run transaction failure rolls back only the failing batch; earlier commits hold and rerun finishes', () => {
+        const db = freshDb()
+        const store = createChunkStore(db, T)
+
+        const v1 = seededBytes(240_000, 101)
+        const v2 = seededBytes(120_000, 102)
+        store.putValue('live', v1)
+        store.putValue('live', v2)
+
+        const totalOrphanBytes = store.reclaimableBytes()
+        expect(totalOrphanBytes).toBeGreaterThan(0)
+
+        let cursor = store.beginChunkGc()
+        let committedDeleted = 0
+        let committedBytes = 0
+
+        // Run through Phase A and the first chunk-deleting batch cleanly.
+        while (cursor.phase !== 'done') {
+            const step = store.gcChunkBatch(cursor, { manifestBatchSize: 4, chunkBatchSize: 2 })
+            cursor = step.cursor
+            committedDeleted += step.deleted
+            committedBytes += step.bytes
+            if (committedDeleted > 0) break
+        }
+        expect(committedDeleted).toBeGreaterThan(0)
+
+        // Inject a trigger that aborts the next chunk DELETE mid-transaction.
+        const countBeforeFail = countChunks(db)
+        db.exec(`
+            CREATE TRIGGER fail_chunk_delete BEFORE DELETE ON chunks
+            BEGIN
+                SELECT RAISE(ABORT, 'simulated mid-batch failure');
+            END;
+        `)
+
+        const cursorBeforeFail = { ...cursor }
+        expect(() => store.gcChunkBatch(cursor, { chunkBatchSize: 2 })).toThrow(/simulated mid-batch failure/)
+        // Failing batch rolled back completely; earlier batches remain committed.
+        expect(countChunks(db)).toBe(countBeforeFail)
+        expect(cursor).toEqual(cursorBeforeFail)
+
+        // Remove the fault and resume from the unchanged cursor.
+        db.exec('DROP TRIGGER fail_chunk_delete')
+        while (cursor.phase !== 'done') {
+            const step = store.gcChunkBatch(cursor, { manifestBatchSize: 4, chunkBatchSize: 2 })
+            cursor = step.cursor
+            committedDeleted += step.deleted
+            committedBytes += step.bytes
+        }
+
+        expect(committedBytes).toBe(totalOrphanBytes)
+        expect(store.reclaimableBytes()).toBe(0)
+        expect((store.getValue('live') as Buffer).equals(v2)).toBe(true)
+    })
+
+    it('G13: EXPLAIN QUERY PLAN verifies idx_manifest_hash usage on Phase B delete and PK scan on Phase A', () => {
+        const db = freshDb()
+        createChunkStore(db, T)
+
+        const phaseBPlan = db.prepare(`
+            EXPLAIN QUERY PLAN
+            DELETE FROM chunks
+            WHERE hash > ? AND hash <= ?
+              AND NOT EXISTS (
+                SELECT 1 FROM manifest_chunks m WHERE m.hash = chunks.hash
+              )
+        `).all('', 'z') as Array<{ detail: string }>
+        const phaseBText = phaseBPlan.map((r) => r.detail).join('\n')
+        expect(phaseBText).toContain('idx_manifest_hash')
+
+        const phaseAPlan = db.prepare(`
+            EXPLAIN QUERY PLAN
+            SELECT manifest_key, seq FROM manifest_chunks
+            WHERE (manifest_key, seq) > (?, ?)
+            ORDER BY manifest_key, seq
+            LIMIT ?
+        `).all('', -1, 256) as Array<{ detail: string }>
+        const phaseAText = phaseAPlan.map((r) => r.detail).join('\n')
+        expect(phaseAText.toUpperCase()).toContain('SEARCH')
+        expect(phaseAText.toUpperCase()).not.toContain('TEMP B-TREE')
+    })
+
+    it('G14: invalid cursor or unknown phase fails closed with TypeError', () => {
+        const db = freshDb()
+        const store = createChunkStore(db, T)
+        expect(() => store.gcChunkBatch(null as any)).toThrow(TypeError)
+        expect(() => store.gcChunkBatch({ phase: 'bogus', afterKey: '', afterSeq: -1, afterHash: '' } as any)).toThrow(TypeError)
+    })
+
+    it('G15: store-level default batch sizes from createChunkStore opts take effect when batch opts omitted', () => {
+        const db = freshDb()
+        const store = createChunkStore(db, { threshold: 1024, gcManifestBatchSize: 2, gcChunkBatchSize: 2 })
+        store.putValue('live', seededBytes(200_000, 111))
+        store.putValue('live', seededBytes(200_000, 112))
+        const expected = store.reclaimableBytes()
+
+        const summary = runBatchedGc(store)
+        expect(summary.batches).toBeGreaterThan(3)
+        expect(summary.bytes).toBe(expected)
+        expect(store.reclaimableBytes()).toBe(0)
     })
 })

@@ -94,6 +94,8 @@
 
     let optimizeOpen = $state(false)
     let optimizeMessage = $state('')
+    let chunkGcRunning = $state(false)
+    let maintenancePending = $state(false)
 
     let walCleanupOpen = $state(false)
 
@@ -292,32 +294,72 @@
         }
     }
 
-    async function runOptimize() {
-        const ok = await alertConfirm(language.storageOptimizeConfirm)
-        if (!ok) return
-        optimizeMessage = language.storageOptimizing
-        optimizeOpen = true
+    async function runPurgeChunks() {
+        if (maintenancePending || chunkGcRunning || optimizeOpen) return
+        maintenancePending = true
         try {
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/db/optimize', {
-                method: 'POST',
-                headers: { 'risu-auth': auth },
-            })
-            const json = await res.json().catch(() => ({}))
-            if (!res.ok) {
-                if (json?.error === 'Insufficient disk space for VACUUM' && json.required && json.free != null) {
-                    notifyError(language.storageOptimizeNeedsSpace(json.required, json.free))
-                } else {
-                    notifyError(language.storageOptimizeFailed + ': ' + (json?.error || `HTTP ${res.status}`))
+            const ok = await alertConfirm(language.storageChunkCleanupConfirm(stats?.chunks?.orphanBytes ?? 0))
+            if (!ok) return
+            chunkGcRunning = true
+            try {
+                const res = await forageStorage.authFetch('/api/db/chunks/purge-orphans', {
+                    method: 'POST',
+                }, true, false)
+                const json = await res.json().catch(() => ({}))
+                if (!res.ok) {
+                    if (res.status === 409 && json?.code === 'DB_MAINTENANCE_BUSY') {
+                        notifyError(language.storageChunkCleanupBusy)
+                    } else {
+                        notifyError(language.storageChunkCleanupFailed + ': ' + (json?.error || `HTTP ${res.status}`))
+                    }
+                    return
                 }
-                return
+                notifySuccess(language.storageChunkCleanupDone(json.deleted ?? 0, json.bytes ?? 0))
+            } catch (err) {
+                notifyError(language.storageChunkCleanupFailed + ': ' + (err instanceof Error ? err.message : String(err)))
+            } finally {
+                chunkGcRunning = false
+                await loadStats()
             }
-            notifySuccess(language.storageOptimizeDone(json.reclaimed ?? 0, json.elapsedMs ?? 0))
-            await loadStats()
-        } catch (err) {
-            notifyError(language.storageOptimizeFailed + ': ' + (err instanceof Error ? err.message : String(err)))
         } finally {
-            optimizeOpen = false
+            maintenancePending = false
+        }
+    }
+
+    async function runOptimize() {
+        if (maintenancePending || chunkGcRunning || optimizeOpen) return
+        maintenancePending = true
+        try {
+            const ok = await alertConfirm(language.storageOptimizeConfirm)
+            if (!ok) return
+            optimizeMessage = language.storageOptimizing
+            optimizeOpen = true
+            try {
+                const auth = await forageStorage.createAuth()
+                const res = await fetch('/api/db/optimize', {
+                    method: 'POST',
+                    headers: { 'risu-auth': auth },
+                })
+                const json = await res.json().catch(() => ({}))
+                if (!res.ok) {
+                    if (res.status === 409 && json?.code === 'DB_MAINTENANCE_BUSY') {
+                        notifyError(language.storageChunkCleanupBusy)
+                    } else if (json?.error === 'Insufficient disk space for VACUUM' && json.required && json.free != null) {
+                        notifyError(language.storageOptimizeNeedsSpace(json.required, json.free))
+                    } else {
+                        notifyError(language.storageOptimizeFailed + ': ' + (json?.error || `HTTP ${res.status}`))
+                    }
+                    return
+                }
+                notifySuccess(language.storageOptimizeDone(json.reclaimed ?? 0, json.elapsedMs ?? 0))
+                await loadStats()
+            } catch (err) {
+                notifyError(language.storageOptimizeFailed + ': ' + (err instanceof Error ? err.message : String(err)))
+            } finally {
+                optimizeOpen = false
+            }
+        } finally {
+            maintenancePending = false
         }
     }
 
@@ -780,10 +822,25 @@
             <span><span class="inline-block size-2 bg-yellow-500 rounded-sm align-middle mr-1"></span>{language.storageOptimizeBarReclaimable} {fmtBytes(stats.sqlite.reclaimable)}</span>
         </div>
 
+        <div class="flex items-center justify-between gap-3 py-3 mb-3 border-y border-darkborderc/50">
+            <div class="min-w-0">
+                <div class="text-textcolor text-sm tabular-nums">{language.storageChunkCleanupHeader(stats.chunks?.orphanBytes ?? 0)}</div>
+                <div class="text-textcolor2 text-xs leading-relaxed">{language.storageChunkCleanupDesc}</div>
+            </div>
+            <ShButton
+                variant="outline"
+                size="sm"
+                onclick={runPurgeChunks}
+                disabled={!stats.chunks || stats.chunks.orphanBytes === 0 || maintenancePending || chunkGcRunning || optimizeOpen}
+            >
+                {chunkGcRunning ? language.storageChunkCleaning : language.storageChunkCleanup}
+            </ShButton>
+        </div>
+
         <p class="text-textcolor2 text-sm leading-relaxed mb-2">{language.storageOptimizeWhat}</p>
         <p class="text-textcolor2 text-sm leading-relaxed mb-3">{language.storageOptimizeWhen}</p>
         <div class="flex justify-end">
-            <ShButton variant="primary" onclick={runOptimize} disabled={(stats.sqlite.reclaimable + (stats.chunks?.orphanBytes ?? 0)) < 50 * 1024 * 1024}>
+            <ShButton variant="primary" onclick={runOptimize} disabled={maintenancePending || chunkGcRunning || optimizeOpen || (stats.sqlite.reclaimable + (stats.chunks?.orphanBytes ?? 0)) < 50 * 1024 * 1024}>
                 <SparklesIcon size={16} />
                 {language.storageOptimize}
             </ShButton>
