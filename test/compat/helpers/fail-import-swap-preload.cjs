@@ -33,7 +33,8 @@ fsp.writeFile = async (file, ...rest) => {
             return;
         }
     }
-    if (typeof file === 'string' && path.basename(file) === 'slow.meta.json') {
+    const base = typeof file === 'string' ? path.basename(file) : '';
+    if (base === 'slow.meta.json' || base.startsWith('slow.meta.json.')) {
         fs.writeFileSync('write-in-queue', '');
         while (fs.existsSync('hold-write')) await new Promise(resolve => setTimeout(resolve, 10));
     }

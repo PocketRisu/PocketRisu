@@ -46,6 +46,28 @@ db.exec(`
 // databases may still contain them. They are left in place (orphaned) to avoid
 // destructive DDL on upgrade. clearEntities() handles cleanup during import.
 
+// Tracks completed save-folder SQLite migration/import atomically inside the
+// database so stale legacy hex files left in /save/ cannot repopulate SQLite
+// on restart even if save/.migrated_to_sqlite could not be written.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS save_migration_state (
+    slot         INTEGER PRIMARY KEY CHECK (slot = 1),
+    completed_at TEXT    NOT NULL
+  )
+`);
+const stmtHasSaveMigrationCompleted = db.prepare(`SELECT 1 FROM save_migration_state WHERE slot = 1`);
+const stmtMarkSaveMigrationCompleted = db.prepare(
+    `INSERT OR REPLACE INTO save_migration_state (slot, completed_at) VALUES (1, ?)`
+);
+
+function isSaveMigrationCompleted() {
+    return Boolean(stmtHasSaveMigrationCompleted.get());
+}
+
+function markSaveMigrationCompleted(completedAt = new Date().toISOString()) {
+    stmtMarkSaveMigrationCompleted.run(completedAt);
+}
+
 // ─── Migration: /save/ hex files → kv table ──────────────────────────────────
 const savePath = path.join(process.cwd(), 'save');
 const migrationMarker = path.join(process.cwd(), 'save', '.migrated_to_sqlite');
@@ -53,6 +75,14 @@ const migrationMarker = path.join(process.cwd(), 'save', '.migrated_to_sqlite');
 function migrateFromSaveDir() {
     if (!fs.existsSync(savePath)) return;
     if (fs.existsSync(migrationMarker)) return;
+    if (isSaveMigrationCompleted()) {
+        try {
+            fs.writeFileSync(migrationMarker, new Date().toISOString(), 'utf-8');
+        } catch (err) {
+            console.warn(`[DB] Migration already recorded in SQLite, but failed to write migration marker at ${migrationMarker}: ${err?.message || err}`);
+        }
+        return;
+    }
 
     const hexRegex = /^[0-9a-fA-F]+$/;
     let files;
@@ -70,6 +100,8 @@ function migrateFromSaveDir() {
     const insert = db.prepare(
         `INSERT OR IGNORE INTO kv (key, value, updated_at) VALUES (?, ?, ?)`
     );
+    const hasKvRow = db.prepare(`SELECT 1 FROM kv WHERE key = ?`);
+    const hasManifest = db.prepare(`SELECT 1 FROM manifest_chunks WHERE manifest_key = ? LIMIT 1`);
     const now = Date.now();
 
     const run = db.transaction(() => {
@@ -78,18 +110,28 @@ function migrateFromSaveDir() {
                 console.log(`[DB] Migrating... ${i + 1}/${hexFiles.length}`);
             }
             const key = Buffer.from(hexFiles[i], 'hex').toString('utf-8');
+            // Never overwrite an existing live SQLite DB (raw kv row or chunked
+            // manifest) when .migrated_to_sqlite is missing after an import.
+            if (key === DB_BLOB_KEY && (hasKvRow.get(key) || hasManifest.get(key))) {
+                continue;
+            }
             const value = fs.readFileSync(path.join(savePath, hexFiles[i]));
             // Route the DB blob through chunking so an oversized legacy
             // database.bin migrates instead of hitting the BLOB bind limit.
             if (key === DB_BLOB_KEY) chunkStore.putValue(key, value);
             else insert.run(key, value, now);
         }
+        markSaveMigrationCompleted(new Date(now).toISOString());
     });
     run();
 
-    fs.writeFileSync(migrationMarker, new Date().toISOString(), 'utf-8');
-    console.log(`[DB] Migration complete. ${hexFiles.length} files preserved in /save/.`);
-    console.log(`[DB] To free disk space, remove migrated files via Settings > Clean Up Save Folder.`);
+    try {
+        fs.writeFileSync(migrationMarker, new Date().toISOString(), 'utf-8');
+        console.log(`[DB] Migration complete. ${hexFiles.length} files preserved in /save/.`);
+        console.log(`[DB] To free disk space, remove migrated files via Settings > Clean Up Save Folder.`);
+    } catch (err) {
+        console.warn(`[DB] Migration complete, but failed to write migration marker at ${migrationMarker}: ${err?.message || err}`);
+    }
 }
 
 // Chunk-aware store for the full DB blob. The blob is split into
@@ -248,6 +290,8 @@ module.exports = {
     // KV
     kvGet, kvSet, kvDel, kvList, kvDelPrefix, kvListWithSizes, kvSize, kvGetUpdatedAt, kvCopyValue,
     clearEntities,
+    isSaveMigrationCompleted,
+    markSaveMigrationCompleted,
     checkpointWal,
     gcChunks,
     reclaimableChunkBytes,

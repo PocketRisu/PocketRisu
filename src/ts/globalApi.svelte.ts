@@ -2222,6 +2222,11 @@ export function getUncleanables(db: Database, uptype: 'basename' | 'pure' = 'bas
     }
 
     addUncleanable(db.customBackground);
+    if (Array.isArray(db.themePresets)) {
+        for (const preset of db.themePresets) {
+            addUncleanable(preset?.customBackground);
+        }
+    }
     addUncleanable(db.userIcon);
     // Uploaded notification sounds. Preset-id values (e.g. "bell") are not
     // asset paths, so they add a harmless basename that matches no stored asset.

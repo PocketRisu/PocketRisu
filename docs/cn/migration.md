@@ -94,4 +94,18 @@
 
 ---
 
+## 导入大小限制
+
+流式 `.bin` 备份导入与 Save 文件夹 ZIP 上传使用不同的环境变量（单位为字节，正安全整数）:
+
+| 变量 | 默认值 | 适用范围 |
+| --- | --- | --- |
+| `RISU_BACKUP_STREAM_MAX_BYTES` | `4294967296` (4 GiB) | 流式 `.bin` 备份导入 (`/api/backup/import`, `/api/backup/import/prepare`) |
+| `RISU_BACKUP_IMPORT_MAX_BYTES` | `536870912` (512 MiB) | Save 文件夹 ZIP 上传及解压大小 (`/api/migrate/save-folder/upload`) |
+
+如果此前曾通过 `RISU_BACKUP_IMPORT_MAX_BYTES` 配置 `.bin` 备份大小限制,请将该值迁移到 `RISU_BACKUP_STREAM_MAX_BYTES` 并重启服务器。无效值、非整数或小于等于 0 的值将回退到默认限制。
+
+
+---
+
 ← [返回 README](../../i18n/README.cn.md)

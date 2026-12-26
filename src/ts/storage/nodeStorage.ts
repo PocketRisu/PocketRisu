@@ -1635,13 +1635,16 @@ export class NodeStorage{
         return da.json()
     }
 
-    async executeSaveFolderImport(folderPath?: string): Promise<{ok: boolean, imported: number}> {
+    async executeSaveFolderImport(folderPath?: string): Promise<{ok: boolean, imported: number, committed?: boolean, migrationMarkerWritten?: boolean, warning?: string}> {
         const da = await this.authFetch('/api/migrate/save-folder/execute', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ path: folderPath }),
         })
-        if (da.status === 409) throw new Error('Another import is already in progress')
+        if (da.status === 409) {
+            const body = await da.json().catch(() => ({}))
+            throw new Error(body.error || 'Another import is already in progress')
+        }
         if (da.status < 200 || da.status >= 300) {
             const body = await da.json().catch(() => ({}))
             throw new Error(body.error || `import error: ${da.status}`)
@@ -1652,7 +1655,7 @@ export class NodeStorage{
     async uploadSaveFolderZip(
         file: Blob,
         onProgress?: (loaded: number, total: number) => void
-    ): Promise<{ok: boolean, imported: number}> {
+    ): Promise<{ok: boolean, imported: number, committed?: boolean, migrationMarkerWritten?: boolean, warning?: string}> {
         const authHeader = await this.createAuth()
 
         return await new Promise((resolve, reject) => {
