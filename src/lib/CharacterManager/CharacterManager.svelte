@@ -33,9 +33,13 @@
     import { findCharacterIndexbyId } from "src/ts/util";
     import {
         buildGridSections, buildManagerEntries, buildMembershipSignature, buildSizeResponseSignature,
-        formatEstimatedBytes, matchesFilter, matchesSearch, matchesUnused, sortEntries,
+        formatEstimatedBytes, matchesFilter, matchesSearch, matchesUnused, parseStatsEpoch, parseStatsRevision,
+        shouldDiscardActivityResponse, sortEntries,
         UNUSED_DAY_OPTIONS, type ManagerEntry, type ManagerFilter, type ManagerSort, type UnusedDays,
     } from "src/ts/characterManager";
+    import {
+        getCharacterActivityMutationRev, getKnownServerStatsEpoch, getKnownServerStatsRevision, syncServerStatsEpoch,
+    } from "src/ts/storage/characterStatsRevision.svelte";
     import {
         createFolder, findPlacement, isFolderEntry, moveCharacterInFolder, moveCharacterToFolder,
         moveTopLevelEntry, rebuildOrder, removeFolderKeepItems, setHidden, setPinned, type OrderLayoutItem,
@@ -97,12 +101,14 @@
     let activityAbort: AbortController | null = null;
     let sizeAbort: AbortController | null = null;
     const MAX_ACTIVITY_MISSING_RETRIES = 2;
+    const MAX_STALE_STATS_RETRIES = 5;
     const ACTIVITY_RETRY_DELAY_MS = 1500;
     const SIZE_MISMATCH_RETRY_DELAYS_MS = [350, 700, 1200, 2000];
     const activityRetryCounts = new Map<string, number>();
     const activityRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
     let sizeRetryTimer: ReturnType<typeof setTimeout> | null = null;
     let lastSizeMembershipSig: string | null = null;
+    let lastSeenActivityMutationRev = untrack(() => getCharacterActivityMutationRev());
 
     let search = $derived(externalSearch ?? searchLocal);
     let activityLoaded = $derived(activityById !== undefined);
@@ -169,8 +175,11 @@
         }
     }
 
-    async function fetchActivityStats() {
+    async function fetchActivityStats(staleRetryCount = 0) {
         const seq = ++activityReqSeq;
+        const startMutationRev = getCharacterActivityMutationRev();
+        const startKnownServerRev = getKnownServerStatsRevision();
+        const startKnownServerEpoch = getKnownServerStatsEpoch();
         activityAbort?.abort();
         const controller = new AbortController();
         activityAbort = controller;
@@ -181,8 +190,34 @@
                 signal: controller.signal,
             }, true, false);
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            const data = await res.json() as { view?: string; characters?: ActivityStatRow[] };
+            const data = await res.json() as { view?: string; epoch?: string; revision?: number; characters?: ActivityStatRow[] };
             if (!mounted || seq !== activityReqSeq) return;
+            const respRev = parseStatsRevision(data?.revision)
+                ?? parseStatsRevision(res.headers.get('x-character-stats-revision'));
+            const respEpoch = parseStatsEpoch(data?.epoch)
+                ?? parseStatsEpoch(res.headers.get('x-character-stats-epoch'));
+            if (shouldDiscardActivityResponse({
+                startMutationRev,
+                currentMutationRev: getCharacterActivityMutationRev(),
+                startKnownServerRev,
+                currentKnownServerRev: getKnownServerStatsRevision(),
+                responseRevision: respRev,
+                startKnownServerEpoch,
+                currentKnownServerEpoch: getKnownServerStatsEpoch(),
+                responseEpoch: respEpoch,
+            })) {
+                if (staleRetryCount < MAX_STALE_STATS_RETRIES) {
+                    void fetchActivityStats(staleRetryCount + 1);
+                    return;
+                }
+                activityRetryCounts.clear();
+                clearActivityRetryTimers();
+                activityById = undefined;
+                activityError = language.activityStatsLoadFailed;
+                activityState = 'error';
+                return;
+            }
+            syncServerStatsEpoch(respEpoch, respRev);
             const next = new Map<string, number | null>();
             for (const row of Array.isArray(data?.characters) ? data.characters : []) {
                 if (typeof row?.chaId !== 'string' || !row.chaId) continue;
@@ -223,9 +258,12 @@
         }
     }
 
-    async function fetchSizeStats(retryAttempt = 0) {
+    async function fetchSizeStats(retryAttempt = 0, staleRetryCount = 0) {
         clearSizeRetryTimer();
         const seq = ++sizeReqSeq;
+        const startMutationRev = getCharacterActivityMutationRev();
+        const startKnownServerRev = getKnownServerStatsRevision();
+        const startKnownServerEpoch = getKnownServerStatsEpoch();
         sizeAbort?.abort();
         const controller = new AbortController();
         sizeAbort = controller;
@@ -236,8 +274,32 @@
                 signal: controller.signal,
             }, true, false);
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            const data = await res.json() as { view?: string; estimated?: boolean; characters?: SizeStatRow[] };
+            const data = await res.json() as { view?: string; estimated?: boolean; epoch?: string; revision?: number; characters?: SizeStatRow[] };
             if (!mounted || seq !== sizeReqSeq) return;
+            const respRev = parseStatsRevision(data?.revision)
+                ?? parseStatsRevision(res.headers.get('x-character-stats-revision'));
+            const respEpoch = parseStatsEpoch(data?.epoch)
+                ?? parseStatsEpoch(res.headers.get('x-character-stats-epoch'));
+            if (shouldDiscardActivityResponse({
+                startMutationRev,
+                currentMutationRev: getCharacterActivityMutationRev(),
+                startKnownServerRev,
+                currentKnownServerRev: getKnownServerStatsRevision(),
+                responseRevision: respRev,
+                startKnownServerEpoch,
+                currentKnownServerEpoch: getKnownServerStatsEpoch(),
+                responseEpoch: respEpoch,
+            })) {
+                if (staleRetryCount < MAX_STALE_STATS_RETRIES) {
+                    void fetchSizeStats(0, staleRetryCount + 1);
+                    return;
+                }
+                sizeById = undefined;
+                sizeError = language.sizeStatsLoadFailed;
+                sizeState = 'error';
+                return;
+            }
+            syncServerStatsEpoch(respEpoch, respRev);
             const rows = Array.isArray(data?.characters) ? data.characters : [];
             // Validate ordered active IDs and archived (chaId, archivedAt) against
             // current local membership so a response produced before a pending
@@ -252,7 +314,7 @@
                             sizeState = 'idle';
                             return;
                         }
-                        void fetchSizeStats(retryAttempt + 1);
+                        void fetchSizeStats(retryAttempt + 1, staleRetryCount);
                     }, delay);
                     return;
                 }
@@ -289,7 +351,7 @@
     function retryActivityStats() {
         activityRetryCounts.clear();
         clearActivityRetryTimers();
-        void fetchActivityStats();
+        void fetchActivityStats(0);
     }
 
     function retrySizeStats() {
@@ -298,7 +360,30 @@
     }
 
     onMount(() => {
-        void fetchActivityStats();
+        void fetchActivityStats(0);
+    });
+
+    $effect(() => {
+        const rev = getCharacterActivityMutationRev();
+        if (rev === lastSeenActivityMutationRev) return;
+        lastSeenActivityMutationRev = rev;
+        untrack(() => {
+            activityRetryCounts.clear();
+            clearActivityRetryTimers();
+            activityById = undefined;
+            void fetchActivityStats(0);
+            if (sizeState === 'ready' || sizeState === 'error' || sizeState === 'loading') {
+                clearSizeRetryTimer();
+                sizeAbort?.abort();
+                sizeReqSeq++;
+                sizeById = undefined;
+                sizeState = 'idle';
+                sizeError = null;
+                if (sort === 'size') {
+                    void fetchSizeStats(0);
+                }
+            }
+        });
     });
 
     $effect(() => {
@@ -801,6 +886,20 @@
                         <OptionInput value="180">{language.unusedDaysOption(180)}</OptionInput>
                         <OptionInput value="365">{language.unusedYearOption}</OptionInput>
                     </ShSelect>
+                {:else if unusedDays > 0}
+                    <ShButton
+                        size="sm"
+                        variant="outline"
+                        className="w-36 max-sm:flex-1 max-sm:min-w-[8.5rem] justify-between"
+                        onclick={() => onUnusedDaysChange('0')}
+                        aria-label={language.unusedAllTime}
+                        title={language.unusedAllTime}
+                    >
+                        <span class="flex-1 text-left truncate">
+                            {unusedDays === 365 ? language.unusedYearOption : language.unusedDaysOption(unusedDays)}
+                        </span>
+                        <XIcon class="size-4 shrink-0 text-textcolor2" />
+                    </ShButton>
                 {:else}
                     <button
                         type="button"
@@ -829,7 +928,12 @@
         {#if activityState === 'error'}
             <div class="mx-4 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-darkborderc bg-bgcolor px-3 py-1.5 text-xs text-textcolor2">
                 <span class="min-w-0 truncate" title={activityError ?? undefined}>{language.activityStatsLoadFailed}</span>
-                <ShButton variant="outline" size="xs" onclick={retryActivityStats}><RefreshCwIcon />{language.statsRetry}</ShButton>
+                <div class="flex items-center gap-1.5 shrink-0">
+                    {#if unusedDays > 0}
+                        <ShButton variant="ghost" size="xs" onclick={() => onUnusedDaysChange('0')}><XIcon />{language.unusedAllTime}</ShButton>
+                    {/if}
+                    <ShButton variant="outline" size="xs" onclick={retryActivityStats}><RefreshCwIcon />{language.statsRetry}</ShButton>
+                </div>
             </div>
         {/if}
 

@@ -49,7 +49,14 @@ const {
     characterOwnerId,
     personaOwnerId,
 } = require('./assetManifestMigration.cjs');
-const { computeCharacterRecentActivity, collectColdStorageKeys } = require('./characterActivity.cjs');
+const {
+    computeCharacterRecentActivity,
+    collectColdStorageKeys,
+    jsonUtf8Bytes,
+    estimateChatUtf8Bytes,
+    estimateCharacterCardUtf8Bytes,
+    estimateCharacterChatsUtf8Bytes,
+} = require('./characterActivity.cjs');
 const { spawn, execSync, execFileSync } = require('child_process');
 const os = require('os');
 const { Readable, Transform } = require('stream');
@@ -86,21 +93,67 @@ let fullChatStore = null; // Map<chaId, Map<chatId, chatObject>> — lazy-initia
 // `characters` the client has not saved yet. Their chats live only in
 // fullChatStore until then, so initChatStore carries them over (see there).
 const pendingActivations = new Map();
-// Scalar-only cache of computed recentActivity for legacy archived characters
-// whose archive-meta row lacks persisted `recentActivity`. Keyed by
-// `${chaId}/${archivedAt}` so decoded archive payloads are never retained.
-const archiveActivityCache = new Map();
-function invalidateArchiveActivityForChar(chaId) {
+// Monotonic revision counter scoped to this server process boot epoch so
+// CharacterManager can discard stale delayed stats responses without getting
+// trapped after a server restart resets the counter.
+const serverStatsEpoch = nodeCrypto.randomUUID();
+let characterStatsRevision = 1;
+function bumpCharacterStatsRevision() {
+    characterStatsRevision += 1;
+    return characterStatsRevision;
+}
+function setCharacterStatsHeaders(res, revision = characterStatsRevision) {
+    res.setHeader('x-character-stats-epoch', serverStatsEpoch);
+    res.setHeader('x-character-stats-revision', String(revision));
+}
+function isCharacterStatsStorageKey(key) {
+    return typeof key === 'string' && (
+        key.startsWith('archive/')
+        || key.startsWith('archive-meta/')
+        || key.startsWith('coldstorage/')
+        || key.startsWith('cold/')
+        || key.startsWith('coldstorage_')
+    );
+}
+function patchAffectsCharacterStats(patch) {
+    if (!Array.isArray(patch) || patch.length === 0) return false;
+    const matches = (p) => typeof p === 'string' && (
+        p === ''
+        || p === '/characters'
+        || p.startsWith('/characters/')
+        || p === '/nodeOnlyArchivedCharacters'
+        || p.startsWith('/nodeOnlyArchivedCharacters/')
+    );
+    return patch.some((op) => matches(op?.path) || matches(op?.from));
+}
+// Bounded scalar-only cache of integrity-verified archive stats (non-cold rows).
+// Keyed by `${chaId}/${archivedAt}:${rawSha256}:${metaSha256}:${stubBytes}:${stubChatCount}`
+// so decoded payloads are never retained and any 1-bit corruption misses cache.
+const ARCHIVE_STATS_CACHE_MAX = 2000;
+const archiveStatsCache = new Map();
+function sha256Hex(buf) {
+    return nodeCrypto.createHash('sha256').update(buf).digest('hex');
+}
+function setArchiveStatsCache(cacheKey, entry) {
+    if (archiveStatsCache.has(cacheKey)) {
+        archiveStatsCache.delete(cacheKey);
+    } else if (archiveStatsCache.size >= ARCHIVE_STATS_CACHE_MAX) {
+        const oldestKey = archiveStatsCache.keys().next().value;
+        if (oldestKey !== undefined) archiveStatsCache.delete(oldestKey);
+    }
+    archiveStatsCache.set(cacheKey, entry);
+}
+function invalidateArchiveStatsForChar(chaId) {
     if (!chaId) return;
     const prefix = `${chaId}/`;
-    for (const key of archiveActivityCache.keys()) {
-        if (key.startsWith(prefix)) archiveActivityCache.delete(key);
+    for (const key of archiveStatsCache.keys()) {
+        if (key.startsWith(prefix)) archiveStatsCache.delete(key);
     }
 }
-function invalidateArchiveActivityForKey(key) {
+function invalidateArchiveStatsForKey(key) {
     if (typeof key !== 'string') return;
     if (key.startsWith('coldstorage/') || key.startsWith('cold/') || key.startsWith('coldstorage_')) {
-        archiveActivityCache.clear();
+        archiveStatsCache.clear();
         return;
     }
     const prefix = key.startsWith('archive/')
@@ -109,9 +162,12 @@ function invalidateArchiveActivityForKey(key) {
     if (!prefix) return;
     const parsed = parseArchiveRowKey(key, prefix);
     if (parsed) {
-        archiveActivityCache.delete(parsed.rowId);
+        const rowPrefix = `${parsed.rowId}:`;
+        for (const cacheKey of archiveStatsCache.keys()) {
+            if (cacheKey.startsWith(rowPrefix)) archiveStatsCache.delete(cacheKey);
+        }
     } else {
-        archiveActivityCache.clear();
+        archiveStatsCache.clear();
     }
 }
 const databasePatchHashCache = createPatchHashCache(calculateHash);
@@ -592,7 +648,8 @@ function invalidateDbCache() {
     databaseSaveKV = new Map();
     pendingActivations.clear();
     unlistedChatPosts.clear();
-    archiveActivityCache.clear();
+    archiveStatsCache.clear();
+    bumpCharacterStatsRevision();
     if (saveTimers[DB_HEX_KEY]) {
         clearTimeout(saveTimers[DB_HEX_KEY]);
         delete saveTimers[DB_HEX_KEY];
@@ -5011,7 +5068,10 @@ app.get('/api/remove', async (req, res, next) => {
             return res.send({ success: true });
         }
         kvDel(key);
-        invalidateArchiveActivityForKey(key);
+        invalidateArchiveStatsForKey(key);
+        if (isCharacterStatsStorageKey(key)) {
+            setCharacterStatsHeaders(res, bumpCharacterStatsRevision());
+        }
         res.send({ success: true });
     } catch (error) {
         next(error);
@@ -5313,7 +5373,7 @@ app.post('/api/write', async (req, res, next) => {
                 }
             } else {
                 kvSet(key, fileContent);
-                invalidateArchiveActivityForKey(key);
+                invalidateArchiveStatsForKey(key);
             }
 
             // Update ETag, backup, and invalidate cache after database.bin write
@@ -5328,13 +5388,17 @@ app.post('/api/write', async (req, res, next) => {
                 } else {
                     delete dbCache[DB_HEX_KEY];
                 }
-                archiveActivityCache.clear();
+                archiveStatsCache.clear();
                 if (saveTimers[DB_HEX_KEY]) {
                     clearTimeout(saveTimers[DB_HEX_KEY]);
                     delete saveTimers[DB_HEX_KEY];
                 }
                 dbEtag = persistedEtag;
                 createBackupAndRotate();
+            }
+
+            if (key === 'database/database.bin' || isCharacterStatsStorageKey(key)) {
+                setCharacterStatsHeaders(res, bumpCharacterStatsRevision());
             }
 
             res.send({
@@ -5697,6 +5761,9 @@ app.post('/api/patch', async (req, res, next) => {
             const persistWarning = currentPersistWarning();
             if (persistWarning) {
                 responsePayload.persistWarning = persistWarning;
+            }
+            if (decodedKey === 'database/database.bin' && patchAffectsCharacterStats(patch)) {
+                setCharacterStatsHeaders(res, bumpCharacterStatsRevision());
             }
             res.send(responsePayload);
         });
@@ -7192,11 +7259,12 @@ app.post('/api/chat-content/:chaId/:chatIndex', async (req, res, next) => {
             }
             fullChatStore.get(chaId).set(expectedChatId, chatData);
             recordChatPost(chaId, expectedChatId);
-            invalidateArchiveActivityForChar(chaId);
+            invalidateArchiveStatsForChar(chaId);
 
             // Schedule debounced persist through the unified storage-queued timer.
             scheduleDatabasePersist('chat-content');
 
+            setCharacterStatsHeaders(res, bumpCharacterStatsRevision());
             res.json({ success: true });
         });
     } catch (error) {
@@ -8071,8 +8139,8 @@ function purgeOrphanArchiveRows(dbObj) {
         for (const it of orphan.payloads) kvDel(it.key);
         for (const key of orphan.metas) kvDel(key);
     })();
-    for (const it of orphan.payloads) invalidateArchiveActivityForKey(it.key);
-    for (const key of orphan.metas) invalidateArchiveActivityForKey(key);
+    for (const it of orphan.payloads) invalidateArchiveStatsForKey(it.key);
+    for (const key of orphan.metas) invalidateArchiveStatsForKey(key);
     return { deleted: orphan.payloads.length, metas: orphan.metas.length, bytes: orphan.bytes };
 }
 
@@ -8279,7 +8347,7 @@ async function restoreArchivedChatsForDisk(fullDb, source) {
 }
 
 function jsonLength(value) {
-    try { return JSON.stringify(value).length; } catch { return 0; }
+    return jsonUtf8Bytes(value) ?? 0;
 }
 
 // `{{inlay::id}}` / `{{inlayed::id}}` / `{{inlayeddata::id}}` references in
@@ -8471,6 +8539,8 @@ async function writeArchiveRow(db, chaId, { acceptLostChats = false } = {}) {
     }
     const coldStorageKeys = collectColdStorageKeys(full);
     const activityResult = computeCharacterRecentActivity(full, (chat) => chat, readColdStorageJsonEntry);
+    const cardBytes = estimateCharacterCardUtf8Bytes(full) ?? 0;
+    const chatSizeRes = estimateCharacterChatsUtf8Bytes(full, (chat) => chat, readColdStorageJsonEntry);
     const meta = {
         v: ARCHIVE_FORMAT_VERSION,
         chaId,
@@ -8480,8 +8550,8 @@ async function writeArchiveRow(db, chaId, { acceptLostChats = false } = {}) {
         bytes: encoded.length,
         chatCount: Array.isArray(fullChats) ? fullChats.length : 0,
         chatIds: (Array.isArray(fullChats) ? fullChats : []).map((c) => c?.id).filter((id) => typeof id === 'string'),
-        cardBytes: jsonLength(card),
-        chatBytes: jsonLength(fullChats),
+        cardBytes,
+        chatBytes: chatSizeRes.bytes ?? 0,
         coldStorageKeys,
         ...(typeof activityResult.recentActivity === 'number' && coldStorageKeys.length === 0
             ? { recentActivity: activityResult.recentActivity }
@@ -8494,7 +8564,7 @@ async function writeArchiveRow(db, chaId, { acceptLostChats = false } = {}) {
         inlayRefsVersion: inlayRefsComplete ? INLAY_REFS_VERSION : INLAY_REFS_VERSION - 1,
     };
     kvSet(archiveMetaKey(chaId, archivedAt), Buffer.from(JSON.stringify(meta), 'utf-8'));
-    invalidateArchiveActivityForChar(chaId);
+    invalidateArchiveStatsForChar(chaId);
     logger.info(`[Archive] deactivated ${chaId}@${archivedAt} (${encoded.length} bytes, ${meta.chatCount} chats, ${meta.assetRefs.length} asset refs)`);
     return { ok: true, stub: buildArchivedCharacterStub(full, { archivedAt, bytes: encoded.length }) };
 }
@@ -8519,6 +8589,7 @@ app.post('/api/characters/:chaId/archive', async (req, res, next) => {
                 const { ok: _ok, status, ...body } = result;
                 return res.status(status).json(body);
             }
+            setCharacterStatsHeaders(res, bumpCharacterStatsRevision());
             res.json({ ok: true, stub: result.stub });
         });
     } catch (err) { next(err); }
@@ -8563,6 +8634,7 @@ app.post('/api/characters/archive-batch', async (req, res, next) => {
                     results.push({ chaId, ok: false, code: 'ARCHIVE_FAILED', error: String(error?.message || error) });
                 }
             }
+            setCharacterStatsHeaders(res, bumpCharacterStatsRevision());
             res.json({ ok: true, results });
         });
     } catch (err) { next(err); }
@@ -8632,11 +8704,12 @@ app.post('/api/characters/:chaId/activate', async (req, res, next) => {
             }
             fullChatStore.set(chaId, charChats);
             pendingActivations.set(chaId, archivedAt);
-            invalidateArchiveActivityForChar(chaId);
+            invalidateArchiveStatsForChar(chaId);
             // Client view: chats as stubs, asset array as a manifest descriptor.
             // `reconcile` reuses the live manifest when the content is unchanged.
             const clientView = stripDatabaseForClient({ characters: [full] }, { reconcileManifests: true }).characters[0];
             logger.info(`[Archive] activated ${chaId}@${archivedAt} (${charChats.size} chats registered); row retained`);
+            setCharacterStatsHeaders(res, bumpCharacterStatsRevision());
             res.json({ ok: true, character: normalizeJSON(clientView) });
         });
     } catch (err) { next(err); }
@@ -8681,6 +8754,7 @@ app.post('/api/db/archive/purge-orphans', async (req, res, next) => {
         });
         if (result.error) return res.status(400).json(result);
         logger.info(`[Archive] purged ${result.deleted} orphan row(s), ${result.metas} index row(s), ${result.bytes} bytes`);
+        setCharacterStatsHeaders(res, bumpCharacterStatsRevision());
         res.json(result);
     } catch (err) { next(err); }
 });
@@ -8712,11 +8786,12 @@ app.delete('/api/characters/:chaId/archive', async (req, res, next) => {
                 for (const key of payloadKeys) kvDel(key);
                 for (const key of metaKeys) kvDel(key);
             })();
-            invalidateArchiveActivityForChar(chaId);
+            invalidateArchiveStatsForChar(chaId);
             return { ok: true, deleted: payloadKeys.length, metas: metaKeys.length, bytes };
         });
         if (result.error) return res.status(result.status).json({ error: result.error, code: result.code });
         logger.info(`[Archive] deleted ${chaId}: ${result.deleted} row(s), ${result.metas} index row(s), ${result.bytes} bytes`);
+        setCharacterStatsHeaders(res, bumpCharacterStatsRevision());
         res.json(result);
     } catch (err) { next(err); }
 });
@@ -9317,8 +9392,144 @@ function resolveCharacterManifestItemsForStats(cha) {
     }
 }
 
+/**
+ * Verify archive payload integrity + metadata/stub cross-checks and compute
+ * canonical recentActivity and UTF-8 byte sizes for a deactivated character.
+ *
+ * Uses a content-addressed scalar-only cache keyed on both raw payload and
+ * archive-meta SHA-256 hashes (plus stub byte/chat counts) so any 1-bit
+ * corruption or metadata tamper misses cache and fails closed as
+ * `ARCHIVE_UNAVAILABLE`.
+ */
+async function inspectArchivedCharacterForStats(stub) {
+    let meta = null;
+    let metaRaw = null;
+    try {
+        metaRaw = kvGet(archiveMetaKey(stub.chaId, stub.archivedAt));
+    } catch {
+        metaRaw = null;
+    }
+    if (metaRaw) {
+        try {
+            const parsed = JSON.parse(Buffer.from(metaRaw).toString('utf-8'));
+            if (
+                parsed
+                && typeof parsed === 'object'
+                && parsed.chaId === stub.chaId
+                && parsed.archivedAt === stub.archivedAt
+                && Array.isArray(parsed.assetRefs)
+            ) {
+                meta = parsed;
+            }
+        } catch {
+            meta = null;
+        }
+    }
+    let raw = null;
+    try {
+        raw = kvGet(archiveKey(stub.chaId, stub.archivedAt));
+    } catch {
+        raw = null;
+    }
+    if (!meta || !raw || raw.length === 0) {
+        return { ok: false, meta, unavailable: 'ARCHIVE_UNAVAILABLE', decodedAttempted: false };
+    }
+
+    const rawHash = sha256Hex(raw);
+    const metaHash = sha256Hex(metaRaw);
+    const stubBytesTag = typeof stub.bytes === 'number' ? stub.bytes : '';
+    const stubChatCountTag = typeof stub.chatCount === 'number' ? stub.chatCount : '';
+    const cacheKey = `${archiveRowId(stub.chaId, stub.archivedAt)}:${rawHash}:${metaHash}:${stubBytesTag}:${stubChatCountTag}`;
+    const cached = archiveStatsCache.get(cacheKey);
+    if (cached) {
+        return { ok: true, meta, ...cached, cacheHit: true, decodedAttempted: false };
+    }
+
+    let decoded;
+    try {
+        decoded = await decodeArchivePayload(stub.chaId, stub.archivedAt);
+    } catch {
+        return { ok: false, meta, unavailable: 'ARCHIVE_UNAVAILABLE', decodedAttempted: true };
+    }
+    if (!decoded) {
+        return { ok: false, meta, unavailable: 'ARCHIVE_UNAVAILABLE', decodedAttempted: true };
+    }
+
+    const full = decoded.payload.character;
+    const fullChats = full.chats;
+
+    // Cross-check decoded payload against archive-meta and DB stub.
+    if (typeof meta.bytes === 'number' && decoded.bytes !== meta.bytes) {
+        return { ok: false, meta, unavailable: 'ARCHIVE_UNAVAILABLE', decodedAttempted: true };
+    }
+    if (typeof meta.chatCount === 'number' && fullChats.length !== meta.chatCount) {
+        return { ok: false, meta, unavailable: 'ARCHIVE_UNAVAILABLE', decodedAttempted: true };
+    }
+    if (Array.isArray(meta.chatIds)) {
+        const actualChatIds = fullChats.map((c) => c?.id).filter((id) => typeof id === 'string');
+        if (actualChatIds.length !== meta.chatIds.length || actualChatIds.some((id, idx) => id !== meta.chatIds[idx])) {
+            return { ok: false, meta, unavailable: 'ARCHIVE_UNAVAILABLE', decodedAttempted: true };
+        }
+    }
+    if (typeof stub.bytes === 'number' && stub.bytes > 0 && decoded.bytes !== stub.bytes) {
+        return { ok: false, meta, unavailable: 'ARCHIVE_UNAVAILABLE', decodedAttempted: true };
+    }
+    if (typeof stub.chatCount === 'number' && fullChats.length !== stub.chatCount) {
+        return { ok: false, meta, unavailable: 'ARCHIVE_UNAVAILABLE', decodedAttempted: true };
+    }
+
+    const actRes = computeCharacterRecentActivity(full, (chat) => chat, readColdStorageJsonEntry);
+    if (
+        typeof meta.recentActivity === 'number'
+        && (
+            !Number.isFinite(meta.recentActivity)
+            || meta.recentActivity < 0
+            || (actRes.recentActivity !== null && actRes.recentActivity !== meta.recentActivity)
+        )
+    ) {
+        return { ok: false, meta, unavailable: 'ARCHIVE_UNAVAILABLE', decodedAttempted: true };
+    }
+
+    const cardBytes = estimateCharacterCardUtf8Bytes(full);
+    const chatSizeRes = estimateCharacterChatsUtf8Bytes(full, (chat) => chat, readColdStorageJsonEntry);
+    const coldStorageKeys = collectColdStorageKeys(full);
+    // Release decoded payload reference immediately; cache only safe scalar results.
+    decoded = null;
+
+    if (
+        coldStorageKeys.length === 0
+        && actRes.recentActivity !== null
+        && cardBytes !== null
+        && chatSizeRes.bytes !== null
+    ) {
+        setArchiveStatsCache(cacheKey, {
+            recentActivity: actRes.recentActivity,
+            cardBytes,
+            chatBytes: chatSizeRes.bytes,
+        });
+    }
+
+    return {
+        ok: true,
+        meta,
+        recentActivity: actRes.recentActivity,
+        activityUnavailable: actRes.unavailable,
+        cardBytes,
+        chatBytes: chatSizeRes.bytes,
+        sizeUnavailable: chatSizeRes.unavailable,
+        decodedAttempted: true,
+    };
+}
+
 async function handleCharacterStatsView(view, res) {
+    let clientClosed = false;
+    const onClose = () => {
+        if (!res.writableEnded) clientClosed = true;
+    };
+    res.on('close', onClose);
+    try {
     const captured = await queueStorageOperation(async () => {
+        const revision = characterStatsRevision;
         const dbSnapshot = dbCache[DB_HEX_KEY];
         if (dbSnapshot && typeof dbSnapshot === 'object') {
             await ensureChatStore();
@@ -9337,27 +9548,32 @@ async function handleCharacterStatsView(view, res) {
                     if (charChats) chatMapSnapshot.set(cha.chaId, new Map(charChats));
                 }
             }
-            return { kind: 'warm', activeList, archivedList, chatMapSnapshot };
+            return { kind: 'warm', revision, activeList, archivedList, chatMapSnapshot };
         }
 
         // Cold path: strictly read-only — never call loadDbCacheIfMissing(),
         // never flush saveTimers, and never trigger KV migrations.
         const raw = kvGet(DB_BLOB_KEY);
-        if (!raw) return null;
+        if (!raw) return { kind: 'empty', revision };
         const inMemoryChatSnapshot = new Map();
         if (fullChatStore) {
             for (const [chaId, charChats] of fullChatStore.entries()) {
                 if (charChats) inMemoryChatSnapshot.set(chaId, new Map(charChats));
             }
         }
-        return { kind: 'cold', raw, inMemoryChatSnapshot };
+        return { kind: 'cold', revision, raw, inMemoryChatSnapshot };
     });
 
-    if (!captured) {
+    if (clientClosed) return;
+
+    const revision = captured.revision;
+    setCharacterStatsHeaders(res, revision);
+
+    if (captured.kind === 'empty') {
         if (view === 'activity') {
-            return res.json({ view: 'activity', characters: [] });
+            return res.json({ view: 'activity', epoch: serverStatsEpoch, revision, characters: [] });
         }
-        return res.json({ view: 'size', estimated: true, characters: [] });
+        return res.json({ view: 'size', estimated: true, epoch: serverStatsEpoch, revision, characters: [] });
     }
 
     let activeList;
@@ -9370,11 +9586,12 @@ async function handleCharacterStatsView(view, res) {
         chatMapSnapshot = captured.chatMapSnapshot;
     } else {
         const decoded = await decodeRisuSave(captured.raw);
+        if (clientClosed) return;
         if (!decoded || typeof decoded !== 'object') {
             if (view === 'activity') {
-                return res.json({ view: 'activity', characters: [] });
+                return res.json({ view: 'activity', epoch: serverStatsEpoch, revision, characters: [] });
             }
-            return res.json({ view: 'size', estimated: true, characters: [] });
+            return res.json({ view: 'size', estimated: true, epoch: serverStatsEpoch, revision, characters: [] });
         }
         const rawChars = Array.isArray(decoded.characters) ? decoded.characters : [];
         // Keep decoded chat entries intact as the authoritative metadata (stub)
@@ -9394,6 +9611,7 @@ async function handleCharacterStatsView(view, res) {
         let processed = 0;
 
         for (const cha of activeList) {
+            if (clientClosed) return;
             if (!cha) continue;
             const charChats = chatMapSnapshot.get(cha.chaId);
             const result = computeCharacterRecentActivity(
@@ -9419,79 +9637,39 @@ async function handleCharacterStatsView(view, res) {
         }
 
         for (const stub of archivedList) {
-            if (!hasArchivePayload(stub.chaId, stub.archivedAt)) {
+            if (clientClosed) return;
+            const inspected = await inspectArchivedCharacterForStats(stub);
+            if (!inspected.ok) {
                 characters.push({
                     chaId: stub.chaId,
                     archivedAt: stub.archivedAt,
                     recentActivity: null,
                     unavailable: 'ARCHIVE_UNAVAILABLE',
                 });
+            } else if (inspected.recentActivity === null) {
+                characters.push({
+                    chaId: stub.chaId,
+                    archivedAt: stub.archivedAt,
+                    recentActivity: null,
+                    unavailable: inspected.activityUnavailable || 'ARCHIVE_UNAVAILABLE',
+                });
             } else {
-                let meta = null;
-                try { meta = readArchiveMeta(stub.chaId, stub.archivedAt); } catch { meta = null; }
-                const metaHasColdDeps = Array.isArray(meta?.coldStorageKeys) && meta.coldStorageKeys.length > 0;
-                if (meta && !metaHasColdDeps && typeof meta.recentActivity === 'number' && Number.isFinite(meta.recentActivity) && meta.recentActivity >= 0) {
-                    characters.push({
-                        chaId: stub.chaId,
-                        archivedAt: stub.archivedAt,
-                        recentActivity: meta.recentActivity,
-                    });
-                } else {
-                    const cacheKey = archiveRowId(stub.chaId, stub.archivedAt);
-                    let cached = archiveActivityCache.get(cacheKey);
-                    if (!cached) {
-                        let decoded = null;
-                        try { decoded = await decodeArchivePayload(stub.chaId, stub.archivedAt); } catch { decoded = null; }
-                        if (!decoded) {
-                            cached = { recentActivity: null, unavailable: 'ARCHIVE_UNAVAILABLE' };
-                        } else {
-                            const archivedChar = decoded.payload.character;
-                            const coldKeys = collectColdStorageKeys(archivedChar);
-                            const computed = computeCharacterRecentActivity(
-                                archivedChar,
-                                (chat) => chat,
-                                readColdStorageJsonEntry,
-                            );
-                            // Release decoded payload reference immediately; cache only safe scalar results.
-                            decoded = null;
-                            cached = computed.recentActivity === null
-                                ? { recentActivity: null, unavailable: computed.unavailable }
-                                : { recentActivity: computed.recentActivity };
-                            if (
-                                typeof cached.recentActivity === 'number'
-                                && Number.isFinite(cached.recentActivity)
-                                && !cached.unavailable
-                                && coldKeys.length === 0
-                            ) {
-                                archiveActivityCache.set(cacheKey, cached);
-                            }
-                        }
-                        await yieldEventLoop();
-                    }
-                    if (cached.recentActivity === null) {
-                        characters.push({
-                            chaId: stub.chaId,
-                            archivedAt: stub.archivedAt,
-                            recentActivity: null,
-                            unavailable: cached.unavailable || 'ARCHIVE_UNAVAILABLE',
-                        });
-                    } else {
-                        characters.push({
-                            chaId: stub.chaId,
-                            archivedAt: stub.archivedAt,
-                            recentActivity: cached.recentActivity,
-                        });
-                    }
-                }
+                characters.push({
+                    chaId: stub.chaId,
+                    archivedAt: stub.archivedAt,
+                    recentActivity: inspected.recentActivity,
+                });
             }
-            if (++processed % STATS_YIELD_CHUNK === 0) await yieldEventLoop();
+            await yieldEventLoop();
         }
 
-        return res.json({ view: 'activity', characters });
+        if (clientClosed) return;
+        return res.json({ view: 'activity', epoch: serverStatsEpoch, revision, characters });
     }
 
-    // view === 'size': estimated per-character storage footprint without the
-    // global orphan asset scan or archive payload decoding.
+    // view === 'size': unified UTF-8 JSON byte estimation across active,
+    // cold-storage, and integrity-verified archived characters without the
+    // global orphan asset scan.
     const assetSize = new Map();
     for (const it of kvListWithSizes('assets/')) {
         assetSize.set(statsBasename(it.key), it.size);
@@ -9508,6 +9686,7 @@ async function handleCharacterStatsView(view, res) {
     let processed = 0;
 
     for (const cha of activeList) {
+        if (clientClosed) return;
         if (!cha) continue;
         const manifestRes = resolveCharacterManifestItemsForStats(cha);
 
@@ -9546,23 +9725,25 @@ async function handleCharacterStatsView(view, res) {
         }
 
         const charChats = chatMapSnapshot.get(cha.chaId);
-        const chatList = Array.isArray(cha.chats) ? cha.chats : [];
-        let chatBytes = 0;
-        let chatMissing = false;
-        for (let i = 0; i < chatList.length; i++) {
-            const chat = chatList[i];
-            if (!chat || typeof chat !== 'object') {
-                chatMissing = true;
-                break;
-            }
-            const fullChat = resolveActiveChatForStats(chat, charChats);
-            if (!fullChat) {
-                chatMissing = true;
-                break;
-            }
-            try { chatBytes += JSON.stringify(fullChat).length; } catch { /* skip un-serializable */ }
+        const chatSizeRes = estimateCharacterChatsUtf8Bytes(
+            cha,
+            (chat) => resolveActiveChatForStats(chat, charChats),
+            readColdStorageJsonEntry,
+        );
+        if (chatSizeRes.bytes === null) {
+            characters.push({
+                chaId: cha.chaId || '',
+                archivedAt: null,
+                totalBytes: null,
+                unavailable: chatSizeRes.unavailable,
+            });
+            if (++processed % STATS_YIELD_CHUNK === 0) await yieldEventLoop();
+            continue;
         }
-        if (chatMissing) {
+
+        const remoteBytes = remoteSize.get(cha.chaId) || 0;
+        const cardBytes = estimateCharacterCardUtf8Bytes(cha, { manifestItems: manifestRes.items });
+        if (cardBytes === null) {
             characters.push({
                 chaId: cha.chaId || '',
                 archivedAt: null,
@@ -9573,28 +9754,22 @@ async function handleCharacterStatsView(view, res) {
             continue;
         }
 
-        const remoteBytes = remoteSize.get(cha.chaId) || 0;
-
-        let cardBytes = 0;
-        try {
-            const { chats: _drop, ...body } = cha;
-            cardBytes = JSON.stringify(body).length + manifestRes.rawBytes;
-        } catch { /* skip un-serializable */ }
-
         characters.push({
             chaId: cha.chaId || '',
             archivedAt: null,
-            totalBytes: cardBytes + imgBytes + remoteBytes + chatBytes,
+            totalBytes: cardBytes + imgBytes + remoteBytes + chatSizeRes.bytes,
         });
         if (++processed % STATS_YIELD_CHUNK === 0) await yieldEventLoop();
     }
 
     for (const stub of archivedList) {
-        let meta = null;
-        try { meta = readArchiveMeta(stub.chaId, stub.archivedAt); } catch { meta = null; }
+        if (clientClosed) return;
+        const inspected = await inspectArchivedCharacterForStats(stub);
         let imgBytes = remoteSize.get(stub.chaId) || 0;
-        if (meta && Array.isArray(meta.assetRefs)) {
-            for (const ref of meta.assetRefs) {
+        // Claim shared asset refs in DB order whenever archive-meta is valid
+        // BEFORE failing closed on missing/corrupt payload.
+        if (inspected.meta && Array.isArray(inspected.meta.assetRefs)) {
+            for (const ref of inspected.meta.assetRefs) {
                 const bn = statsBasename(ref);
                 if (!bn || claimed.has(bn)) continue;
                 const sz = assetSize.get(bn);
@@ -9604,27 +9779,35 @@ async function handleCharacterStatsView(view, res) {
                 }
             }
         }
-        if (!meta || !hasArchivePayload(stub.chaId, stub.archivedAt)) {
+        if (!inspected.ok) {
             characters.push({
                 chaId: stub.chaId,
                 archivedAt: stub.archivedAt,
                 totalBytes: null,
                 unavailable: 'ARCHIVE_UNAVAILABLE',
             });
-            if (++processed % STATS_YIELD_CHUNK === 0) await yieldEventLoop();
-            continue;
+        } else if (inspected.cardBytes === null || inspected.chatBytes === null) {
+            characters.push({
+                chaId: stub.chaId,
+                archivedAt: stub.archivedAt,
+                totalBytes: null,
+                unavailable: inspected.sizeUnavailable || 'ARCHIVE_UNAVAILABLE',
+            });
+        } else {
+            characters.push({
+                chaId: stub.chaId,
+                archivedAt: stub.archivedAt,
+                totalBytes: inspected.cardBytes + imgBytes + inspected.chatBytes,
+            });
         }
-        const cardBytes = typeof meta.cardBytes === 'number' && Number.isFinite(meta.cardBytes) ? meta.cardBytes : 0;
-        const chatBytes = typeof meta.chatBytes === 'number' && Number.isFinite(meta.chatBytes) ? meta.chatBytes : 0;
-        characters.push({
-            chaId: stub.chaId,
-            archivedAt: stub.archivedAt,
-            totalBytes: cardBytes + imgBytes + chatBytes,
-        });
-        if (++processed % STATS_YIELD_CHUNK === 0) await yieldEventLoop();
+        await yieldEventLoop();
     }
 
-    return res.json({ view: 'size', estimated: true, characters });
+    if (clientClosed) return;
+    return res.json({ view: 'size', estimated: true, epoch: serverStatsEpoch, revision, characters });
+    } finally {
+        res.off('close', onClose);
+    }
 }
 
 app.get('/api/db/stats/characters', async (req, res, next) => {
@@ -9689,17 +9872,14 @@ app.get('/api/db/stats/characters', async (req, res, next) => {
             const charChats = fullChatStore?.get(cha.chaId);
             if (charChats) {
                 for (const chat of charChats.values()) {
-                    try { chatBytes += JSON.stringify(chat).length; } catch { /* skip un-serializable */ }
+                    const est = estimateChatUtf8Bytes(chat, readColdStorageJsonEntry);
+                    chatBytes += est.bytes ?? (jsonUtf8Bytes(chat) ?? 0);
                 }
             }
 
             // Card body = the character row minus chats (which we count separately).
             // Asset URIs themselves are tiny strings — leaving them in card body is fine.
-            let cardBytes = 0;
-            try {
-                const { chats: _drop, ...body } = cha;
-                cardBytes = JSON.stringify(body).length;
-            } catch { /* skip un-serializable */ }
+            const cardBytes = estimateCharacterCardUtf8Bytes(cha) ?? 0;
 
             characters.push({
                 chaId: cha.chaId || '',
@@ -10210,6 +10390,7 @@ app.post('/api/db/snapshots/restore', async (req, res, next) => {
         if (snapshotMissing) {
             return res.status(404).json({ error: 'Snapshot not found' });
         }
+        setCharacterStatsHeaders(res, characterStatsRevision);
         res.json({ ok: true });
     } catch (err) { next(err); }
 });

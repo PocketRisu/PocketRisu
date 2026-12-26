@@ -6,6 +6,9 @@ import {
     buildSizeResponseSignature,
     formatEstimatedBytes,
     matchesUnused,
+    parseStatsEpoch,
+    parseStatsRevision,
+    shouldDiscardActivityResponse,
     sortEntries,
     UNUSED_DAY_OPTIONS,
     type ManagerEntry,
@@ -312,5 +315,111 @@ describe('formatEstimatedBytes', () => {
             { chaId: 'b', archivedAt: null },
             { chaId: 'c', archivedAt: 2000 },
         ])).not.toBe(expected)
+    })
+})
+
+describe('parseStatsEpoch, parseStatsRevision & shouldDiscardActivityResponse', () => {
+    it('parses non-empty server boot epochs and rejects empty or non-string values', () => {
+        expect(parseStatsEpoch('epoch-1')).toBe('epoch-1')
+        expect(parseStatsEpoch('  abc-123  ')).toBe('abc-123')
+        expect(parseStatsEpoch('')).toBeNull()
+        expect(parseStatsEpoch('   ')).toBeNull()
+        expect(parseStatsEpoch(null)).toBeNull()
+        expect(parseStatsEpoch(undefined)).toBeNull()
+        expect(parseStatsEpoch(123)).toBeNull()
+    })
+
+    it('parses valid positive integer revisions and rejects invalid values', () => {
+        expect(parseStatsRevision(1)).toBe(1)
+        expect(parseStatsRevision('42')).toBe(42)
+        expect(parseStatsRevision(' 7 ')).toBe(7)
+        expect(parseStatsRevision(0)).toBeNull()
+        expect(parseStatsRevision(-3)).toBeNull()
+        expect(parseStatsRevision(1.5)).toBeNull()
+        expect(parseStatsRevision(Number.NaN)).toBeNull()
+        expect(parseStatsRevision('0')).toBeNull()
+        expect(parseStatsRevision('-1')).toBeNull()
+        expect(parseStatsRevision('abc')).toBeNull()
+        expect(parseStatsRevision(null)).toBeNull()
+        expect(parseStatsRevision(undefined)).toBeNull()
+    })
+
+    it('accepts a matching response and discards responses predating a same-session save or newer server revision', () => {
+        // Matching revisions (and older servers omitting revision header/body) are accepted.
+        expect(shouldDiscardActivityResponse({
+            startMutationRev: 2,
+            currentMutationRev: 2,
+            startKnownServerRev: 5,
+            currentKnownServerRev: 5,
+            responseRevision: 5,
+        })).toBe(false)
+        expect(shouldDiscardActivityResponse({
+            startMutationRev: 0,
+            currentMutationRev: 0,
+            startKnownServerRev: 0,
+            currentKnownServerRev: 0,
+            responseRevision: null,
+        })).toBe(false)
+        expect(shouldDiscardActivityResponse({
+            startMutationRev: 2,
+            currentMutationRev: 2,
+            startKnownServerRev: 5,
+            currentKnownServerRev: 5,
+            responseRevision: 6,
+        })).toBe(false)
+
+        // Same-session save bumped local mutationRev while request was in flight.
+        expect(shouldDiscardActivityResponse({
+            startMutationRev: 0,
+            currentMutationRev: 1,
+            startKnownServerRev: 0,
+            currentKnownServerRev: 0,
+            responseRevision: 4,
+        })).toBe(true)
+
+        // Known server revision advanced while request was in flight.
+        expect(shouldDiscardActivityResponse({
+            startMutationRev: 1,
+            currentMutationRev: 1,
+            startKnownServerRev: 4,
+            currentKnownServerRev: 5,
+            responseRevision: 5,
+        })).toBe(true)
+
+        // Delayed response carries an older server revision than already saved in this session (same epoch).
+        expect(shouldDiscardActivityResponse({
+            startMutationRev: 1,
+            currentMutationRev: 1,
+            startKnownServerRev: 5,
+            currentKnownServerRev: 5,
+            responseRevision: 4,
+            startKnownServerEpoch: 'epoch-a',
+            currentKnownServerEpoch: 'epoch-a',
+            responseEpoch: 'epoch-a',
+        })).toBe(true)
+
+        // Server restarted with a new boot epoch and reset counter to 1: must NOT discard.
+        expect(shouldDiscardActivityResponse({
+            startMutationRev: 5,
+            currentMutationRev: 5,
+            startKnownServerRev: 50,
+            currentKnownServerRev: 50,
+            responseRevision: 1,
+            startKnownServerEpoch: 'epoch-a',
+            currentKnownServerEpoch: 'epoch-a',
+            responseEpoch: 'epoch-b',
+        })).toBe(false)
+
+        // Known server epoch changed while the request was in flight (save landed on new server boot): discard.
+        expect(shouldDiscardActivityResponse({
+            startMutationRev: 5,
+            currentMutationRev: 5,
+            startKnownServerRev: 50,
+            currentKnownServerRev: 2,
+            responseRevision: 50,
+            startKnownServerEpoch: 'epoch-a',
+            currentKnownServerEpoch: 'epoch-b',
+            responseEpoch: 'epoch-a',
+        })).toBe(true)
     })
 })

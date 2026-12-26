@@ -10,6 +10,11 @@ const {
   collectColdStorageKeys,
   resolveChatActivity,
   computeCharacterRecentActivity,
+  jsonUtf8Bytes,
+  expandColdStorageChatReadOnly,
+  estimateChatUtf8Bytes,
+  estimateCharacterCardUtf8Bytes,
+  estimateCharacterChatsUtf8Bytes,
 } = require('./characterActivity.cjs')
 
 describe('characterActivity', () => {
@@ -300,6 +305,151 @@ describe('characterActivity', () => {
       expect(collectColdStorageKeys(character)).toEqual(['key-alpha', 'key-beta'])
       expect(collectColdStorageKeys({ chaId: 'no-chats' })).toEqual([])
       expect(collectColdStorageKeys(null)).toEqual([])
+    })
+  })
+
+  describe('UTF-8 size & read-only cold-storage estimation', () => {
+    it('ranks 264,000 UTF-8 bytes of Korean above 240,000 UTF-8 bytes of English', () => {
+      // 88,000 Korean syllables = 264,000 UTF-8 bytes (UTF-16 .length = 88,000).
+      // 240,000 ASCII chars    = 240,000 UTF-8 bytes (UTF-16 .length = 240,000).
+      const koreanChat = {
+        id: 'ko-chat',
+        name: 'Korean',
+        message: [{ role: 'user', data: '가'.repeat(88_000) }],
+      }
+      const englishChat = {
+        id: 'en-chat',
+        name: 'English',
+        message: [{ role: 'user', data: 'a'.repeat(240_000) }],
+      }
+
+      const koBytes = jsonUtf8Bytes(koreanChat)
+      const enBytes = jsonUtf8Bytes(englishChat)
+      expect(koBytes).toBeGreaterThan(264_000)
+      expect(enBytes).toBeGreaterThan(240_000)
+      expect(koBytes!).toBeGreaterThan(enBytes!)
+    })
+
+    it('expands cold-storage chat read-only and matches restored chat UTF-8 byte count identically', () => {
+      const COLD_KEY = 'cold-size-uuid'
+      const coldPayload = {
+        message: [
+          { role: 'user', data: '한글 메시지 테스트 '.repeat(500), time: 1_700_000_000_000 },
+          { role: 'char', data: 'Reply with emoji 😀 and text '.repeat(500), time: 1_700_000_005_000 },
+        ],
+        hypaV3Data: { summaries: [{ text: '요약', chatMemos: ['m1'] }] },
+        scriptstate: { flag: '1' },
+        localLore: [{ key: 'lore', content: '내용' }],
+      }
+      const coldChat = {
+        id: 'c-cold',
+        name: 'Cold Chat',
+        lastDate: 1_700_000_000_000,
+        note: 'n',
+        localLore: [],
+        message: [{ role: 'char', data: `${COLD_STORAGE_HEADER}${COLD_KEY}` }],
+      }
+      const restoredChat = {
+        ...coldChat,
+        message: coldPayload.message,
+        hypaV3Data: coldPayload.hypaV3Data,
+        scriptstate: coldPayload.scriptstate,
+        localLore: coldPayload.localLore,
+      }
+
+      const calls: Array<{ key: string; options: any }> = []
+      const reader = (key: string, options?: any) => {
+        calls.push({ key, options })
+        return { coldData: coldPayload }
+      }
+
+      const expanded = expandColdStorageChatReadOnly(coldChat, reader)
+      expect(expanded).toEqual(restoredChat)
+      // Must remain strictly read-only and pass migrateLegacy: false.
+      expect(coldChat.message).toEqual([{ role: 'char', data: `${COLD_STORAGE_HEADER}${COLD_KEY}` }])
+      expect(calls).toEqual([{ key: COLD_KEY, options: { migrateLegacy: false } }])
+
+      const coldEst = estimateChatUtf8Bytes(coldChat, reader)
+      const restoredEst = estimateChatUtf8Bytes(restoredChat, reader)
+      expect(coldEst).toEqual(restoredEst)
+      expect(coldEst.bytes).toBe(Buffer.byteLength(JSON.stringify(restoredChat), 'utf-8'))
+    })
+
+    it('fails closed on missing/corrupt cold storage or missing/stub chats', () => {
+      const coldChat = {
+        id: 'c-cold-broken',
+        message: [{ role: 'char', data: `${COLD_STORAGE_HEADER}missing-key` }],
+      }
+      expect(estimateChatUtf8Bytes(coldChat, () => null)).toEqual({
+        bytes: null,
+        unavailable: 'COLD_STORAGE_UNAVAILABLE',
+      })
+      expect(estimateChatUtf8Bytes(coldChat, () => { throw new Error('corrupt') })).toEqual({
+        bytes: null,
+        unavailable: 'COLD_STORAGE_UNAVAILABLE',
+      })
+      expect(estimateChatUtf8Bytes(coldChat, () => ({ coldData: { message: 'not-array' } }))).toEqual({
+        bytes: null,
+        unavailable: 'COLD_STORAGE_UNAVAILABLE',
+      })
+      expect(estimateChatUtf8Bytes({ id: 'stub', _stub: true }, null)).toEqual({
+        bytes: null,
+        unavailable: 'CHAT_MISSING',
+      })
+      expect(estimateChatUtf8Bytes(null, null)).toEqual({
+        bytes: null,
+        unavailable: 'CHAT_MISSING',
+      })
+
+      const char = {
+        chaId: 'c1',
+        name: '테스트',
+        chats: [
+          { id: 'ok', message: [{ role: 'user', data: 'hi' }] },
+          coldChat,
+        ],
+      }
+      expect(estimateCharacterChatsUtf8Bytes(char, (c) => c, () => null)).toEqual({
+        bytes: null,
+        unavailable: 'COLD_STORAGE_UNAVAILABLE',
+      })
+      expect(estimateCharacterCardUtf8Bytes(char, 128)).toBe(
+        Buffer.byteLength(JSON.stringify({ chaId: 'c1', name: '테스트' }), 'utf-8') + 128,
+      )
+    })
+
+    it('produces byte-identical card estimates for stripped additionalAssetManifest active cards and hydrated archived cards while ignoring trashTime', () => {
+      const manifestItems = [
+        ['bg-main', 'assets/bg-main.png', 'png'],
+        ['한글-에셋', 'assets/ko-asset.webp', 'webp'],
+      ]
+      const activeStrippedCard = {
+        chaId: 'c-manifest-parity',
+        name: '캐릭터',
+        desc: '설명 본문',
+        additionalAssetManifest: { id: 'manifest-1', count: 2, bytes: 999 },
+        trashTime: 1_700_000_000_000,
+        chats: [{ id: 'ch1', _stub: true }],
+      }
+      const archivedHydratedCard = {
+        chaId: 'c-manifest-parity',
+        name: '캐릭터',
+        desc: '설명 본문',
+        additionalAssets: manifestItems,
+        chats: [{ id: 'ch1', message: [{ role: 'user', data: 'hi' }] }],
+      }
+
+      const activeBytes = estimateCharacterCardUtf8Bytes(activeStrippedCard, { manifestItems })
+      const archivedBytes = estimateCharacterCardUtf8Bytes(archivedHydratedCard)
+      expect(activeBytes).toBe(archivedBytes)
+      expect(activeBytes).toBe(
+        Buffer.byteLength(JSON.stringify({
+          chaId: 'c-manifest-parity',
+          name: '캐릭터',
+          desc: '설명 본문',
+          additionalAssets: manifestItems,
+        }), 'utf-8'),
+      )
     })
   })
 })

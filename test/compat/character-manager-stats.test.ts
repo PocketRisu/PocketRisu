@@ -130,12 +130,12 @@ describe('character manager stats projections', () => {
     const actRes = await client.fetch('/api/db/stats/characters?view=activity')
     expect(actRes.status).toBe(200)
     expect(actRes.headers.get('cache-control')).toBe('no-store')
-    expect(await actRes.json()).toEqual({ view: 'activity', characters: [] })
+    expect(await actRes.json()).toEqual({ view: 'activity', epoch: expect.any(String), revision: expect.any(Number), characters: [] })
 
     const sizeRes = await client.fetch('/api/db/stats/characters?view=size')
     expect(sizeRes.status).toBe(200)
     expect(sizeRes.headers.get('cache-control')).toBe('no-store')
-    expect(await sizeRes.json()).toEqual({ view: 'size', estimated: true, characters: [] })
+    expect(await sizeRes.json()).toEqual({ view: 'size', estimated: true, epoch: expect.any(String), revision: expect.any(Number), characters: [] })
 
     const badRes = await client.fetch('/api/db/stats/characters?view=bogus')
     expect(badRes.status).toBe(400)
@@ -436,7 +436,7 @@ describe('character manager stats projections', () => {
     ])
   })
 
-  test('?view=size includes stripped additionalAssetManifest assets, uses archive-meta without decoding archive payload, and keeps default endpoint unchanged', async () => {
+  test('?view=size includes stripped additionalAssetManifest assets, verifies archive integrity, and keeps default endpoint unchanged', async () => {
     const ADD_ASSET_BYTES = Buffer.alloc(12_345, 0x41)
     const ARCH_ASSET_BYTES = Buffer.alloc(7_777, 0x42)
     const SHARED_ASSET_BYTES = Buffer.alloc(3_333, 0x43)
@@ -491,8 +491,19 @@ describe('character manager stats projections', () => {
     // Warm dbCache via /api/read and verify additionalAssets was stripped to additionalAssetManifest.
     const loaded = await readDb(client)
     const manifestChar = loaded.db.characters.find((c: any) => c.chaId === 'char-manifest')
+    const activeArchChar = loaded.db.characters.find((c: any) => c.chaId === 'char-archived')
     expect(manifestChar.additionalAssets).toBeUndefined()
     expect(manifestChar.additionalAssetManifest?.id).toBeTruthy()
+    expect(activeArchChar.additionalAssets).toBeUndefined()
+    expect(activeArchChar.additionalAssetManifest?.id).toBeTruthy()
+
+    // Capture active ?view=size BEFORE archiving char-archived (stripped manifest state) to assert
+    // exact byte-for-byte equality with hydrated archived state below.
+    const preArchiveSizeRes = await client.fetch('/api/db/stats/characters?view=size')
+    expect(preArchiveSizeRes.status).toBe(200)
+    const preArchiveSizeBody = await preArchiveSizeRes.json() as any
+    const activeArchBytesBeforeDeactivate = preArchiveSizeBody.characters.find((c: any) => c.chaId === 'char-archived').totalBytes as number
+    expect(activeArchBytesBeforeDeactivate).toBeGreaterThan(ARCH_ASSET_BYTES.length)
 
     // Deactivate char-archived.
     const archRes = await client.fetch('/api/characters/char-archived/archive', { method: 'POST' })
@@ -532,6 +543,8 @@ describe('character manager stats projections', () => {
     const archivedRow = sizeBody.characters.find((c: any) => c.chaId === 'char-archived')
     expect(manifestRow.archivedAt).toBeNull()
     expect(manifestRow.totalBytes).toBeGreaterThanOrEqual(ADD_ASSET_BYTES.length + SHARED_ASSET_BYTES.length)
+    // Active manifest-backed card and hydrated archived card must produce the EXACT same byte count.
+    expect(archivedRow.totalBytes).toBe(activeArchBytesBeforeDeactivate)
     expect(archivedRow).toEqual({
       chaId: 'char-archived',
       archivedAt: stub.archivedAt,
@@ -545,20 +558,30 @@ describe('character manager stats projections', () => {
     const settingsDb = decodeRisuDat(settingsEntries.find((e) => e.name === 'database.risudat')!.data) as any
     expect(settingsDb.nodeOnlyPinnedCharacterIds).toEqual([])
 
-    // Corrupt archive payload bytes (keep non-empty row) -> ?view=size must still succeed
-    // using archive-meta without decoding archive payload!
+    // Corrupt archive payload bytes (keep non-empty row) -> BOTH ?view=activity and
+    // ?view=size must fail closed with ARCHIVE_UNAVAILABLE (matching /activate HTTP 400).
     const archivePayloadKey = `archive/char-archived/${stub.archivedAt}`
     withSqlite(srv.cwd, (db) => {
       db.prepare('UPDATE kv SET value = ? WHERE key = ?')
         .run(Buffer.from('not-a-valid-risusave-payload'), archivePayloadKey)
     })
-    const sizeNoDecodeRes = await client.fetch('/api/db/stats/characters?view=size')
-    expect(sizeNoDecodeRes.status).toBe(200)
-    const sizeNoDecodeBody = await sizeNoDecodeRes.json() as any
-    expect(sizeNoDecodeBody.characters.find((c: any) => c.chaId === 'char-archived')).toEqual({
+    const sizeCorruptRes = await client.fetch('/api/db/stats/characters?view=size')
+    expect(sizeCorruptRes.status).toBe(200)
+    const sizeCorruptBody = await sizeCorruptRes.json() as any
+    expect(sizeCorruptBody.characters.find((c: any) => c.chaId === 'char-archived')).toEqual({
       chaId: 'char-archived',
       archivedAt: stub.archivedAt,
-      totalBytes: defaultArchived.totalBytes,
+      totalBytes: null,
+      unavailable: 'ARCHIVE_UNAVAILABLE',
+    })
+    const actCorruptRes = await client.fetch('/api/db/stats/characters?view=activity')
+    expect(actCorruptRes.status).toBe(200)
+    const actCorruptBody = await actCorruptRes.json() as any
+    expect(actCorruptBody.characters.find((c: any) => c.chaId === 'char-archived')).toEqual({
+      chaId: 'char-archived',
+      archivedAt: stub.archivedAt,
+      recentActivity: null,
+      unavailable: 'ARCHIVE_UNAVAILABLE',
     })
 
     // Delete archive payload row -> ?view=size must fail closed with ARCHIVE_UNAVAILABLE.
@@ -680,12 +703,14 @@ describe('character manager stats projections', () => {
     expect(actRes.status).toBe(200)
     expect(await actRes.json()).toEqual({
       view: 'activity',
+      epoch: expect.any(String),
+      revision: expect.any(Number),
       characters: [{ chaId: CHAR_ID, archivedAt: null, recentActivity: msgTime }],
     })
 
     const sizeRes = await client.fetch('/api/db/stats/characters?view=size')
     expect(sizeRes.status).toBe(200)
-    const sizeBody = await sizeRes.json() as { view: string; estimated: boolean; characters: Array<any> }
+    const sizeBody = await sizeRes.json() as { view: string; estimated: boolean; epoch: string; revision: number; characters: Array<any> }
     expect(sizeBody.characters).toHaveLength(1)
     expect(sizeBody.characters[0].chaId).toBe(CHAR_ID)
     expect(sizeBody.characters[0].totalBytes).toBeGreaterThanOrEqual(bigPayload.length)
@@ -708,6 +733,8 @@ describe('character manager stats projections', () => {
     expect(warmActRes.status).toBe(200)
     expect(await warmActRes.json()).toEqual({
       view: 'activity',
+      epoch: expect.any(String),
+      revision: expect.any(Number),
       characters: [{ chaId: CHAR_ID, archivedAt: null, recentActivity: msgTime }],
     })
   })
@@ -786,6 +813,8 @@ describe('character manager stats projections', () => {
     expect(liveRes.status).toBe(200)
     expect(await liveRes.json()).toEqual({
       view: 'activity',
+      epoch: expect.any(String),
+      revision: expect.any(Number),
       characters: [{ chaId: CHAR_ID, archivedAt: stub.archivedAt, recentActivity: historicalMsgTime }],
     })
 
@@ -799,6 +828,8 @@ describe('character manager stats projections', () => {
     expect(afterRemoveArchived.status).toBe(200)
     expect(await afterRemoveArchived.json()).toEqual({
       view: 'activity',
+      epoch: expect.any(String),
+      revision: expect.any(Number),
       characters: [{
         chaId: CHAR_ID,
         archivedAt: stub.archivedAt,
@@ -821,6 +852,8 @@ describe('character manager stats projections', () => {
     expect(afterReactivate.status).toBe(200)
     expect(await afterReactivate.json()).toEqual({
       view: 'activity',
+      epoch: expect.any(String),
+      revision: expect.any(Number),
       characters: [{
         chaId: CHAR_ID,
         archivedAt: null,
@@ -888,5 +921,478 @@ describe('character manager stats projections', () => {
     expect(typeof rowB.totalBytes).toBe('number')
     // Owner B must NOT absorb Owner A's 24 KB shared image bytes.
     expect(rowB.totalBytes).toBeLessThan(SHARED_IMG.length)
+  })
+
+  test('POST /api/chat-content and character patches monotonically bump x-character-stats-revision matching ?view=activity & ?view=size', async () => {
+    const now = Date.now()
+    const sixtyFiveDaysAgo = now - 65 * DAY_MS
+    const CHAR_ID = 'rev-track-char'
+    const CHAT_ID = 'rev-track-chat-0'
+
+    const database = {
+      characters: [
+        {
+          chaId: CHAR_ID,
+          type: 'character',
+          name: 'Revision Tracker',
+          desc: 'Verifies monotonic stats revision',
+          firstMessage: 'hi',
+          image: '',
+          lastInteraction: sixtyFiveDaysAgo,
+          chats: [
+            {
+              id: CHAT_ID,
+              name: 'Chat 0',
+              lastDate: sixtyFiveDaysAgo,
+              localLore: [],
+              note: '',
+              message: [{ role: 'user', data: 'old', time: sixtyFiveDaysAgo }],
+            },
+          ],
+          chatPage: 0,
+        },
+      ],
+      characterOrder: [CHAR_ID],
+      apiType: 'openai',
+      personas: [{ name: 'Default', icon: '', personaPrompt: '' }],
+      botPresets: [],
+      botPresetsId: 0,
+    }
+
+    const seed = encodeBackup([{ name: 'database.risudat', data: encodeDb(database) }])
+    const srv = await spawnServer()
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+    expect((await client.importBackup(seed)).ok).toBe(true)
+
+    const act1Res = await client.fetch('/api/db/stats/characters?view=activity')
+    expect(act1Res.status).toBe(200)
+    const act1Body = await act1Res.json() as any
+    const rev1 = Number(act1Res.headers.get('x-character-stats-revision'))
+    const epoch1 = act1Res.headers.get('x-character-stats-epoch')
+    expect(rev1).toBeGreaterThan(0)
+    expect(epoch1).toBeTruthy()
+    expect(act1Body.revision).toBe(rev1)
+    expect(act1Body.epoch).toBe(epoch1)
+
+    const chatPostRes = await client.fetch(`/api/chat-content/${CHAR_ID}/0`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/octet-stream', 'x-chat-id': CHAT_ID },
+      body: new Uint8Array(encodeDb({
+        id: CHAT_ID,
+        name: 'Chat 0',
+        lastDate: now,
+        localLore: [],
+        note: '',
+        message: [
+          { role: 'user', data: 'old', time: sixtyFiveDaysAgo },
+          { role: 'user', data: 'today', time: now },
+        ],
+      })),
+    })
+    expect(chatPostRes.status).toBe(200)
+    const revAfterPost = Number(chatPostRes.headers.get('x-character-stats-revision'))
+    expect(revAfterPost).toBeGreaterThan(rev1)
+    expect(chatPostRes.headers.get('x-character-stats-epoch')).toBe(epoch1)
+
+    const act2Res = await client.fetch('/api/db/stats/characters?view=activity')
+    const act2Body = await act2Res.json() as any
+    expect(Number(act2Res.headers.get('x-character-stats-revision'))).toBe(revAfterPost)
+    expect(act2Res.headers.get('x-character-stats-epoch')).toBe(epoch1)
+    expect(act2Body.revision).toBe(revAfterPost)
+    expect(act2Body.epoch).toBe(epoch1)
+    expect(act2Body.characters[0].recentActivity).toBe(now)
+
+    const sizeRes = await client.fetch('/api/db/stats/characters?view=size')
+    const sizeBody = await sizeRes.json() as any
+    expect(Number(sizeRes.headers.get('x-character-stats-revision'))).toBe(revAfterPost)
+    expect(sizeRes.headers.get('x-character-stats-epoch')).toBe(epoch1)
+    expect(sizeBody.revision).toBe(revAfterPost)
+    expect(sizeBody.epoch).toBe(epoch1)
+
+    // Restart server: boot epoch MUST change so open tabs never get trapped behind the previous process counter.
+    await client.exportBackup()
+    await stopProcessOnly(srv.child)
+    const restarted = await startServerInCwd(srv.cwd, srv.password)
+    const client2 = await createClient(restarted.port, restarted.password)
+    const afterRestartRes = await client2.fetch('/api/db/stats/characters?view=activity')
+    expect(afterRestartRes.status).toBe(200)
+    const afterRestartBody = await afterRestartRes.json() as any
+    const epoch2 = afterRestartRes.headers.get('x-character-stats-epoch')
+    expect(epoch2).toBeTruthy()
+    expect(epoch2).not.toBe(epoch1)
+    expect(afterRestartBody.epoch).toBe(epoch2)
+    expect(afterRestartBody.revision).toBe(1)
+    expect(Number(afterRestartRes.headers.get('x-character-stats-revision'))).toBe(1)
+  })
+
+  test('?view=size uses unified UTF-8 JSON bytes across active, archived, and cold-storage chats (and fails closed when cold storage is deleted)', async () => {
+    const now = Date.now()
+    const COLD_KEY = '33333333-4444-4555-8666-777777777777'
+    const koreanBody = '가'.repeat(88_000) // 264,000 UTF-8 bytes
+    const englishBody = 'a'.repeat(240_000) // 240,000 UTF-8 bytes
+    const coldPayload = {
+      message: [
+        { role: 'user', data: '콜드 스토리지 한글 메시지 '.repeat(2_000), time: now - 10 * DAY_MS },
+        { role: 'char', data: 'Cold storage reply text '.repeat(2_000), time: now - 9 * DAY_MS },
+      ],
+      hypaV3Data: { summaries: [{ text: '요약 데이터', chatMemos: ['m1'] }] },
+    }
+
+    const database = {
+      characters: [
+        {
+          chaId: 'char-ko-utf8',
+          type: 'character',
+          name: 'Korean UTF-8',
+          desc: 'same-desc',
+          firstMessage: 'hi',
+          image: '',
+          chats: [{ id: 'chat-ko', name: 'Chat', localLore: [], note: '', message: [{ role: 'user', data: koreanBody, time: now }] }],
+          chatPage: 0,
+        },
+        {
+          chaId: 'char-en-utf8',
+          type: 'character',
+          name: 'English UTF-8',
+          desc: 'same-desc',
+          firstMessage: 'hi',
+          image: '',
+          chats: [{ id: 'chat-en', name: 'Chat', localLore: [], note: '', message: [{ role: 'user', data: englishBody, time: now }] }],
+          chatPage: 0,
+        },
+        {
+          chaId: 'char-cold-size',
+          type: 'character',
+          name: 'Cold Size Char',
+          desc: 'same-desc',
+          firstMessage: 'hi',
+          image: '',
+          chats: [{
+            id: 'chat-cold-size',
+            name: 'Cold Chat',
+            lastDate: now - 20 * DAY_MS,
+            localLore: [],
+            note: '',
+            message: [{ role: 'char', data: `${COLD_STORAGE_HEADER}${COLD_KEY}` }],
+          }],
+          chatPage: 0,
+        },
+      ],
+      characterOrder: ['char-ko-utf8', 'char-en-utf8', 'char-cold-size'],
+      apiType: 'openai',
+      personas: [{ name: 'Default', icon: '', personaPrompt: '' }],
+      botPresets: [],
+      botPresetsId: 0,
+    }
+
+    const srv = await spawnServer()
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+    const writeRaw = (key: string, buf: Buffer) => client.fetch('/api/write', {
+      method: 'POST',
+      headers: { 'content-type': 'application/octet-stream', 'file-path': hex(key) },
+      body: new Uint8Array(buf),
+    })
+
+    expect((await writeRaw(`coldstorage/${COLD_KEY}`, zlib.gzipSync(Buffer.from(JSON.stringify(coldPayload), 'utf-8')))).status).toBe(200)
+    expect((await writeRaw('database/database.bin', encodeDb(database))).status).toBe(200)
+
+    const getSizeMap = async () => {
+      const res = await client.fetch('/api/db/stats/characters?view=size')
+      expect(res.status).toBe(200)
+      const body = await res.json() as { characters: Array<any> }
+      return new Map(body.characters.map((row) => [row.chaId, row]))
+    }
+
+    // 1. Active state: Korean (264k UTF-8 B) MUST strictly exceed English (240k UTF-8 B).
+    const activeSizes = await getSizeMap()
+    const koActive = activeSizes.get('char-ko-utf8')!.totalBytes as number
+    const enActive = activeSizes.get('char-en-utf8')!.totalBytes as number
+    const coldBeforeOpen = activeSizes.get('char-cold-size')!.totalBytes as number
+    expect(koActive).toBeGreaterThan(264_000)
+    expect(enActive).toBeGreaterThan(240_000)
+    expect(koActive).toBeGreaterThan(enActive)
+    expect(coldBeforeOpen).toBeGreaterThan(100_000)
+
+    // 2. Archive Korean, English, and Cold characters while cold-storage chat is still cold.
+    const archKo = await (await client.fetch('/api/characters/char-ko-utf8/archive', { method: 'POST' })).json() as any
+    const archEn = await (await client.fetch('/api/characters/char-en-utf8/archive', { method: 'POST' })).json() as any
+    const archCold = await (await client.fetch('/api/characters/char-cold-size/archive', { method: 'POST' })).json() as any
+    expect(archKo.ok && archEn.ok && archCold.ok).toBe(true)
+
+    const beforeArchPatch = await readDb(client)
+    expect((await sendPatch(client, [
+      { op: 'replace', path: '/characters', value: [] },
+      { op: 'add', path: '/nodeOnlyArchivedCharacters', value: [archKo.stub, archEn.stub, archCold.stub] },
+    ], beforeArchPatch.hash)).status).toBe(200)
+
+    // Archived state: Korean > English AND exact byte equality with active state (including cold-storage)!
+    const archivedSizes = await getSizeMap()
+    expect(archivedSizes.get('char-ko-utf8')!.totalBytes).toBe(koActive)
+    expect(archivedSizes.get('char-en-utf8')!.totalBytes).toBe(enActive)
+    expect(archivedSizes.get('char-ko-utf8')!.totalBytes).toBeGreaterThan(archivedSizes.get('char-en-utf8')!.totalBytes)
+    expect(archivedSizes.get('char-cold-size')!.totalBytes).toBe(coldBeforeOpen)
+
+    // 3. Reactivate cold character and open it via GET /api/chat-content (restores cold chat in memory).
+    const reactCold = await (await client.fetch('/api/characters/char-cold-size/activate', { method: 'POST' })).json() as any
+    expect(reactCold.ok).toBe(true)
+    const beforeReactPatch = await readDb(client)
+    expect((await sendPatch(client, [
+      { op: 'add', path: '/characters/-', value: reactCold.character },
+      { op: 'remove', path: '/nodeOnlyArchivedCharacters/2' },
+    ], beforeReactPatch.hash)).status).toBe(200)
+
+    const openColdRes = await client.fetch('/api/chat-content/char-cold-size/0', {
+      headers: { 'x-chat-id': reactCold.character.chats[0].id },
+    })
+    expect(openColdRes.status).toBe(200)
+
+    // Post-open restored size MUST equal pre-open cold size and archived size byte-for-byte!
+    const postOpenSizes = await getSizeMap()
+    expect(postOpenSizes.get('char-cold-size')!.totalBytes).toBe(coldBeforeOpen)
+
+    // 4. Delete cold-storage entry for an unopened cold character -> ?view=size fails closed as COLD_STORAGE_UNAVAILABLE.
+    const COLD_KEY_2 = '44444444-5555-4666-8777-888888888888'
+    const dbMissingCold = {
+      ...database,
+      characters: [
+        {
+          chaId: 'char-cold-deleted',
+          type: 'character',
+          name: 'Deleted Cold',
+          desc: 'cold deleted',
+          firstMessage: 'hi',
+          image: '',
+          chats: [{
+            id: 'chat-cold-del',
+            name: 'Cold Deleted',
+            localLore: [],
+            note: '',
+            message: [{ role: 'char', data: `${COLD_STORAGE_HEADER}${COLD_KEY_2}` }],
+          }],
+          chatPage: 0,
+        },
+      ],
+      characterOrder: ['char-cold-deleted'],
+    }
+    expect((await writeRaw(`coldstorage/${COLD_KEY_2}`, zlib.gzipSync(Buffer.from(JSON.stringify(coldPayload), 'utf-8')))).status).toBe(200)
+    expect((await writeRaw('database/database.bin', encodeDb(dbMissingCold))).status).toBe(200)
+    expect((await client.fetch('/api/remove', { headers: { 'file-path': hex(`coldstorage/${COLD_KEY_2}`) } })).status).toBe(200)
+
+    const afterDelSizes = await getSizeMap()
+    expect(afterDelSizes.get('char-cold-deleted')).toEqual({
+      chaId: 'char-cold-deleted',
+      archivedAt: null,
+      totalBytes: null,
+      unavailable: 'COLD_STORAGE_UNAVAILABLE',
+    })
+  })
+
+  test('corrupted, chunk-missing, or metadata-mismatched archives fail closed as ARCHIVE_UNAVAILABLE in both ?view=activity and ?view=size, while preserving #132 inlayRefsVersion semantics', async () => {
+    const now = Date.now()
+    const ninetyDaysAgo = now - 90 * DAY_MS
+    const MISSING_COLD_KEY = '55555555-6666-4777-8888-999999999999'
+    const CHUNK_MARKER = Buffer.from('\x00RISUCHUNKED\x00', 'binary')
+
+    const makeChar = (chaId: string, chats: any[]) => ({
+      chaId,
+      type: 'character',
+      name: chaId,
+      desc: 'archive integrity test',
+      firstMessage: 'hi',
+      image: '',
+      lastInteraction: ninetyDaysAgo,
+      chats,
+      chatPage: 0,
+    })
+
+    const archIds = [
+      'arch-healthy',
+      'arch-corrupt-bin',
+      'arch-bad-identity',
+      'arch-meta-bad-activity',
+      'arch-meta-bad-chatcount',
+      'arch-meta-bad-bytes',
+      'arch-missing-chunk',
+      'arch-unreadable-cold',
+    ]
+
+    const database = {
+      characters: [
+        makeChar('arch-healthy', [{ id: 'c0', name: 'C0', lastDate: ninetyDaysAgo, localLore: [], note: '', message: [{ role: 'user', data: 'ok', time: ninetyDaysAgo }] }]),
+        makeChar('arch-corrupt-bin', [{ id: 'c1', name: 'C1', lastDate: ninetyDaysAgo, localLore: [], note: '', message: [{ role: 'user', data: 'a', time: ninetyDaysAgo }] }]),
+        makeChar('arch-bad-identity', [{ id: 'c2', name: 'C2', lastDate: ninetyDaysAgo, localLore: [], note: '', message: [{ role: 'user', data: 'b', time: ninetyDaysAgo }] }]),
+        makeChar('arch-meta-bad-activity', [{ id: 'c3a', name: 'C3a', lastDate: ninetyDaysAgo, localLore: [], note: '', message: [{ role: 'user', data: 'c1', time: ninetyDaysAgo }] }]),
+        makeChar('arch-meta-bad-chatcount', [{ id: 'c3b', name: 'C3b', lastDate: ninetyDaysAgo, localLore: [], note: '', message: [{ role: 'user', data: 'c2', time: ninetyDaysAgo }] }]),
+        makeChar('arch-meta-bad-bytes', [{ id: 'c3c', name: 'C3c', lastDate: ninetyDaysAgo, localLore: [], note: '', message: [{ role: 'user', data: 'c3', time: ninetyDaysAgo }] }]),
+        makeChar('arch-missing-chunk', [{ id: 'c5', name: 'C5', lastDate: ninetyDaysAgo, localLore: [], note: '', message: [{ role: 'user', data: 'chunked', time: ninetyDaysAgo }] }]),
+        makeChar('arch-unreadable-cold', [{ id: 'c4', name: 'C4', lastDate: ninetyDaysAgo, localLore: [], note: '', message: [{ role: 'char', data: `${COLD_STORAGE_HEADER}${MISSING_COLD_KEY}` }] }]),
+      ],
+      characterOrder: archIds,
+      apiType: 'openai',
+      personas: [{ name: 'Default', icon: '', personaPrompt: '' }],
+      botPresets: [],
+      botPresetsId: 0,
+    }
+
+    const seed = encodeBackup([{ name: 'database.risudat', data: encodeDb(database) }])
+    const srv = await spawnServer()
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+    expect((await client.importBackup(seed)).ok).toBe(true)
+
+    const stubs: Record<string, any> = {}
+    for (const id of archIds) {
+      const res = await client.fetch(`/api/characters/${id}/archive`, { method: 'POST' })
+      expect(res.status).toBe(200)
+      const body = await res.json() as any
+      stubs[id] = body.stub
+    }
+
+    const beforePatch = await readDb(client)
+    expect((await sendPatch(client, [
+      { op: 'replace', path: '/characters', value: [] },
+      { op: 'add', path: '/nodeOnlyArchivedCharacters', value: Object.values(stubs) },
+    ], beforePatch.hash)).status).toBe(200)
+
+    // Verify #132 regression guard: archiving a character with an unreadable cold-storage chat
+    // MUST preserve inlayRefsVersion === INLAY_REFS_VERSION - 1 (2).
+    const coldMeta = withSqlite(srv.cwd, (db) => {
+      const row = db.prepare('SELECT value FROM kv WHERE key = ?')
+        .get(`archive-meta/arch-unreadable-cold/${stubs['arch-unreadable-cold'].archivedAt}`) as { value: Buffer }
+      return JSON.parse(row.value.toString('utf-8'))
+    })
+    expect(coldMeta.inlayRefsVersion).toBe(2)
+
+    // Warm the stats cache on healthy archives first to prove content-hash cache invalidation on later corruption!
+    const healthyAct = await (await client.fetch('/api/db/stats/characters?view=activity')).json() as any
+    for (const id of [
+      'arch-healthy', 'arch-corrupt-bin', 'arch-bad-identity',
+      'arch-meta-bad-activity', 'arch-meta-bad-chatcount', 'arch-meta-bad-bytes', 'arch-missing-chunk',
+    ]) {
+      expect(healthyAct.characters.find((c: any) => c.chaId === id)?.recentActivity).toBe(ninetyDaysAgo)
+    }
+    expect(healthyAct.characters.find((c: any) => c.chaId === 'arch-unreadable-cold')).toEqual({
+      chaId: 'arch-unreadable-cold',
+      archivedAt: stubs['arch-unreadable-cold'].archivedAt,
+      recentActivity: null,
+      unavailable: 'COLD_STORAGE_UNAVAILABLE',
+    })
+
+    // Case 1: Corrupt binary bytes in archive payload while archive-meta still holds valid recentActivity.
+    withSqlite(srv.cwd, (db) => {
+      db.prepare('UPDATE kv SET value = ? WHERE key = ?').run(
+        Buffer.from('corrupt-binary-garbage'),
+        `archive/arch-corrupt-bin/${stubs['arch-corrupt-bin'].archivedAt}`,
+      )
+    })
+
+    // Case 2: Valid RisuSave binary payload, but mismatched character.chaId (schema/identity mismatch).
+    const badIdentityPayload = encodeDb({
+      v: 1,
+      chaId: 'arch-bad-identity',
+      archivedAt: stubs['arch-bad-identity'].archivedAt,
+      character: {
+        chaId: 'wrong-cha-id',
+        name: 'Impostor',
+        chats: [],
+      },
+    })
+    withSqlite(srv.cwd, (db) => {
+      db.prepare('UPDATE kv SET value = ? WHERE key = ?').run(
+        badIdentityPayload,
+        `archive/arch-bad-identity/${stubs['arch-bad-identity'].archivedAt}`,
+      )
+    })
+
+    // Case 3a/3b/3c: Intact payload, independently tampering recentActivity, chatCount, and bytes.
+    const tamperMeta = (id: string, mutate: (meta: any) => void) => {
+      const key = `archive-meta/${id}/${stubs[id].archivedAt}`
+      withSqlite(srv.cwd, (db) => {
+        const row = db.prepare('SELECT value FROM kv WHERE key = ?').get(key) as { value: Buffer }
+        const meta = JSON.parse(row.value.toString('utf-8'))
+        mutate(meta)
+        db.prepare('UPDATE kv SET value = ? WHERE key = ?').run(
+          Buffer.from(JSON.stringify(meta), 'utf-8'),
+          key,
+        )
+      })
+    }
+    tamperMeta('arch-meta-bad-activity', (meta) => { meta.recentActivity = ninetyDaysAgo - 1_000 })
+    tamperMeta('arch-meta-bad-chatcount', (meta) => { meta.chatCount = 99 })
+    tamperMeta('arch-meta-bad-bytes', (meta) => { meta.bytes = (meta.bytes ?? 1) + 42 })
+
+    // Case 4: Chunked archive payload with missing backing chunk row -> kvGet throws TypeError internally,
+    // yet stats endpoints must NOT 500 and must fail closed only for this character.
+    const missingChunkKey = `archive/arch-missing-chunk/${stubs['arch-missing-chunk'].archivedAt}`
+    withSqlite(srv.cwd, (db) => {
+      db.prepare('INSERT INTO manifest_chunks (manifest_key, seq, hash) VALUES (?, 0, ?)').run(
+        missingChunkKey,
+        'deadbeef00000000000000000000000000000000000000000000000000000000',
+      )
+      db.prepare('UPDATE kv SET value = ? WHERE key = ?').run(CHUNK_MARKER, missingChunkKey)
+    })
+
+    // Both reactivation failures must return HTTP 400 ARCHIVE_PAYLOAD_INVALID.
+    const actFail1 = await client.fetch('/api/characters/arch-corrupt-bin/activate', { method: 'POST' })
+    expect(actFail1.status).toBe(400)
+    expect((await actFail1.json() as any).code).toBe('ARCHIVE_PAYLOAD_INVALID')
+
+    const actFail2 = await client.fetch('/api/characters/arch-bad-identity/activate', { method: 'POST' })
+    expect(actFail2.status).toBe(400)
+    expect((await actFail2.json() as any).code).toBe('ARCHIVE_PAYLOAD_INVALID')
+
+    // Verify BOTH ?view=activity AND ?view=size return HTTP 200, keep arch-healthy intact, and
+    // fail closed every corrupt / mismatched / missing-chunk archive as ARCHIVE_UNAVAILABLE.
+    const finalActRes = await client.fetch('/api/db/stats/characters?view=activity')
+    expect(finalActRes.status).toBe(200)
+    const finalAct = await finalActRes.json() as any
+    const actMap = new Map(finalAct.characters.map((c: any) => [c.chaId, c]))
+    expect(actMap.get('arch-healthy')).toEqual({
+      chaId: 'arch-healthy',
+      archivedAt: stubs['arch-healthy'].archivedAt,
+      recentActivity: ninetyDaysAgo,
+    })
+    for (const id of [
+      'arch-corrupt-bin', 'arch-bad-identity',
+      'arch-meta-bad-activity', 'arch-meta-bad-chatcount', 'arch-meta-bad-bytes', 'arch-missing-chunk',
+    ]) {
+      expect(actMap.get(id)).toEqual({
+        chaId: id,
+        archivedAt: stubs[id].archivedAt,
+        recentActivity: null,
+        unavailable: 'ARCHIVE_UNAVAILABLE',
+      })
+    }
+    expect(actMap.get('arch-unreadable-cold')).toEqual({
+      chaId: 'arch-unreadable-cold',
+      archivedAt: stubs['arch-unreadable-cold'].archivedAt,
+      recentActivity: null,
+      unavailable: 'COLD_STORAGE_UNAVAILABLE',
+    })
+
+    const finalSizeRes = await client.fetch('/api/db/stats/characters?view=size')
+    expect(finalSizeRes.status).toBe(200)
+    const finalSize = await finalSizeRes.json() as any
+    const sizeMap = new Map(finalSize.characters.map((c: any) => [c.chaId, c]))
+    expect(sizeMap.get('arch-healthy')?.totalBytes).toBeGreaterThan(0)
+    for (const id of [
+      'arch-corrupt-bin', 'arch-bad-identity',
+      'arch-meta-bad-activity', 'arch-meta-bad-chatcount', 'arch-meta-bad-bytes', 'arch-missing-chunk',
+    ]) {
+      expect(sizeMap.get(id)).toEqual({
+        chaId: id,
+        archivedAt: stubs[id].archivedAt,
+        totalBytes: null,
+        unavailable: 'ARCHIVE_UNAVAILABLE',
+      })
+    }
+    expect(sizeMap.get('arch-unreadable-cold')).toEqual({
+      chaId: 'arch-unreadable-cold',
+      archivedAt: stubs['arch-unreadable-cold'].archivedAt,
+      totalBytes: null,
+      unavailable: 'COLD_STORAGE_UNAVAILABLE',
+    })
   })
 })

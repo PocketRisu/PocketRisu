@@ -263,3 +263,59 @@ export function buildSizeResponseSignature(rows: readonly SizeMembershipRow[]): 
     }
     return `${active.join(',')}|${archived.join(',')}`
 }
+
+export interface ActivityResponseStalenessCheck {
+    startMutationRev: number
+    currentMutationRev: number
+    startKnownServerRev: number
+    currentKnownServerRev: number
+    responseRevision: number | null
+    startKnownServerEpoch?: string | null
+    currentKnownServerEpoch?: string | null
+    responseEpoch?: string | null
+}
+
+export function parseStatsRevision(value: unknown): number | null {
+    if (typeof value === 'number') {
+        return Number.isSafeInteger(value) && value > 0 ? value : null
+    }
+    if (typeof value === 'string') {
+        const trimmed = value.trim()
+        if (!/^\d+$/.test(trimmed)) return null
+        const parsed = Number(trimmed)
+        return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null
+    }
+    return null
+}
+
+export function parseStatsEpoch(value: unknown): string | null {
+    if (typeof value !== 'string') return null
+    const trimmed = value.trim()
+    return trimmed.length > 0 ? trimmed : null
+}
+
+/**
+ * Decide whether a completed stats response predates an activity-affecting
+ * save completed in the same session and must be discarded and refetched.
+ *
+ * Server revision comparison is scoped to the same server boot epoch so a
+ * server restart (new epoch, fresh lower counter) never traps an open tab.
+ */
+export function shouldDiscardActivityResponse(check: ActivityResponseStalenessCheck): boolean {
+    if (check.currentMutationRev !== check.startMutationRev) return true
+    if (check.currentKnownServerRev !== check.startKnownServerRev) return true
+    if ((check.currentKnownServerEpoch ?? null) !== (check.startKnownServerEpoch ?? null)) return true
+    const epochChanged =
+        check.responseEpoch != null
+        && check.currentKnownServerEpoch != null
+        && check.responseEpoch !== check.currentKnownServerEpoch
+    if (
+        !epochChanged
+        && check.responseRevision !== null
+        && check.currentKnownServerRev > 0
+        && check.responseRevision < check.currentKnownServerRev
+    ) {
+        return true
+    }
+    return false
+}

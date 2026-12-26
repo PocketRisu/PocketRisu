@@ -156,6 +156,144 @@ function computeCharacterRecentActivity(character, resolveChat, readColdEntry) {
     return { recentActivity: max };
 }
 
+/**
+ * Serialize a value as JSON and return its exact UTF-8 byte length, or null
+ * when the value cannot be serialized to a JSON string.
+ *
+ * @param {unknown} value
+ * @returns {number | null}
+ */
+function jsonUtf8Bytes(value) {
+    try {
+        const serialized = JSON.stringify(value);
+        if (typeof serialized !== 'string') return null;
+        return Buffer.byteLength(serialized, 'utf-8');
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Expand a cold-storage sentinel chat into its restored shape strictly
+ * read-only (never mutating `chat` or triggering legacy KV migrations),
+ * matching `restoreColdStorageChat` field semantics.
+ *
+ * @param {Record<string, any> | null | undefined} chat
+ * @param {((key: string, options?: { migrateLegacy?: boolean }) => unknown) | null | undefined} readColdEntry
+ * @returns {Record<string, any> | null}
+ */
+function expandColdStorageChatReadOnly(chat, readColdEntry) {
+    if (!isColdStorageChat(chat)) return null;
+    const key = chat.message[0].data.slice(COLD_STORAGE_HEADER.length);
+    if (!key || typeof readColdEntry !== 'function') return null;
+    let entry;
+    try {
+        entry = readColdEntry(key, { migrateLegacy: false });
+    } catch {
+        return null;
+    }
+    if (!entry || typeof entry !== 'object') return null;
+    const coldData = 'coldData' in entry ? entry.coldData : entry;
+    if (Array.isArray(coldData)) {
+        return { ...chat, message: coldData };
+    }
+    if (coldData && typeof coldData === 'object' && Array.isArray(coldData.message)) {
+        const expanded = { ...chat, message: coldData.message };
+        if (coldData.hypaV3Data) expanded.hypaV3Data = coldData.hypaV3Data;
+        if (coldData.scriptstate) expanded.scriptstate = coldData.scriptstate;
+        if (coldData.localLore) expanded.localLore = coldData.localLore;
+        return expanded;
+    }
+    return null;
+}
+
+/**
+ * Estimate the UTF-8 JSON byte length of a single full chat, transparently
+ * expanding cold-storage sentinel chats read-only. Fails closed when the chat
+ * body or its cold-storage payload cannot be determined.
+ *
+ * @param {Record<string, any> | null | undefined} chat
+ * @param {((key: string, options?: { migrateLegacy?: boolean }) => unknown) | null | undefined} readColdEntry
+ * @returns {{ bytes: number } | { bytes: null, unavailable: 'CHAT_MISSING' | 'COLD_STORAGE_UNAVAILABLE' }}
+ */
+function estimateChatUtf8Bytes(chat, readColdEntry) {
+    if (!chat || typeof chat !== 'object' || chat._stub === true || !Array.isArray(chat.message)) {
+        return { bytes: null, unavailable: 'CHAT_MISSING' };
+    }
+    if (isColdStorageChat(chat)) {
+        const expanded = expandColdStorageChatReadOnly(chat, readColdEntry);
+        if (!expanded) {
+            return { bytes: null, unavailable: 'COLD_STORAGE_UNAVAILABLE' };
+        }
+        const bytes = jsonUtf8Bytes(expanded);
+        return bytes === null
+            ? { bytes: null, unavailable: 'COLD_STORAGE_UNAVAILABLE' }
+            : { bytes };
+    }
+    const bytes = jsonUtf8Bytes(chat);
+    return bytes === null
+        ? { bytes: null, unavailable: 'CHAT_MISSING' }
+        : { bytes };
+}
+
+/**
+ * Estimate the UTF-8 JSON byte length of a canonical character card body
+ * (excluding `chats`, stripped `additionalAssetManifest`, and `trashTime`).
+ * When `options.manifestItems` is supplied (warm stripped active character),
+ * re-attaches them as `additionalAssets` so active and archived cards serialize
+ * identically to the byte. Returns null if the card body cannot be serialized.
+ *
+ * @param {Record<string, any> | null | undefined} character
+ * @param {{ manifestItems?: Array<unknown> | null } | number} [options]
+ * @returns {number | null}
+ */
+function estimateCharacterCardUtf8Bytes(character, options) {
+    if (!character || typeof character !== 'object') return null;
+    const {
+        chats: _dropChats,
+        additionalAssetManifest: _dropManifest,
+        trashTime: _dropTrash,
+        ...body
+    } = character;
+    if (options && typeof options === 'object' && Array.isArray(options.manifestItems)) {
+        body.additionalAssets = options.manifestItems;
+    }
+    const bytes = jsonUtf8Bytes(body);
+    if (bytes === null) return null;
+    if (typeof options === 'number' && Number.isFinite(options) && options >= 0) {
+        return bytes + options;
+    }
+    return bytes;
+}
+
+/**
+ * Estimate the combined UTF-8 JSON byte length of every listed chat on a
+ * character, failing closed immediately if any chat or cold-storage body is
+ * unavailable.
+ *
+ * @param {Record<string, any> | null | undefined} character
+ * @param {((chat: any, index: number) => any) | null | undefined} resolveChat
+ * @param {((key: string, options?: { migrateLegacy?: boolean }) => unknown) | null | undefined} readColdEntry
+ * @returns {{ bytes: number } | { bytes: null, unavailable: 'CHAT_MISSING' | 'COLD_STORAGE_UNAVAILABLE' }}
+ */
+function estimateCharacterChatsUtf8Bytes(character, resolveChat, readColdEntry) {
+    const chats = Array.isArray(character?.chats) ? character.chats : [];
+    let total = 0;
+    for (let i = 0; i < chats.length; i++) {
+        const stub = chats[i];
+        if (!stub || typeof stub !== 'object') {
+            return { bytes: null, unavailable: 'CHAT_MISSING' };
+        }
+        const fullChat = typeof resolveChat === 'function' ? resolveChat(stub, i) : stub;
+        const res = estimateChatUtf8Bytes(fullChat, readColdEntry);
+        if (res.bytes === null) {
+            return { bytes: null, unavailable: res.unavailable };
+        }
+        total += res.bytes;
+    }
+    return { bytes: total };
+}
+
 module.exports = {
     COLD_STORAGE_HEADER,
     validTimestamp,
@@ -164,4 +302,9 @@ module.exports = {
     collectColdStorageKeys,
     resolveChatActivity,
     computeCharacterRecentActivity,
+    jsonUtf8Bytes,
+    expandColdStorageChatReadOnly,
+    estimateChatUtf8Bytes,
+    estimateCharacterCardUtf8Bytes,
+    estimateCharacterChatsUtf8Bytes,
 };
