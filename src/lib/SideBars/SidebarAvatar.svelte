@@ -108,6 +108,7 @@
 ></div>
       {:then img}
         <img
+          draggable="false"
           src={img}
           class="bg-skin-border sidebar-avatar sidebar-touch-target rounded-md object-cover object-top"
           style:width={size + "px"}
@@ -132,6 +133,13 @@
 </span>
 
 <style>
+  @media (hover: none) and (pointer: coarse) {
+    img.sidebar-touch-target {
+      pointer-events: none;
+      -webkit-user-select: none;
+      user-select: none;
+    }
+  }
   .sidebar-touch-target {
     -webkit-touch-callout: none;
     -webkit-user-drag: none;

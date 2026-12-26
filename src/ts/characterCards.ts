@@ -106,7 +106,7 @@ export async function importCharacterProcess<T extends boolean = false>(f:{
         let lorebook:loreBook[] = null
         if(importer.moduleData){
             // Asked once from the card after assets are saved; asking here gets hidden by the asset progress alert
-            const md = await readModule(Buffer.from(importer.moduleData), {confirmLowLevelAccess: false})
+            const md = await readModule(importer.moduleData, {confirmLowLevelAccess: false})
             if(md){
                 card.data.extensions ??= {}
                 card.data.extensions.risuai ??= {}
@@ -392,7 +392,7 @@ export const getRealmInfo = async (realmPath:string) => {
 export const showRealmInfoStore:Writable<null|hubType> = writable(null)
 
 // Returns false when the file type is not importable or the import failed.
-export async function importFileByName(name:string, data:Uint8Array):Promise<boolean> {
+export async function importFileByName(name:string, data:Uint8Array|File):Promise<boolean> {
     if(name.endsWith('.charx') || name.endsWith('.jpg') || name.endsWith('.jpeg') || name.endsWith('.png')){
         // importCharacterProcess returns the last index even when the user
         // declines the card, so count the characters instead.
@@ -406,15 +406,14 @@ export async function importFileByName(name:string, data:Uint8Array):Promise<boo
     if(name.endsWith('.risupreset') || name.endsWith('.risup')){
         await importPreset({
             name: name,
-            data: data
+            data: data instanceof File ? new Uint8Array(await data.arrayBuffer()) : data
         })
         openSettings(SettingsRoute.ChatBot)
         notifySuccess(language.successImport)
         return true
     }
     if(name.endsWith('risum')){
-        // View, not copy: asset modules can be hundreds of MB.
-        const md = await readModule(Buffer.from(data.buffer, data.byteOffset, data.byteLength))
+        const md = await readModule(data)
         // readModule has already told the user why.
         if(!md){
             return false
@@ -529,8 +528,7 @@ export async function characterURLImport() {
         if(data.status !== 200){
             return
         }
-        const module = new Uint8Array(await data.arrayBuffer())
-        const md = await readModule(Buffer.from(module))
+        const md = await readModule(await data.blob())
         if (!md) {
             return
         }
@@ -556,8 +554,7 @@ export async function characterURLImport() {
         const handleFiles = async (files:FileSystemFileHandle[]) => {
             for(const f of files){
                 const file = await f.getFile()
-                const data = new Uint8Array(await file.arrayBuffer())
-                await importFileByName(f.name, data);
+                await importFileByName(f.name, file)
             }
         }
         //@ts-expect-error launchQueue is File Handling API for PWA, not yet in TypeScript's Window interface

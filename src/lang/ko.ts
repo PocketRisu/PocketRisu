@@ -1,6 +1,29 @@
 import { helpKo } from "./help.ko";
 
 export const languageKorean = {
+  webuiApiFlagWarning: "WebUI를 --api 옵션으로 실행해 주세요.",
+  "sortByMessageOrder": "메시지 순서로 정렬",
+  "sortByAddedOrder": "추가한 순서로 정렬",
+  "insertSuggestionToInput": "입력창에 넣기",
+  confirmOnLeave: "페이지를 나갈 때 확인 (뒤로가기 포함)",
+  confirmLeavePage: "이 페이지에서 나가시겠습니까?",
+  "tokenBreakdownOther": "기타",
+  "useLegacyMacOSCtrlHotkeys": "macOS에서 기존 Ctrl 단축키 사용",
+  webuiAgplWarning: "AGPL 라이선스 내용을 확인하려면 AGPL 라이선스가 없는 WebUI를 사용하거나, 수정되지 않은 버전에 AGPL 라이선스를 적용해서 사용해야 합니다.",
+  comfyFirstImageNote: "프롬프트로 생성된 첫 번째 이미지가 선택됩니다.",
+  leaveBlankForDefaultImage: "캐릭터의 기본 이미지를 사용하려면 비워 두세요.",
+  useCharacterDefaultImage: "캐릭터의 기본 이미지를 사용합니다.",
+  modelImageInputUnsupported: "모델이 이미지 입력을 지원하지 않습니다. 모델 목록을 새로고침하여 모델 상태를 업데이트해 주세요.",
+  selectAModel: "모델 선택...",
+  notAllowed: "허용되지 않습니다",
+  ttsAutoImportWarning: "Auto로 설정하지 않으면 다른 OS나 브라우저에서 가져올 때 제대로 작동하지 않을 수 있습니다.",
+  elevenLabsKeyLocationHint: "\"전역 설정 → 봇 설정 → 기타 → ElevenLabs API 키\"에서 ElevenLabs API 키를 설정해 주세요",
+  modelFetchError: "모델을 가져오는 중 오류가 발생했습니다.",
+  tokenEstimateDisclaimer: "이는 추정치이며 실제 토큰 수와 다를 수 있습니다.",
+  promptDiffCardsChanged: "변경된 카드:",
+  promptDiffNoBodyContent: "본문 내용 없음",
+  promptDiffNotComputedYet: "아직 차이점이 계산되지 않았습니다.",
+  promptDiffNoChanges: "변경 사항 없음",
   formating: {
     main: "메인 프롬프트",
     jailbreak: "탈옥 프롬프트",
@@ -1183,7 +1206,7 @@ export const languageKorean = {
   inputTokens: "입력 토큰",
   outputTokens: "출력 토큰",
   tokenWarning:
-    "토큰 계산은 정확하지 않을 수 있습니다. 참고용으로만 사용해주세요.",
+    "입력 토큰은 전송 전 추정치입니다. 캐시된 부분도 포함하므로 제공자가 집계한 사용량이나 과금 기준과 다를 수 있습니다.",
   log: "로그",
   popularityLevelDesc:
     "인기도는 이 캐릭터가 얼마나 인기 있는지를 나타냅니다. 여러가지 요소가 영향을 미칩니다.",
@@ -1777,6 +1800,7 @@ export const languageKorean = {
     webcam: "웹캠 토글",
     focusInput: "입력창 포커스",
     scrollToActiveChar: "활성 캐릭터로 스크롤",
+    popupEditor: "팝업 편집기",
   },
   screenTooSmall: "화면이 너무 작아서 인터페이스를 표시할 수 없습니다.",
   advancedModelSettings: "고급 모델 설정",

@@ -1,3 +1,4 @@
+import { reloadAfterConfirmation } from "./leaveGuard"
 import { changeFullscreen, checkNullish, sleep } from "./util"
 import { v4 as uuidv4, v4 } from 'uuid';
 import { tick } from "svelte";
@@ -274,6 +275,23 @@ function buildTimeoutSignal(signal: AbortSignal | undefined, timeoutMs: number |
     }
 }
 
+const pendingSwImages = new Map<string, Promise<string>>()
+
+async function loadSwImage(loc: string) {
+    const encoded = Buffer.from(loc, 'utf-8').toString('hex')
+    const check = await fetch("/sw/check/" + encoded)
+    if (!check.ok || !(await check.json()).able) {
+        const file = await forageStorage.getItem(loc) as unknown as Uint8Array
+        if (!file?.byteLength) return ''
+        const response = await fetch("/sw/register/" + encoded, {
+            method: "POST",
+            body: file as BodyInit,
+        })
+        if (!response.ok || !(await response.json()).done) return ''
+    }
+    return "/sw/img/" + encoded
+}
+
 /**
  * Gets the source URL of a file.
  * 
@@ -289,41 +307,12 @@ export async function getFileSrc(loc: string) {
     }
     try {
         if (usingSw) {
-            const encoded = Buffer.from(loc, 'utf-8').toString('hex')
-            let ind = fileCache.origin.indexOf(loc)
-            if (ind === -1) {
-                ind = fileCache.origin.length
-                fileCache.origin.push(loc)
-                fileCache.res.push('loading')
-                try {
-                    const hasCache: boolean = (await (await fetch("/sw/check/" + encoded)).json()).able
-                    if (hasCache) {
-                        fileCache.res[ind] = 'done'
-                        return "/sw/img/" + encoded
-                    }
-                    else {
-                        const f: Uint8Array = await forageStorage.getItem(loc) as unknown as Uint8Array
-                        await fetch("/sw/register/" + encoded, {
-                            method: "POST",
-                            body: f as any
-                        })
-                        fileCache.res[ind] = 'done'
-                        await sleep(10)
-                    }
-                    return "/sw/img/" + encoded
-                } catch (error) {
-
-                }
+            let load = pendingSwImages.get(loc)
+            if (!load) {
+                load = loadSwImage(loc).finally(() => pendingSwImages.delete(loc))
+                pendingSwImages.set(loc, load)
             }
-            else {
-                const f = fileCache.res[ind]
-                if (f === 'loading') {
-                    while (fileCache.res[ind] === 'loading') {
-                        await sleep(10)
-                    }
-                }
-                return "/sw/img/" + encoded
-            }
+            return await load
         }
         else {
             let ind = fileCache.origin.indexOf(loc)
@@ -426,6 +415,10 @@ export let requiresFullEncoderReload = $state({
 let requestImmediateSaveImpl: ((options?: {
     forceFullWrite?: boolean
 }) => Promise<void> | void) = () => {}
+let pendingEditsImpl = () => false
+export function hasPendingEdits(): boolean {
+    return pendingEditsImpl()
+}
 let flushSavesImpl: () => Promise<boolean> = async () => false
 let trackCharacterForSaveImpl: (chaId: string) => void = () => {}
 let trackChatForSaveImpl: (chaId: string, chatId: string) => void = () => {}
@@ -580,6 +573,7 @@ export async function saveDb() {
     // selected character, so it cannot answer that).
     let editSeq = 0
     let savedEditSeq = 0
+    pendingEditsImpl = () => editSeq > savedEditSeq
     const knownChatIdsByCharacter = new Map<string, Set<string>>(
         (getDatabase()?.characters ?? [])
             .filter(character => character?.chaId)
@@ -614,7 +608,7 @@ export async function saveDb() {
             alertClear()
             return false
         }
-        location.reload()
+        reloadAfterConfirmation({ editsHandled: true })
         return true
     }
     async function resolveSessionHandoff(kind: 'tab' | 'return', reason: string | null = null) {
@@ -634,14 +628,14 @@ export async function saveDb() {
                         marked = true
                     } catch { /* ask below */ }
                     if (marked) {
-                        location.reload()
+                        reloadAfterConfirmation({ editsHandled: true })
                         return
                     }
                 }
                 // An account import refuses every claim, so none is asked for.
                 if (reason === 'ACCOUNT_IMPORT_ACTIVE') {
                     await alertNormalWait(language.risuAccountImportActive)
-                    location.reload()
+                    reloadAfterConfirmation({ editsHandled: true })
                     return
                 }
                 // Only the button counts as the user's answer. The dialog
@@ -670,7 +664,7 @@ export async function saveDb() {
                 }
                 if (choice === 1) {
                     if (reason === 'ACCOUNT_IMPORT_ACTIVE') {
-                        location.reload()
+                        reloadAfterConfirmation({ editsHandled: true })
                         return
                     }
                     if (await claimAndReload()) return

@@ -1,3 +1,4 @@
+import { hasAnyHotkeyModifier, hotkeyModifiersMatch, type HotkeyModifierOptions } from "./hotkeyModifiers"
 import { get } from "svelte/store"
 import { alertClear, alertMd, alertSelect, alertWait, doingAlert } from "./alert"
 import { getDatabase, getCurrentCharacter, getCurrentChat } from "./storage/database.svelte"
@@ -14,17 +15,11 @@ import { deselectCharacter } from "./characters"
 
 export function initHotkey(){
     document.addEventListener('keydown', async (ev) => {
-        if(
-            !ev.ctrlKey &&
-            !ev.altKey &&
-            !ev.shiftKey &&
-            isTypingTarget(document.activeElement)
-        ){
+        const database = getDatabase()
+        const hotkeyModifierOptions = { useLegacyMacOSCtrlHotkeys: database?.useLegacyMacOSCtrlHotkeys }
+        if (!hasAnyHotkeyModifier(ev, hotkeyModifierOptions) && isTypingTarget(document.activeElement)) {
             return
         }
-
-
-        const database = getDatabase()
 
         const hotKeys = database?.hotkeys ?? defaultHotkeys
 
@@ -32,7 +27,7 @@ export function initHotkey(){
         for(const hotkey of hotKeys){
             let hotKeyRanThisTime = true
 
-            if(!hotkeyMatches(hotkey, ev)){
+            if(!hotkeyMatches(hotkey, ev, hotkeyModifierOptions)){
                 continue
             }
             switch(hotkey.action){
@@ -265,13 +260,17 @@ export function initHotkey(){
     const SCROLL_COOLDOWN = 500
     
     document.addEventListener('dragover', (ev) => {
-        if (ev.ctrlKey && !ev.shiftKey && !ev.altKey) {
+        const db = getDatabase()
+        const hotkeyModifierOptions: HotkeyModifierOptions = {
+            useLegacyMacOSCtrlHotkeys: db?.useLegacyMacOSCtrlHotkeys ?? false
+        }
+
+        if (hotkeyModifiersMatch({ ctrl: true, shift: false, alt: false }, ev, hotkeyModifierOptions)) {
             const types = ev.dataTransfer?.types || []
             const isCharacterDrag = types.includes(RISU_SIDEBAR_DRAG_TYPE)
             
             if (isCharacterDrag) {
-                const db = getDatabase()
-                if(db.enableScrollToActiveChar !== false){
+                if(db?.enableScrollToActiveChar !== false){
                     const now = Date.now()
                     if (now - lastScrollTime > SCROLL_COOLDOWN) {
                         lastScrollTime = now
@@ -317,18 +316,12 @@ export async function quickMenu(){
     }
 }
 
-export function hotkeyMatches(hotkey: typeof DBState.db.hotkeys[number], ev: KeyboardEvent): boolean {
+export function hotkeyMatches(hotkey: typeof DBState.db.hotkeys[number], ev: KeyboardEvent, modifierOptions: HotkeyModifierOptions = {}): boolean {
     if(!hotkey){
         return false
     }
 
-    hotkey.ctrl = hotkey.ctrl ?? false
-    hotkey.alt = hotkey.alt ?? false
-    hotkey.shift = hotkey.shift ?? false
-
-    if(hotkey.ctrl !== ev.ctrlKey) return false
-    if(hotkey.alt !== ev.altKey) return false
-    if(hotkey.shift !== ev.shiftKey) return false
+    if(!hotkeyModifiersMatch(hotkey, ev, modifierOptions)) return false
     if(hotkey.key.toLowerCase() !== ev.key.toLowerCase()) return false
     if(!hotkey.ctrl && !hotkey.alt && !hotkey.shift){
         return !isTypingTarget(document.activeElement)

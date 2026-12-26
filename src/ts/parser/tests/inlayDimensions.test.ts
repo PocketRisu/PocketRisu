@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { hiddenImageDataUri } from '../hideImages'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
 // Fast inlay path (inlayImagePriority): the cache entry is published before
@@ -139,6 +140,21 @@ describe('inlay dimensions on the fast path', () => {
         expect(parseInlayAssets(token)).toContain('data-inlay-pending')
         info.reject(new Error('offline'))
         await vi.waitFor(() => expect(parseInlayAssets(token)).not.toContain('data-inlay-pending'))
+    })
+
+    test('both lazy and cached images use the themed placeholder while hidden', async () => {
+        const id = 'hidden-' + crypto.randomUUID()
+        const token = '{{inlayed::' + id + '}}'
+        DBState.db.hideAllImages = true
+        getInlayInfosBatch.mockResolvedValueOnce({ [id]: { type: 'image' } })
+        const first = await mountViaQueue(token)
+        const { root: again } = remountFromCache(token)
+        for (const root of [first, again]) {
+            expect(root.querySelector('img')?.getAttribute('src')).toBe(hiddenImageDataUri())
+            expect(root.innerHTML).not.toContain(id)
+        }
+        DBState.db.hideAllImages = false
+        expect(parseInlayAssets(token)).not.toContain('hidden-image')
     })
 
     test('dimensions arriving after images are hidden are not applied', async () => {

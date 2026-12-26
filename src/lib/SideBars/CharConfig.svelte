@@ -95,9 +95,12 @@ import ShButton from "../UI/GUI/ShButton.svelte";
 
     let assetFileExtensions:string[] = $state([])
     let assetFilePath:string[] = $state([])
-    // Starts empty and is filled by the effect below before first paint —
-    // initializing from the character directly crashes when none is selected.
-    let licensed = $state('')
+    const licensed = $derived(currentCharacter?.type === 'character' ? currentCharacter.license : '')
+    $effect.pre(() => {
+        if (licensed === 'private' && $CharConfigSubMenu !== 0) {
+            $CharConfigSubMenu = 0
+        }
+    })
     let manifestItems:[string, string, string][] = $state([])
     let manifestOffset = $state(0)
     let manifestTotal = $state(0)
@@ -262,10 +265,6 @@ import ShButton from "../UI/GUI/ShButton.svelte";
 
     $effect.pre(() => {
         if (!currentCharacter) return
-        licensed = (DBState.db.characters[$selectedCharID].type === 'character') ? (DBState.db.characters[$selectedCharID] as character).license : ''
-    });
-    $effect.pre(() => {
-        if (!currentCharacter) return
         if (DBState.db.characters[$selectedCharID].ttsMode === 'novelai' && (DBState.db.characters[$selectedCharID] as character).naittsConfig === undefined) {
             (DBState.db.characters[$selectedCharID] as character).naittsConfig = {
                 customvoice: false,
@@ -384,6 +383,12 @@ import ShButton from "../UI/GUI/ShButton.svelte";
 </script>
 
 {#if currentCharacter}
+{#snippet trashButton()}
+    <Button onclick={async () => {
+        await removeChar(currentCharacter.chaId, currentCharacter.name)
+    }} className="mt-2" size="md">{language.moveToTrash}</Button>
+{/snippet}
+
 {#if licensed !== 'private' && !$MobileGUI}
     <div class="flex mb-2" class:gap-2={iconButtonSize === 24} class:gap-1={iconButtonSize < 24}>
         <button class={$CharConfigSubMenu === 0 ? 'text-textcolor ' : 'text-textcolor2'} onclick={() => {$CharConfigSubMenu = 0}}>
@@ -449,11 +454,12 @@ import ShButton from "../UI/GUI/ShButton.svelte";
     />
     <span class="text-textcolor2 mb-6 text-sm">{tokens.localNote} {language.tokens}</span>
 
+    {#if licensed === 'private'}
+        {@render trashButton()}
+    {/if}
+
 {:else if licensed === 'private'}
-    <span>You are not allowed</span>
-    {(() => {
-        $CharConfigSubMenu = 0
-    })()}
+    <span>{language.notAllowed}</span>
 {:else if $CharConfigSubMenu === 1}
     {#if !$MobileGUI}
         <h2 class="mb-2 text-2xl font-bold mt-2">{language.characterDisplay}</h2>
@@ -877,9 +883,7 @@ import ShButton from "../UI/GUI/ShButton.svelte";
         await archiveCharacter($selectedCharID)
     }} className="mt-2" size="md">{language.deactivateCharacter}</Button>
 
-    <Button onclick={async () => {
-        removeChar($selectedCharID, DBState.db.characters[$selectedCharID].name)
-    }} className="mt-2" size="md">{language.moveToTrash}</Button>
+    {@render trashButton()}
 
     {#if DBState.db.characters[$selectedCharID].type === 'character'}
         {@const char = DBState.db.characters[$selectedCharID] as character}
@@ -953,11 +957,11 @@ import ShButton from "../UI/GUI/ShButton.svelte";
                     {/each}
                 </SelectInput>
                 {#if (DBState.db.characters[$selectedCharID] as character).ttsSpeech !== ''}
-                    <span class="text-draculared text-sm">If you do not set it to Auto, it may not work properly when importing from another OS or browser.</span>
+                    <span class="text-draculared text-sm">{language.ttsAutoImportWarning}</span>
                 {/if}
             {/if}
         {:else if DBState.db.characters[$selectedCharID].ttsMode === 'elevenlab'}
-            <span class="text-sm mb-2 text-textcolor2">Please set the ElevenLabs API key in "global Settings → Bot Settings → Others → ElevenLabs API key"</span>
+            <span class="text-sm mb-2 text-textcolor2">{language.elevenLabsKeyLocationHint}</span>
             {#await getElevenTTSVoices() then voices}
                 <span class="text-textcolor">{language.Speech}</span>
                 <SelectInput className="mb-4 mt-2" bind:value={(DBState.db.characters[$selectedCharID] as character).ttsSpeech}>
@@ -1204,7 +1208,7 @@ import ShButton from "../UI/GUI/ShButton.svelte";
                     {/each}
                 </SelectInput>
             {:catch}
-                <span class="text-textcolor">An error occurred while fetching the models.</span>
+                <span class="text-textcolor">{language.modelFetchError}</span>
             {/await}
 
             <span class="text-textcolor">Chunk Length</span>

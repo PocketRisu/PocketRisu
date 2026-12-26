@@ -1,6 +1,24 @@
 import { helpZhHant } from "./help.zh-Hant";
 
 export const languageChineseTraditional = {
+    "insertSuggestionToInput": "填入輸入框",
+    "tokenBreakdownOther": "其他",
+    webuiApiFlagWarning: "必須使用帶有 --api 參數的 WebUI",
+    webuiAgplWarning: "如需檢視 AGPL 授權條款內容，必須使用不含 AGPL 授權條款的 WebUI，或在使用 AGPL 授權條款時使用未經修改的版本。",
+    comfyFirstImageNote: "將選用提示詞生成的第一張圖片。",
+    leaveBlankForDefaultImage: "留空以使用角色的預設圖片。",
+    useCharacterDefaultImage: "使用角色預設圖片。",
+    modelImageInputUnsupported: "該模型不支援圖片輸入，或重新整理模型列表以更新模型狀態。",
+    selectAModel: "選擇模型...",
+    notAllowed: "無權存取",
+    ttsAutoImportWarning: "如果未設定為 Auto，從其他作業系統或瀏覽器匯入時可能無法正常運作。",
+    elevenLabsKeyLocationHint: "請在\"全域設定 → 機器人設定 → 其他 → ElevenLabs API 金鑰\"中設定 ElevenLabs API 金鑰",
+    modelFetchError: "取得模型時發生錯誤。",
+    tokenEstimateDisclaimer: "這是估算值，實際 token 數量可能有所不同。",
+    promptDiffCardsChanged: "變更的卡片：",
+    promptDiffNoBodyContent: "無本文內容",
+    promptDiffNotComputedYet: "尚未計算差異。",
+    promptDiffNoChanges: "無變更",
     "formating": {
         "main": "主要提示詞",
         "jailbreak": "越獄提示詞",

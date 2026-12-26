@@ -388,7 +388,7 @@ export class ChatTokenizer {
         return counter
     }
 
-    private async countText(text: string) {
+    async countText(text: string) {
         const tokenizer = this.presetTokenizer
         if (!tokenizer) return (await encode(text, this.modelId)).length
         const key = getDatabase().useTokenizerCaching ? 'preset:' + tokenizer + ':' + text : null
