@@ -226,7 +226,7 @@ for candidate in "$TMP_DIR"/PocketRisu-* "$TMP_DIR"/Risuai-NodeOnly-*; do
 done
 [ -d "$EXTRACTED_DIR" ] || error "Extraction failed."
 
-has_no_symlink_components() {
+find_unsafe_path_component() {
     local base="$1"
     local rel="$2"
     local rest="$rel"
@@ -240,13 +240,19 @@ has_no_symlink_components() {
         [ -n "$part" ] || continue
         cur="$cur/$part"
         if [ -L "$cur" ]; then
+            printf '%s\n' "$cur"
             return 1
         fi
         if [ -e "$cur" ] && [ ! -d "$cur" ]; then
+            printf '%s\n' "$cur"
             return 1
         fi
     done
     return 0
+}
+
+has_no_symlink_components() {
+    find_unsafe_path_component "$1" "$2" >/dev/null
 }
 
 restore_ssl_certs() {
@@ -301,7 +307,13 @@ restore_ssl_certs() {
 # Keep the SSL certificate folder OUTSIDE TMP_DIR so a failure before mv does
 # not delete user certificates when EXIT cleans up TMP_DIR.
 SSL_CERT_DIR="server/node/ssl/certificate"
-if [ -d "$SCRIPT_DIR/$SSL_CERT_DIR" ] && has_no_symlink_components "$SCRIPT_DIR" "$SSL_CERT_DIR"; then
+if ! UNSAFE_SSL_PATH=$(find_unsafe_path_component "$SCRIPT_DIR" "$SSL_CERT_DIR"); then
+    if [ -L "$UNSAFE_SSL_PATH" ]; then
+        error "Cannot safely preserve SSL certificate path (symlink): $UNSAFE_SSL_PATH. Replace it with a real directory (or link individual files inside it) before updating; no files were replaced."
+    fi
+    error "Cannot safely preserve SSL certificate path (not a directory): $UNSAFE_SSL_PATH. No files were replaced."
+fi
+if [ -d "$SCRIPT_DIR/$SSL_CERT_DIR" ]; then
     info "Keeping SSL certificates..."
     SSL_BACKUP_DIR=$(mktemp -d "$SCRIPT_DIR/.pocketrisu-ssl-backup-XXXXXX")
     chmod 700 "$SSL_BACKUP_DIR"
@@ -363,7 +375,7 @@ while IFS= read -r -d '' entry; do
         continue
     fi
     rm -rf -- "$entry"
-done < <(find "$SCRIPT_DIR" -mindepth 1 -maxdepth 1 -print0)
+done < <(find -H "$SCRIPT_DIR" -mindepth 1 -maxdepth 1 -print0)
 
 # Move new files in
 while IFS= read -r -d '' entry; do
