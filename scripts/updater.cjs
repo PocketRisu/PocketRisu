@@ -132,10 +132,15 @@ function downloadToFile(url, dest, redirectCount = 0) {
 }
 
 function getPlatformSuffix() {
-    const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
-    if (isWin) return `win-${arch}`;
-    if (process.platform === 'darwin') return `macos-${arch}`;
-    return `linux-${arch}`;
+    const { platform, arch } = process;
+    if (platform === 'android') {
+        error(`No portable update for ${platform}-${arch}. Update your Termux installation manually.`);
+    }
+    const os = { win32: 'win', darwin: 'macos', linux: 'linux' }[platform];
+    if (!os || (arch !== 'arm64' && arch !== 'x64')) {
+        error(`Unsupported portable update target: ${platform}-${arch}.`);
+    }
+    return `${os}-${arch}`;
 }
 
 function resolveExtractedRoot(extractedDir) {
@@ -221,6 +226,7 @@ function areDirectoriesEquivalent(a, b) {
 }
 
 async function main() {
+    const suffix = getPlatformSuffix();
     const current = getCurrentVersion();
     log(`Current version: ${current}`);
     log('Checking for updates...');
@@ -238,7 +244,6 @@ async function main() {
 
     log(`New version available: ${latest}`);
 
-    const suffix = getPlatformSuffix();
     const asset = (release.assets || []).find(a => a.name.includes(suffix));
     if (!asset) {
         error(`No portable package found for ${suffix}. Download manually from:\n  ${release.html_url}`);
