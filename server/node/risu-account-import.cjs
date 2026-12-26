@@ -179,7 +179,7 @@ function createRisuAccountImport({
     stagingDir,
     logger = console,
     decodeRisuSave,
-    encodeRisuSaveLegacy,
+    encodeDatabase,
     fetchImpl = (...args) => fetch(...args),
     requestGapMs = 1000,
     retryDelaysMs = [2000, 5000, 15000],
@@ -513,7 +513,7 @@ function createRisuAccountImport({
         await fs.mkdir(assetsDir, { recursive: true });
         await fs.mkdir(coldDir, { recursive: true });
         if (!started) {
-            const encoded = Buffer.from(encodeRisuSaveLegacy(db, 'compression'));
+            const encoded = encodeDatabase(db, plan.saveKV, 'compression');
             await ensureDiskSpace(encoded.length);
             await writeFileAtomic(databasePath, encoded);
         }
@@ -585,7 +585,9 @@ function createRisuAccountImport({
         let remoteFailure = null;
         const resolvedRemotes = new Set();
         const damaged = [];
+        const saveKV = new Map();
         const db = await decodeRisuSave(new Uint8Array(body), {
+            saveKV,
             resolveRemote: async (name, type) => {
                 if (remoteFailure) return null;
                 if (!SAFE_NAME.test(name) || !REMOTE_CHARACTER_TYPES.has(type) || resolvedRemotes.has(name)) {
@@ -624,7 +626,7 @@ function createRisuAccountImport({
         // The account copy of the database carries the RisuAI login
         // (id, token) in `account`; PocketRisu has no use for it.
         delete db.account;
-        return { db, accountId, unresolvedRemotes, damagedCount: damaged.length, damagedNames: damaged.slice(0, 20) };
+        return { db, saveKV, accountId, unresolvedRemotes, damagedCount: damaged.length, damagedNames: damaged.slice(0, 20) };
     }
 
     // A new login to a started import only proves the login and names the

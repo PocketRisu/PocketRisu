@@ -1392,6 +1392,31 @@ describe('RisuSavePatcher snapshot/restore (#114)', () => {
         expect(patcher.baselineDb().characters[0].name).toBe('B')
     })
 
+    test.each(['modules', 'botPresets'])('old saves without %s stay in sync across consecutive edits', async key => {
+        const db: Record<string, any> = {
+            characters: [{ chaId: 'c1', name: 'A', chats: [] }], botPresets: [], modules: [], first: 0,
+        }
+        delete db[key]
+        const patcher = new RisuSavePatcher()
+        await patcher.init(db)
+        const server = structuredClone(db)
+        const current = { ...db, [key]: [], first: 1 }
+        const first = await patcher.set(current, { ...emptyToSave(), root: true })
+        applyPatch(server, first.patch, true)
+        expect(Object.hasOwn(patcher.baselineDb(), key)).toBe(false)
+        const next = await patcher.set({ ...current, first: 2 }, { ...emptyToSave(), root: true })
+        expect(next.expectedHash).toBe(calculateHash(server).toString(16))
+        applyPatch(server, next.patch, true)
+        const save = { ...emptyToSave(), modules: key === 'modules', botPreset: key === 'botPresets' }
+        const empty = await patcher.set({ ...current, first: 2 }, save)
+        applyPatch(server, empty.patch, true)
+        expect(patcher.hash()).toBe(calculateHash(server).toString(16))
+        const change = await patcher.set({ ...current, first: 2, [key]: [{ id: 'new' }] }, save)
+        applyPatch(server, change.patch, true)
+        expect(server[key]).toEqual([{ id: 'new' }])
+        expect(patcher.hash()).toBe(calculateHash(server).toString(16))
+    })
+
     test('restoring keeps the keys a baseline has, so a database without modules hashes the same', async () => {
         const db = { characters: [{ chaId: 'c1', name: 'A', chats: [] }], botPresets: [{ id: 'p1', name: 'P' }], first: 0 }
         const patcher = new RisuSavePatcher()

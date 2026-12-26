@@ -34,7 +34,7 @@ const {
 } = require('./logs.cjs');
 const { createRequestLogs } = require('./request-logs.cjs');
 const { applyPatch } = require('fast-json-patch');
-const { decodeRisuSave, encodeRisuSaveLegacy, calculateHash, normalizeJSON, normalizeForwardHeaders, hasRemoteBlocks, hasSplitChatBlocks } = require('./utils.cjs');
+const { decodeRisuSave, encodeRisuSaveLegacy, encodeDatabase, calculateHash, normalizeJSON, normalizeForwardHeaders, hasRemoteBlocks, hasSplitChatBlocks } = require('./utils.cjs');
 const { createPatchHashCache, decodePointerSegment } = require('./patch-hash-cache.cjs');
 const { clonePatchSnapshot } = require('./patch-selective-clone.cjs');
 const pluginStorage = require('./plugin-storage-store.cjs');
@@ -77,6 +77,9 @@ const enablePatchSync = true;
 let dbCache = {};
 let saveTimers = {};
 const SAVE_INTERVAL = 5000;
+// These original SaveKV frames belong to the same on-disk database as
+// fullChatStore. Client DB reads, hashes and patches must never include them.
+let databaseSaveKV = new Map();
 let fullChatStore = null; // Map<chaId, Map<chatId, chatObject>> — lazy-initialized
 // chaId → archivedAt of characters activated in this process whose return to
 // `characters` the client has not saved yet. Their chats live only in
@@ -437,9 +440,10 @@ async function writePendingDb(source = 'flush') {
             // No stripped cache but chat store has data — merge and persist directly
             const raw = kvGet('database/database.bin');
             if (raw) {
-                const dbObj = normalizeJSON(await decodeRisuSave(raw));
+                const saveKV = new Map();
+                const dbObj = normalizeJSON(await decodeRisuSave(raw, { saveKV }));
                 const fullDb = hydrateDatabaseForDisk(stripDatabaseForClient(dbObj, { reconcileManifests: true }));
-                const encoded = Buffer.from(encodeRisuSaveLegacy(fullDb));
+                const encoded = encodeDatabase(fullDb, saveKV);
                 try {
                     kvSet('database/database.bin', encoded);
                 } catch (err) {
@@ -556,6 +560,7 @@ async function loadDbCacheIfMissing({ createBackup = false } = {}) {
 function invalidateDbCache() {
     delete dbCache[DB_HEX_KEY];
     fullChatStore = null;
+    databaseSaveKV = new Map();
     pendingActivations.clear();
     unlistedChatPosts.clear();
     if (saveTimers[DB_HEX_KEY]) {
@@ -648,7 +653,8 @@ async function decodeDatabaseWithPersistentChatIds(raw, options = {}) {
         const fresh = kvGet('database/database.bin');
         if (fresh) raw = fresh;
     }
-    const dbObj = normalizeJSON(await decodeRisuSave(raw));
+    const saveKV = new Map();
+    const dbObj = normalizeJSON(await decodeRisuSave(raw, { saveKV }));
     let needsPersist = false;
 
     const hadMissingIds = assignMissingChatIds(dbObj);
@@ -724,7 +730,7 @@ async function decodeDatabaseWithPersistentChatIds(raw, options = {}) {
 
     if (needsPersist) {
         try {
-            kvSet('database/database.bin', Buffer.from(encodeRisuSaveLegacy(dbObj)));
+            kvSet('database/database.bin', encodeDatabase(dbObj, saveKV));
         } catch (e) {
             // The split already committed to kv, so the decoded (emptied) DB is
             // the correct live state even if the blob could not be rewritten
@@ -733,7 +739,7 @@ async function decodeDatabaseWithPersistentChatIds(raw, options = {}) {
             if (!pluginSplit) throw e;
             logger.error('[PluginStorage] Blob persist after split failed; serving from kv', e);
             recordPersistFailure(e, 'decode:plugin-split');
-            return dbObj;
+            return { dbObj, saveKV };
         }
         if (createBackup) {
             createBackupAndRotate();
@@ -743,7 +749,7 @@ async function decodeDatabaseWithPersistentChatIds(raw, options = {}) {
         migrationResult.coldStorageFailed = coldRestoreResult.failed;
         migrationResult.pluginStorageColdFailed = (coldPluginResult?.failed || 0) + (leakedPluginResult?.failed || 0);
     }
-    return dbObj;
+    return { dbObj, saveKV };
 }
 
 /**
@@ -887,7 +893,7 @@ function carryPendingActivations(previous, dbObj) {
  * and the persist path refuses on its own when a row is unreadable.
  * Returns the database the store was built from.
  */
-async function initChatStoreFromDisk(dbObj) {
+async function initChatStoreFromDisk({ dbObj, saveKV }) {
     let db = dbObj;
     if (findUnmergedArchivedChats(dbObj).length > 0) {
         try {
@@ -897,6 +903,7 @@ async function initChatStoreFromDisk(dbObj) {
         }
     }
     initChatStore(db);
+    databaseSaveKV = saveKV;
     return db;
 }
 
@@ -994,9 +1001,8 @@ function reassembleFullDb(strippedDb) {
 //
 // NodeOnly never wanted this split (`disableRemoteSaving` is hardcoded to
 // true), so we one-shot convert any leftover REMOTE blocks to inline raw blocks
-// the first time a server with such data boots. The reencoded database.bin is
-// stored in legacy msgpack format, which has no block structure at all — so
-// the REMOTE code path becomes unreachable for future decodes.
+// the first time a server with such data boots. The re-encoded database.bin
+// contains no REMOTE pointers, including when it retains SaveKV blocks.
 //
 // Idempotent via a KV marker. The marker lives in KV (not on disk) so a backup
 // import — which wipes most KV prefixes and INSERTs a new database.bin — naturally
@@ -1042,14 +1048,16 @@ async function migrateRemoteBlocksIfNeeded() {
     const backupKey = `migration-backup/pre-remote-fix-${Date.now()}.bin`;
     kvCopyValue('database/database.bin', backupKey);
 
+    const saveKV = new Map();
     const dbObj = await decodeRisuSave(raw, {
+        saveKV,
         resolveRemote: async (name) => {
             const value = kvGet(`remotes/${name}.local.bin`);
             return value || null;
         },
     });
 
-    const reEncoded = encodeRisuSaveLegacy(dbObj, 'compression');
+    const reEncoded = encodeDatabase(dbObj, saveKV, 'compression');
 
     // Single transaction so swap + marker move together.
     // remotes/ files are intentionally NOT deleted here: pre-migration
@@ -1062,7 +1070,7 @@ async function migrateRemoteBlocksIfNeeded() {
     // (NodeOnly's disableRemoteSaving = true on writes), so leaving them
     // costs a few MB of disk for full backup recoverability.
     sqliteDb.transaction(() => {
-        kvSet('database/database.bin', Buffer.from(reEncoded));
+        kvSet('database/database.bin', reEncoded);
         markRemoteMigrationDone();
     })();
 
@@ -1087,6 +1095,7 @@ async function ensureChatStore() {
     const raw = kvGet('database/database.bin');
     if (!raw) {
         fullChatStore = new Map();
+        databaseSaveKV = new Map();
         return;
     }
     const dbObj = await decodeDatabaseWithPersistentChatIds(raw, {
@@ -1250,7 +1259,7 @@ async function persistDbCacheWithChats(filePath, decodedKey) {
         }
     }
 
-    const data = Buffer.from(encodeRisuSaveLegacy(fullDb));
+    const data = encodeDatabase(fullDb, decodedKey === DB_BLOB_KEY ? databaseSaveKV : null);
     try {
         kvSet(decodedKey, data);
     } catch (err) {
@@ -5239,7 +5248,7 @@ app.post('/api/write', async (req, res, next) => {
                         logger.info(`[PluginStorage] Split ${pluginMigration.keys} key(s) from a full database.bin write into kv`);
                     }
 
-                    const mergedContent = Buffer.from(encodeRisuSaveLegacy(fullDb));
+                    const mergedContent = encodeDatabase(fullDb, databaseSaveKV);
                     // Re-init chat store from merged result
                     initChatStore(fullDb);
                     kvSet(key, mergedContent);
@@ -5982,8 +5991,8 @@ async function buildSettingsOnlyPlan({ includeModuleAssets = true } = {}) {
  * pluginCustomStorage re-embedded from plugin-storage/ kv so the .bin decodes
  * to a complete DB in upstream RisuAI and in older NodeOnly builds.
  *
- * The blob is one msgpack document (encodeRisuSaveLegacy), not block-based,
- * so there is no "replace one block" path: this decodes and re-encodes the
+ * Most blobs are one MessagePack document. Databases carrying SaveKV
+ * use RisuSave blocks instead. Reassembly decodes and re-encodes the
  * whole DB and materializes every plugin value. Memory cost is roughly the
  * decoded DB plus plugin storage twice (object + encoded buffer). Skipped
  * entirely when kv holds no plugin keys, which keeps the raw-blob fast path
@@ -6002,7 +6011,9 @@ async function buildFullExportDbValue() {
     // A copied upstream folder can still hold split chats before the first
     // PocketRisu save. Older readers need ordinary inline chats in the export.
     if (!hasPluginRows && !hasArchive && !hasSplitChatBlocks(raw)) return raw;
-    const dbObj = await decodeRisuSave(raw);
+    // Pair the frames with this exact blob even if another save becomes live.
+    const saveKV = new Map();
+    const dbObj = await decodeRisuSave(raw, { saveKV });
     if (hasPluginRows) {
         const fromDb = dbObj.pluginCustomStorage;
         const merged = pluginStorage.readAll();
@@ -6016,13 +6027,33 @@ async function buildFullExportDbValue() {
         }
         dbObj.pluginCustomStorage = merged;
     }
-    // Deactivated characters travel inline: a .bin must be a complete legacy
+    // Deactivated characters travel inline: a .bin must be a complete
     // database for upstream RisuAI and older PocketRisu builds, which know
     // nothing about the archive. Throws when a payload is missing rather than
     // shipping a backup that would import as a lost character.
     await inlineArchivedCharacters(dbObj);
-    return Buffer.from(encodeRisuSaveLegacy(dbObj));
+    return encodeDatabase(dbObj, saveKV);
 }
+
+// Partial backups are assembled by the browser. Fetch only the preserved
+// frames at the end, without exposing namespaces in normal DB/plugin reads.
+app.get('/api/backup/export/save-kv', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    try {
+        const frames = await queueStorageOperation(async () => {
+            if (risuAccountImport.isBlocking() || sessionLock.peek(req.headers['x-session-id']) === 'stale') return null;
+            await ensureChatStore();
+            return Buffer.concat([...databaseSaveKV.values()]);
+        });
+        res.setHeader('Cache-Control', 'no-store');
+        if (!frames) return res.status(423).json({ error: 'Reload before exporting a backup.' });
+        if (!frames.length) return res.status(204).end();
+        res.setHeader('X-Save-KV-Bytes', String(frames.length));
+        res.type('application/octet-stream').send(frames);
+    } catch (error) {
+        next(error);
+    }
+});
 
 // Size breakdown for the settings-only confirm dialog. Kept separate from
 // /api/db/stats because it has to decode and re-encode the DB, which that
@@ -6364,7 +6395,7 @@ const risuAccountImport = createRisuAccountImport({
     stagingDir: path.join(savePath, 'account_import_staging'),
     logger,
     decodeRisuSave,
-    encodeRisuSaveLegacy,
+    encodeDatabase,
     checkDiskSpace,
     applyEntries: applyRisuAccountEntries,
 });

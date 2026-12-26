@@ -30,7 +30,7 @@ function createImport(overrides: Record<string, unknown> = {}) {
         stagingDir,
         logger: { info: () => {}, warn: () => {} },
         decodeRisuSave: utils.decodeRisuSave,
-        encodeRisuSaveLegacy: utils.encodeRisuSaveLegacy,
+        encodeDatabase: utils.encodeDatabase,
         fetchImpl: fakeAccountFetch(account),
         requestGapMs: 0,
         retryDelaysMs: [1, 1, 1],
@@ -98,6 +98,17 @@ describe('prepare', () => {
         expect(staged.characters.map((c: { name: string }) => c.name).sort()).toEqual(account.expected.characterNames)
         expect(JSON.parse(await fs.readFile(path.join(stagingDir, 'meta.json'), 'utf-8')).accountId).toBe('fake-user')
         expect((await importer.status()).state).toBe('ready')
+    })
+
+    it('keeps SaveKV in the staged database without exposing the account login', async () => {
+        const key = 'database/database.bin'
+        const frame = block(12, 'kv:review', { version: 1, entries: [{ k: 'a', v: 2 }] })
+        account.items.set(key, Buffer.concat([account.items.get(key)!, frame]))
+        await createImport().prepare({ token: account.token, id: account.id })
+        const saveKV = new Map<string, Buffer>()
+        const staged = await utils.decodeRisuSave(await fs.readFile(path.join(stagingDir, 'database.risudat')), { saveKV })
+        expect(staged.account).toBeUndefined()
+        expect(saveKV.get('kv:review')).toEqual(Buffer.from(frame))
     })
 
     it('counts a remote character it cannot read and keeps the rest', async () => {

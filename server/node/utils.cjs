@@ -1,3 +1,4 @@
+const { encodeWithSaveKV, frameBlock } = require('./saveKv.mjs');
 const { attachSplitChats } = require('./splitChats.mjs');
 const { Packr, Unpackr, decode } = require('msgpackr');
 const fflate = require('fflate');
@@ -24,8 +25,7 @@ const RisuSaveType = {
     PLUGINS: 9,
     LOADOUTS: 10,
     PLUGIN_STORAGE: 11,
-    // Upstream SaveKV namespace block (`kv:<namespace>`, dae3f6509). PocketRisu
-    // has no SaveKV store; the block is reported and skipped.
+    // Upstream SaveKV namespace. Preserved outside the app's reactive DB.
     KV: 12,
 };
 
@@ -221,6 +221,21 @@ function checkHeader(data) {
     return header;
 }
 
+class InvalidSaveKVError extends Error {
+    constructor() {
+        super('Invalid or truncated SaveKV block');
+    }
+}
+
+function preserveSaveKV(destination, name, payload, frame) {
+    if (!name.startsWith('kv:')) throw new InvalidSaveKVError();
+    // Do not reconstruct values: unknown version fields, key order, duplicate
+    // keys and precise numeric literals all belong to the originating reader.
+    JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(payload));
+    // Upstream assigns each parsed namespace by name, so the last one wins.
+    destination?.set(name, Buffer.from(frame));
+}
+
 /**
  * RisuSave decoder class for server-side decoding
  */
@@ -238,12 +253,13 @@ class RisuSaveDecoder {
         // NodeOnly version. It also gets the block type the REMOTE block names.
         // `onBlockError({ name, type, error })` is told about every block that
         // could not be read or applied and was skipped.
-        const { resolveRemote = null, onBlockError = null } = options;
+        const { resolveRemote = null, onBlockError = null, saveKV = null } = options;
         const chatRecords = [];
         let offset = magicRisuSaveHeader.length;
         let db = {};
 
         while (offset < data.length) {
+            const start = offset;
             let type = -1;
             let name = '';
             try {
@@ -253,7 +269,7 @@ class RisuSaveDecoder {
 
                 const nameLength = data[offset];
                 offset += 1;
-                name = new TextDecoder().decode(data.subarray(offset, offset + nameLength));
+                name = new TextDecoder("utf-8", { fatal: type === RisuSaveType.KV }).decode(data.subarray(offset, offset + nameLength));
                 offset += nameLength;
 
                 const newArrayBuf = new ArrayBuffer(4);
@@ -265,8 +281,17 @@ class RisuSaveDecoder {
                 let blockData = data.subarray(offset, offset + length);
                 offset += length;
 
+                if (type === RisuSaveType.KV && (offset > data.length || data[start + 1] > 1)) {
+                    throw new Error('Invalid SaveKV frame');
+                }
                 if (compression) {
                     blockData = await gunzipStream(blockData);
+                }
+                if (type === RisuSaveType.KV) {
+                    // Validate before committing an import. Copy only this frame:
+                    // retaining a view would pin the entire original database.
+                    preserveSaveKV(saveKV, name, blockData, data.subarray(start, offset));
+                    continue;
                 }
 
                 this.blocks.push({
@@ -277,6 +302,7 @@ class RisuSaveDecoder {
                 });
             } catch (error) {
                 onBlockError?.({ name, type, error });
+                if (type === RisuSaveType.KV) throw new InvalidSaveKVError();
                 continue;
             }
         }
@@ -353,6 +379,14 @@ class RisuSaveDecoder {
                             logger.warn(`[RisuSaveDecoder] Remote block ${remoteInfo.name} could not be resolved`);
                             break;
                         }
+                        if (remoteInfo.type === RisuSaveType.KV) {
+                            try {
+                                preserveSaveKV(saveKV, remoteInfo.name, resolved, frameBlock(RisuSaveType.KV, remoteInfo.name, resolved));
+                            } catch {
+                                throw new InvalidSaveKVError();
+                            }
+                            break;
+                        }
                         // Push the resolved block back into the queue so it
                         // gets processed by a later iteration of this loop.
                         this.blocks.push({
@@ -363,15 +397,12 @@ class RisuSaveDecoder {
                         });
                         break;
                     }
-                    case RisuSaveType.KV: {
-                        logger.warn(`[RisuSaveDecoder] Skipping upstream SaveKV block ${this.blocks[key].name}: not supported`);
-                        break;
-                    }
                     default: {
                         // Not implemented type, skip
                     }
                 }
             } catch (error) {
+                if (error instanceof InvalidSaveKVError) throw error;
                 logger.error(`[RisuSaveDecoder] Error processing block ${this.blocks[key].name}:`, error);
                 onBlockError?.({ name: this.blocks[key].name, type: this.blocks[key].type, error });
                 if (this.blocks[key].type === RisuSaveType.ROOT) {
@@ -401,6 +432,7 @@ class RisuSaveDecoder {
  * Decode RisuSave data
  * @param {Uint8Array} data - The data to decode
  * @param {Object} [options] - Decode options
+ * @param {Map<string, Buffer>} [options.saveKV] - Output for preserved SaveKV frames, separate from the DB.
  * @param {(name: string, type: number) => Promise<Uint8Array|Buffer|null>} [options.resolveRemote] -
  *   Resolver for REMOTE blocks. Only relevant for the "risusave" format; ignored
  *   for legacy/compressed/stream which never contain REMOTE blocks.
@@ -438,6 +470,8 @@ async function _decodeRisuSaveInternal(data, options = {}) {
         }
         return unpackr.decode(data);
     } catch (error) {
+        // A known damaged namespace must not take the permissive legacy fallback.
+        if (error instanceof InvalidSaveKVError) throw error;
         logger.error('Error decoding RisuSave data:', error);
         try {
             const risuSaveHeader = new Uint8Array(Buffer.from("\u0000\u0000RISU", 'utf-8'));
@@ -637,6 +671,17 @@ function normalizeForwardHeaders(input) {
     return normalized;
 }
 
+// Keep the normal disk and export format byte-compatible when no
+// upstream namespaces are present. The block format travels with snapshots.
+function encodeDatabase(data, saveKV, compression = 'noCompression') {
+    const bytes = saveKV?.size
+        ? encodeWithSaveKV(data, saveKV.values(), compression === 'compression' ? fflate.gzipSync : null)
+        : encodeRisuSaveLegacy(data, compression);
+    // Both encoders own their output. Reuse it instead of allocating one
+    // more full database while the old blob and decoded chats are live.
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
 module.exports = {
     // Classes
     RisuSaveDecoder,
@@ -644,6 +689,7 @@ module.exports = {
     // Functions
     decodeRisuSave,
     encodeRisuSaveLegacy,
+    encodeDatabase,
     calculateHash,
     normalizeJSON,
     normalizeForwardHeaders,

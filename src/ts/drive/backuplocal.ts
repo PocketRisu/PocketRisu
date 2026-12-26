@@ -1,6 +1,8 @@
 import { alertError, alertStore, alertWait, alertMd, alertConfirm, alertConfirmMulti, alertClear, waitAlert, notifySuccess, notifyInfo, notifyError } from "../alert";
 import { fetchArchivedCharactersInline } from "../characterArchive"
 import { LocalWriter, forageStorage, loadAssetManifestItems } from "../globalApi.svelte";
+import { gzipSync } from 'fflate'
+import { encodeWithSaveKV } from '../../../server/node/saveKv.mjs'
 import { encodeRisuSaveLegacy } from "../storage/risuSave";
 import { getDatabase, type Chat } from "../storage/database.svelte";
 import { fetchChatFromServer } from "../storage/chatStorage";
@@ -276,7 +278,10 @@ export async function SavePartialLocalBackup(){
     // the backup must carry every key or a restore wipes them.
     alertWait(`Saving partial local backup... (Assembling plugin data)`)
     dbCopy.pluginCustomStorage = await pluginStorageStore.snapshotAll()
-    const dbData = encodeRisuSaveLegacy(dbCopy, 'compression')
+    const frames = await readBackupSaveKV()
+    const dbData = frames
+        ? encodeWithSaveKV(dbCopy, [frames], gzipSync)
+        : encodeRisuSaveLegacy(dbCopy, 'compression')
 
     alertWait(`Saving partial local backup... (Saving database)`) 
 
@@ -302,6 +307,18 @@ export async function SavePartialLocalBackup(){
         try { await writer.writer?.abort(error) } catch {}
         alertError(error instanceof Error ? error.message : 'Partial backup failed')
     }
+}
+
+// A truncated transfer can even stop on a valid block boundary. Compare
+// against the server's uncompressed byte count, independent of HTTP encoding.
+async function readBackupSaveKV(): Promise<Uint8Array | null> {
+    const response = await forageStorage.authFetch('/api/backup/export/save-kv', { cache: 'no-store' })
+    if (response.status === 204) return null
+    if (response.status === 200 && response.headers.get('content-type')?.startsWith('application/octet-stream')) {
+        const frames = new Uint8Array(await response.arrayBuffer())
+        if (frames.length && frames.length === Number(response.headers.get('x-save-kv-bytes'))) return frames
+    }
+    throw new Error('Could not read SaveKV data. Backup aborted to prevent data loss.')
 }
 
 export function LoadLocalBackup(){
