@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest'
+import { assetUrl } from './assetUrl'
 
 vi.mock('../alert', () => ({
     alertInput: vi.fn(),
@@ -82,6 +83,38 @@ describe('NodeStorage authFetch transient retry', () => {
 
         expect(fetchMock).toHaveBeenCalledTimes(1)
         expect(delay).not.toHaveBeenCalled()
+    })
+
+    test('backup conflicts preserve the recovery instructions without retrying', async () => {
+        const reason = 'An earlier restore left save/inlays_import_backup.'
+        const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(jsonResponse(409, { error: reason })))
+        const { storage, delay } = setUpStorage(fetchMock)
+
+        await expect(storage.prepareImport(1024)).rejects.toThrow(reason)
+        await expect(storage.restoreServerBackup('risu-backup-123.bin')).rejects.toThrow(reason)
+        expect(fetchMock).toHaveBeenCalledTimes(2)
+        expect(delay).not.toHaveBeenCalled()
+    })
+
+    test('session versions separate cached assets after a restore and support older servers', async () => {
+        const { storage } = setUpStorage(vi.fn().mockImplementation(() => Promise.resolve(jsonResponse(200))))
+        const session = vi.fn()
+        vi.stubGlobal('fetch', session)
+        try {
+            for (const version of ['first', 'second', '']) {
+                ;(NodeStorage as any).sessionInitialized = false
+                session.mockResolvedValueOnce(new Response('{}', {
+                    headers: version ? { 'X-Asset-Version': version } : {},
+                }))
+                await storage.prepareImport(1024)
+                for (const key of ['inlay/picture', 'inlay_thumb/picture', 'assets/avatar.png']) {
+                    const base = `/api/asset/${Buffer.from(key).toString('hex')}`
+                    expect(assetUrl(key)).toBe(version ? `${base}?v=${version}` : base)
+                }
+            }
+        } finally {
+            vi.unstubAllGlobals()
+        }
     })
 
     test('network reject retries and then succeeds', async () => {

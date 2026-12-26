@@ -1597,6 +1597,16 @@ if (existsSync(instanceIdPath)) {
 const authCodePath = path.join(process.cwd(), 'save', '__authcode')
 const inlayDir = path.join(savePath, 'inlays')
 const inlayMigrationMarker = path.join(inlayDir, '.migrated_to_fs')
+const { createInlayRestore } = require('./backup-inlay-restore.cjs');
+const inlayRestore = createInlayRestore({ db: sqliteDb, inlayDir, logger });
+// A second filesystem error may have prevented rollback. Don't serve or
+// modify a mixed save while the recovery copy is waiting for a restart.
+app.use('/api', (req, res, next) => {
+    if (inlayRestore.isBlocked()) {
+        return res.status(503).json({ error: 'Inlay recovery is incomplete. Preserve the save folder and restart the server.' });
+    }
+    next();
+});
 const hexRegex = /^[0-9a-fA-F]+$/;
 const DEFAULT_BACKUP_IMPORT_MAX_BYTES = 512 * 1024 * 1024; // 512 MiB
 const configuredBackupImportMaxBytes = Number(process.env.RISU_BACKUP_IMPORT_MAX_BYTES);
@@ -1631,6 +1641,37 @@ const BACKUP_NDJSON_HEARTBEAT_MS = Math.max(
 );
 
 let importInProgress = false;
+let backupCommitPending = false;
+// These operations read both SQLite and inlay files across awaits. Holding
+// the storage queue for an entire download would also block ordinary saves.
+let backupSourceUsers = 0;
+
+function reserveBackupSource(res) {
+    if (importInProgress) {
+        res.status(409).json({ error: 'A restore is in progress. Try again after it finishes.' });
+        return false;
+    }
+    backupSourceUsers++;
+    return true;
+}
+
+function backupImportConflict() {
+    if (importInProgress) return { error: 'Another import is already in progress' };
+    if (backupSourceUsers) return { error: 'Wait for the current backup or inlay operation to finish before restoring.' };
+    const backupInlayDir = path.join(savePath, 'inlays_import_backup');
+    if (existsSync(backupInlayDir)) {
+        return {
+            error: `Previous inlay backup exists at ${backupInlayDir}; recover or remove it before retrying import`,
+            code: 'INLAY_BACKUP_PENDING',
+        };
+    }
+    try {
+        inlayRestore.checkReady();
+    } catch (error) {
+        return { error: error.message };
+    }
+    return null;
+}
 
 // ── Cloudflare Quick Tunnel ─────────────────────────────────────────────────
 const TUNNEL_DISABLED = process.env.RISU_TUNNEL_DISABLED === 'true';
@@ -2414,6 +2455,9 @@ const { createSessionLock } = require('./session-lock.cjs');
 // The holder is stored so a restart keeps it (session-lock.cjs). A config/
 // key: backups neither export nor replace it.
 const SESSION_LOCK_KEY = 'config/session-lock';
+// The same asset id can refer to different bytes after a full restore.
+// Rotate with the DB commit, never just because a page or server restarted.
+const BACKUP_ASSET_VERSION_KEY = 'config/backup-asset-version';
 function readStoredSessionHolder() {
     try {
         const raw = kvGet(SESSION_LOCK_KEY);
@@ -2453,6 +2497,12 @@ async function whenSessionWritesIdle(onIdle) {
 }
 
 function checkActiveSession(req, res, { allowDuringAccountImport = false, changesData = true, replacesData = false } = {}) {
+    // A write admitted behind a queued restore would run after revokeAll(),
+    // with the old page's permission. Only close that gap at the final swap.
+    if (changesData && backupCommitPending) {
+        res.status(503).json({ error: 'Finishing a backup restore. Retry shortly.' });
+        return false;
+    }
     // A started RisuAI account import will replace all data: nothing may
     // write until it ends. Its own routes work from any open import screen.
     if (risuAccountImport.isBlocking()) {
@@ -2471,9 +2521,7 @@ function checkActiveSession(req, res, { allowDuringAccountImport = false, change
     }
     if (result.ok) {
         // Under way until the route answers, which it does once its write is
-        // applied (session-lock.cjs writeStarted). That answer comes with
-        // 'prefinish' even when the client has gone; 'close' fires as soon as
-        // the connection drops, while the route goes on writing. Routes that
+        // applied (session-lock.cjs writeStarted). Routes that
         // leave the data as it was (a backup copy, compacting the database)
         // can run for minutes and a page booting meanwhile reads the same
         // data, so they are not counted.
@@ -2490,7 +2538,14 @@ function checkActiveSession(req, res, { allowDuringAccountImport = false, change
             else sessionLock.writeEnded()
             state = 'ended'
         }
-        res.once('prefinish', end)
+        // Count until the route ends its response. A disconnected socket
+        // can emit 'close' before the write lands, but compression waiting
+        // for drain on that same socket may never emit 'prefinish'.
+        const endResponse = res.end
+        res.end = function (...args) {
+            try { return endResponse.apply(this, args) }
+            finally { end() }
+        }
         // A route that fails after its answer started never answers in full;
         // the error middleware ends it then.
         res.locals.endSessionWrite = end
@@ -3305,17 +3360,29 @@ async function assertBackupDatabaseDecodable(raw) {
 }
 
 // ─── Shared backup import logic ─────────────────────────────────────────────
-// Accepts any async iterable of Buffer chunks (HTTP request body, file stream, etc.)
-async function importBackupFromSource(dataSource, options) {
+const BACKUP_STAGING_TABLE = 'backup_import_kv_staging';
+function dropBackupStagingTable() {
     try {
-        return await importBackupFromSourceUnguarded(dataSource, options);
-    } finally {
-        // However the import ended, the pre-import snapshot rotates normally again.
-        preImportSnapshotKey = null;
+        sqliteDb.exec(`DROP TABLE IF EXISTS ${BACKUP_STAGING_TABLE}`);
+    } catch (cleanupError) {
+        logger.warn('[Backup Import] Could not drop staging table:', cleanupError);
     }
 }
 
-async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, totalBytes = 0, onProgress = null } = {}) {
+// Accepts any async iterable of Buffer chunks (HTTP request body, file stream, etc.)
+async function importBackupFromSource(dataSource, options) {
+    assertNoPendingInlayBackup(path.join(savePath, 'inlays_import_backup'));
+    const restore = await inlayRestore.begin();
+    try {
+        return await importBackupFromSourceUnguarded(dataSource, restore, options);
+    } finally {
+        // However the import ended, the pre-import snapshot rotates normally again.
+        preImportSnapshotKey = null;
+        await restore.cleanup();
+    }
+}
+
+async function importBackupFromSourceUnguarded(dataSource, restore, { maxBytes = 0, totalBytes = 0, onProgress = null } = {}) {
     const BATCH_SIZE = 5000;
     // Defer Buffer.concat until enough bytes for the next entry are buffered.
     // Concatenating on every chunk arrival is O(n²) when a single entry (e.g.
@@ -3353,11 +3420,7 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
     const REPLACED_PREFIXES = ['assets/', 'inlay/', 'inlay_thumb/', 'inlay_meta/', 'inlay_info/', 'coldstorage/', 'drafts/', 'remotes/'];
     const importedKeys = new Set();
 
-    const stagingDir = path.join(savePath, 'inlays_import_staging');
-    const backupInlayDir = path.join(savePath, 'inlays_import_backup');
-    assertNoPendingInlayBackup(backupInlayDir);
-    await fs.rm(stagingDir, { recursive: true, force: true });
-    await fs.mkdir(stagingDir, { recursive: true });
+    const stagingDir = restore.staging;
 
     // Entry ids become file names here. Ids are validated before use, and
     // this check keeps a crafted name from writing outside the staging dir
@@ -3413,35 +3476,23 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
     // dedicated staging table so memory stays bounded while live `kv` remains
     // untouched until database.risudat is received and validated.
     const BATCH_BYTES_LIMIT = 16 * 1024 * 1024;
-    const STAGING_TABLE = 'backup_import_kv_staging';
     let stagingTableUsed = false;
     let insertStagingStmt = null;
-    const dropStagingTable = () => {
-        insertStagingStmt = null;
-        try {
-            sqliteDb.exec(`DROP TABLE IF EXISTS ${STAGING_TABLE}`);
-        } catch (cleanupError) {
-            logger.warn(`[Backup Import] Could not drop staging table ${STAGING_TABLE}:`, cleanupError);
-        }
-        stagingTableUsed = false;
-    };
     const ensureStagingTable = () => {
         if (stagingTableUsed) return;
         sqliteDb.exec(`
-            DROP TABLE IF EXISTS ${STAGING_TABLE};
-            CREATE TABLE ${STAGING_TABLE} (
+            DROP TABLE IF EXISTS ${BACKUP_STAGING_TABLE};
+            CREATE TABLE ${BACKUP_STAGING_TABLE} (
                 key        TEXT    PRIMARY KEY,
                 value      BLOB    NOT NULL,
                 updated_at INTEGER NOT NULL
             )
         `);
         insertStagingStmt = sqliteDb.prepare(
-            `INSERT OR REPLACE INTO ${STAGING_TABLE} (key, value, updated_at) VALUES (?, ?, ?)`
+            `INSERT OR REPLACE INTO ${BACKUP_STAGING_TABLE} (key, value, updated_at) VALUES (?, ?, ?)`
         );
         stagingTableUsed = true;
     };
-    // Clear any leftover staging table from a previously interrupted import.
-    dropStagingTable();
 
     let pendingKvBatch = [];
     let pendingKvBatchBytes = 0;
@@ -3642,18 +3693,21 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
                 writeStagingSidecarSync(id, info);
             }
         }
-        await queueStorageOperation(async () => {
-            assertNoPendingInlayBackup(backupInlayDir);
-            sqliteDb.transaction(() => {
+        const stamp = await restore.prepare();
+        backupCommitPending = true;
+        await queueStorageOperation(() => {
+            assertNoPendingInlayBackup(path.join(savePath, 'inlays_import_backup'));
+            restore.commit(stamp, () => {
                 // Apply earlier staged batches first so later entries in the
                 // tail batch win on duplicate normalized storage keys.
                 if (stagingTableUsed) {
                     sqliteDb.exec(
-                        `INSERT OR REPLACE INTO kv (key, value, updated_at) SELECT key, value, updated_at FROM ${STAGING_TABLE}`
+                        `INSERT OR REPLACE INTO kv (key, value, updated_at) SELECT key, value, updated_at FROM ${BACKUP_STAGING_TABLE}`
                     );
                 }
                 applyPendingKvBatch();
                 kvSet('database/database.bin', pendingDatabase);
+                kvSet(BACKUP_ASSET_VERSION_KEY, nodeCrypto.randomBytes(16));
                 // Backup = full replace, same as assets/. The .bin carries plugin
                 // storage inside database.risudat (export reassembles it there, never
                 // as kv entries), so decodeDatabaseWithPersistentChatIds below
@@ -3669,44 +3723,16 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
                     }
                 }
                 kvDel(REMOTE_MIGRATION_MARKER_KEY);
-                clearEntities();
                 assetManifestStore.clearAll();
-            })();
-            if (stagingTableUsed) {
-                dropStagingTable();
-            }
+                clearEntities();
+            });
             // The new database is committed: drop what describes the old one now.
             invalidateDbCache();
             sessionLock.revokeAll();
         });
-    } catch (error) {
-        if (stagingTableUsed) {
-            dropStagingTable();
-        }
-        await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
-        throw error;
-    }
-
-    await ensureInlayDir();
-    let backupReady = false;
-    let swappedInlays = false;
-    try {
-        assertNoPendingInlayBackup(backupInlayDir);
-        if (existsSync(inlayDir)) {
-            await fs.rename(inlayDir, backupInlayDir);
-            backupReady = true;
-        }
-        await fs.rename(stagingDir, inlayDir);
-        swappedInlays = true;
-        await fs.writeFile(inlayMigrationMarker, new Date().toISOString(), 'utf-8');
-        await fs.rm(backupInlayDir, { recursive: true, force: true }).catch(() => {});
-    } catch (swapError) {
-        if (backupReady || swappedInlays) {
-            await rollbackInlaySwap({ stagingDir, backupInlayDir, backupReady, swappedInlays });
-        } else {
-            await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
-        }
-        throw swapError;
+    } finally {
+        backupCommitPending = false;
+        if (stagingTableUsed) dropBackupStagingTable();
     }
 
     // Trigger cold storage migration now so import result includes failure count.
@@ -4536,6 +4562,8 @@ app.post('/api/session', async (req, res, next) => {
         }
         saveSessions()
         const maxAge = 7 * 24 * 60 * 60 // seconds
+        const assetVersion = kvGet(BACKUP_ASSET_VERSION_KEY)
+        if (assetVersion?.length === 16) res.setHeader('X-Asset-Version', assetVersion.toString('hex'))
         res.setHeader('Set-Cookie', `risu-session=${token}; HttpOnly; SameSite=Strict; Max-Age=${maxAge}; Path=/`)
         res.json({ ok: true })
     } catch (error) {
@@ -4958,16 +4986,22 @@ app.get('/api/remove', async (req, res, next) => {
         if (key.startsWith('assets/') || key.startsWith('remotes/')) {
             return res.status(409).send({ error: 'asset removal must go through server-side cleanup' });
         }
-        if (key.startsWith('inlay/')) {
-            const id = key.slice('inlay/'.length)
-            await deleteInlayFile(id)
-            kvDel(key);
-            kvDel(`inlay_thumb/${id}`);
-            kvDel(`inlay_info/${id}`);
-            return res.send({ success: true });
-        }
-        if (key.startsWith('inlay_info/')) {
-            await fs.unlink(getInlaySidecarPath(key.slice('inlay_info/'.length))).catch(() => {});
+        if (key.startsWith('inlay/') || key.startsWith('inlay_info/')) {
+            if (!reserveBackupSource(res)) return;
+            try {
+                if (key.startsWith('inlay/')) {
+                    const id = key.slice('inlay/'.length);
+                    await deleteInlayFile(id);
+                    kvDel(`inlay_thumb/${id}`);
+                    kvDel(`inlay_info/${id}`);
+                } else {
+                    await fs.unlink(getInlaySidecarPath(key.slice('inlay_info/'.length))).catch(() => {});
+                }
+                kvDel(key);
+                return res.send({ success: true });
+            } finally {
+                backupSourceUsers--;
+            }
         }
         // A DB snapshot owns a plugin-storage map row + blobs; a raw kvDel
         // would orphan them (never GC'd, never counted).
@@ -6048,6 +6082,7 @@ app.get('/api/backup/export/settings-estimate', async (req, res, next) => {
 
 app.get('/api/backup/export', async (req, res, next) => {
     if(!await checkBackupDownloadAuth(req, res)){ return; }
+    if (!reserveBackupSource(res)) return;
     try {
         // ?target=upstream excludes NodeOnly-only inlay namespaces (inlay/,
         // inlay_sidecar/, inlay_meta/). Their entry names contain a slash,
@@ -6151,6 +6186,9 @@ app.get('/api/backup/export', async (req, res, next) => {
         // backup months later.
         const filenameBase = settingsOnly ? 'risu-settings' : 'risu-backup';
         const filenameSuffix = settingsOnly ? '' : target === 'upstream' ? '-upstream' : '';
+        // The client can disconnect while we scan. Its close event has
+        // already fired, so waiting for drain would block restores forever.
+        if (res.destroyed) return;
         res.setHeader('content-type', 'application/octet-stream');
         res.setHeader('content-disposition', `attachment; filename="${filenameBase}-${Date.now()}${filenameSuffix}.bin"`);
         res.setHeader('content-length', totalBytes);
@@ -6201,6 +6239,8 @@ app.get('/api/backup/export', async (req, res, next) => {
         if (!closed) res.end();
     } catch (error) {
         next(error);
+    } finally {
+        backupSourceUsers--;
     }
 });
 
@@ -6209,19 +6249,8 @@ app.post('/api/backup/import/prepare', async (req, res, next) => {
     if (!await checkAuth(req, res)) { return; }
     if (!checkActiveSession(req, res)) return;
     try {
-        if (importInProgress) {
-            res.status(409).json({ error: 'Another import is already in progress' });
-            return;
-        }
-
-        const backupInlayDir = path.join(savePath, 'inlays_import_backup');
-        if (existsSync(backupInlayDir)) {
-            res.status(409).json({
-                error: `Previous inlay backup exists at ${backupInlayDir}; recover or remove it before retrying import`,
-                code: 'INLAY_BACKUP_PENDING',
-            });
-            return;
-        }
+        const conflict = backupImportConflict();
+        if (conflict) return res.status(409).json(conflict);
 
         const size = Number(req.body?.size ?? 0);
         // Preflight for the streamed .bin policy only — the ZIP expansion
@@ -6253,9 +6282,15 @@ app.post('/api/backup/import', async (req, res, next) => {
     if(!await checkAuth(req, res)){ return; }
     if (!checkActiveSession(req, res, { replacesData: true })) return;
 
-    if (importInProgress) {
-        res.status(409).json({ error: 'Another import is already in progress' });
-        return;
+    const conflict = backupImportConflict();
+    if (conflict) {
+        if (String(req.headers['accept'] ?? '').includes('application/x-ndjson') && conflict.code === 'INLAY_BACKUP_PENDING') {
+            res.status(409);
+            res.setHeader('content-type', 'application/x-ndjson');
+            res.end(JSON.stringify({ type: 'error', message: conflict.error, error: conflict.error, code: conflict.code }) + '\n');
+            return;
+        }
+        return res.status(409).json(conflict);
     }
     importInProgress = true;
 
@@ -6373,9 +6408,8 @@ const risuAccountImport = createRisuAccountImport({
 });
 
 async function applyRisuAccountEntries(entries, { totalBytes, onProgress }) {
-    if (importInProgress) {
-        throw new AccountImportError('Another import is already in progress', 'ACCOUNT_IMPORT_BUSY', 409);
-    }
+    const conflict = backupImportConflict();
+    if (conflict) throw new AccountImportError(conflict.error, conflict.code || 'ACCOUNT_IMPORT_BUSY', 409);
     importInProgress = true;
     try {
         // Writes accepted before the import started may still wait in the
@@ -6390,8 +6424,7 @@ async function applyRisuAccountEntries(entries, { totalBytes, onProgress }) {
             return await importBackupFromSource(entries, { totalBytes, onProgress });
         } finally {
             // Every page loaded before the swap holds the old data in memory.
-            // Also after a failure, which may come after the new data was
-            // committed (inlay folder swap).
+            // Keep the account import lock semantics on failure as well.
             sessionLock.revokeAll();
         }
     } finally {
@@ -6475,6 +6508,7 @@ app.post('/api/risu-account/apply', async (req, res, next) => {
 app.post('/api/backup/server/save', async (req, res, next) => {
     if (!await checkAuth(req, res)) { return; }
     if (!checkActiveSession(req, res, { changesData: false })) return;
+    if (!reserveBackupSource(res)) return;
     try {
         await queueStorageOperation(() => flushPendingDb());
 
@@ -6524,6 +6558,7 @@ app.post('/api/backup/server/save', async (req, res, next) => {
         const totalBytes = namespacedEntries.reduce((sum, e) => sum + e.size, 0);
 
         // Stream progress as NDJSON
+        if (res.destroyed) return;
         res.setHeader('content-type', 'application/x-ndjson');
         res.flushHeaders();
 
@@ -6616,6 +6651,8 @@ app.post('/api/backup/server/save', async (req, res, next) => {
             res.write(JSON.stringify({ type: 'error', message: error.message, code: error?.code }) + '\n');
             res.end();
         }
+    } finally {
+        backupSourceUsers--;
     }
 });
 
@@ -6653,10 +6690,8 @@ app.post('/api/backup/server/restore', async (req, res, next) => {
     if (!await checkAuth(req, res)) { return; }
     if (!checkActiveSession(req, res, { replacesData: true })) return;
 
-    if (importInProgress) {
-        res.status(409).json({ error: 'Another import is already in progress' });
-        return;
-    }
+    const conflict = backupImportConflict();
+    if (conflict) return res.status(409).json(conflict);
     importInProgress = true;
 
     try {
@@ -6689,8 +6724,12 @@ app.post('/api/backup/server/restore', async (req, res, next) => {
 
         let lastProgressWrite = 0;
         const { createReadStream } = require('fs');
-        const stream = createReadStream(filePath, { highWaterMark: 256 * 1024 });
-        const result = await importBackupFromSource(stream, {
+        // Open only after staging is ready. A failed preflight must not
+        // leave an unconsumed file stream (or an unhandled open error).
+        async function* backupFile() {
+            yield* createReadStream(filePath, { highWaterMark: 256 * 1024 });
+        }
+        const result = await importBackupFromSource(backupFile(), {
             totalBytes: fileStat.size,
             onProgress: (received, total) => {
                 const now = Date.now();
@@ -9736,26 +9775,22 @@ const COMPRESS_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'bmp']);
 
 app.post('/api/inlays/compress', sessionAuthMiddleware, async (req, res) => {
     if (!checkActiveSession(req, res)) return;
-    if (importInProgress) {
-        res.status(409).json({ error: 'Cannot compress inlays while an import is in progress' });
-        return;
-    }
+    if (!reserveBackupSource(res)) return;
     const rawQuality = req.body?.quality;
     const quality = typeof rawQuality === 'number' && Number.isFinite(rawQuality)
         ? Math.min(100, Math.max(1, Math.round(rawQuality)))
         : 85;
-
-    res.writeHead(200, {
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
-        'Connection': 'keep-alive',
-    });
 
     const send = (data) => {
         res.write(`data: ${JSON.stringify(data)}\n\n`);
     };
 
     try {
+        res.writeHead(200, {
+            'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache',
+            'Connection': 'keep-alive',
+        });
         const files = await listInlayFiles();
         const imageFiles = [];
 
@@ -9813,6 +9848,8 @@ app.post('/api/inlays/compress', sessionAuthMiddleware, async (req, res) => {
         send({ type: 'done', total, compressed, skipped, totalSaved });
     } catch (err) {
         send({ type: 'error', message: err?.message || 'Unknown error' });
+    } finally {
+        backupSourceUsers--;
     }
 
     res.end();
@@ -10473,6 +10510,10 @@ async function getHttpsOptions() {
 
 async function startServer() {
     try {
+        // Recover before migration can create an empty inlays directory,
+        // and before stale tabs can write to a newly committed database.
+        await inlayRestore.recover(() => sessionLock.revokeAll());
+        dropBackupStagingTable();
         await migrateInlaysToFilesystem();
         await migrateRemoteBlocksIfNeeded();
         const port = process.env.PORT || 6001;
