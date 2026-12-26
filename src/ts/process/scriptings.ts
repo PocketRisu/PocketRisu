@@ -768,11 +768,11 @@ export async function runScripted(code:string, arg:{
                 db.characters[selectedChar] = char
             })
 
-            declareAPI('getCharacterFirstMessage', (id:string) => {
+            declareAPI('getCharacterFirstMessage', (id:string, index?:number) => {
                 const db = getDatabase()
                 const selectedChar = get(selectedCharID)
                 const char = db.characters[selectedChar]
-                return char.firstMessage
+                return index == null || index === -1 ? char.firstMessage : (char.alternateGreetings?.[index] ?? '')
             })
 
             declareAPI('setCharacterFirstMessage', (id:string, data:string) => {
@@ -1079,7 +1079,8 @@ export async function runScripted(code:string, arg:{
                     pointer--
                 }
 
-                return selchar.firstMessage
+                const fmIndex = chat.fmIndex ?? -1
+                return fmIndex === -1 ? selchar.firstMessage : (selchar.alternateGreetings?.[fmIndex] ?? '')
             })
 
             declareAPI('getUserLastMessage', (id: string) => {
@@ -1097,44 +1098,6 @@ export async function runScripted(code:string, arg:{
                     pointer--
                 }
 
-                return ''
-            })
-
-            declareAPI('getCharacterLastMessage', (id: string) => {
-                const chat = ScriptingEngineState.chat
-                if (!chat) {
-                    return ''
-                }
-
-                const db = getDatabase()
-                const selchar = db.characters[get(selectedCharID)]
-
-                let pointer = chat.message.length - 1
-                while (pointer >= 0) {
-                    if (chat.message[pointer].role === 'char') {
-                        const messageData = chat.message[pointer].data
-                        return messageData
-                    }
-                    pointer--
-                }
-
-                return selchar.firstMessage
-            })
-
-            declareAPI('getUserLastMessage', (id: string) => {
-                const chat = ScriptingEngineState.chat
-                if (!chat) {
-                    return ''
-                }
-
-                let pointer = chat.message.length - 1
-                while (pointer >= 0) {
-                    if (chat.message[pointer].role === 'user') {
-                        const messageData = chat.message[pointer].data
-                        return messageData
-                    }
-                    pointer--
-                }
                 return ''
             })
 
@@ -1544,10 +1507,7 @@ export async function runLuaEditTrigger<T extends string|OpenAIChat[]>(char:char
     try {
         let data = content
 
-        const triggers = char.triggerscript.map((v) => {
-            v.lowLevelAccess = false
-            return v
-        }).concat(getModuleTriggers())
+        const triggers = char.triggerscript.map<triggerscript>((v) => ({ ...v, lowLevelAccess: false })).concat(getModuleTriggers())
     
         for(let trigger of triggers){
             if(trigger?.effect?.[0]?.type === 'triggerlua'){

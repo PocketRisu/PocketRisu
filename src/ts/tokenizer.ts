@@ -618,3 +618,20 @@ export async function getChatToken(chat:Chat) {
 
     return persistant
 }
+
+let voyageTokenizerPromise: Promise<Tokenizer> = null
+
+export async function countVoyageTokens(text: string): Promise<number> {
+    if(!voyageTokenizerPromise){
+        voyageTokenizerPromise = (async () => {
+            const {Tokenizer} = await import('@mlc-ai/web-tokenizers')
+            const response = await fetch("/token/voyage/tokenizer.json")
+            if (!response.ok) throw new Error("Unable to load the Voyage tokenizer")
+            return Tokenizer.fromJSON(await response.arrayBuffer())
+        })().catch((error) => {
+            voyageTokenizerPromise = null
+            throw error
+        })
+    }
+    return (await voyageTokenizerPromise).encode(text).length
+}

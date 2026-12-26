@@ -1500,6 +1500,7 @@ export const languageKorean = {
     descriptionLabel:
       "HypaMemory V3는 요약과 벡터 검색을 모두 사용하는 장기 기억 시스템입니다.",
     supaMemoryPromptPlaceHolder: "기본값을 사용하려면 비워두세요",
+    maxMemoryTokensRatioNoCharacter: "캐릭터를 선택하면 추정치가 표시됩니다.",
     maxMemoryTokensRatioLabel: "최대 메모리 토큰 비율 (추정)",
     maxMemoryTokensRatioError: "최대 메모리 토큰 비율을 계산할 수 없습니다",
     memoryTokensRatioLabel: "메모리 토큰 비율",
@@ -1513,6 +1514,19 @@ export const languageKorean = {
     preserveOrphanedMemoryLabel: "고아 메모리 보존",
     applyRegexScriptWhenRerollingLabel: "재생성 시 정규식 스크립트 적용",
     doNotSummarizeUserMessageLabel: "유저 메시지 요약하지 않기",
+    overheadBreakdownLabel: "컨텍스트 사용량 내역 (추정)",
+    overheadTotalLabel: "합계",
+    overheadItems: {
+        promptTemplate: "프롬프트 템플릿",
+        description: "캐릭터 설명",
+        persona: "페르소나",
+        authorNote: "작가의 말",
+        lorebook: "로어북 예산",
+        exampleMessages: "예시 대화",
+        postExtras: "후행 지시문",
+        slack: "안전 마진",
+        recentChats: "최근 채팅 (쿼리 채팅 수)",
+    },
   },
   hypaV3Modal: {
     titleLabel: "HypaV3",
