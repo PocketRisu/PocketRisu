@@ -43,7 +43,7 @@ info "Latest version: $TAG"
 TARBALL_URL="https://github.com/$REPO/archive/refs/tags/$TAG.tar.gz"
 TMP_DIR=$(mktemp -d)
 KEEP_DIR=""
-trap 'rm -rf "$TMP_DIR"; if [ -n "$KEEP_DIR" ] && [ -d "$KEEP_DIR" ]; then warn "Your save/ and backups/ are kept in $KEEP_DIR"; fi' EXIT
+trap 'rm -rf "$TMP_DIR"; if [ -n "$KEEP_DIR" ] && [ -d "$KEEP_DIR" ]; then warn "Preserved data from this interrupted install is kept in $KEEP_DIR. Do NOT delete either $KEEP_DIR or $INSTALL_DIR until you verify both locations."; fi' EXIT
 
 info "Downloading $TAG..."
 if command -v curl >/dev/null 2>&1; then
@@ -90,24 +90,136 @@ download_file() {
     fi
 }
 
-# Helper: if save/__backup_path names a folder inside INSTALL_DIR, return its top segment.
+# Helper: format a comma-separated list of candidate paths that exist under dir.
+list_present_items() {
+    local dir="$1"
+    shift
+    local found=""
+    local item
+    for item in "$@"; do
+        if [ -e "$dir/$item" ]; then
+            if [ -n "$found" ]; then
+                found="$found, $item"
+            else
+                found="$item"
+            fi
+        fi
+    done
+    printf '%s' "$found"
+}
+
+# Helper: if save/__backup_path names a folder inside INSTALL_DIR, return its
+# top-level segment after physically resolving both paths (walking up to the
+# deepest existing ancestor so non-existent leaf dirs work on macOS BSD and
+# Linux without GNU `realpath -m`). Exits non-zero if verification fails so
+# the caller stops before moving or removing INSTALL_DIR.
 custom_backup_keep_entry() {
     local base_dir="$1"
     local marker="$base_dir/save/__backup_path"
     [ -f "$marker" ] || return 0
-    local rel
-    rel=$(node -e '
-        const fs = require("fs"), path = require("path");
-        const base = path.resolve(process.argv[1]);
-        const raw = fs.readFileSync(process.argv[2], "utf-8").trim();
+    node -e '
+        const fs = require("fs");
+        const path = require("path");
+        const realpath = typeof fs.realpathSync.native === "function"
+            ? fs.realpathSync.native
+            : fs.realpathSync;
+        const isCaseInsensitive = process.platform === "win32" || process.platform === "darwin";
+        const MANAGED = new Set(["server", "dist", "scripts", "bin", "node_modules", ".update-tmp"]);
+
+        function fail(msg) {
+            process.stderr.write(msg + "\n");
+            process.exit(1);
+        }
+
+        function hasParentRef(p) {
+            return /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(p);
+        }
+
+        function resolvePhysical(inputPath) {
+            if (!inputPath || typeof inputPath !== "string") {
+                fail("empty path");
+            }
+            if (hasParentRef(inputPath)) {
+                try {
+                    return realpath(inputPath);
+                } catch (err) {
+                    fail("cannot safely resolve path with .. component: " + inputPath + " (" + ((err && err.message) || err) + ")");
+                }
+            }
+            let current = path.resolve(inputPath);
+            const tail = [];
+            for (;;) {
+                try {
+                    const real = realpath(current);
+                    const result = tail.length ? path.join(real, ...tail) : real;
+                    if (hasParentRef(result)) {
+                        fail("unresolved .. component after resolving: " + inputPath);
+                    }
+                    return result;
+                } catch (err) {
+                    if (!err || err.code !== "ENOENT") {
+                        fail("cannot resolve path: " + current + " (" + ((err && err.message) || err) + ")");
+                    }
+                    try {
+                        fs.lstatSync(current);
+                        fail("dangling or unresolvable symlink at: " + current);
+                    } catch (lstErr) {
+                        if (!lstErr || lstErr.code !== "ENOENT") {
+                            fail("cannot inspect path: " + current + " (" + ((lstErr && lstErr.message) || lstErr) + ")");
+                        }
+                    }
+                    const parent = path.dirname(current);
+                    if (parent === current) {
+                        fail("cannot resolve filesystem root for: " + inputPath);
+                    }
+                    tail.unshift(path.basename(current));
+                    current = parent;
+                }
+            }
+        }
+
+        const baseInput = process.argv[1];
+        const markerPath = process.argv[2];
+        let raw;
+        try {
+            raw = fs.readFileSync(markerPath, "utf-8").trim();
+        } catch (err) {
+            fail("cannot read " + markerPath + ": " + ((err && err.message) || err));
+        }
         if (!raw) process.exit(0);
-        const rel = path.relative(base, path.resolve(raw));
-        if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) process.exit(0);
-        const top = rel.split(path.sep)[0];
-        if (["server","dist","scripts","bin","node_modules",".update-tmp"].includes(top)) process.exit(0);
+        if (!path.isAbsolute(raw)) {
+            fail("custom backup path is not absolute: " + raw);
+        }
+
+        const resolvedBase = resolvePhysical(baseInput);
+        const resolvedBackup = resolvePhysical(raw);
+
+        const cmpBase = isCaseInsensitive ? resolvedBase.toLowerCase() : resolvedBase;
+        const cmpBackup = isCaseInsensitive ? resolvedBackup.toLowerCase() : resolvedBackup;
+        const basePrefix = cmpBase.endsWith(path.sep) ? cmpBase : cmpBase + path.sep;
+
+        if (cmpBackup === cmpBase) {
+            fail("custom backup path resolves to the install directory itself: " + raw);
+        }
+        if (!cmpBackup.startsWith(basePrefix)) {
+            process.exit(0);
+        }
+        const rel = resolvedBackup.slice(resolvedBase.endsWith(path.sep) ? resolvedBase.length : resolvedBase.length + 1);
+        if (!rel || rel === "." || hasParentRef(rel) || path.isAbsolute(rel)) {
+            fail("could not safely determine relative custom backup path for: " + raw);
+        }
+        const top = rel.split(/[\\/]/)[0];
+        if (!top || top === "." || top === "..") {
+            fail("could not safely determine top-level custom backup directory for: " + raw);
+        }
+        if (MANAGED.has(top)) {
+            fail("custom backup path is inside managed app directory \"" + top + "\": " + raw);
+        }
+        if (top === "save" || top === "backups") {
+            process.exit(0);
+        }
         process.stdout.write(top);
-    ' "$base_dir" "$marker" 2>/dev/null || true)
-    printf '%s' "$rel"
+    ' "$base_dir" "$marker"
 }
 
 # ── Install ────────────────────────────────────────────────────────────────────
@@ -124,10 +236,11 @@ CUSTOM_BACKUP_KEEP=""
 if [ -e "$KEEP_PATH" ]; then
     # Left by an interrupted install: put it into this one.
     if [ -d "$INSTALL_DIR" ]; then
-        if [ -d "$INSTALL_DIR/save" ] || [ -d "$INSTALL_DIR/backups" ]; then
-            error "$KEEP_PATH is left from an interrupted install, and $INSTALL_DIR has its own save/ or backups/ too. Keep the ones you want somewhere safe, remove $KEEP_PATH, run again, then move them back into $INSTALL_DIR."
-        fi
-        error "$KEEP_PATH holds the save/ and backups/ of an interrupted install. Remove $INSTALL_DIR, which has neither, then run again to restore them."
+        KEPT_ITEMS=$(list_present_items "$KEEP_PATH" save backups ssl-certificate .env cloudflared custom-backup)
+        REMAINING_ITEMS=$(list_present_items "$INSTALL_DIR" save backups server/node/ssl/certificate .env bin/cloudflared)
+        KEPT_SUMMARY="${KEPT_ITEMS:-unknown items}"
+        REMAINING_SUMMARY="${REMAINING_ITEMS:-none of the standard paths detected}"
+        error "Interrupted install detected. Do NOT delete either $KEEP_PATH or $INSTALL_DIR yet — each location may hold unique data. Already moved to $KEEP_PATH: $KEPT_SUMMARY. Still present in $INSTALL_DIR: $REMAINING_SUMMARY (plus check for any custom backup directory). Back up and reconcile both locations (copy any remaining files you want to keep from $INSTALL_DIR into a safe place or $KEEP_PATH) before retrying."
     fi
     KEEP_DIR="$KEEP_PATH"
     info "Found user data kept by an interrupted install; it will be restored."
@@ -135,7 +248,9 @@ elif [ -d "$INSTALL_DIR" ]; then
     warn "$INSTALL_DIR already exists."
     prompt_yn "Overwrite? (existing save/, backups/, certs, and .env will be preserved) [y/N]: " || error "Aborted."
 
-    CUSTOM_BACKUP_KEEP=$(custom_backup_keep_entry "$INSTALL_DIR")
+    if ! CUSTOM_BACKUP_KEEP=$(custom_backup_keep_entry "$INSTALL_DIR"); then
+        error "Could not safely verify custom backup path in $INSTALL_DIR/save/__backup_path. Nothing was moved or removed. Inspect or fix that path before reinstalling."
+    fi
     KEEP_DIR="$KEEP_PATH"
     mkdir "$KEEP_DIR"
     if [ -d "$INSTALL_DIR/save" ]; then

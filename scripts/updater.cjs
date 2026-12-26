@@ -265,52 +265,173 @@ function isRunnableFile(filePath) {
     return checkNodeRunnable(filePath).ok;
 }
 
-function normalizePathForCompare(targetPath) {
-    const resolved = path.resolve(targetPath);
-    return isWin ? resolved.toLowerCase() : resolved;
+const MAX_SYMLINK_HOPS = 40;
+
+function isSameStat(a, b) {
+    if (!a || !b) return false;
+    if (a.ino === undefined || b.ino === undefined || a.dev === undefined || b.dev === undefined) {
+        return false;
+    }
+    const zeroIno = typeof a.ino === 'bigint' ? 0n : 0;
+    if (a.ino === zeroIno || b.ino === zeroIno) return false;
+    return a.dev === b.dev && a.ino === b.ino;
 }
 
-function resolveRealPathOrNull(targetPath) {
+function getRealpathFn() {
+    return typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native : fs.realpathSync;
+}
+
+function normalizePathForCompare(targetPath) {
+    const resolved = path.resolve(targetPath);
+    return (isWin || process.platform === 'darwin') ? resolved.toLowerCase() : resolved;
+}
+
+function isInsideDir(candidatePath, normDir, dirPrefix) {
+    const norm = normalizePathForCompare(candidatePath);
+    return norm === normDir || norm.startsWith(dirPrefix);
+}
+
+function getLstatOrNull(targetPath) {
     try {
-        return fs.realpathSync(targetPath);
+        return fs.lstatSync(targetPath);
     } catch {
         return null;
     }
 }
 
-function resolvesInsideDir(startPath, dirPath) {
-    if (!fs.existsSync(dirPath)) return false;
-    const realDir = fs.realpathSync(dirPath);
-    const normDir = normalizePathForCompare(realDir);
-    const dirPrefix = normDir.endsWith(path.sep) ? normDir : normDir + path.sep;
-    const isInside = (candidate) => {
-        const norm = normalizePathForCompare(candidate);
-        return norm === normDir || norm.startsWith(dirPrefix);
-    };
+function splitPathParts(absPath) {
+    const parsed = path.parse(absPath);
+    const rest = absPath.slice(parsed.root.length);
+    const parts = rest ? rest.split(/[\\/]+/).filter(Boolean) : [];
+    return { root: parsed.root, parts };
+}
 
-    const seen = new Set();
-    let current = path.resolve(startPath);
-    for (let depth = 0; depth < 40; depth += 1) {
-        if (isInside(current)) return true;
-        const parentReal = resolveRealPathOrNull(path.dirname(current));
-        if (parentReal && isInside(path.join(parentReal, path.basename(current)))) {
+function resolveRealPathOrNull(targetPath) {
+    try {
+        return getRealpathFn()(targetPath);
+    } catch {
+        return null;
+    }
+}
+
+// Walk `startPath` component-by-component following every directory and leaf
+// symlink (matching OS lookup order). Returns true if any intermediate path,
+// ancestor prefix, symlink target, or final resolved target touches any dir
+// in `protectedDirs`, or if a symlink loop or resolution error occurs (fail
+// closed so cleanup never deletes a directory a live path depends on).
+function symlinkChainTouchesDir(startPath, protectedDirs) {
+    const dirs = Array.isArray(protectedDirs) ? protectedDirs : [protectedDirs];
+    const targets = [];
+    for (const dirPath of dirs) {
+        if (!dirPath) continue;
+        let exists;
+        try {
+            exists = fs.existsSync(dirPath);
+        } catch {
             return true;
         }
-        const key = normalizePathForCompare(current);
-        if (seen.has(key)) return false;
-        seen.add(key);
+        if (!exists) continue;
+        const realDir = resolveRealPathOrNull(dirPath);
+        if (!realDir) return true;
+        const normDir = normalizePathForCompare(realDir);
+        const dirPrefix = normDir.endsWith(path.sep) ? normDir : normDir + path.sep;
+        const stats = [getLstatOrNull(realDir), getLstatOrNull(dirPath)].filter(Boolean);
+        targets.push({ normDir, dirPrefix, stats });
+    }
+    if (targets.length === 0) return false;
+
+    const matchesProtected = (candidatePath, candidateStat) => {
+        for (const t of targets) {
+            if (isInsideDir(candidatePath, t.normDir, t.dirPrefix)) return true;
+            if (candidateStat) {
+                for (const ds of t.stats) {
+                    if (isSameStat(candidateStat, ds)) return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    const checkCandidateAndAncestors = (candidatePath) => {
+        const resolved = path.resolve(candidatePath);
+        const { root, parts } = splitPathParts(resolved);
+        let prefix = root;
+        if (matchesProtected(prefix, getLstatOrNull(prefix))) return true;
+        for (const part of parts) {
+            prefix = path.join(prefix, part);
+            const lst = getLstatOrNull(prefix);
+            if (matchesProtected(prefix, lst)) return true;
+            const real = resolveRealPathOrNull(prefix);
+            if (real && matchesProtected(real, getLstatOrNull(real))) return true;
+        }
+        return false;
+    };
+
+    const initial = path.resolve(startPath);
+    if (checkCandidateAndAncestors(initial)) return true;
+
+    const parsedInit = splitPathParts(initial);
+    let current = parsedInit.root;
+    const remaining = [...parsedInit.parts];
+    let symlinkHops = 0;
+
+    while (remaining.length > 0) {
+        const segment = remaining.shift();
+        if (segment === '.' || segment === '') continue;
+        if (segment === '..') {
+            current = path.dirname(current);
+            if (matchesProtected(current, getLstatOrNull(current))) return true;
+            continue;
+        }
+
+        const next = path.join(current, segment);
         let lst;
         try {
-            lst = fs.lstatSync(current);
+            lst = fs.lstatSync(next);
         } catch {
-            return false;
+            return true;
         }
-        if (!lst.isSymbolicLink()) break;
-        const linkTarget = fs.readlinkSync(current);
-        current = path.resolve(path.dirname(current), linkTarget);
+
+        if (matchesProtected(next, lst)) return true;
+
+        if (lst.isSymbolicLink()) {
+            symlinkHops += 1;
+            if (symlinkHops > MAX_SYMLINK_HOPS) {
+                return true;
+            }
+            let rawTarget;
+            try {
+                rawTarget = fs.readlinkSync(next);
+            } catch {
+                return true;
+            }
+
+            const directResolved = path.resolve(current, rawTarget);
+            if (checkCandidateAndAncestors(directResolved)) return true;
+
+            if (path.isAbsolute(rawTarget)) {
+                const parsedTarget = splitPathParts(path.resolve(rawTarget));
+                current = parsedTarget.root;
+                remaining.unshift(...parsedTarget.parts);
+            } else {
+                const targetParts = rawTarget.split(/[\\/]+/).filter(Boolean);
+                remaining.unshift(...targetParts);
+            }
+            continue;
+        }
+
+        const realNext = resolveRealPathOrNull(next);
+        if (realNext && matchesProtected(realNext, getLstatOrNull(realNext))) return true;
+        current = next;
     }
+
     const finalReal = resolveRealPathOrNull(startPath);
-    return finalReal ? isInside(finalReal) : false;
+    if (!finalReal) return true;
+    return checkCandidateAndAncestors(finalReal);
+}
+
+function resolvesInsideDir(startPath, dirPathOrPaths) {
+    return symlinkChainTouchesDir(startPath, dirPathOrPaths);
 }
 
 function findMissingRequiredPaths(rootDir, { probeNode = true } = {}) {
@@ -374,13 +495,14 @@ function restoreBackupIntoRoot(backupDir, overwrite = true) {
 
 function findMissingLiveFiles(backupDir, cleanupDir = backupDir) {
     const missing = [];
+    const protectedDirs = cleanupDir === backupDir ? [backupDir] : [backupDir, cleanupDir];
     const checkEntry = (relPath, existsFn = fs.existsSync, checkRunnable = false) => {
         if (!existsFn(path.join(backupDir, relPath))) return;
         const livePath = path.join(ROOT, relPath);
         if (!existsFn(livePath)) {
             missing.push(relPath);
-        } else if (resolvesInsideDir(livePath, cleanupDir)) {
-            missing.push(`${relPath} (resolves inside ${cleanupDir})`);
+        } else if (resolvesInsideDir(livePath, protectedDirs)) {
+            missing.push(`${relPath} (resolves inside or depends on ${cleanupDir})`);
         } else if (checkRunnable) {
             const check = checkNodeRunnable(livePath);
             if (!check.ok) {
@@ -402,8 +524,8 @@ function findMissingLiveFiles(backupDir, cleanupDir = backupDir) {
         const relCert = path.join('server', 'node', 'ssl', 'certificate', relFile);
         if (!isRegularFile(liveCert)) {
             missing.push(relCert);
-        } else if (resolvesInsideDir(liveCert, cleanupDir)) {
-            missing.push(`${relCert} (resolves inside ${cleanupDir})`);
+        } else if (resolvesInsideDir(liveCert, protectedDirs)) {
+            missing.push(`${relCert} (resolves inside or depends on ${cleanupDir})`);
         }
     }
     return missing;
@@ -682,6 +804,18 @@ async function main() {
         validateRequiredPaths(ROOT, 'Installed update', { probeNode: !isWin });
     } catch (e) {
         error(`${e.message}. Update aborted before finalization; backup preserved at: ${backupDir}`);
+    }
+
+    if (!isWin) {
+        let cleanupIssues = [];
+        try {
+            cleanupIssues = findMissingLiveFiles(backupDir, tmpDir);
+        } catch (err) {
+            cleanupIssues = [`could not inspect backup (${err.message})`];
+        }
+        if (cleanupIssues.length > 0) {
+            error(`Installed files still depend on ${tmpDir} or could not be verified (${cleanupIssues.join(', ')}). Update aborted before finalization; backup preserved at: ${backupDir}`);
+        }
     }
 
     // Write version marker after all file replacement is truly complete.
