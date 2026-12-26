@@ -824,6 +824,8 @@ export const languageKorean = {
   unrecommended: "비권장",
   chatNotes: "채팅 노트",
   showUnrecommended: "비권장 설정 보이기",
+  truncated: "응답 잘림",
+  truncatedMessage: "토큰 한도에 도달해 응답이 중간에 끝났습니다.",
   streamingDisplayOptimizationMode: "스트리밍 표시 최적화",
   streamingDisplayOptimizationOff: "끄기 (매 토큰 갱신)",
   streamingDisplayOptimizationOffDesc: "토큰이 올 때마다 화면을 갱신하고 스크립트를 처리합니다",

@@ -1,3 +1,4 @@
+import { generationFinish } from './generationFinish'
 import { get } from 'svelte/store'
 import { v4 as uuidv4 } from 'uuid'
 import { getDatabase, type Chat, type Database, type Message } from 'src/ts/storage/database.svelte'
@@ -130,6 +131,7 @@ function anthropicStreamErrorMessage(data: string): string {
 // fall back to the OpenAI-compatible wire (the most common dialect).
 export interface DecodedJournal {
     text: string
+    finishReason?: string
     usage?: AdapterUsage
 }
 
@@ -146,6 +148,7 @@ export async function decodeStreamingJournalDetailed(
 ): Promise<DecodedJournal> {
     let fullText = ''
     let reasoningText = ''
+    let finishReason: string | undefined
     let usage: AdapterUsage | undefined
     for await (const event of parseSseStream(body)) {
         let delta: AdapterChatStreamDelta | null = null
@@ -168,12 +171,14 @@ export async function decodeStreamingJournalDetailed(
         if (!delta) continue
         // Merge, don't replace: Anthropic splits usage across message_start
         // (input) and message_delta (output), same as the live pump does.
+        if (delta.finishReason) finishReason = delta.finishReason
         if (delta.usage) usage = usage ? { ...usage, ...delta.usage } : delta.usage
         if (delta.reasoningDelta) reasoningText += delta.reasoningDelta
         fullText += delta.textDelta
     }
     return {
         text: (reasoningText.length > 0 ? formatReasoningParts([{ text: reasoningText }]) : '') + fullText,
+        ...(finishReason && { finishReason }),
         usage,
     }
 }
@@ -190,7 +195,7 @@ export function decodeJsonJournalDetailed(kind: string | null | undefined, text:
     const response = kind === 'anthropic-messages' ? parseAnthropicMessage(raw)
         : kind === 'google-gemini' ? parseGeminiResponse(raw)
         : parseChatCompletion(raw)
-    return { text: formatReasoningParts(response.reasoning) + response.text, usage: response.usage }
+    return { text: formatReasoningParts(response.reasoning) + response.text, usage: response.usage, ...(response.finishReason && { finishReason: response.finishReason }) }
 }
 
 // --- chat lookup / slot-in --------------------------------------------------
@@ -300,19 +305,20 @@ async function claimJob(jobId: string): Promise<void> {
 // message shows the same model string a live one would, not "unknown".
 // Jobs from older builds have neither recorded — leave the fields unset.
 // Token counts fall back to provider-reported usage parsed from the journal.
-function recoveredGenerationInfo(job: ModelJobRecord, usage?: AdapterUsage): Message['generationInfo'] {
+function recoveredGenerationInfo(job: ModelJobRecord, journal?: DecodedJournal): Message['generationInfo'] {
     return {
         generationId: job.generationId ?? undefined,
         model: job.modelLabel ?? (job.model ? getGenerationModelString(job.model) : undefined),
         modelId: job.model ?? undefined,
-        inputTokens: job.inputTokens ?? usage?.promptTokens,
-        outputTokens: job.outputTokens ?? usage?.completionTokens,
+        inputTokens: job.inputTokens ?? journal?.usage?.promptTokens,
+        outputTokens: job.outputTokens ?? journal?.usage?.completionTokens,
+        ...generationFinish(journal?.finishReason),
         maxContext: job.maxContext ?? undefined,
     }
 }
 
-function mergeRecoveredGenerationInfo(message: Message, job: ModelJobRecord, usage?: AdapterUsage): boolean {
-    const recovered = recoveredGenerationInfo(job, usage)
+function mergeRecoveredGenerationInfo(message: Message, job: ModelJobRecord, journal?: DecodedJournal): boolean {
+    const recovered = recoveredGenerationInfo(job, journal)
     const current = message.generationInfo ?? {}
     let changed = message.generationInfo === undefined
     for (const [key, value] of Object.entries(recovered)) {
@@ -325,13 +331,13 @@ function mergeRecoveredGenerationInfo(message: Message, job: ModelJobRecord, usa
     return changed
 }
 
-function insertRecoveredMessage(loc: LocatedChat, job: ModelJobRecord, text: string, usage?: AdapterUsage): void {
+function insertRecoveredMessage(loc: LocatedChat, job: ModelJobRecord, text: string, journal?: DecodedJournal): void {
     const message: Message = {
         role: 'char',
         data: text,
         time: Date.now(),
         chatId: job.generationId ?? uuidv4(),
-        generationInfo: recoveredGenerationInfo(job, usage),
+        generationInfo: recoveredGenerationInfo(job, journal),
     }
     if (loc.char.chaId) message.saying = loc.char.chaId
     loc.chat.message.push(message)
@@ -372,7 +378,7 @@ function insertJobError(loc: LocatedChat, job: ModelJobRecord, error: string): b
 // unclaimed for the next boot) only when the journal itself is unreachable.
 function recordJobRecoveryLog(
     job: ModelJobRecord,
-    result: { ok: true, text: string, usage?: AdapterUsage } | { ok: false, error: string },
+    result: ({ ok: true } & DecodedJournal) | { ok: false, error: string },
 ): void {
     recordRequestLog({
         timestamp: Date.now(),
@@ -459,7 +465,7 @@ function streamFromBytes(bytes: Uint8Array): ReadableStream<Uint8Array> {
     })
 }
 
-async function readJobResult(job: ModelJobRecord): Promise<{ ok: true, text: string, usage?: AdapterUsage } | { ok: false, error: string }> {
+async function readJobResult(job: ModelJobRecord): Promise<({ ok: true } & DecodedJournal) | { ok: false, error: string }> {
     const res = await fetch(`/api/model-jobs/${encodeURIComponent(job.id)}/stream`, { headers: await authHeader() })
     if (!res.ok || !res.body) {
         throw new Error(`model job journal unavailable (HTTP ${res.status})`)
@@ -484,7 +490,7 @@ async function readJobResult(job: ModelJobRecord): Promise<{ ok: true, text: str
         if (decoded.text.trim().length === 0) {
             return { ok: false, error: 'Recovered response was empty' }
         }
-        return { ok: true, text: decoded.text, usage: decoded.usage }
+        return { ok: true, ...decoded }
     } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) }
     }
@@ -664,24 +670,24 @@ async function recoverTerminalJobInner(job: ModelJobRecord): Promise<void> {
             targetLoc = postLoc
             targetExistingIdx = findExistingGenerationIndex(targetLoc, job.generationId)
             if (targetExistingIdx === -1) {
-                insertRecoveredMessage(targetLoc, job, finalText, result.usage)
+                insertRecoveredMessage(targetLoc, job, finalText, result)
                 mutated = true
                 diag(`recover ${job.id.slice(0, 8)}: inserted len=${finalText.length}`)
             } else if (isContinuationMessage(job, targetLoc.chat.message[targetExistingIdx])) {
                 const racedMsg = targetLoc.chat.message[targetExistingIdx]
                 const racedCont = racedMsg.generationInfo?.continuation
                 if (racedCont?.generationId === job.generationId && racedCont.applied === true) {
-                    mutated = mergeRecoveredGenerationInfo(racedMsg, job, result.usage)
+                    mutated = mergeRecoveredGenerationInfo(racedMsg, job, result)
                     diag(`recover ${job.id.slice(0, 8)}: post-process raced applied continuation idx=${targetExistingIdx}`)
                 } else {
                     diag(`recover ${job.id.slice(0, 8)}: post-process raced ambiguous continuation idx=${targetExistingIdx} -> deferred claim`)
                     return
                 }
             } else if (shouldRunAfterRequest) {
-                mutated = mergeRecoveredGenerationInfo(targetLoc.chat.message[targetExistingIdx], job, result.usage)
+                mutated = mergeRecoveredGenerationInfo(targetLoc.chat.message[targetExistingIdx], job, result)
                 diag(`recover ${job.id.slice(0, 8)}: post-process raced live/existing idx=${targetExistingIdx} -> skipped fill`)
             } else {
-                const metadataChanged = mergeRecoveredGenerationInfo(targetLoc.chat.message[targetExistingIdx], job, result.usage)
+                const metadataChanged = mergeRecoveredGenerationInfo(targetLoc.chat.message[targetExistingIdx], job, result)
                 const textChanged = fillPartialMessage(targetLoc, targetExistingIdx, result.text)
                 mutated = metadataChanged || textChanged
                 diag(`recover ${job.id.slice(0, 8)}: post-process raced streaming idx=${targetExistingIdx}`)
@@ -694,7 +700,7 @@ async function recoverTerminalJobInner(job: ModelJobRecord): Promise<void> {
                 return
             }
             if (cont.applied === true) {
-                mutated = mergeRecoveredGenerationInfo(existingMsg, job, result.usage)
+                mutated = mergeRecoveredGenerationInfo(existingMsg, job, result)
                 diag(`recover ${job.id.slice(0, 8)}: continuation already applied idx=${targetExistingIdx} -> preserved text`)
             } else if (shouldRunAfterRequest) {
                 const base = cont.baseText
@@ -725,7 +731,7 @@ async function recoverTerminalJobInner(job: ModelJobRecord): Promise<void> {
                 targetLoc = postLoc
                 targetExistingIdx = postIdx
                 if (postCont?.generationId === job.generationId && postCont.applied === true) {
-                    mutated = mergeRecoveredGenerationInfo(postMsg, job, result.usage)
+                    mutated = mergeRecoveredGenerationInfo(postMsg, job, result)
                     diag(`recover ${job.id.slice(0, 8)}: continuation applied during post-process idx=${postIdx} -> preserved text`)
                 } else if (!postCont || postCont.generationId !== job.generationId || postCont.baseText !== base || (postMsg.data ?? '') !== base) {
                     diag(`recover ${job.id.slice(0, 8)}: continuation changed during post-process idx=${postIdx} -> deferred claim`)
@@ -733,7 +739,7 @@ async function recoverTerminalJobInner(job: ModelJobRecord): Promise<void> {
                 } else {
                     postMsg.data = base + finalSuffix
                     postCont.applied = true
-                    mergeRecoveredGenerationInfo(postMsg, job, result.usage)
+                    mergeRecoveredGenerationInfo(postMsg, job, result)
                     bumpReload(postLoc)
                     mutated = true
                     diag(`recover ${job.id.slice(0, 8)}: continuation applied idx=${postIdx} base=${base.length} suffix=${finalSuffix.length}`)
@@ -744,13 +750,13 @@ async function recoverTerminalJobInner(job: ModelJobRecord): Promise<void> {
                 const full = base + result.text
                 if (current === full) {
                     cont.applied = true
-                    mergeRecoveredGenerationInfo(existingMsg, job, result.usage)
+                    mergeRecoveredGenerationInfo(existingMsg, job, result)
                     mutated = true
                     diag(`recover ${job.id.slice(0, 8)}: streaming continuation already complete idx=${targetExistingIdx} -> marked applied`)
                 } else if (current === base || (current.startsWith(base) && result.text.startsWith(current.slice(base.length)) && current.length < full.length)) {
                     existingMsg.data = full
                     cont.applied = true
-                    mergeRecoveredGenerationInfo(existingMsg, job, result.usage)
+                    mergeRecoveredGenerationInfo(existingMsg, job, result)
                     bumpReload(targetLoc)
                     mutated = true
                     diag(`recover ${job.id.slice(0, 8)}: streaming continuation filled idx=${targetExistingIdx} base=${base.length} before=${current.length} suffix=${result.text.length}`)
@@ -763,11 +769,11 @@ async function recoverTerminalJobInner(job: ModelJobRecord): Promise<void> {
             // Non-streaming and decoupled-streaming live sends only push after
             // request-layer post-processing completes, so an existing message
             // is already complete and must not be re-processed or overwritten.
-            mutated = mergeRecoveredGenerationInfo(targetLoc.chat.message[targetExistingIdx], job, result.usage)
+            mutated = mergeRecoveredGenerationInfo(targetLoc.chat.message[targetExistingIdx], job, result)
             diag(`recover ${job.id.slice(0, 8)}: existing complete idx=${targetExistingIdx} -> skipped post-process/fill`)
         } else {
             const before = targetLoc.chat.message[targetExistingIdx]?.data?.length ?? 0
-            const metadataChanged = mergeRecoveredGenerationInfo(targetLoc.chat.message[targetExistingIdx], job, result.usage)
+            const metadataChanged = mergeRecoveredGenerationInfo(targetLoc.chat.message[targetExistingIdx], job, result)
             const textChanged = fillPartialMessage(targetLoc, targetExistingIdx, result.text)
             mutated = metadataChanged || textChanged
             const after = targetLoc.chat.message[targetExistingIdx]?.data?.length ?? 0

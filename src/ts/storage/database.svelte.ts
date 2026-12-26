@@ -2416,6 +2416,8 @@ export interface MessageGenerationInfo{
     model?: string
     modelId?: string
     generationId?: string
+    stopReason?: string
+    truncated?: boolean
     continuation?: MessageContinuationState
     inputTokens?: number
     outputTokens?: number

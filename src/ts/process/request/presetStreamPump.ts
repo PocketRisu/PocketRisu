@@ -113,6 +113,7 @@ export async function pumpPresetStream(
 ): Promise<void> {
     const { intervalMs, formatReasoning, onError, onDelta, onFinish } = options
     let lastUsage: AdapterChatStreamDelta['usage'] | undefined
+    let finishReason: string | undefined
     let fullText = ''
     let reasoningText = ''
     // Prepend accumulated reasoning (mirrors the non-streaming path) so thinking
@@ -122,7 +123,7 @@ export async function pumpPresetStream(
 
     const throttle = new StreamFlushThrottle(
         intervalMs,
-        (chunk) => controller.enqueue({ "0": chunk }),
+        (chunk) => controller.enqueue(finishReason ? { "0": chunk, __finish_reason: finishReason } : { "0": chunk }),
         buildChunk,
         () => controller.desiredSize,
     )
@@ -156,6 +157,7 @@ export async function pumpPresetStream(
             // Merge rather than replace: Anthropic splits usage across events
             // (input_tokens on message_start, output_tokens on message_delta),
             // so overwriting would discard whichever half arrived first.
+            if (delta.finishReason) finishReason = delta.finishReason
             if (delta.usage) {
                 lastUsage = lastUsage ? { ...lastUsage, ...delta.usage } : delta.usage
             }

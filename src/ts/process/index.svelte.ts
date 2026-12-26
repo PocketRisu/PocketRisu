@@ -1,3 +1,4 @@
+import { firstReplyText, generationFinish } from "./request/generationFinish";
 import { replaceThoughtBlocks } from "../parser/thoughts";
 import { get } from "svelte/store";
 import { type character, type MessageGenerationInfo, type Chat, type MessagePresetInfo, changeToPreset, setCurrentChat, type Message, normalizeChat, type StreamingDisplayOptimizationMode } from "../storage/database.svelte";
@@ -1654,6 +1655,8 @@ async function runSendChat(chatProcessIndex = -1,arg:{
             msgIndex -= 1
             const outputMessage = DBState.db.characters[selectedChar].chats[selectedChat].message[msgIndex]
             prefix = outputMessage.data
+            outputMessage.generationInfo = generationInfo
+            outputMessage.promptInfo = promptInfo
         }
         else{
             DBState.db.characters[selectedChar].chats[selectedChat].message.push({
@@ -1671,7 +1674,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         DBState.db.characters[selectedChar].chats[selectedChat].isStreaming = true
         DBState.db.characters[selectedChar].chats[selectedChat].activeStreamingDisplayOptimizationMode = performanceMode
         DBState.db.characters[selectedChar].reloadKeys += 1
-        let lastResponseChunk:{[key:string]:string} = {}
+        let finishReason: string | undefined
         let streamAborted:boolean = abortSignal.aborted
         let receivedStreamingResult = false
         const deferStreamingPostProcessing = performanceMode === 'strong'
@@ -1756,25 +1759,24 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                     throw error
                 }
                 if(readed.value){
-                    receivedStreamingResult = true
-                    lastResponseChunk = readed.value
-                    const firstChunkKey = Object.keys(lastResponseChunk)[0]
-                    result = lastResponseChunk[firstChunkKey]
-                    if(!result){
-                        result = ''
-                    }
-                    if(DBState.db.removeIncompleteResponse){
-                        result = trimUntilPunctuation(result)
-                    }
-                    if(coalesceStreamingDisplay){
-                        pendingStreamingResult = result
-                        scheduleStreamingDisplayFlush()
-                    }
-                    else{
-                        let result2 = await processScriptFull(nowChatroom, reformatContent(prefix + result), 'editoutput', msgIndex)
-                        DBState.db.characters[selectedChar].chats[selectedChat].message[msgIndex].data = result2.data
-                        emoChanged = result2.emoChanged
-                        DBState.db.characters[selectedChar].reloadKeys += 1
+                    finishReason = readed.value.__finish_reason ?? finishReason
+                    const reply = firstReplyText(readed.value)
+                    if(reply !== undefined){
+                        receivedStreamingResult = true
+                        result = reply
+                        if(DBState.db.removeIncompleteResponse){
+                            result = trimUntilPunctuation(result)
+                        }
+                        if(coalesceStreamingDisplay){
+                            pendingStreamingResult = result
+                            scheduleStreamingDisplayFlush()
+                        }
+                        else{
+                            let result2 = await processScriptFull(nowChatroom, reformatContent(prefix + result), 'editoutput', msgIndex)
+                            DBState.db.characters[selectedChar].chats[selectedChat].message[msgIndex].data = result2.data
+                            emoChanged = result2.emoChanged
+                            DBState.db.characters[selectedChar].reloadKeys += 1
+                        }
                     }
                 }
                 if(readed.done){
@@ -1820,6 +1822,15 @@ async function runSendChat(chatProcessIndex = -1,arg:{
             if (realChatId) clearPendingSend(realChatId)
             return false
         }
+        if (finishReason) {
+            const finish = generationFinish(finishReason)
+            Object.assign(generationInfo, finish)
+            const message = DBState.db.characters[selectedChar]?.chats?.[selectedChat]?.message?.[msgIndex]
+            if (message?.generationInfo?.generationId === generationId) {
+                Object.assign(message.generationInfo, finish)
+                DBState.db.characters[selectedChar].reloadKeys += 1
+            }
+        }
         if(arg.continue){
             const targetCont = DBState.db.characters[selectedChar]?.chats?.[selectedChat]?.message?.[msgIndex]?.generationInfo?.continuation
             if(targetCont && targetCont.generationId === generationId){
@@ -1862,6 +1873,9 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         }
     }
     else{
+        if(generationInfo && req.type === 'success' && req.finishReason){
+            Object.assign(generationInfo, generationFinish(req.finishReason))
+        }
         const msgs = (req.type === 'success') ? [['char',req.result]] as const 
                     : (req.type === 'multiline') ? req.result
                     : []

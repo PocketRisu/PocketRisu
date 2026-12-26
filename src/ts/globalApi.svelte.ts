@@ -2793,7 +2793,7 @@ export async function fetchNative(url: string, arg: FetchNativeArgs): Promise<Re
     }
     // Logging wraps the transport rather than living inside it: fetchNativeRaw
     // returns from several branches (userscript / WS proxy job / proxy2 /
-    // direct), and the response body is a stream that must be tee'd exactly
+    // direct), and the response body is a stream that must be observed exactly
     // once. The scope handles both, and assembles the streamed text so the log
     // records the real response instead of a "Streamed Fetch" placeholder.
     const scope = createRequestLogScope({
@@ -2814,10 +2814,11 @@ export async function fetchNative(url: string, arg: FetchNativeArgs): Promise<Re
         return await logged(url, {
             method: arg.method ?? 'POST',
             headers: arg.headers,
+            signal: arg.signal,
             body: arg.body as BodyInit | undefined,
         })
     } finally {
-        // Fire-and-forget: close() waits for the tee'd body to finish
+        // Fire-and-forget: close() waits for the streamed body to finish
         // assembling, which outlives this return for a streamed response.
         void scope.close()
     }
