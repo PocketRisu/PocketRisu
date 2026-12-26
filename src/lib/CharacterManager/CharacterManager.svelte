@@ -3,11 +3,11 @@
     // Desktop: overlay above the chat (z-40, chat stays mounted). Mobile:
     // mounted inline in the characters tab (`inline`, search from the header).
     // See .agent/notes/character-manager-plan.md.
-    import { onDestroy } from "svelte";
+    import { onDestroy, onMount, untrack } from "svelte";
     import { v4 } from "uuid";
     import {
-        ArchiveIcon, ArchiveRestoreIcon, DownloadIcon, EyeIcon, EyeOffIcon, FolderIcon, FolderPlusIcon,
-        PlusIcon, SettingsIcon, SquareArrowOutUpRightIcon, TrashIcon, Undo2Icon, XIcon,
+        ArchiveIcon, ArchiveRestoreIcon, ChevronDownIcon, DownloadIcon, EyeIcon, EyeOffIcon, FolderIcon, FolderPlusIcon,
+        PinIcon, PinOffIcon, PlusIcon, RefreshCwIcon, SettingsIcon, SquareArrowOutUpRightIcon, TrashIcon, Undo2Icon, XIcon,
     } from "@lucide/svelte";
     import ShSearchInput from "src/lib/UI/GUI/ShSearchInput.svelte";
     import ShButton from "src/lib/UI/GUI/ShButton.svelte";
@@ -28,16 +28,17 @@
     import { addCharacter, changeChar, getCharImage, removeChar } from "src/ts/characters";
     import { exportChar } from "src/ts/characterCards";
     import { activateCharacter, archiveCharacter, archiveCharacters, deleteTrashedCharacter, promptActivateCharacter, restoreTrashedCharacter, trashDeactivatedCharacter, type BulkArchiveOutcome } from "src/ts/characterArchive";
-    import { checkCharOrder } from "src/ts/globalApi.svelte";
+    import { checkCharOrder, forageStorage } from "src/ts/globalApi.svelte";
     import { alertConfirm, alertError, alertInput, alertSelect, notifySuccess } from "src/ts/alert";
     import { findCharacterIndexbyId } from "src/ts/util";
     import {
-        buildGridSections, buildManagerEntries, matchesFilter, matchesSearch, sortEntries,
-        type ManagerEntry, type ManagerFilter, type ManagerSort,
+        buildGridSections, buildManagerEntries, buildMembershipSignature, buildSizeResponseSignature,
+        formatEstimatedBytes, matchesFilter, matchesSearch, matchesUnused, sortEntries,
+        UNUSED_DAY_OPTIONS, type ManagerEntry, type ManagerFilter, type ManagerSort, type UnusedDays,
     } from "src/ts/characterManager";
     import {
         createFolder, findPlacement, isFolderEntry, moveCharacterInFolder, moveCharacterToFolder,
-        moveTopLevelEntry, rebuildOrder, removeFolderKeepItems, setHidden, type OrderLayoutItem,
+        moveTopLevelEntry, rebuildOrder, removeFolderKeepItems, setHidden, setPinned, type OrderLayoutItem,
     } from "src/ts/characterOrder";
     import { folderDisplayMode, type folder } from "src/ts/storage/database.svelte";
     import { FOLDER_COLOR_CLASS, folderIconComponent } from "./folderIcons";
@@ -51,32 +52,343 @@
 
     let { inline = false, externalSearch }: Props = $props();
 
+    type StatsLoadState = 'idle' | 'loading' | 'ready' | 'error';
+
+    interface ActivityStatRow {
+        chaId: string;
+        archivedAt: number | null;
+        recentActivity: number | null;
+        unavailable?: string;
+    }
+
+    interface SizeStatRow {
+        chaId: string;
+        archivedAt: number | null;
+        totalBytes: number | null;
+        unavailable?: string;
+    }
+
     let tab = $state(0); // 0 list, 1 trash, 2 grid
     let searchLocal = $state('');
     let sort = $state<ManagerSort>('order');
+    let lastReadySort = $state<Exclude<ManagerSort, 'size'>>('order');
     let filter = $state<ManagerFilter>('all');
+    let unusedDays = $state<UnusedDays>(0);
+    let unusedDaysStr = $state('0');
+    let includeNoHistory = $state(false);
+    let unusedEvalNow = $state(Date.now());
     let selectMode = $state(false);
     let gridCompact = $state(loadGridCompact());
     let selectedIds = $state<Set<string>>(new Set());
     // A bulk trash / deactivation is running: its buttons stay disabled.
     let bulkBusy = $state(false);
 
+    let activityState = $state<StatsLoadState>('idle');
+    let activityById = $state<Map<string, number | null> | undefined>(undefined);
+    let activityError = $state<string | null>(null);
+
+    let sizeState = $state<StatsLoadState>('idle');
+    let sizeById = $state<Map<string, number | null> | undefined>(undefined);
+    let sizeError = $state<string | null>(null);
+
+    let mounted = true;
+    let activityReqSeq = 0;
+    let sizeReqSeq = 0;
+    let activityAbort: AbortController | null = null;
+    let sizeAbort: AbortController | null = null;
+    const MAX_ACTIVITY_MISSING_RETRIES = 2;
+    const ACTIVITY_RETRY_DELAY_MS = 1500;
+    const SIZE_MISMATCH_RETRY_DELAYS_MS = [350, 700, 1200, 2000];
+    const activityRetryCounts = new Map<string, number>();
+    const activityRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+    let sizeRetryTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastSizeMembershipSig: string | null = null;
+
     let search = $derived(externalSearch ?? searchLocal);
-    let entries = $derived(buildManagerEntries(DBState.db));
+    let activityLoaded = $derived(activityById !== undefined);
+    let effectiveSort = $derived<ManagerSort>(sort === 'size' && sizeById === undefined ? lastReadySort : sort);
+    let membershipSig = $derived(buildMembershipSignature(DBState.db));
+    let entries = $derived(buildManagerEntries(DBState.db, { activityById, sizeById }));
     let liveEntries = $derived([...entries.values()].filter((e) => !e.trashed));
     let trashEntries = $derived([...entries.values()].filter((e) => e.trashed).filter((e) => matchesSearch(e.name, search)));
-    let visible = $derived((e: ManagerEntry) => matchesSearch(e.name, search) && matchesFilter(e, filter));
-    let flatList = $derived(sortEntries(liveEntries.filter(visible), sort));
+    let baseVisible = $derived((e: ManagerEntry) => matchesSearch(e.name, search) && matchesFilter(e, filter));
+    let visible = $derived((e: ManagerEntry) => baseVisible(e) && matchesUnused(e, unusedDays, includeNoHistory, unusedEvalNow));
+    let unusedStats = $derived.by(() => {
+        if (unusedDays === 0) return { matched: 0, excludedPinned: 0, excludedNoHistory: 0 };
+        let matched = 0;
+        let excludedPinned = 0;
+        let excludedNoHistory = 0;
+        for (const e of liveEntries) {
+            if (!baseVisible(e)) continue;
+            if (e.pinned) {
+                excludedPinned++;
+                continue;
+            }
+            if (!includeNoHistory && e.recentActivity === 0) {
+                excludedNoHistory++;
+                continue;
+            }
+            if (matchesUnused(e, unusedDays, includeNoHistory, unusedEvalNow)) {
+                matched++;
+            }
+        }
+        return { matched, excludedPinned, excludedNoHistory };
+    });
+    let flatList = $derived(sortEntries(liveEntries.filter(visible), effectiveSort, activityLoaded));
     // Grid tab: 'order' shows the rail as folder sections (empty folders only
     // while nothing narrows the view, so a new folder shows up right away);
     // other sorts have no sections and reuse flatList.
-    let gridSections = $derived(sort === 'order'
-        ? buildGridSections(DBState.db.characterOrder, entries, visible, search.length === 0 && filter === 'all')
+    let gridSections = $derived(effectiveSort === 'order'
+        ? buildGridSections(DBState.db.characterOrder, entries, visible, search.length === 0 && filter === 'all' && unusedDays === 0)
         : []);
-    let gridList = $derived(sort === 'order' ? gridSections.flatMap((s) => s.items) : flatList);
-    let dragDisabled = $derived(search.length > 0 || filter !== 'all' || selectMode);
+    let gridList = $derived(effectiveSort === 'order' ? gridSections.flatMap((s) => s.items) : flatList);
+    let dragDisabled = $derived(sort !== 'order' || search.length > 0 || filter !== 'all' || unusedDays > 0 || selectMode);
     let activeChaId = $derived(DBState.db.characters[$selectedCharID]?.chaId);
     let folders = $derived(DBState.db.characterOrder.filter(isFolderEntry));
+
+    function parseUnusedDays(raw: string): UnusedDays {
+        const n = Number(raw);
+        return (UNUSED_DAY_OPTIONS as readonly number[]).includes(n) ? (n as UnusedDays) : 0;
+    }
+
+    function onUnusedDaysChange(raw: string) {
+        const next = parseUnusedDays(raw);
+        unusedDaysStr = String(next);
+        if (next !== unusedDays) {
+            unusedDays = next;
+            unusedEvalNow = Date.now();
+            clearSelection();
+        }
+    }
+
+    function onIncludeNoHistoryChange(next: boolean) {
+        if (next !== includeNoHistory) {
+            includeNoHistory = next;
+            unusedEvalNow = Date.now();
+            clearSelection();
+        }
+    }
+
+    async function fetchActivityStats() {
+        const seq = ++activityReqSeq;
+        activityAbort?.abort();
+        const controller = new AbortController();
+        activityAbort = controller;
+        activityState = 'loading';
+        activityError = null;
+        try {
+            const res = await forageStorage.authFetch('/api/db/stats/characters?view=activity', {
+                signal: controller.signal,
+            }, true, false);
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const data = await res.json() as { view?: string; characters?: ActivityStatRow[] };
+            if (!mounted || seq !== activityReqSeq) return;
+            const next = new Map<string, number | null>();
+            for (const row of Array.isArray(data?.characters) ? data.characters : []) {
+                if (typeof row?.chaId !== 'string' || !row.chaId) continue;
+                const val = typeof row.recentActivity === 'number' && Number.isFinite(row.recentActivity)
+                    ? row.recentActivity
+                    : null;
+                if (!next.has(row.chaId)) {
+                    next.set(row.chaId, val);
+                } else {
+                    const prev = next.get(row.chaId);
+                    if (prev === null || val === null) next.set(row.chaId, null);
+                    else next.set(row.chaId, Math.max(prev, val));
+                }
+            }
+            activityById = next;
+            for (const id of next.keys()) {
+                activityRetryCounts.delete(id);
+                const timer = activityRetryTimers.get(id);
+                if (timer !== undefined) {
+                    clearTimeout(timer);
+                    activityRetryTimers.delete(id);
+                }
+            }
+            unusedEvalNow = Date.now();
+            activityState = 'ready';
+        } catch (err) {
+            if (!mounted || seq !== activityReqSeq) return;
+            if (controller.signal.aborted) return;
+            activityError = err instanceof Error ? err.message : String(err);
+            activityState = 'error';
+        }
+    }
+
+    function clearSizeRetryTimer() {
+        if (sizeRetryTimer !== null) {
+            clearTimeout(sizeRetryTimer);
+            sizeRetryTimer = null;
+        }
+    }
+
+    async function fetchSizeStats(retryAttempt = 0) {
+        clearSizeRetryTimer();
+        const seq = ++sizeReqSeq;
+        sizeAbort?.abort();
+        const controller = new AbortController();
+        sizeAbort = controller;
+        sizeState = 'loading';
+        sizeError = null;
+        try {
+            const res = await forageStorage.authFetch('/api/db/stats/characters?view=size', {
+                signal: controller.signal,
+            }, true, false);
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const data = await res.json() as { view?: string; estimated?: boolean; characters?: SizeStatRow[] };
+            if (!mounted || seq !== sizeReqSeq) return;
+            const rows = Array.isArray(data?.characters) ? data.characters : [];
+            // Validate ordered active IDs and archived (chaId, archivedAt) against
+            // current local membership so a response produced before a pending
+            // archive/activate patch lands on the server never populates the cache.
+            if (buildSizeResponseSignature(rows) !== membershipSig) {
+                if (retryAttempt < SIZE_MISMATCH_RETRY_DELAYS_MS.length) {
+                    const delay = SIZE_MISMATCH_RETRY_DELAYS_MS[retryAttempt];
+                    sizeRetryTimer = setTimeout(() => {
+                        sizeRetryTimer = null;
+                        if (!mounted || seq !== sizeReqSeq) return;
+                        if (sort !== 'size') {
+                            sizeState = 'idle';
+                            return;
+                        }
+                        void fetchSizeStats(retryAttempt + 1);
+                    }, delay);
+                    return;
+                }
+                sizeById = undefined;
+                sizeError = language.sizeStatsLoadFailed;
+                sizeState = 'error';
+                return;
+            }
+            const next = new Map<string, number | null>();
+            for (const row of rows) {
+                if (typeof row?.chaId !== 'string' || !row.chaId) continue;
+                const val = typeof row.totalBytes === 'number' && Number.isFinite(row.totalBytes) && row.totalBytes >= 0
+                    ? row.totalBytes
+                    : null;
+                if (!next.has(row.chaId)) {
+                    next.set(row.chaId, val);
+                }
+            }
+            sizeById = next;
+            sizeState = 'ready';
+        } catch (err) {
+            if (!mounted || seq !== sizeReqSeq) return;
+            if (controller.signal.aborted) return;
+            sizeError = err instanceof Error ? err.message : String(err);
+            sizeState = 'error';
+        }
+    }
+
+    function clearActivityRetryTimers() {
+        for (const timer of activityRetryTimers.values()) clearTimeout(timer);
+        activityRetryTimers.clear();
+    }
+
+    function retryActivityStats() {
+        activityRetryCounts.clear();
+        clearActivityRetryTimers();
+        void fetchActivityStats();
+    }
+
+    function retrySizeStats() {
+        clearSizeRetryTimer();
+        void fetchSizeStats(0);
+    }
+
+    onMount(() => {
+        void fetchActivityStats();
+    });
+
+    $effect(() => {
+        if (sort !== 'size') {
+            lastReadySort = sort;
+        }
+    });
+
+    $effect(() => {
+        if (unusedDays === 0 || selectedIds.size === 0) return;
+        const next = [...selectedIds].filter((id) => {
+            const e = entries.get(id);
+            return !!e && visible(e);
+        });
+        if (next.length !== selectedIds.size) selectedIds = new Set(next);
+    });
+
+    $effect(() => {
+        const sig = membershipSig;
+        if (lastSizeMembershipSig === null) {
+            lastSizeMembershipSig = sig;
+            return;
+        }
+        if (sig === lastSizeMembershipSig) return;
+        lastSizeMembershipSig = sig;
+        untrack(() => {
+            if (sizeState === 'ready' || sizeState === 'error' || sizeState === 'loading') {
+                clearSizeRetryTimer();
+                sizeAbort?.abort();
+                sizeReqSeq++;
+                sizeById = undefined;
+                sizeState = 'idle';
+                sizeError = null;
+                if (sort === 'size') {
+                    void fetchSizeStats(0);
+                }
+            }
+        });
+    });
+
+    $effect(() => {
+        if (sort === 'size' && sizeState === 'idle') {
+            void fetchSizeStats();
+        }
+    });
+
+    $effect(() => {
+        const currentIds: string[] = [];
+        for (const c of DBState.db.characters) {
+            if (c?.chaId && c.chaId !== '§temp' && c.chaId !== '§playground') currentIds.push(c.chaId);
+        }
+        for (const stub of DBState.db.nodeOnlyArchivedCharacters ?? []) {
+            if (stub?.chaId) currentIds.push(stub.chaId);
+        }
+        const currentSet = new Set(currentIds);
+        for (const id of [...activityRetryTimers.keys()]) {
+            if (!currentSet.has(id)) {
+                clearTimeout(activityRetryTimers.get(id)!);
+                activityRetryTimers.delete(id);
+            }
+        }
+        for (const id of [...activityRetryCounts.keys()]) {
+            if (!currentSet.has(id)) activityRetryCounts.delete(id);
+        }
+        if (activityState === 'ready' && activityById) {
+            const immediateMissing: string[] = [];
+            for (const id of currentIds) {
+                if (activityById.has(id)) continue;
+                const count = activityRetryCounts.get(id) ?? 0;
+                if (count === 0) {
+                    immediateMissing.push(id);
+                } else if (count <= MAX_ACTIVITY_MISSING_RETRIES && !activityRetryTimers.has(id)) {
+                    const timer = setTimeout(() => {
+                        activityRetryTimers.delete(id);
+                        if (!mounted) return;
+                        if (activityById && activityById.has(id)) return;
+                        activityRetryCounts.set(id, count + 1);
+                        if (activityState === 'ready') {
+                            void fetchActivityStats();
+                        }
+                    }, ACTIVITY_RETRY_DELAY_MS);
+                    activityRetryTimers.set(id, timer);
+                }
+            }
+            if (immediateMissing.length > 0) {
+                for (const id of immediateMissing) activityRetryCounts.set(id, 1);
+                void fetchActivityStats();
+            }
+        }
+    });
 
     function loadGridCompact(): boolean {
         try { return localStorage.getItem('risu-character-manager-grid-compact') === '1'; } catch { return false; }
@@ -95,6 +407,11 @@
     });
 
     onDestroy(() => {
+        mounted = false;
+        activityAbort?.abort();
+        sizeAbort?.abort();
+        clearActivityRetryTimers();
+        clearSizeRetryTimer();
         // Leaving the manager never keeps a stale selection around.
         selectedIds = new Set();
     });
@@ -127,6 +444,15 @@
 
     function setHiddenFor(chaIds: string[], value: boolean) {
         DBState.db.nodeOnlyHiddenCharacterIds = setHidden(DBState.db.nodeOnlyHiddenCharacterIds ?? [], chaIds, value);
+    }
+
+    function setPinnedFor(chaIds: string[], value: boolean) {
+        DBState.db.nodeOnlyPinnedCharacterIds = setPinned(DBState.db.nodeOnlyPinnedCharacterIds ?? [], chaIds, value);
+        if (value && unusedDays > 0 && selectedIds.size > 0) {
+            const hiddenSet = new Set(chaIds);
+            const next = [...selectedIds].filter((id) => !hiddenSet.has(id));
+            if (next.length !== selectedIds.size) selectedIds = new Set(next);
+        }
     }
 
     async function moveToFolderPrompt(chaIds: string[]) {
@@ -332,6 +658,11 @@
 
 {#snippet rowMenu(entry: ManagerEntry)}
     <ShDropdownMenuItem onSelect={() => open(entry)}><SquareArrowOutUpRightIcon /><span>{language.openCharacter}</span></ShDropdownMenuItem>
+    {#if entry.pinned}
+        <ShDropdownMenuItem onSelect={() => setPinnedFor([entry.chaId], false)} title={language.pinProtectionHint}><PinOffIcon /><span>{language.unpinCharacter}</span></ShDropdownMenuItem>
+    {:else}
+        <ShDropdownMenuItem onSelect={() => setPinnedFor([entry.chaId], true)} title={language.pinProtectionHint}><PinIcon /><span>{language.pinCharacter}</span></ShDropdownMenuItem>
+    {/if}
     {#if entry.hidden}
         <ShDropdownMenuItem onSelect={() => setHiddenFor([entry.chaId], false)}><EyeIcon /><span>{language.showInSidebar}</span></ShDropdownMenuItem>
     {:else}
@@ -374,7 +705,8 @@
                 type="button"
                 class="flex flex-col items-center gap-1 rounded-md text-textcolor transition-colors {gridCompact ? 'p-0.5' : 'p-1.5'} {activeChaId === entry.chaId ? 'bg-selected' : 'risu-interactive-surface'}"
                 class:opacity-60={entry.archived}
-                title={entry.name}
+                title={entry.pinned ? `${entry.name} — ${language.pinnedBadge}: ${language.pinProtectionHint}` : entry.name}
+                aria-label={entry.pinned ? `${entry.name} (${language.pinnedBadge}: ${language.pinProtectionHint})` : entry.name}
                 onclick={() => open(entry)}
             >
                 <div class="relative" class:grayscale={entry.archived}>
@@ -383,6 +715,14 @@
                     {:then src}
                         <img src={src || '/none.webp'} alt="" class="{gridCompact ? 'h-14 w-14' : 'h-16 w-16'} object-cover object-top bg-skin-border" class:rounded-md={!DBState.db.roundIcons} class:rounded-full={DBState.db.roundIcons} />
                     {/await}
+                    {#if entry.pinned}
+                        <div
+                            class="pointer-events-none absolute -left-1 -top-1 rounded-full bg-darkbg border border-darkborderc p-0.5 text-textcolor"
+                            aria-hidden="true"
+                        >
+                            <PinIcon size={11} />
+                        </div>
+                    {/if}
                     {#if entry.archived}
                         <div class="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/50" class:rounded-md={!DBState.db.roundIcons} class:rounded-full={DBState.db.roundIcons}>
                             <ArchiveIcon size={18} class="text-white/90" />
@@ -395,6 +735,9 @@
                 </div>
                 {#if !gridCompact}
                     <span class="w-full text-center text-xs leading-tight line-clamp-2 break-all">{entry.name}</span>
+                {/if}
+                {#if sort === 'size'}
+                    <span class="w-full text-center text-[10px] leading-tight text-textcolor2 tabular-nums truncate">{formatEstimatedBytes(entry.estimatedBytes)}</span>
                 {/if}
             </button>
         {/each}
@@ -430,19 +773,47 @@
                 <ShButton size="sm" variant="outline" onclick={newFolder}><FolderPlusIcon /><span class="max-sm:hidden">{language.folderNew}</span></ShButton>
                 <ShButton size="sm" onclick={addNew}><PlusIcon /><span class="max-sm:hidden">{language.addCharacter}</span></ShButton>
             </div>
-            <div class="flex items-center gap-2">
-                <ShSelect bind:value={sort} size="sm" className="w-36 max-sm:grow">
+            <div class="flex flex-wrap items-center gap-2">
+                <ShSelect bind:value={sort} size="sm" className="w-36 max-sm:flex-1 max-sm:min-w-[8.5rem]">
                     <OptionInput value="order">{language.sortSidebarOrder}</OptionInput>
                     <OptionInput value="recent">{language.sortRecentChats}</OptionInput>
                     <OptionInput value="name">{language.sortByName}</OptionInput>
                     <OptionInput value="created">{language.sortByCreated}</OptionInput>
                     <OptionInput value="chats">{language.sortByChatCount}</OptionInput>
+                    <OptionInput value="size">{language.sortByEstimatedSize}</OptionInput>
                 </ShSelect>
-                <ShSelect bind:value={filter} size="sm" className="w-36 max-sm:grow">
+                <ShSelect bind:value={filter} size="sm" className="w-36 max-sm:flex-1 max-sm:min-w-[8.5rem]">
                     <OptionInput value="all">{language.filterAll}</OptionInput>
                     <OptionInput value="hidden">{language.filterHiddenOnly}</OptionInput>
                     <OptionInput value="archived">{language.filterArchivedOnly}</OptionInput>
                 </ShSelect>
+                {#if activityById !== undefined}
+                    <ShSelect
+                        bind:value={unusedDaysStr}
+                        size="sm"
+                        className="w-36 max-sm:flex-1 max-sm:min-w-[8.5rem]"
+                        onchange={(e) => onUnusedDaysChange(e.currentTarget.value)}
+                    >
+                        <OptionInput value="0">{language.unusedAllTime}</OptionInput>
+                        <OptionInput value="30">{language.unusedDaysOption(30)}</OptionInput>
+                        <OptionInput value="60">{language.unusedDaysOption(60)}</OptionInput>
+                        <OptionInput value="90">{language.unusedDaysOption(90)}</OptionInput>
+                        <OptionInput value="180">{language.unusedDaysOption(180)}</OptionInput>
+                        <OptionInput value="365">{language.unusedYearOption}</OptionInput>
+                    </ShSelect>
+                {:else}
+                    <button
+                        type="button"
+                        disabled
+                        class="flex h-8 w-36 max-sm:flex-1 max-sm:min-w-[8.5rem] items-center justify-between gap-2 rounded-md border border-darkborderc bg-transparent px-2.5 text-sm text-textcolor2 opacity-60 cursor-not-allowed select-none"
+                        title={activityState === 'loading' ? language.unusedFilterLoading : language.activityStatsLoadFailed}
+                    >
+                        <span class="flex-1 text-left truncate">
+                            {activityState === 'loading' ? language.unusedFilterLoading : language.unusedAllTime}
+                        </span>
+                        <ChevronDownIcon class="size-4 shrink-0 text-textcolor2" />
+                    </button>
+                {/if}
                 <div class="grow max-sm:hidden"></div>
                 {#if tab === 0}
                     <ShToggle bind:pressed={selectMode} size="sm" onPressedChange={(v) => { if (!v) clearSelection() }}>{language.select}</ShToggle>
@@ -454,6 +825,34 @@
                 {/if}
             </div>
         </div>
+
+        {#if activityState === 'error'}
+            <div class="mx-4 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-darkborderc bg-bgcolor px-3 py-1.5 text-xs text-textcolor2">
+                <span class="min-w-0 truncate" title={activityError ?? undefined}>{language.activityStatsLoadFailed}</span>
+                <ShButton variant="outline" size="xs" onclick={retryActivityStats}><RefreshCwIcon />{language.statsRetry}</ShButton>
+            </div>
+        {/if}
+
+        {#if sort === 'size' && sizeState === 'loading'}
+            <div class="mx-4 mb-2 rounded-md border border-darkborderc bg-bgcolor px-3 py-1.5 text-xs text-textcolor2">
+                {language.sizeStatsLoading}
+            </div>
+        {:else if sort === 'size' && sizeState === 'error'}
+            <div class="mx-4 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-darkborderc bg-bgcolor px-3 py-1.5 text-xs text-textcolor2">
+                <span class="min-w-0 truncate" title={sizeError ?? undefined}>{language.sizeStatsLoadFailed}</span>
+                <ShButton variant="outline" size="xs" onclick={retrySizeStats}><RefreshCwIcon />{language.statsRetry}</ShButton>
+            </div>
+        {/if}
+
+        {#if unusedDays > 0}
+            <div class="mx-4 mb-2 flex flex-col gap-1.5 rounded-md border border-darkborderc bg-bgcolor px-3 py-2 text-xs text-textcolor2">
+                <label class="flex items-center gap-2 cursor-pointer select-none text-textcolor">
+                    <ShSwitch checked={includeNoHistory} onCheckedChange={onIncludeNoHistoryChange} />
+                    <span>{language.unusedIncludeNoHistory}</span>
+                </label>
+                <div>{language.unusedSummary(unusedStats.matched, unusedStats.excludedPinned, unusedStats.excludedNoHistory)}</div>
+            </div>
+        {/if}
 
         {#if filter === 'hidden'}
             <div class="px-4 pb-2 text-xs text-textcolor2">{language.hiddenFromSidebarHint}</div>
@@ -477,7 +876,7 @@
             {#if gridList.length === 0 && gridSections.length === 0}
                 <div class="py-8 text-center text-sm text-textcolor2">{language.noCharactersFound}</div>
             {:else}
-                {#if sort === 'order'}
+                {#if effectiveSort === 'order'}
                     <div class="flex flex-col gap-3">
                         {#each gridSections as section (section.key)}
                             {#if section.items.length === 0 ? section.start <= gridShown : section.start < gridShown}
@@ -518,7 +917,7 @@
         <div class="flex-1 min-h-0 overflow-y-auto px-4 pb-4">
             {#if liveEntries.length === 0}
                 <div class="py-8 text-center text-sm text-textcolor2">{language.noCharactersFound}</div>
-            {:else if sort === 'order'}
+            {:else if effectiveSort === 'order'}
                 <CharacterOrderList
                     order={DBState.db.characterOrder}
                     {entries}
@@ -527,6 +926,7 @@
                     selectable={selectMode}
                     {selectedIds}
                     {activeChaId}
+                    {activityLoaded}
                     onOpen={open}
                     onToggleSelect={toggleSelect}
                     {onLayoutChange}
@@ -541,6 +941,8 @@
                             selectable={selectMode}
                             selected={selectedIds.has(entry.chaId)}
                             active={activeChaId === entry.chaId}
+                            showEstimatedSize={sort === 'size'}
+                            {activityLoaded}
                             onOpen={open}
                             onToggleSelect={toggleSelect}
                             menu={rowMenu}
@@ -568,7 +970,7 @@
         <div class="flex-1 min-h-0 overflow-y-auto px-4 pb-4">
             <div class="flex flex-col gap-1">
                 {#each trashEntries as entry (entry.chaId)}
-                    <CharacterRow {entry} onOpen={() => {}} menu={trashMenu} />
+                    <CharacterRow {entry} {activityLoaded} onOpen={() => {}} menu={trashMenu} />
                 {:else}
                     <div class="py-8 text-center text-sm text-textcolor2">{language.noCharactersFound}</div>
                 {/each}

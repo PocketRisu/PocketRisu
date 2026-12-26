@@ -11,6 +11,8 @@ import {
     findPlacement,
     setHidden,
     pruneHiddenCharacterIds,
+    setPinned,
+    prunePinnedCharacterIds,
     type OrderEntry,
 } from './characterOrder'
 
@@ -117,5 +119,22 @@ describe('characterOrder', () => {
         expect(setHidden(['a'], ['a', 'b'], true)).toEqual(['a', 'b'])
         expect(setHidden(['a', 'b'], ['a'], false)).toEqual(['b'])
         expect(pruneHiddenCharacterIds(['a', 'a', 'zz', 3 as unknown as string], new Set(['a']))).toEqual(['a'])
+    })
+
+    it('setPinned adds/removes immutably without duplicates or empty strings, preserving order', () => {
+        const initial = ['b', 'a']
+        const added = setPinned(initial, ['a', 'c', '', 'c', 42 as unknown as string], true)
+        expect(added).toEqual(['b', 'a', 'c'])
+        expect(initial).toEqual(['b', 'a'])
+
+        const removed = setPinned(added, ['a', 'missing', ''], false)
+        expect(removed).toEqual(['b', 'c'])
+        expect(added).toEqual(['b', 'a', 'c'])
+    })
+
+    it('prunePinnedCharacterIds keeps only unique non-empty known ids in order', () => {
+        const input = ['c', 'a', 'c', '', 'gone', 'b', null as unknown as string]
+        expect(prunePinnedCharacterIds(input, new Set(['a', 'b', 'c']))).toEqual(['c', 'a', 'b'])
+        expect(input).toEqual(['c', 'a', 'c', '', 'gone', 'b', null as unknown as string])
     })
 })
