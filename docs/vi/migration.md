@@ -94,4 +94,18 @@ Phù hợp cho dữ liệu lớn (vài GB trở lên). Yêu cầu quyền truy c
 
 ---
 
+## Giới hạn kích thước nhập
+
+Nhập bản sao lưu `.bin` dạng luồng và tải lên ZIP thư mục `save` dùng các biến môi trường riêng (đơn vị byte, số nguyên an toàn dương):
+
+| Biến | Mặc định | Áp dụng cho |
+| --- | --- | --- |
+| `RISU_BACKUP_STREAM_MAX_BYTES` | `4294967296` (4 GiB) | Nhập bản sao lưu `.bin` dạng luồng (`/api/backup/import`, `/api/backup/import/prepare`) |
+| `RISU_BACKUP_IMPORT_MAX_BYTES` | `536870912` (512 MiB) | Tải lên ZIP thư mục `save` và dung lượng giải nén (`/api/migrate/save-folder/upload`) |
+
+Nếu trước đây bạn đặt `RISU_BACKUP_IMPORT_MAX_BYTES` để giới hạn bản sao lưu `.bin`, hãy chuyển giá trị đó sang `RISU_BACKUP_STREAM_MAX_BYTES` rồi khởi động lại máy chủ. Giá trị không hợp lệ, không phải số nguyên hoặc ≤ 0 sẽ quay về giới hạn mặc định.
+
+
+---
+
 ← [Quay lại README](../../i18n/README.vi.md)

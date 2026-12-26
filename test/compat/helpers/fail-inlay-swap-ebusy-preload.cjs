@@ -11,12 +11,20 @@
 //   This exercises partial deletion + rollbackInlaySwap's fs.cp fallback.
 // - `fail-inlay-cp-ebusy`: makes the rollback fs.cp(backupInlayDir, inlayDir)
 //   throw EBUSY so tests can confirm backupInlayDir is preserved safely.
+// - `crash-after-inlay-marker`: exits immediately after writing
+//   `save/inlays/.migrated_to_fs` (after inlay swap, before SQLite commits).
+// - `crash-before-backup-rm`: exits immediately before removing
+//   `save/inlays_import_backup` (after SQLite commits).
+// - `fail-migration-marker-write`: throws EACCES when writing
+//   `save/.migrated_to_sqlite` (after all data is committed and installed).
 const path = require('node:path');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 
 const INLAY_DIR = path.join(process.cwd(), 'save', 'inlays');
+const INLAY_MARKER_PATH = path.join(INLAY_DIR, '.migrated_to_fs');
 const BACKUP_INLAY_DIR = path.join(process.cwd(), 'save', 'inlays_import_backup');
+const SQLITE_MARKER_PATH = path.join(process.cwd(), 'save', '.migrated_to_sqlite');
 // The clear-retry loop inside the importer attempts rm at most three times;
 // every armed rm within that window throws, the rollback's rm (fourth) does not.
 const ARMED_RM_ATTEMPTS = 3;
@@ -44,6 +52,14 @@ function isOldInlayDir(target) {
 
 function isBackupInlayDir(target) {
     return typeof target === 'string' && path.resolve(target) === BACKUP_INLAY_DIR;
+}
+
+function isInlayMigrationMarker(target) {
+    return typeof target === 'string' && path.resolve(target) === INLAY_MARKER_PATH;
+}
+
+function isSqliteMigrationMarker(target) {
+    return typeof target === 'string' && path.resolve(target) === SQLITE_MARKER_PATH;
 }
 
 function ebusy(syscall = 'rm') {
@@ -79,8 +95,31 @@ function shouldFailRm(target) {
 
 const originalRm = fsp.rm;
 fsp.rm = async function wrappedRm(target, ...rest) {
+    if (flagExists('crash-before-backup-rm') && isBackupInlayDir(target) && fs.existsSync(BACKUP_INLAY_DIR)) {
+        process.exit(99);
+    }
     if (shouldFailRm(target)) throw ebusy('rm');
     return originalRm(target, ...rest);
+};
+
+const originalWriteFile = fsp.writeFile;
+fsp.writeFile = async function wrappedWriteFile(target, ...rest) {
+    const result = await originalWriteFile(target, ...rest);
+    if (flagExists('crash-after-inlay-marker') && isInlayMigrationMarker(target)) {
+        process.exit(99);
+    }
+    return result;
+};
+
+const originalWriteFileSync = fs.writeFileSync;
+fs.writeFileSync = function wrappedWriteFileSync(target, ...rest) {
+    if (flagExists('fail-migration-marker-write') && isSqliteMigrationMarker(target)) {
+        throw Object.assign(
+            new Error(`EACCES: permission denied, open '${target}'`),
+            { code: 'EACCES', syscall: 'open', path: target },
+        );
+    }
+    return originalWriteFileSync(target, ...rest);
 };
 
 const originalRmSync = fs.rmSync;

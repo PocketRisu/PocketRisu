@@ -94,4 +94,18 @@
 
 ---
 
+## 匯入大小限制
+
+串流 `.bin` 備份匯入與 Save 資料夾 ZIP 上傳使用不同的環境變數(單位為位元組,正安全整數):
+
+| 變數 | 預設值 | 適用範圍 |
+| --- | --- | --- |
+| `RISU_BACKUP_STREAM_MAX_BYTES` | `4294967296` (4 GiB) | 串流 `.bin` 備份匯入 (`/api/backup/import`, `/api/backup/import/prepare`) |
+| `RISU_BACKUP_IMPORT_MAX_BYTES` | `536870912` (512 MiB) | Save 資料夾 ZIP 上傳及解壓大小 (`/api/migrate/save-folder/upload`) |
+
+如果先前曾透過 `RISU_BACKUP_IMPORT_MAX_BYTES` 設定 `.bin` 備份大小限制,請將該值移至 `RISU_BACKUP_STREAM_MAX_BYTES` 並重新啟動伺服器。無效值、非整數或小於等於 0 的值會回復為預設限制。
+
+
+---
+
 ← [返回 README](../../i18n/README.zh-Hant.md)

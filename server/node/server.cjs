@@ -2252,6 +2252,15 @@ async function rollbackInlaySwap({ stagingDir, backupInlayDir, backupReady = tru
     }
 }
 
+function assertNoPendingInlayBackup(backupInlayDir) {
+    if (existsSync(backupInlayDir)) {
+        throw backupImportError(
+            `Previous inlay backup exists at ${backupInlayDir}; recover or remove it before retrying import`,
+            'INLAY_BACKUP_PENDING'
+        );
+    }
+}
+
 async function migrateInlaysToFilesystem() {
     await ensureInlayDir();
     if (existsSync(inlayMigrationMarker)) return;
@@ -3341,8 +3350,8 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
 
     const stagingDir = path.join(savePath, 'inlays_import_staging');
     const backupInlayDir = path.join(savePath, 'inlays_import_backup');
+    assertNoPendingInlayBackup(backupInlayDir);
     await fs.rm(stagingDir, { recursive: true, force: true });
-    await fs.rm(backupInlayDir, { recursive: true, force: true });
     await fs.mkdir(stagingDir, { recursive: true });
 
     // Entry ids become file names here. Ids are validated before use, and
@@ -3629,6 +3638,7 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
             }
         }
         await queueStorageOperation(async () => {
+            assertNoPendingInlayBackup(backupInlayDir);
             sqliteDb.transaction(() => {
                 // Apply earlier staged batches first so later entries in the
                 // tail batch win on duplicate normalized storage keys.
@@ -3669,24 +3679,28 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
             dropStagingTable();
         }
         await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
-        await fs.rm(backupInlayDir, { recursive: true, force: true }).catch(() => {});
         throw error;
     }
 
     await ensureInlayDir();
+    let backupReady = false;
+    let swappedInlays = false;
     try {
+        assertNoPendingInlayBackup(backupInlayDir);
         if (existsSync(inlayDir)) {
             await fs.rename(inlayDir, backupInlayDir);
+            backupReady = true;
         }
         await fs.rename(stagingDir, inlayDir);
+        swappedInlays = true;
         await fs.writeFile(inlayMigrationMarker, new Date().toISOString(), 'utf-8');
         await fs.rm(backupInlayDir, { recursive: true, force: true }).catch(() => {});
     } catch (swapError) {
-        if (existsSync(backupInlayDir)) {
-            await fs.rm(inlayDir, { recursive: true, force: true }).catch(() => {});
-            await fs.rename(backupInlayDir, inlayDir).catch(() => {});
+        if (backupReady || swappedInlays) {
+            await rollbackInlaySwap({ stagingDir, backupInlayDir, backupReady, swappedInlays });
+        } else {
+            await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
         }
-        await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
         throw swapError;
     }
 
@@ -6195,6 +6209,15 @@ app.post('/api/backup/import/prepare', async (req, res, next) => {
             return;
         }
 
+        const backupInlayDir = path.join(savePath, 'inlays_import_backup');
+        if (existsSync(backupInlayDir)) {
+            res.status(409).json({
+                error: `Previous inlay backup exists at ${backupInlayDir}; recover or remove it before retrying import`,
+                code: 'INLAY_BACKUP_PENDING',
+            });
+            return;
+        }
+
         const size = Number(req.body?.size ?? 0);
         // Preflight for the streamed .bin policy only — the ZIP expansion
         // limit (BACKUP_IMPORT_MAX_BYTES) applies to save-folder uploads.
@@ -7167,11 +7190,7 @@ async function replaceWithHexImport(dbValue, writeRows, inlaySource = []) {
     try {
         await queueStorageOperation(async () => {
             await flushPendingDb();
-            if (existsSync(backupInlayDir)) {
-                throw new Error(
-                    `Previous inlay backup exists at ${backupInlayDir}; recover or remove it before retrying import`
-                );
-            }
+            assertNoPendingInlayBackup(backupInlayDir);
             preImportSnapshotKey = createBackupAndRotate({ force: true }) ?? null;
 
             // Phase 1: stage, validate, and swap incoming inlays BEFORE
@@ -7244,8 +7263,18 @@ async function replaceWithHexImport(dbValue, writeRows, inlaySource = []) {
         preImportSnapshotKey = null;
     }
 
-    writeFileSync(migrationMarkerPath, new Date().toISOString(), 'utf-8');
-    return { imported };
+    let migrationMarkerWritten = true;
+    let warning = null;
+    try {
+        writeFileSync(migrationMarkerPath, new Date().toISOString(), 'utf-8');
+    } catch (markerError) {
+        migrationMarkerWritten = false;
+        warning = `Import committed, but failed to write migration marker at ${migrationMarkerPath}: ${markerError?.message || markerError}`;
+        logger.warn(`[Import] ${warning}`);
+    }
+    return warning
+        ? { imported, committed: true, migrationMarkerWritten, warning }
+        : { imported, committed: true, migrationMarkerWritten };
 }
 
 async function importHexEntries(entries) {
@@ -7397,7 +7426,17 @@ app.post('/api/migrate/save-folder/execute', async (req, res, next) => {
             return;
         }
         const result = await importHexFilesFromDir(resolved);
-        res.json({ ok: true, imported: result.imported });
+        if (result.migrationMarkerWritten === false) {
+            res.json({
+                ok: true,
+                imported: result.imported,
+                committed: true,
+                migrationMarkerWritten: false,
+                warning: result.warning,
+            });
+        } else {
+            res.json({ ok: true, imported: result.imported });
+        }
     } catch (error) {
         res.status(400).json({ error: error.message || 'Import failed' });
     } finally {
@@ -7723,7 +7762,17 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
         }
 
         const result = await importHexEntries(entries);
-        res.json({ ok: true, imported: result.imported });
+        if (result.migrationMarkerWritten === false) {
+            res.json({
+                ok: true,
+                imported: result.imported,
+                committed: true,
+                migrationMarkerWritten: false,
+                warning: result.warning,
+            });
+        } else {
+            res.json({ ok: true, imported: result.imported });
+        }
     } catch (error) {
         res.status(400).json({ error: error.message || 'Import failed' });
     } finally {

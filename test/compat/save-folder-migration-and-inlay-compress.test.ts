@@ -20,6 +20,8 @@
 import { afterAll, describe, expect, test } from 'vitest'
 import { existsSync } from 'node:fs'
 import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { spawn } from 'node:child_process'
+import { createServer as createNetServer } from 'node:net'
 import http from 'node:http'
 import path from 'node:path'
 import zlib from 'node:zlib'
@@ -765,6 +767,341 @@ describe('save-folder import rolls back database and files on inlay directory EB
     expect(await readKvOrNull(client, 'coldstorage/old-cold')).toBe('OLD-COLD-BYTES')
     expect(await readKvOrNull(client, 'assets/new-asset.png')).toBeNull()
     expect(await readKvOrNull(client, 'coldstorage/new-cold')).toBeNull()
+  })
+})
+
+async function startExistingServer(cwd: string, env: Record<string, string> = {}): Promise<ServerHandle> {
+  const port = await new Promise<number>((resolve, reject) => {
+    const netSrv = createNetServer()
+    netSrv.listen(0, () => {
+      const addr = netSrv.address()
+      if (addr && typeof addr === 'object') {
+        const p = addr.port
+        netSrv.close(() => resolve(p))
+      } else {
+        netSrv.close(() => reject(new Error('Unable to determine port')))
+      }
+    })
+    netSrv.on('error', reject)
+  })
+  const serverScript = path.resolve(import.meta.dirname, '..', '..', 'server', 'node', 'server.cjs')
+  const child = spawn(process.execPath, [serverScript], {
+    cwd,
+    env: { ...process.env, PORT: String(port), NODE_ENV: 'test', ...env },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  let stderrBuf = ''
+  child.stderr?.on('data', (chunk: Buffer) => { stderrBuf += chunk.toString() })
+  await new Promise<void>((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      reject(new Error(`Restarted server did not start within 10 s.\nstderr: ${stderrBuf}`))
+    }, 10_000)
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (chunk.toString().includes('[Server]') && chunk.toString().includes('server is running')) {
+        clearTimeout(timeout)
+        resolve()
+      }
+    })
+    child.on('error', (err) => { clearTimeout(timeout); reject(err) })
+    child.on('exit', (code) => {
+      clearTimeout(timeout)
+      reject(new Error(`Restarted server exited early with code ${code}.\nstderr: ${stderrBuf}`))
+    })
+  })
+  let exited = child.exitCode !== null
+  child.on('exit', () => { exited = true })
+  return {
+    port,
+    password: 'compat-test-pass',
+    cwd,
+    child,
+    cleanup: async () => {
+      if (!exited) {
+        child.kill('SIGTERM')
+        await new Promise<void>((resolve) => {
+          const timeout = setTimeout(() => {
+            if (!exited) child.kill('SIGKILL')
+            resolve()
+          }, 3000)
+          child.on('exit', () => { clearTimeout(timeout); resolve() })
+        })
+      }
+      await rm(cwd, { recursive: true, force: true })
+    },
+  }
+}
+
+describe('pending inlays_import_backup is preserved across restarts and ALL import paths', () => {
+  test('restart AFTER inlay swap and marker write but BEFORE SQLite commit preserves backup across ZIP, dir, and .bin imports', async () => {
+    const srv = await spawnServer({
+      env: { NODE_OPTIONS: `--require ${EBUSY_PRELOAD_PATH}` },
+    })
+    const client = await createClient(srv.port, srv.password)
+
+    const baseline = encodeBackup([
+      { name: 'database.risudat', data: dbWithCharacters([{ chaId: 'before', tag: 'BEFORE-DB' }]) },
+      { name: 'inlay/old-inlay', data: inlayRecord('old-inlay', 'OLD-INLAY-BYTES') },
+    ])
+    expect((await client.importBackup(baseline)).ok).toBe(true)
+    await writeKv(client, 'assets/old-asset.png', 'OLD-ASSET-BYTES')
+
+    const incoming = Buffer.from(fflate.zipSync({
+      [DB_KEY_HEX]: new Uint8Array(dbWithCharacters([{ chaId: 'after', tag: 'AFTER-DB' }])),
+      [Buffer.from('assets/new-asset.png', 'utf-8').toString('hex')]: new Uint8Array(Buffer.from('NEW-ASSET-BYTES')),
+      [Buffer.from('inlay/fresh', 'utf-8').toString('hex')]: new Uint8Array(inlayRecord('fresh', 'FRESH-INLAY-BYTES')),
+    }))
+
+    // Crash right after inlay swap + .migrated_to_fs write, before SQLite commits.
+    const exitPromise = new Promise<number | null>((resolve) => srv.child.once('exit', (code) => resolve(code)))
+    await writeFile(path.join(srv.cwd, 'crash-after-inlay-marker'), '1', 'utf-8')
+    await client.fetch('/api/migrate/save-folder/upload', {
+      method: 'POST',
+      headers: { 'content-type': 'application/zip' },
+      body: new Uint8Array(incoming),
+    }).catch(() => undefined)
+    expect(await exitPromise).toBe(99)
+
+    await rm(path.join(srv.cwd, 'crash-after-inlay-marker'), { force: true })
+    const restarted = await startExistingServer(srv.cwd)
+    servers.push(restarted)
+    const client2 = await createClient(restarted.port, restarted.password)
+
+    const inlaysDir = path.join(restarted.cwd, 'save', 'inlays')
+    const backupDir = path.join(restarted.cwd, 'save', 'inlays_import_backup')
+    // Pre-commit state on restart: DB is old, live inlay is new, backup holds old inlay.
+    expect(await readDbChaIds(client2)).toEqual(['before'])
+    expect(await readKvOrNull(client2, 'assets/old-asset.png')).toBe('OLD-ASSET-BYTES')
+    expect(await readFile(path.join(inlaysDir, 'fresh.png'), 'utf-8')).toBe('FRESH-INLAY-BYTES')
+    expect(await readFile(path.join(backupDir, 'old-inlay.png'), 'utf-8')).toBe('OLD-INLAY-BYTES')
+
+    // 1. Retrying ZIP returns 400 and preserves backup.
+    const zipRetry = await client2.fetch('/api/migrate/save-folder/upload', {
+      method: 'POST',
+      headers: { 'content-type': 'application/zip' },
+      body: new Uint8Array(incoming),
+    })
+    expect(zipRetry.status).toBe(400)
+    expect(((await zipRetry.json()) as { error?: string }).error).toContain(backupDir)
+    expect(await readFile(path.join(backupDir, 'old-inlay.png'), 'utf-8')).toBe('OLD-INLAY-BYTES')
+
+    // 2. Retrying directory import returns 400 and preserves backup.
+    const srcDir = path.join(restarted.cwd, 'retry-dir')
+    await mkdir(srcDir, { recursive: true })
+    await writeFile(path.join(srcDir, DB_KEY_HEX), dbWithCharacters([{ chaId: 'after', tag: 'AFTER-DB' }]))
+    const dirRetry = await client2.fetch('/api/migrate/save-folder/execute', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: srcDir }),
+    })
+    expect(dirRetry.status).toBe(400)
+    expect(((await dirRetry.json()) as { error?: string }).error).toContain(backupDir)
+    expect(await readFile(path.join(backupDir, 'old-inlay.png'), 'utf-8')).toBe('OLD-INLAY-BYTES')
+
+    // 3. .bin prepare returns 409 INLAY_BACKUP_PENDING and preserves backup.
+    const prep = await client2.fetch('/api/backup/import/prepare', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ size: 128 }),
+    })
+    expect(prep.status).toBe(409)
+    expect(await prep.json()).toMatchObject({ code: 'INLAY_BACKUP_PENDING' })
+    expect(await readFile(path.join(backupDir, 'old-inlay.png'), 'utf-8')).toBe('OLD-INLAY-BYTES')
+
+    // 4. Direct .bin import MISSING database.risudat MUST fail without deleting backup.
+    const missingDbBin = encodeBackup([
+      { name: 'inlay/other', data: inlayRecord('other', 'OTHER-INLAY-BYTES') },
+    ])
+    const binMissingRes = await client2.fetch('/api/backup/import', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-risu-backup' },
+      body: new Uint8Array(missingDbBin),
+    })
+    expect(binMissingRes.status).toBeGreaterThanOrEqual(400)
+    expect(((await binMissingRes.json()) as { error?: string }).error).toContain(backupDir)
+    expect(await readFile(path.join(backupDir, 'old-inlay.png'), 'utf-8')).toBe('OLD-INLAY-BYTES')
+
+    // 5. Direct valid .bin import (NDJSON) MUST fail with INLAY_BACKUP_PENDING without deleting backup.
+    const validBin = encodeBackup([
+      { name: 'database.risudat', data: dbWithCharacters([{ chaId: 'bin-after', tag: 'BIN-AFTER' }]) },
+      { name: 'inlay/bin-new', data: inlayRecord('bin-new', 'BIN-NEW-BYTES') },
+    ])
+    const binValidRes = await client2.fetch('/api/backup/import', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-risu-backup',
+        accept: 'application/x-ndjson',
+      },
+      body: new Uint8Array(validBin),
+    })
+    const ndjsonLines = (await binValidRes.text()).trim().split('\n').map((l) => JSON.parse(l) as { type: string, code?: string, message?: string })
+    const errEvent = ndjsonLines.find((e) => e.type === 'error')
+    expect(errEvent).toMatchObject({ type: 'error', code: 'INLAY_BACKUP_PENDING' })
+    expect(errEvent?.message).toContain(backupDir)
+    expect(await readDbChaIds(client2)).toEqual(['before'])
+    expect(await readFile(path.join(backupDir, 'old-inlay.png'), 'utf-8')).toBe('OLD-INLAY-BYTES')
+  })
+
+  test('restart AFTER SQLite commit but BEFORE inlays_import_backup removal preserves backup until cleared', async () => {
+    const srv = await spawnServer({
+      env: { NODE_OPTIONS: `--require ${EBUSY_PRELOAD_PATH}` },
+    })
+    const client = await createClient(srv.port, srv.password)
+
+    const baseline = encodeBackup([
+      { name: 'database.risudat', data: dbWithCharacters([{ chaId: 'before', tag: 'BEFORE-DB' }]) },
+      { name: 'inlay/old-inlay', data: inlayRecord('old-inlay', 'OLD-INLAY-BYTES') },
+    ])
+    expect((await client.importBackup(baseline)).ok).toBe(true)
+
+    const incoming = Buffer.from(fflate.zipSync({
+      [DB_KEY_HEX]: new Uint8Array(dbWithCharacters([{ chaId: 'after', tag: 'AFTER-DB' }])),
+      [Buffer.from('inlay/fresh', 'utf-8').toString('hex')]: new Uint8Array(inlayRecord('fresh', 'FRESH-INLAY-BYTES')),
+    }))
+
+    // Crash after SQLite commit, right before deleting inlays_import_backup.
+    const exitPromise = new Promise<number | null>((resolve) => srv.child.once('exit', (code) => resolve(code)))
+    await writeFile(path.join(srv.cwd, 'crash-before-backup-rm'), '1', 'utf-8')
+    await client.fetch('/api/migrate/save-folder/upload', {
+      method: 'POST',
+      headers: { 'content-type': 'application/zip' },
+      body: new Uint8Array(incoming),
+    }).catch(() => undefined)
+    expect(await exitPromise).toBe(99)
+
+    await rm(path.join(srv.cwd, 'crash-before-backup-rm'), { force: true })
+    const restarted = await startExistingServer(srv.cwd)
+    servers.push(restarted)
+    const client2 = await createClient(restarted.port, restarted.password)
+
+    const inlaysDir = path.join(restarted.cwd, 'save', 'inlays')
+    const backupDir = path.join(restarted.cwd, 'save', 'inlays_import_backup')
+    // Post-commit state on restart: DB is new, live inlay is new, backup still holds old inlay.
+    expect(await readDbChaIds(client2)).toEqual(['after'])
+    expect(await readFile(path.join(inlaysDir, 'fresh.png'), 'utf-8')).toBe('FRESH-INLAY-BYTES')
+    expect(await readFile(path.join(backupDir, 'old-inlay.png'), 'utf-8')).toBe('OLD-INLAY-BYTES')
+
+    // Missing-db .bin import fails without deleting the leftover recovery copy.
+    const missingDbBin = encodeBackup([
+      { name: 'inlay/other', data: inlayRecord('other', 'OTHER-INLAY-BYTES') },
+    ])
+    const binMissingRes = await client2.fetch('/api/backup/import', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-risu-backup' },
+      body: new Uint8Array(missingDbBin),
+    })
+    expect(binMissingRes.status).toBeGreaterThanOrEqual(400)
+    expect(((await binMissingRes.json()) as { error?: string }).error).toContain(backupDir)
+    expect(await readFile(path.join(backupDir, 'old-inlay.png'), 'utf-8')).toBe('OLD-INLAY-BYTES')
+
+    // ZIP retry also fails without deleting backup.
+    const zipRetry = await client2.fetch('/api/migrate/save-folder/upload', {
+      method: 'POST',
+      headers: { 'content-type': 'application/zip' },
+      body: new Uint8Array(incoming),
+    })
+    expect(zipRetry.status).toBe(400)
+    expect(await readFile(path.join(backupDir, 'old-inlay.png'), 'utf-8')).toBe('OLD-INLAY-BYTES')
+
+    // Once the operator removes the backup, normal import succeeds again.
+    await rm(backupDir, { recursive: true, force: true })
+    const finalBin = encodeBackup([
+      { name: 'database.risudat', data: dbWithCharacters([{ chaId: 'recovered', tag: 'RECOVERED' }]) },
+      { name: 'inlay/final', data: inlayRecord('final', 'FINAL-INLAY-BYTES') },
+    ])
+    expect((await client2.importBackup(finalBin)).ok).toBe(true)
+    expect(await readDbChaIds(client2)).toEqual(['recovered'])
+    expect(await readFile(path.join(inlaysDir, 'final.png'), 'utf-8')).toBe('FINAL-INLAY-BYTES')
+  })
+})
+
+describe('.migrated_to_sqlite write failure after commit reports committed warning accurately', () => {
+  test('ZIP upload and directory execute return 200 committed warning and retry writes marker idempotently', async () => {
+    const srv = await spawnServer({
+      env: { NODE_OPTIONS: `--require ${EBUSY_PRELOAD_PATH}` },
+    })
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+
+    const baseline = encodeBackup([
+      { name: 'database.risudat', data: dbWithCharacters([{ chaId: 'before', tag: 'BEFORE-DB' }]) },
+      { name: 'inlay/old-inlay', data: inlayRecord('old-inlay', 'OLD-INLAY-BYTES') },
+    ])
+    expect((await client.importBackup(baseline)).ok).toBe(true)
+
+    const markerPath = path.join(srv.cwd, 'save', '.migrated_to_sqlite')
+    const inlaysDir = path.join(srv.cwd, 'save', 'inlays')
+    const incoming = Buffer.from(fflate.zipSync({
+      [DB_KEY_HEX]: new Uint8Array(dbWithCharacters([{ chaId: 'after-zip', tag: 'AFTER-ZIP' }])),
+      [Buffer.from('assets/new-asset.png', 'utf-8').toString('hex')]: new Uint8Array(Buffer.from('NEW-ASSET-BYTES')),
+      [Buffer.from('inlay/fresh', 'utf-8').toString('hex')]: new Uint8Array(inlayRecord('fresh', 'FRESH-INLAY-BYTES')),
+    }))
+
+    await writeFile(path.join(srv.cwd, 'fail-migration-marker-write'), '1', 'utf-8')
+    const zipRes = await client.fetch('/api/migrate/save-folder/upload', {
+      method: 'POST',
+      headers: { 'content-type': 'application/zip' },
+      body: new Uint8Array(incoming),
+    })
+    expect(zipRes.status).toBe(200)
+    const zipBody = (await zipRes.json()) as {
+      ok: boolean
+      imported: number
+      committed?: boolean
+      migrationMarkerWritten?: boolean
+      warning?: string
+    }
+    expect(zipBody).toMatchObject({
+      ok: true,
+      imported: 3,
+      committed: true,
+      migrationMarkerWritten: false,
+    })
+    expect(zipBody.warning).toMatch(/migration marker/i)
+    expect(await readDbChaIds(client)).toEqual(['after-zip'])
+    expect(await readKvOrNull(client, 'assets/new-asset.png')).toBe('NEW-ASSET-BYTES')
+    expect(await readFile(path.join(inlaysDir, 'fresh.png'), 'utf-8')).toBe('FRESH-INLAY-BYTES')
+    expect(existsSync(markerPath)).toBe(false)
+    expect((await client.fetch('/api/migrate/save-folder/cleanup/scan', { method: 'POST' })).status).toBe(400)
+
+    // Directory execute also reports 200 committed + warning while marker write fails.
+    const srcDir = path.join(srv.cwd, 'marker-dir')
+    await mkdir(srcDir, { recursive: true })
+    await writeFile(path.join(srcDir, DB_KEY_HEX), dbWithCharacters([{ chaId: 'after-dir', tag: 'AFTER-DIR' }]))
+    const dirRes = await client.fetch('/api/migrate/save-folder/execute', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: srcDir }),
+    })
+    expect(dirRes.status).toBe(200)
+    const dirBody = (await dirRes.json()) as {
+      ok: boolean
+      imported: number
+      committed?: boolean
+      migrationMarkerWritten?: boolean
+      warning?: string
+    }
+    expect(dirBody).toMatchObject({
+      ok: true,
+      imported: 1,
+      committed: true,
+      migrationMarkerWritten: false,
+    })
+    expect(dirBody.warning).toMatch(/migration marker/i)
+    expect(await readDbChaIds(client)).toEqual(['after-dir'])
+    expect(existsSync(markerPath)).toBe(false)
+
+    // Retry once marker path is writable: idempotent 200, marker written, cleanup unblocked.
+    await rm(path.join(srv.cwd, 'fail-migration-marker-write'), { force: true })
+    const retryRes = await client.fetch('/api/migrate/save-folder/execute', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: srcDir }),
+    })
+    expect(retryRes.status).toBe(200)
+    expect(await retryRes.json()).toEqual({ ok: true, imported: 1 })
+    expect(existsSync(markerPath)).toBe(true)
+    expect(await readDbChaIds(client)).toEqual(['after-dir'])
+    expect((await client.fetch('/api/migrate/save-folder/cleanup/scan', { method: 'POST' })).status).toBe(200)
   })
 })
 
