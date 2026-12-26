@@ -56,6 +56,7 @@ import {
     type RequestLogCategory, type RequestLogSource, type RequestLogRoute,
 } from "./requestLog";
 import { createManifestItemsLoader, getCachedFullAssetManifest } from './storage/assetManifestCache';
+import { assetUrl } from './storage/assetUrl';
 import { resolveNamesLocally } from './storage/assetNameLocalResolver';
 import { createAssetNameResolver, createBatchedResolve, type AssetNameHit } from './storage/assetNameResolver'
 import { addLog } from './log'
@@ -284,7 +285,7 @@ export async function getFileSrc(loc: string) {
     // The browser will cache the response using HTTP Cache-Control headers,
     // so repeated renders (sidebar, chat) cost zero network after first load.
     if ((globalThis as any).__NODE__) {
-        return `/api/asset/${Buffer.from(loc, 'utf-8').toString('hex')}`
+        return assetUrl(loc)
     }
     try {
         if (usingSw) {
@@ -2221,6 +2222,11 @@ export function getUncleanables(db: Database, uptype: 'basename' | 'pure' = 'bas
     }
 
     addUncleanable(db.customBackground);
+    if (Array.isArray(db.themePresets)) {
+        for (const preset of db.themePresets) {
+            addUncleanable(preset?.customBackground);
+        }
+    }
     addUncleanable(db.userIcon);
     // Uploaded notification sounds. Preset-id values (e.g. "bell") are not
     // asset paths, so they add a harmless basename that matches no stored asset.

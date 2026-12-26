@@ -2406,10 +2406,17 @@ export interface Message{
     swipeId?: number
 }
 
+export interface MessageContinuationState{
+    generationId: string
+    baseText: string
+    applied?: boolean
+}
+
 export interface MessageGenerationInfo{
     model?: string
     modelId?: string
     generationId?: string
+    continuation?: MessageContinuationState
     inputTokens?: number
     outputTokens?: number
     maxContext?: number

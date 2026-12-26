@@ -25,7 +25,8 @@ const getVips = () => {
     return _vipsPromise
 }
 const { kvGet, kvSet, kvDel, kvList,
-        kvDelPrefix, kvListWithSizes, kvSize, kvGetUpdatedAt, kvCopyValue, clearEntities, checkpointWal,
+        kvDelPrefix, kvListWithSizes, kvSize, kvGetUpdatedAt, kvCopyValue, clearEntities,
+        markSaveMigrationCompleted, checkpointWal,
         gcChunks, beginChunkGc, gcChunkBatch, reclaimableChunkBytes, isDbBlobChunked, snapshotFootprint, db: sqliteDb } = require('./db.cjs');
 const {
     addLogBatch, queryLogs, clearLogs, countLogs,
@@ -361,6 +362,49 @@ function createBackupAndRotate({ force = false } = {}) {
     lastBackupTime = now;
     trimSnapshotsToLimits();
     return backupKey;
+}
+
+// Applies a snapshot's blob + its plugin-storage half to the live database
+// and rebuilds the in-memory state (cache, chat store, etag). Caller holds
+// the storage queue. Returns false when the snapshot no longer exists.
+async function applySnapshotToLiveDb(key) {
+    if (kvSize(key) === null) {
+        return false;
+    }
+    // Blob and plugin rows come back together: the live plugin set is
+    // replaced by exactly the snapshot's (empty for a pre-split snapshot,
+    // whose data the decode below re-splits from the blob).
+    sqliteDb.transaction(() => {
+        kvCopyValue(key, DB_BLOB_KEY);
+        pluginStorage.restoreFrom(snapshotPluginId(key));
+        assetManifestStore.clearAll();
+    })();
+    // A preceding flush may have left one snapshot over the limits while the
+    // restored one was protected.
+    trimSnapshotsToLimits();
+    invalidateDbCache();
+    sessionLock.revokeAll();
+    // Snapshot may pre-date the remote-block migration. Clear the marker so
+    // migrateRemoteBlocksIfNeeded re-evaluates against the restored bytes.
+    kvDel(REMOTE_MIGRATION_MARKER_KEY);
+    // Pre-warm chat store from the just-restored blob so subsequent /api/read
+    // fetches and patch-sync baselines see the new data.
+    try {
+        const raw = kvGet(DB_BLOB_KEY);
+        if (raw) {
+            const dbObj = await decodeDatabaseWithPersistentChatIds(raw, {
+                createBackup: false,
+            });
+            await initChatStoreFromDisk(dbObj);
+            // Migration may have rewritten database.bin — etag must reflect
+            // the post-migration bytes the next /api/read sends.
+            const finalRaw = kvGet(DB_BLOB_KEY);
+            if (finalRaw) dbEtag = computeBufferEtag(Buffer.from(finalRaw));
+        }
+    } catch (e) {
+        logger.warn('[Snapshot restore] post-restore decode failed:', e?.message || e);
+    }
+    return true;
 }
 
 // The flush that took the persist timer, while it is still writing.
@@ -1554,8 +1598,32 @@ if (existsSync(instanceIdPath)) {
 const authCodePath = path.join(process.cwd(), 'save', '__authcode')
 const inlayDir = path.join(savePath, 'inlays')
 const inlayMigrationMarker = path.join(inlayDir, '.migrated_to_fs')
+const { createInlayRestore } = require('./backup-inlay-restore.cjs');
+const inlayRestore = createInlayRestore({ db: sqliteDb, inlayDir, logger });
+// A second filesystem error may have prevented rollback. Don't serve or
+// modify a mixed save while the recovery copy is waiting for a restart.
+app.use('/api', (req, res, next) => {
+    if (inlayRestore.isBlocked()) {
+        return res.status(503).json({ error: 'Inlay recovery is incomplete. Preserve the save folder and restart the server.' });
+    }
+    next();
+});
 const hexRegex = /^[0-9a-fA-F]+$/;
-const BACKUP_IMPORT_MAX_BYTES = Number(process.env.RISU_BACKUP_IMPORT_MAX_BYTES ?? '0');
+const DEFAULT_BACKUP_IMPORT_MAX_BYTES = 512 * 1024 * 1024; // 512 MiB
+const configuredBackupImportMaxBytes = Number(process.env.RISU_BACKUP_IMPORT_MAX_BYTES);
+const BACKUP_IMPORT_MAX_BYTES = Number.isSafeInteger(configuredBackupImportMaxBytes) && configuredBackupImportMaxBytes > 0
+    ? configuredBackupImportMaxBytes
+    : DEFAULT_BACKUP_IMPORT_MAX_BYTES;
+// The streamed .bin policy is deliberately separate from the ZIP expansion
+// limit above: /api/backup/import streams a .bin straight into SQLite and
+// never expands it in memory, so existing large .bin backups must stay
+// restorable even when the ZIP cap is lower. RISU_BACKUP_STREAM_MAX_BYTES
+// overrides the finite default.
+const DEFAULT_BACKUP_STREAM_MAX_BYTES = 4 * 1024 * 1024 * 1024; // 4 GiB
+const configuredBackupStreamMaxBytes = Number(process.env.RISU_BACKUP_STREAM_MAX_BYTES);
+const BACKUP_STREAM_MAX_BYTES = Number.isSafeInteger(configuredBackupStreamMaxBytes) && configuredBackupStreamMaxBytes > 0
+    ? configuredBackupStreamMaxBytes
+    : DEFAULT_BACKUP_STREAM_MAX_BYTES;
 const BACKUP_ENTRY_NAME_MAX_BYTES = 1024;
 // Backup uploads are cut off once the client has sent nothing for this long
 // (upload-stall.cjs).
@@ -1574,6 +1642,42 @@ const BACKUP_NDJSON_HEARTBEAT_MS = Math.max(
 );
 
 let importInProgress = false;
+let backupCommitPending = false;
+// These operations read both SQLite and inlay files across awaits. Holding
+// the storage queue for an entire download would also block ordinary saves.
+let backupSourceUsers = 0;
+let inlayCompressUsers = 0;
+
+function reserveBackupSource(res, { yieldToImport = false } = {}) {
+    if (importInProgress) {
+        res.status(409).json({ error: 'A restore is in progress. Try again after it finishes.' });
+        return false;
+    }
+    backupSourceUsers++;
+    if (yieldToImport) inlayCompressUsers++;
+    return true;
+}
+
+function backupImportConflict({ allowYieldingCompress = false } = {}) {
+    if (importInProgress) return { error: 'Another import is already in progress' };
+    const blockingUsers = allowYieldingCompress
+        ? backupSourceUsers - inlayCompressUsers
+        : backupSourceUsers;
+    if (blockingUsers > 0) return { error: 'Wait for the current backup or inlay operation to finish before restoring.' };
+    const backupInlayDir = path.join(savePath, 'inlays_import_backup');
+    if (existsSync(backupInlayDir)) {
+        return {
+            error: `Previous inlay backup exists at ${backupInlayDir}; recover or remove it before retrying import`,
+            code: 'INLAY_BACKUP_PENDING',
+        };
+    }
+    try {
+        inlayRestore.checkReady();
+    } catch (error) {
+        return { error: error.message };
+    }
+    return null;
+}
 
 // ── Cloudflare Quick Tunnel ─────────────────────────────────────────────────
 const TUNNEL_DISABLED = process.env.RISU_TUNNEL_DISABLED === 'true';
@@ -1825,7 +1929,8 @@ async function resolveInlayFilePath(id) {
         const match = entries.find((entry) => (
             entry.isFile() &&
             entry.name.startsWith(`${id}.`) &&
-            entry.name !== `${id}.meta.json`
+            entry.name !== `${id}.meta.json` &&
+            !entry.name.endsWith('.tmp')
         ));
         return match ? path.join(inlayDir, match.name) : null;
     } catch {
@@ -1848,7 +1953,8 @@ function resolveInlayFilePathSync(id) {
         const match = entries.find((entry) => (
             entry.isFile() &&
             entry.name.startsWith(`${id}.`) &&
-            entry.name !== `${id}.meta.json`
+            entry.name !== `${id}.meta.json` &&
+            !entry.name.endsWith('.tmp')
         ));
         return match ? path.join(inlayDir, match.name) : null;
     } catch {
@@ -1871,6 +1977,11 @@ async function readInlayFile(id) {
     };
 }
 
+let inlayTmpSeq = 0;
+function makeInlayTmpPath(targetPath) {
+    return `${targetPath}.${process.pid}.${Date.now()}.${++inlayTmpSeq}.tmp`;
+}
+
 async function writeInlaySidecar(id, info) {
     await ensureInlayDir();
     const sidecar = {
@@ -1880,7 +1991,15 @@ async function writeInlaySidecar(id, info) {
         height: typeof info?.height === 'number' ? info.height : undefined,
         width: typeof info?.width === 'number' ? info.width : undefined,
     };
-    await fs.writeFile(getInlaySidecarPath(id), JSON.stringify(sidecar));
+    const sidecarPath = getInlaySidecarPath(id);
+    const tmpPath = makeInlayTmpPath(sidecarPath);
+    try {
+        await fs.writeFile(tmpPath, JSON.stringify(sidecar));
+        await fs.rename(tmpPath, sidecarPath);
+    } catch (err) {
+        await fs.rm(tmpPath, { force: true }).catch(() => {});
+        throw err;
+    }
 }
 
 function writeInlaySidecarSync(id, info) {
@@ -1892,29 +2011,66 @@ function writeInlaySidecarSync(id, info) {
         height: typeof info?.height === 'number' ? info.height : undefined,
         width: typeof info?.width === 'number' ? info.width : undefined,
     };
-    writeFileSync(getInlaySidecarPath(id), JSON.stringify(sidecar));
+    const sidecarPath = getInlaySidecarPath(id);
+    const tmpPath = makeInlayTmpPath(sidecarPath);
+    try {
+        writeFileSync(tmpPath, JSON.stringify(sidecar));
+        require('fs').renameSync(tmpPath, sidecarPath);
+    } catch (err) {
+        try { unlinkSync(tmpPath); } catch {}
+        throw err;
+    }
 }
 
 async function writeInlayFile(id, ext, buffer, info = null) {
     await ensureInlayDir();
-    await deleteInlayRawFile(id);
+    const oldPath = await resolveInlayFilePath(id);
+    const oldStat = oldPath ? await fs.stat(oldPath).catch(() => null) : null;
     const normalizedExt = normalizeInlayExt(ext);
-    await fs.writeFile(getInlayFilePath(id, normalizedExt), Buffer.from(buffer));
+    const dest = getInlayFilePath(id, normalizedExt);
+    const tmpPath = makeInlayTmpPath(dest);
+    try {
+        await fs.writeFile(tmpPath, Buffer.from(buffer));
+        await fs.rename(tmpPath, dest);
+    } catch (err) {
+        await fs.rm(tmpPath, { force: true }).catch(() => {});
+        throw err;
+    }
     await writeInlaySidecar(id, {
         ...(info || {}),
         ext: normalizedExt,
     });
+    if (oldStat) await fs.unlink(getInlayThumbPath(id, inlaySourceVersion(oldStat))).catch(() => {});
+    if (oldPath && oldPath !== dest) await fs.unlink(oldPath).catch(() => {});
 }
 
 function writeInlayFileSync(id, ext, buffer, info = null) {
     ensureInlayDirSync();
-    deleteInlayRawFileSync(id);
+    const oldPath = resolveInlayFilePathSync(id);
+    let oldStat = null;
+    if (oldPath) {
+        try { oldStat = statSync(oldPath); } catch {}
+    }
     const normalizedExt = normalizeInlayExt(ext);
-    writeFileSync(getInlayFilePath(id, normalizedExt), Buffer.from(buffer));
+    const dest = getInlayFilePath(id, normalizedExt);
+    const tmpPath = makeInlayTmpPath(dest);
+    try {
+        writeFileSync(tmpPath, Buffer.from(buffer));
+        require('fs').renameSync(tmpPath, dest);
+    } catch (err) {
+        try { unlinkSync(tmpPath); } catch {}
+        throw err;
+    }
     writeInlaySidecarSync(id, {
         ...(info || {}),
         ext: normalizedExt,
     });
+    if (oldStat) {
+        try { unlinkSync(getInlayThumbPath(id, inlaySourceVersion(oldStat))); } catch {}
+    }
+    if (oldPath && oldPath !== dest) {
+        try { unlinkSync(oldPath); } catch {}
+    }
 }
 
 async function deleteInlayRawFile(id) {
@@ -1961,7 +2117,8 @@ async function listInlayFiles() {
         .filter((entry) => (
             entry.isFile() &&
             entry.name !== '.migrated_to_fs' &&
-            !entry.name.endsWith('.meta.json')
+            !entry.name.endsWith('.meta.json') &&
+            !entry.name.endsWith('.tmp')
         ))
         .map((entry) => {
             const ext = normalizeInlayExt(path.extname(entry.name).slice(1));
@@ -1971,8 +2128,7 @@ async function listInlayFiles() {
         .filter((entry) => isSafeInlayId(entry.id));
 }
 
-async function readInlayLegacyInfo(id) {
-    const value = kvGet(`inlay_info/${id}`);
+function parseInlayLegacyInfo(id, value) {
     if (!value) return null;
     try {
         const parsed = JSON.parse(value.toString('utf-8'));
@@ -1986,6 +2142,10 @@ async function readInlayLegacyInfo(id) {
     } catch {
         return null;
     }
+}
+
+async function readInlayLegacyInfo(id) {
+    return parseInlayLegacyInfo(id, kvGet(`inlay_info/${id}`));
 }
 
 async function readInlayInfoPayload(id) {
@@ -2016,6 +2176,94 @@ async function readInlayAssetPayload(id) {
     }));
 }
 
+// Parses one `inlay/<id>` kv value into its file record. Shared by the boot
+// migration and the save-folder import staging so both write identical bytes.
+function parseInlayKvRecord(value) {
+    const parsed = JSON.parse(value.toString('utf-8'));
+    const type = typeof parsed?.type === 'string' ? parsed.type : 'image';
+    const ext = normalizeInlayExt(parsed?.ext);
+    const buffer = type === 'signature'
+        ? Buffer.from(typeof parsed?.data === 'string' ? parsed.data : '', 'utf-8')
+        : decodeDataUri(parsed?.data).buffer;
+    return { type, ext, buffer, parsed };
+}
+
+// Writes incoming inlays directly from the import source into `stagingDir`
+// (file + sidecar) WITHOUT touching SQLite or the live inlay directory, then
+// validates every staged file. Returns the Set of staged inlay IDs so the
+// subsequent SQLite commit transaction drops only the rows that were staged.
+async function stageInlaysForImport(stagingDir, inlaySource = []) {
+    const resolvedStaging = path.resolve(stagingDir) + path.sep;
+    const staged = [];
+    const stagedIds = new Set();
+    for (const entry of inlaySource) {
+        const id = entry.id;
+        if (!isSafeInlayId(id)) continue;
+        const value = entry.getValue();
+        if (!value) continue;
+        const { type, ext, buffer, parsed } = parseInlayKvRecord(value);
+        const legacyValue = entry.getLegacyInfo ? entry.getLegacyInfo() : null;
+        const legacy = parseInlayLegacyInfo(id, legacyValue);
+        const info = legacy || {
+            ext,
+            name: typeof parsed?.name === 'string' ? parsed.name : id,
+            type,
+            height: parsed?.height,
+            width: parsed?.width,
+        };
+        const filePath = path.join(stagingDir, `${id}.${ext}`);
+        if (!path.resolve(filePath).startsWith(resolvedStaging)) {
+            throw new Error(`Path escapes inlay staging directory: ${filePath}`);
+        }
+        await fs.writeFile(filePath, buffer);
+        await fs.writeFile(path.join(stagingDir, `${id}.meta.json`), JSON.stringify({
+            ext: info.ext,
+            name: info.name,
+            type: info.type,
+            height: info.height,
+            width: info.width,
+        }));
+        staged.push({ filePath, bytes: buffer.length });
+        stagedIds.add(id);
+    }
+    // Validate before the swap: every staged file exists with its exact bytes.
+    for (const entry of staged) {
+        const stat = await fs.stat(entry.filePath);
+        if (!stat.isFile() || stat.size !== entry.bytes) {
+            throw new Error(`Staged inlay failed validation: ${entry.filePath}`);
+        }
+    }
+    return stagedIds;
+}
+
+function isStagedInlayKey(key, stagedIds) {
+    if (!stagedIds || stagedIds.size === 0) return false;
+    if (key.startsWith('inlay/')) return stagedIds.has(key.slice('inlay/'.length));
+    if (key.startsWith('inlay_thumb/')) return stagedIds.has(key.slice('inlay_thumb/'.length));
+    if (key.startsWith('inlay_info/')) return stagedIds.has(key.slice('inlay_info/'.length));
+    return false;
+}
+
+function readFileIfPresent(fullPath) {
+    try {
+        const stat = require('fs').statSync(fullPath);
+        if (!stat.isFile()) return null;
+        return readFileSync(fullPath);
+    } catch {
+        return null;
+    }
+}
+
+function assertNoPendingInlayBackup(backupInlayDir) {
+    if (existsSync(backupInlayDir)) {
+        throw backupImportError(
+            `Previous inlay backup exists at ${backupInlayDir}; recover or remove it before retrying import`,
+            'INLAY_BACKUP_PENDING',
+            409
+        );
+    }
+}
+
 async function migrateInlaysToFilesystem() {
     await ensureInlayDir();
     if (existsSync(inlayMigrationMarker)) return;
@@ -2034,15 +2282,7 @@ async function migrateInlaysToFilesystem() {
         const value = kvGet(key);
         if (!value) continue;
         try {
-            const parsed = JSON.parse(value.toString('utf-8'));
-            const type = typeof parsed?.type === 'string' ? parsed.type : 'image';
-            const ext = normalizeInlayExt(parsed?.ext);
-            let buffer;
-            if (type === 'signature') {
-                buffer = Buffer.from(typeof parsed?.data === 'string' ? parsed.data : '', 'utf-8');
-            } else {
-                buffer = decodeDataUri(parsed?.data).buffer;
-            }
+            const { type, ext, buffer, parsed } = parseInlayKvRecord(value);
             const info = (await readInlayLegacyInfo(id)) || {
                 ext,
                 name: typeof parsed?.name === 'string' ? parsed.name : id,
@@ -2176,6 +2416,9 @@ const { createSessionLock } = require('./session-lock.cjs');
 // The holder is stored so a restart keeps it (session-lock.cjs). A config/
 // key: backups neither export nor replace it.
 const SESSION_LOCK_KEY = 'config/session-lock';
+// The same asset id can refer to different bytes after a full restore.
+// Rotate with the DB commit, never just because a page or server restarted.
+const BACKUP_ASSET_VERSION_KEY = 'config/backup-asset-version';
 function readStoredSessionHolder() {
     try {
         const raw = kvGet(SESSION_LOCK_KEY);
@@ -2215,6 +2458,12 @@ async function whenSessionWritesIdle(onIdle) {
 }
 
 function checkActiveSession(req, res, { allowDuringAccountImport = false, changesData = true, replacesData = false } = {}) {
+    // A write admitted behind a queued restore would run after revokeAll(),
+    // with the old page's permission. Only close that gap at the final swap.
+    if (changesData && backupCommitPending) {
+        res.status(503).json({ error: 'Finishing a backup restore. Retry shortly.' });
+        return false;
+    }
     // A started RisuAI account import will replace all data: nothing may
     // write until it ends. Its own routes work from any open import screen.
     if (risuAccountImport.isBlocking()) {
@@ -2233,9 +2482,7 @@ function checkActiveSession(req, res, { allowDuringAccountImport = false, change
     }
     if (result.ok) {
         // Under way until the route answers, which it does once its write is
-        // applied (session-lock.cjs writeStarted). That answer comes with
-        // 'prefinish' even when the client has gone; 'close' fires as soon as
-        // the connection drops, while the route goes on writing. Routes that
+        // applied (session-lock.cjs writeStarted). Routes that
         // leave the data as it was (a backup copy, compacting the database)
         // can run for minutes and a page booting meanwhile reads the same
         // data, so they are not counted.
@@ -2252,7 +2499,14 @@ function checkActiveSession(req, res, { allowDuringAccountImport = false, change
             else sessionLock.writeEnded()
             state = 'ended'
         }
-        res.once('prefinish', end)
+        // Count until the route ends its response. A disconnected socket
+        // can emit 'close' before the write lands, but compression waiting
+        // for drain on that same socket may never emit 'prefinish'.
+        const endResponse = res.end
+        res.end = function (...args) {
+            try { return endResponse.apply(this, args) }
+            finally { end() }
+        }
         // A route that fails after its answer started never answers in full;
         // the error middleware ends it then.
         res.locals.endSessionWrite = end
@@ -3029,9 +3283,13 @@ function parseBackupChunk(buffer, onEntry) {
 
 // ─── Backup import guards ───────────────────────────────────────────────────
 
-function backupImportError(message, code) {
+function backupImportError(message, code, status) {
     const error = new Error(message);
     error.code = code;
+    if (typeof status === 'number') {
+        error.status = status;
+        error.statusCode = status;
+    }
     return error;
 }
 
@@ -3063,17 +3321,29 @@ async function assertBackupDatabaseDecodable(raw) {
 }
 
 // ─── Shared backup import logic ─────────────────────────────────────────────
-// Accepts any async iterable of Buffer chunks (HTTP request body, file stream, etc.)
-async function importBackupFromSource(dataSource, options) {
+const BACKUP_STAGING_TABLE = 'backup_import_kv_staging';
+function dropBackupStagingTable() {
     try {
-        return await importBackupFromSourceUnguarded(dataSource, options);
-    } finally {
-        // However the import ended, the pre-import snapshot rotates normally again.
-        preImportSnapshotKey = null;
+        sqliteDb.exec(`DROP TABLE IF EXISTS ${BACKUP_STAGING_TABLE}`);
+    } catch (cleanupError) {
+        logger.warn('[Backup Import] Could not drop staging table:', cleanupError);
     }
 }
 
-async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, totalBytes = 0, onProgress = null } = {}) {
+// Accepts any async iterable of Buffer chunks (HTTP request body, file stream, etc.)
+async function importBackupFromSource(dataSource, options) {
+    assertNoPendingInlayBackup(path.join(savePath, 'inlays_import_backup'));
+    const restore = await inlayRestore.begin();
+    try {
+        return await importBackupFromSourceUnguarded(dataSource, restore, options);
+    } finally {
+        // However the import ended, the pre-import snapshot rotates normally again.
+        preImportSnapshotKey = null;
+        await restore.cleanup();
+    }
+}
+
+async function importBackupFromSourceUnguarded(dataSource, restore, { maxBytes = 0, totalBytes = 0, onProgress = null } = {}) {
     const BATCH_SIZE = 5000;
     // Defer Buffer.concat until enough bytes for the next entry are buffered.
     // Concatenating on every chunk arrival is O(n²) when a single entry (e.g.
@@ -3111,11 +3381,7 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
     const REPLACED_PREFIXES = ['assets/', 'inlay/', 'inlay_thumb/', 'inlay_meta/', 'inlay_info/', 'coldstorage/', 'drafts/', 'remotes/'];
     const importedKeys = new Set();
 
-    const stagingDir = path.join(savePath, 'inlays_import_staging');
-    const backupInlayDir = path.join(savePath, 'inlays_import_backup');
-    await fs.rm(stagingDir, { recursive: true, force: true });
-    await fs.rm(backupInlayDir, { recursive: true, force: true });
-    await fs.mkdir(stagingDir, { recursive: true });
+    const stagingDir = restore.staging;
 
     // Entry ids become file names here. Ids are validated before use, and
     // this check keeps a crafted name from writing outside the staging dir
@@ -3171,35 +3437,23 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
     // dedicated staging table so memory stays bounded while live `kv` remains
     // untouched until database.risudat is received and validated.
     const BATCH_BYTES_LIMIT = 16 * 1024 * 1024;
-    const STAGING_TABLE = 'backup_import_kv_staging';
     let stagingTableUsed = false;
     let insertStagingStmt = null;
-    const dropStagingTable = () => {
-        insertStagingStmt = null;
-        try {
-            sqliteDb.exec(`DROP TABLE IF EXISTS ${STAGING_TABLE}`);
-        } catch (cleanupError) {
-            logger.warn(`[Backup Import] Could not drop staging table ${STAGING_TABLE}:`, cleanupError);
-        }
-        stagingTableUsed = false;
-    };
     const ensureStagingTable = () => {
         if (stagingTableUsed) return;
         sqliteDb.exec(`
-            DROP TABLE IF EXISTS ${STAGING_TABLE};
-            CREATE TABLE ${STAGING_TABLE} (
+            DROP TABLE IF EXISTS ${BACKUP_STAGING_TABLE};
+            CREATE TABLE ${BACKUP_STAGING_TABLE} (
                 key        TEXT    PRIMARY KEY,
                 value      BLOB    NOT NULL,
                 updated_at INTEGER NOT NULL
             )
         `);
         insertStagingStmt = sqliteDb.prepare(
-            `INSERT OR REPLACE INTO ${STAGING_TABLE} (key, value, updated_at) VALUES (?, ?, ?)`
+            `INSERT OR REPLACE INTO ${BACKUP_STAGING_TABLE} (key, value, updated_at) VALUES (?, ?, ?)`
         );
         stagingTableUsed = true;
     };
-    // Clear any leftover staging table from a previously interrupted import.
-    dropStagingTable();
 
     let pendingKvBatch = [];
     let pendingKvBatchBytes = 0;
@@ -3400,17 +3654,22 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
                 writeStagingSidecarSync(id, info);
             }
         }
-        await queueStorageOperation(async () => {
-            sqliteDb.transaction(() => {
+        const stamp = await restore.prepare();
+        backupCommitPending = true;
+        await queueStorageOperation(() => {
+            assertNoPendingInlayBackup(path.join(savePath, 'inlays_import_backup'));
+            restore.commit(stamp, () => {
                 // Apply earlier staged batches first so later entries in the
                 // tail batch win on duplicate normalized storage keys.
                 if (stagingTableUsed) {
                     sqliteDb.exec(
-                        `INSERT OR REPLACE INTO kv (key, value, updated_at) SELECT key, value, updated_at FROM ${STAGING_TABLE}`
+                        `INSERT OR REPLACE INTO kv (key, value, updated_at) SELECT key, value, updated_at FROM ${BACKUP_STAGING_TABLE}`
                     );
                 }
                 applyPendingKvBatch();
                 kvSet('database/database.bin', pendingDatabase);
+                kvSet(BACKUP_ASSET_VERSION_KEY, nodeCrypto.randomBytes(16));
+                markSaveMigrationCompleted(stamp);
                 // Backup = full replace, same as assets/. The .bin carries plugin
                 // storage inside database.risudat (export reassembles it there, never
                 // as kv entries), so decodeDatabaseWithPersistentChatIds below
@@ -3426,40 +3685,16 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
                     }
                 }
                 kvDel(REMOTE_MIGRATION_MARKER_KEY);
-                clearEntities();
                 assetManifestStore.clearAll();
-            })();
-            if (stagingTableUsed) {
-                dropStagingTable();
-            }
+                clearEntities();
+            });
             // The new database is committed: drop what describes the old one now.
             invalidateDbCache();
             sessionLock.revokeAll();
         });
-    } catch (error) {
-        if (stagingTableUsed) {
-            dropStagingTable();
-        }
-        await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
-        await fs.rm(backupInlayDir, { recursive: true, force: true }).catch(() => {});
-        throw error;
-    }
-
-    await ensureInlayDir();
-    try {
-        if (existsSync(inlayDir)) {
-            await fs.rename(inlayDir, backupInlayDir);
-        }
-        await fs.rename(stagingDir, inlayDir);
-        await fs.writeFile(inlayMigrationMarker, new Date().toISOString(), 'utf-8');
-        await fs.rm(backupInlayDir, { recursive: true, force: true }).catch(() => {});
-    } catch (swapError) {
-        if (existsSync(backupInlayDir)) {
-            await fs.rm(inlayDir, { recursive: true, force: true }).catch(() => {});
-            await fs.rename(backupInlayDir, inlayDir).catch(() => {});
-        }
-        await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
-        throw swapError;
+    } finally {
+        backupCommitPending = false;
+        if (stagingTableUsed) dropBackupStagingTable();
     }
 
     // Trigger cold storage migration now so import result includes failure count.
@@ -4289,6 +4524,8 @@ app.post('/api/session', async (req, res, next) => {
         }
         saveSessions()
         const maxAge = 7 * 24 * 60 * 60 // seconds
+        const assetVersion = kvGet(BACKUP_ASSET_VERSION_KEY)
+        if (assetVersion?.length === 16) res.setHeader('X-Asset-Version', assetVersion.toString('hex'))
         res.setHeader('Set-Cookie', `risu-session=${token}; HttpOnly; SameSite=Strict; Max-Age=${maxAge}; Path=/`)
         res.json({ ok: true })
     } catch (error) {
@@ -4711,16 +4948,22 @@ app.get('/api/remove', async (req, res, next) => {
         if (key.startsWith('assets/') || key.startsWith('remotes/')) {
             return res.status(409).send({ error: 'asset removal must go through server-side cleanup' });
         }
-        if (key.startsWith('inlay/')) {
-            const id = key.slice('inlay/'.length)
-            await deleteInlayFile(id)
-            kvDel(key);
-            kvDel(`inlay_thumb/${id}`);
-            kvDel(`inlay_info/${id}`);
-            return res.send({ success: true });
-        }
-        if (key.startsWith('inlay_info/')) {
-            await fs.unlink(getInlaySidecarPath(key.slice('inlay_info/'.length))).catch(() => {});
+        if (key.startsWith('inlay/') || key.startsWith('inlay_info/')) {
+            if (!reserveBackupSource(res)) return;
+            try {
+                if (key.startsWith('inlay/')) {
+                    const id = key.slice('inlay/'.length);
+                    await deleteInlayFile(id);
+                    kvDel(`inlay_thumb/${id}`);
+                    kvDel(`inlay_info/${id}`);
+                } else {
+                    await fs.unlink(getInlaySidecarPath(key.slice('inlay_info/'.length))).catch(() => {});
+                }
+                kvDel(key);
+                return res.send({ success: true });
+            } finally {
+                backupSourceUsers--;
+            }
         }
         // A DB snapshot owns a plugin-storage map row + blobs; a raw kvDel
         // would orphan them (never GC'd, never counted).
@@ -5801,6 +6044,7 @@ app.get('/api/backup/export/settings-estimate', async (req, res, next) => {
 
 app.get('/api/backup/export', async (req, res, next) => {
     if(!await checkBackupDownloadAuth(req, res)){ return; }
+    if (!reserveBackupSource(res)) return;
     try {
         // ?target=upstream excludes NodeOnly-only inlay namespaces (inlay/,
         // inlay_sidecar/, inlay_meta/). Their entry names contain a slash,
@@ -5904,6 +6148,9 @@ app.get('/api/backup/export', async (req, res, next) => {
         // backup months later.
         const filenameBase = settingsOnly ? 'risu-settings' : 'risu-backup';
         const filenameSuffix = settingsOnly ? '' : target === 'upstream' ? '-upstream' : '';
+        // The client can disconnect while we scan. Its close event has
+        // already fired, so waiting for drain would block restores forever.
+        if (res.destroyed) return;
         res.setHeader('content-type', 'application/octet-stream');
         res.setHeader('content-disposition', `attachment; filename="${filenameBase}-${Date.now()}${filenameSuffix}.bin"`);
         res.setHeader('content-length', totalBytes);
@@ -5954,6 +6201,8 @@ app.get('/api/backup/export', async (req, res, next) => {
         if (!closed) res.end();
     } catch (error) {
         next(error);
+    } finally {
+        backupSourceUsers--;
     }
 });
 
@@ -5962,14 +6211,14 @@ app.post('/api/backup/import/prepare', async (req, res, next) => {
     if (!await checkAuth(req, res)) { return; }
     if (!checkActiveSession(req, res)) return;
     try {
-        if (importInProgress) {
-            res.status(409).json({ error: 'Another import is already in progress' });
-            return;
-        }
+        const conflict = backupImportConflict();
+        if (conflict) return res.status(409).json(conflict);
 
         const size = Number(req.body?.size ?? 0);
-        if (BACKUP_IMPORT_MAX_BYTES > 0 && size > BACKUP_IMPORT_MAX_BYTES) {
-            res.status(413).json({ error: `Backup exceeds max allowed size (${BACKUP_IMPORT_MAX_BYTES} bytes)` });
+        // Preflight for the streamed .bin policy only — the ZIP expansion
+        // limit (BACKUP_IMPORT_MAX_BYTES) applies to save-folder uploads.
+        if (BACKUP_STREAM_MAX_BYTES > 0 && size > BACKUP_STREAM_MAX_BYTES) {
+            res.status(413).json({ error: `Backup exceeds max allowed size (${BACKUP_STREAM_MAX_BYTES} bytes)` });
             return;
         }
 
@@ -5995,9 +6244,15 @@ app.post('/api/backup/import', async (req, res, next) => {
     if(!await checkAuth(req, res)){ return; }
     if (!checkActiveSession(req, res, { replacesData: true })) return;
 
-    if (importInProgress) {
-        res.status(409).json({ error: 'Another import is already in progress' });
-        return;
+    const conflict = backupImportConflict();
+    if (conflict) {
+        if (String(req.headers['accept'] ?? '').includes('application/x-ndjson') && conflict.code === 'INLAY_BACKUP_PENDING') {
+            res.status(409);
+            res.setHeader('content-type', 'application/x-ndjson');
+            res.end(JSON.stringify({ type: 'error', message: conflict.error, error: conflict.error, code: conflict.code }) + '\n');
+            return;
+        }
+        return res.status(409).json(conflict);
     }
     importInProgress = true;
 
@@ -6027,8 +6282,8 @@ app.post('/api/backup/import', async (req, res, next) => {
         }
 
         const contentLength = Number(req.headers['content-length'] ?? '0');
-        if (BACKUP_IMPORT_MAX_BYTES > 0 && Number.isFinite(contentLength) && contentLength > BACKUP_IMPORT_MAX_BYTES) {
-            res.status(413).json({ error: `Backup exceeds max allowed size (${BACKUP_IMPORT_MAX_BYTES} bytes)` });
+        if (BACKUP_STREAM_MAX_BYTES > 0 && Number.isFinite(contentLength) && contentLength > BACKUP_STREAM_MAX_BYTES) {
+            res.status(413).json({ error: `Backup exceeds max allowed size (${BACKUP_STREAM_MAX_BYTES} bytes)` });
             return;
         }
 
@@ -6048,7 +6303,7 @@ app.post('/api/backup/import', async (req, res, next) => {
             let lastProgressWrite = 0;
             const totalBytes = Number.isFinite(contentLength) ? contentLength : 0;
             const result = await importBackupFromSource(req, {
-                maxBytes: BACKUP_IMPORT_MAX_BYTES,
+                maxBytes: BACKUP_STREAM_MAX_BYTES,
                 totalBytes,
                 onProgress: (received, total) => {
                     stall.received();
@@ -6067,7 +6322,7 @@ app.post('/api/backup/import', async (req, res, next) => {
             }) + '\n');
             res.end();
         } else {
-            const result = await importBackupFromSource(req, { maxBytes: BACKUP_IMPORT_MAX_BYTES, onProgress: stall.received });
+            const result = await importBackupFromSource(req, { maxBytes: BACKUP_STREAM_MAX_BYTES, onProgress: stall.received });
             res.json({
                 ok: true,
                 assetsRestored: result.assetsRestored,
@@ -6115,9 +6370,8 @@ const risuAccountImport = createRisuAccountImport({
 });
 
 async function applyRisuAccountEntries(entries, { totalBytes, onProgress }) {
-    if (importInProgress) {
-        throw new AccountImportError('Another import is already in progress', 'ACCOUNT_IMPORT_BUSY', 409);
-    }
+    const conflict = backupImportConflict();
+    if (conflict) throw new AccountImportError(conflict.error, conflict.code || 'ACCOUNT_IMPORT_BUSY', 409);
     importInProgress = true;
     try {
         // Writes accepted before the import started may still wait in the
@@ -6132,8 +6386,7 @@ async function applyRisuAccountEntries(entries, { totalBytes, onProgress }) {
             return await importBackupFromSource(entries, { totalBytes, onProgress });
         } finally {
             // Every page loaded before the swap holds the old data in memory.
-            // Also after a failure, which may come after the new data was
-            // committed (inlay folder swap).
+            // Keep the account import lock semantics on failure as well.
             sessionLock.revokeAll();
         }
     } finally {
@@ -6217,6 +6470,7 @@ app.post('/api/risu-account/apply', async (req, res, next) => {
 app.post('/api/backup/server/save', async (req, res, next) => {
     if (!await checkAuth(req, res)) { return; }
     if (!checkActiveSession(req, res, { changesData: false })) return;
+    if (!reserveBackupSource(res)) return;
     try {
         await queueStorageOperation(() => flushPendingDb());
 
@@ -6266,6 +6520,7 @@ app.post('/api/backup/server/save', async (req, res, next) => {
         const totalBytes = namespacedEntries.reduce((sum, e) => sum + e.size, 0);
 
         // Stream progress as NDJSON
+        if (res.destroyed) return;
         res.setHeader('content-type', 'application/x-ndjson');
         res.flushHeaders();
 
@@ -6355,9 +6610,11 @@ app.post('/api/backup/server/save', async (req, res, next) => {
         if (!res.headersSent) {
             next(error);
         } else {
-            res.write(JSON.stringify({ type: 'error', message: error.message }) + '\n');
+            res.write(JSON.stringify({ type: 'error', message: error.message, code: error?.code }) + '\n');
             res.end();
         }
+    } finally {
+        backupSourceUsers--;
     }
 });
 
@@ -6395,10 +6652,8 @@ app.post('/api/backup/server/restore', async (req, res, next) => {
     if (!await checkAuth(req, res)) { return; }
     if (!checkActiveSession(req, res, { replacesData: true })) return;
 
-    if (importInProgress) {
-        res.status(409).json({ error: 'Another import is already in progress' });
-        return;
-    }
+    const conflict = backupImportConflict();
+    if (conflict) return res.status(409).json(conflict);
     importInProgress = true;
 
     try {
@@ -6431,8 +6686,12 @@ app.post('/api/backup/server/restore', async (req, res, next) => {
 
         let lastProgressWrite = 0;
         const { createReadStream } = require('fs');
-        const stream = createReadStream(filePath, { highWaterMark: 256 * 1024 });
-        const result = await importBackupFromSource(stream, {
+        // Open only after staging is ready. A failed preflight must not
+        // leave an unconsumed file stream (or an unhandled open error).
+        async function* backupFile() {
+            yield* createReadStream(filePath, { highWaterMark: 256 * 1024 });
+        }
+        const result = await importBackupFromSource(backupFile(), {
             totalBytes: fileStat.size,
             onProgress: (received, total) => {
                 const now = Date.now();
@@ -6453,7 +6712,7 @@ app.post('/api/backup/server/restore', async (req, res, next) => {
         if (!res.headersSent) {
             next(error);
         } else {
-            res.write(JSON.stringify({ type: 'error', message: error.message }) + '\n');
+            res.write(JSON.stringify({ type: 'error', message: error.message, code: error?.code }) + '\n');
             res.end();
         }
     } finally {
@@ -6874,14 +7133,17 @@ function scanHexFilesInDir(dirPath) {
     } catch {
         return { hexFiles: [], count: 0, totalSize: 0, hasDatabase: false };
     }
-    const hexFiles = files.filter(f => hexRegex.test(f));
+    const hexFiles = [];
     let totalSize = 0;
     let hasDatabase = false;
-    for (const f of hexFiles) {
+    for (const f of files) {
+        if (!hexRegex.test(f)) continue;
         try {
             const stat = require('fs').statSync(path.join(dirPath, f));
+            if (!stat.isFile()) continue;
+            hexFiles.push(f);
             totalSize += stat.size;
-        } catch { /* skip unreadable files */ }
+        } catch { continue; /* skip unreadable files */ }
         try {
             if (Buffer.from(f, 'hex').toString('utf-8') === 'database/database.bin') hasDatabase = true;
         } catch { /* invalid hex */ }
@@ -6923,6 +7185,111 @@ function clearExistingData() {
     // to re-evaluate against the new contents on the next ensureChatStore.
     kvDel(REMOTE_MIGRATION_MARKER_KEY);
     clearEntities();
+    assetManifestStore.clearAll();
+}
+
+async function replaceWithHexImport(dbValue, writeRows, inlaySource = []) {
+    await assertBackupDatabaseDecodable(dbValue);
+    if (backupSourceUsers > 0) {
+        throw backupImportError(
+            'Wait for the current backup or inlay operation to finish before restoring.',
+            'BACKUP_OPERATION_ACTIVE',
+            409
+        );
+    }
+    assertNoPendingInlayBackup(path.join(savePath, 'inlays_import_backup'));
+    const restore = await inlayRestore.begin();
+    let imported = 0;
+    try {
+        await queueStorageOperation(async () => {
+            await flushPendingDb();
+            preImportSnapshotKey = createBackupAndRotate({ force: true }) ?? null;
+        });
+
+        const stagedIds = await stageInlaysForImport(restore.staging, inlaySource);
+        // Fence new writes before writing the install marker and queuing the
+        // final replacement so an old tab cannot queue behind revokeAll() and
+        // overwrite imported inlays.
+        backupCommitPending = true;
+        const stamp = await restore.prepare();
+        await queueStorageOperation(() => {
+            assertNoPendingInlayBackup(path.join(savePath, 'inlays_import_backup'));
+            restore.commit(stamp, () => {
+                const insert = sqliteDb.prepare(
+                    `INSERT OR REPLACE INTO kv (key, value, updated_at) VALUES (?, ?, ?)`
+                );
+                const now = Date.now();
+                clearExistingData();
+                imported = writeRows(insert, now, stagedIds);
+                kvSet(BACKUP_ASSET_VERSION_KEY, nodeCrypto.randomBytes(16));
+                markSaveMigrationCompleted(stamp);
+            });
+            invalidateDbCache();
+            sessionLock.revokeAll();
+        });
+    } finally {
+        backupCommitPending = false;
+        preImportSnapshotKey = null;
+        await restore.cleanup();
+    }
+
+    let migrationMarkerWritten = true;
+    let warning = null;
+    try {
+        writeFileSync(migrationMarkerPath, new Date().toISOString(), 'utf-8');
+    } catch (markerError) {
+        migrationMarkerWritten = false;
+        warning = `Import committed, but failed to write migration marker at ${migrationMarkerPath}: ${markerError?.message || markerError}`;
+        logger.warn(`[Import] ${warning}`);
+    }
+    return warning
+        ? { imported, committed: true, migrationMarkerWritten, warning }
+        : { imported, committed: true, migrationMarkerWritten };
+}
+
+async function importHexEntries(entries) {
+    const filtered = entries.filter((e) => !e.key.startsWith('config/'));
+    if (filtered.length === 0) return { imported: 0 };
+    // Two ZIP subdirectories can decode to the same normalized key (e.g. hex
+    // file names differing only in case). Reject duplicates BEFORE any write:
+    // the bytes validated for the database must be the exact bytes installed,
+    // or a later corrupt entry silently overwrites the validated database.
+    const seenKeys = new Set();
+    for (const entry of filtered) {
+        if (seenKeys.has(entry.key)) {
+            throw new Error(`Duplicate normalized key in save folder: ${entry.key}`);
+        }
+        seenKeys.add(entry.key);
+    }
+    const dbEntry = filtered.find((e) => e.key === DB_BLOB_KEY);
+    if (!dbEntry) throw new Error('Data does not contain database/database.bin');
+
+    const inlayInfoById = new Map();
+    const inlaySource = [];
+    for (const entry of filtered) {
+        if (entry.key.startsWith('inlay_info/')) {
+            inlayInfoById.set(entry.key.slice('inlay_info/'.length), entry.value);
+        }
+    }
+    for (const entry of filtered) {
+        if (entry.key.startsWith('inlay/')) {
+            const id = entry.key.slice('inlay/'.length);
+            inlaySource.push({
+                id,
+                getValue: () => entry.value,
+                getLegacyInfo: () => inlayInfoById.get(id) ?? null,
+            });
+        }
+    }
+
+    return replaceWithHexImport(dbEntry.value, (insert, now, stagedIds) => {
+        for (const { key, value } of filtered) {
+            if (isStagedInlayKey(key, stagedIds)) continue;
+            if (key === DB_BLOB_KEY) { kvSet(key, value); continue; }
+            insert.run(key, value, now);
+        }
+        return filtered.length;
+    }, inlaySource);
 }
 
 async function importHexFilesFromDir(dirPath) {
@@ -6930,59 +7297,58 @@ async function importHexFilesFromDir(dirPath) {
     if (hexFiles.length === 0) return { imported: 0 };
     if (!hasDatabase) throw new Error('Save folder does not contain database/database.bin');
 
-    await flushPendingDb();
-    createBackupAndRotate();
-    invalidateDbCache();
+    const dbHexFile = hexFiles.find((f) => Buffer.from(f, 'hex').toString('utf-8') === DB_BLOB_KEY);
+    if (!dbHexFile) throw new Error('Save folder does not contain database/database.bin');
+    // Same duplicate-key guard as importHexEntries: two hex file names can
+    // decode to one normalized key; the last writer would otherwise install
+    // unvalidated bytes over the validated database.
+    const seenKeys = new Set();
+    const inlayInfoPathById = new Map();
+    const inlaySource = [];
+    for (const hexFile of hexFiles) {
+        let key;
+        try { key = Buffer.from(hexFile, 'hex').toString('utf-8'); } catch { continue; }
+        if (key.startsWith('config/')) continue;
+        if (seenKeys.has(key)) {
+            throw new Error(`Duplicate normalized key in save folder: ${key}`);
+        }
+        seenKeys.add(key);
+        if (key.startsWith('inlay_info/')) {
+            inlayInfoPathById.set(key.slice('inlay_info/'.length), path.join(dirPath, hexFile));
+        } else if (key.startsWith('inlay/')) {
+            const id = key.slice('inlay/'.length);
+            const fullPath = path.join(dirPath, hexFile);
+            inlaySource.push({
+                id,
+                getValue: () => readFileIfPresent(fullPath),
+                getLegacyInfo: () => {
+                    const infoPath = inlayInfoPathById.get(id);
+                    return infoPath ? readFileIfPresent(infoPath) : null;
+                },
+            });
+        }
+    }
+    const dbValue = readFileSync(path.join(dirPath, dbHexFile));
 
-    const insert = sqliteDb.prepare(
-        `INSERT OR REPLACE INTO kv (key, value, updated_at) VALUES (?, ?, ?)`
-    );
-    const now = Date.now();
-
-    const run = sqliteDb.transaction(() => {
-        clearExistingData();
+    // Stream one hex file at a time inside the transaction instead of buffering
+    // multi-GB save folders into RAM.
+    return replaceWithHexImport(dbValue, (insert, now, stagedIds) => {
+        let count = 0;
         for (const hexFile of hexFiles) {
             const key = Buffer.from(hexFile, 'hex').toString('utf-8');
-            const value = readFileSync(path.join(dirPath, hexFile));
-            // Chunk the DB blob so an oversized database.bin imports instead of
-            // failing the BLOB bind limit; other keys keep the bulk fast path.
-            if (key === DB_BLOB_KEY) { kvSet(key, value); continue; }
-            insert.run(key, value, now);
+            if (key.startsWith('config/')) continue;
+            const fullPath = path.join(dirPath, hexFile);
+            let stat;
+            try { stat = require('fs').statSync(fullPath); } catch { continue; }
+            if (!stat.isFile()) continue;
+            if (isStagedInlayKey(key, stagedIds)) { count += 1; continue; }
+            const value = key === DB_BLOB_KEY ? dbValue : readFileSync(fullPath);
+            if (key === DB_BLOB_KEY) { kvSet(key, value); }
+            else { insert.run(key, value, now); }
+            count += 1;
         }
-    });
-    run();
-
-    writeFileSync(migrationMarkerPath, new Date().toISOString(), 'utf-8');
-    return { imported: hexFiles.length };
-}
-
-async function importHexEntries(entries) {
-    if (entries.length === 0) return { imported: 0 };
-    const hasDb = entries.some(e => e.key === 'database/database.bin');
-    if (!hasDb) throw new Error('Data does not contain database/database.bin');
-
-    await flushPendingDb();
-    createBackupAndRotate();
-    invalidateDbCache();
-
-    const insert = sqliteDb.prepare(
-        `INSERT OR REPLACE INTO kv (key, value, updated_at) VALUES (?, ?, ?)`
-    );
-    const now = Date.now();
-
-    const run = sqliteDb.transaction(() => {
-        clearExistingData();
-        for (const { key, value } of entries) {
-            // Chunk the DB blob so an oversized database.bin imports instead of
-            // failing the BLOB bind limit; other keys keep the bulk fast path.
-            if (key === DB_BLOB_KEY) { kvSet(key, value); continue; }
-            insert.run(key, value, now);
-        }
-    });
-    run();
-
-    writeFileSync(migrationMarkerPath, new Date().toISOString(), 'utf-8');
-    return { imported: entries.length };
+        return count;
+    }, inlaySource);
 }
 
 app.post('/api/migrate/save-folder/scan', async (req, res, next) => {
@@ -7010,9 +7376,10 @@ app.post('/api/migrate/save-folder/scan', async (req, res, next) => {
 
 app.post('/api/migrate/save-folder/execute', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
-    if (!checkActiveSession(req, res)) return;
-    if (importInProgress) {
-        res.status(409).json({ error: 'Another import is already in progress' });
+    if (!checkActiveSession(req, res, { replacesData: true })) return;
+    const conflict = backupImportConflict();
+    if (conflict) {
+        res.status(409).json(conflict);
         return;
     }
     importInProgress = true;
@@ -7030,19 +7397,167 @@ app.post('/api/migrate/save-folder/execute', async (req, res, next) => {
             return;
         }
         const result = await importHexFilesFromDir(resolved);
-        res.json({ ok: true, imported: result.imported });
+        if (result.migrationMarkerWritten === false) {
+            res.json({
+                ok: true,
+                imported: result.imported,
+                committed: true,
+                migrationMarkerWritten: false,
+                warning: result.warning,
+            });
+        } else {
+            res.json({ ok: true, imported: result.imported });
+        }
     } catch (error) {
-        res.status(400).json({ error: error.message || 'Import failed' });
+        const status = error?.status || (error?.code === 'INLAY_BACKUP_PENDING' ? 409 : 400);
+        const body = { error: error.message || 'Import failed' };
+        if (error?.code === 'INLAY_BACKUP_PENDING' || error?.code === 'BACKUP_OPERATION_ACTIVE') body.code = error.code;
+        res.status(status).json(body);
     } finally {
         importInProgress = false;
     }
 });
 
+/**
+ * Pre-validates ZIP Local File Headers (0x04034b50) before feeding bytes to
+ * fflate.Unzip. fflate@0.8.2's z64e() walks extra fields without a bounds check,
+ * so a malformed LFH with compressedSize === 0xFFFFFFFF (and bit 3 clear) plus a
+ * missing or truncated ZIP64 extra field (0x0001) loops infinitely.
+ */
+function validateZipLocalFileHeaders(zipBuffer, maxUnzippedBytes) {
+    const len = zipBuffer.length;
+    const maxUnzippedBig = maxUnzippedBytes > 0 ? BigInt(maxUnzippedBytes) : 0n;
+    let declaredTotalBig = 0n;
+    // Mirrors fflate.Unzip's scan state:
+    //   0  -> scanning for the next LFH (0x04034b50)
+    //  -1  -> inside a non-ZIP64 data-descriptor (bit 3) entry
+    //  -2  -> inside a ZIP64 data-descriptor (bit 3) entry
+    let ddState = 0;
+    let pos = 0;
+
+    while (pos + 4 <= len) {
+        const sig = zipBuffer.readUInt32LE(pos);
+        if (sig === 0x04034b50) {
+            if (pos + 30 > len) {
+                return { ok: false, status: 400, error: 'Invalid or corrupted zip file' };
+            }
+            const flags = zipBuffer.readUInt16LE(pos + 6);
+            const compression = zipBuffer.readUInt16LE(pos + 8);
+            const rawCompSize = zipBuffer.readUInt32LE(pos + 18);
+            const rawUncompSize = zipBuffer.readUInt32LE(pos + 22);
+            const nameLen = zipBuffer.readUInt16LE(pos + 26);
+            const extraLen = zipBuffer.readUInt16LE(pos + 28);
+            const extraStart = pos + 30 + nameLen;
+            const dataStart = extraStart + extraLen;
+            if (dataStart > len) {
+                return { ok: false, status: 400, error: 'Invalid or corrupted zip file' };
+            }
+
+            const hasDataDescriptor = (flags & 0x08) !== 0;
+            if (!hasDataDescriptor && (rawCompSize === 0xFFFFFFFF || rawUncompSize === 0xFFFFFFFF)) {
+                let cursor = extraStart;
+                let foundZip64 = false;
+                let uncomp64 = BigInt(rawUncompSize);
+                let comp64 = BigInt(rawCompSize);
+                const minZip64DataBytes = rawCompSize === 0xFFFFFFFF ? 16 : 8;
+
+                while (cursor < dataStart) {
+                    if (cursor + 4 > dataStart) {
+                        return { ok: false, status: 400, error: 'Invalid or corrupted zip file' };
+                    }
+                    const fieldId = zipBuffer.readUInt16LE(cursor);
+                    const fieldSize = zipBuffer.readUInt16LE(cursor + 2);
+                    const fieldDataStart = cursor + 4;
+                    const fieldEnd = fieldDataStart + fieldSize;
+                    if (fieldEnd > dataStart) {
+                        return { ok: false, status: 400, error: 'Invalid or corrupted zip file' };
+                    }
+                    if (fieldId === 0x0001) {
+                        if (fieldSize < minZip64DataBytes) {
+                            return { ok: false, status: 400, error: 'Invalid or corrupted zip file' };
+                        }
+                        uncomp64 = zipBuffer.readBigUInt64LE(fieldDataStart);
+                        if (rawCompSize === 0xFFFFFFFF) {
+                            comp64 = zipBuffer.readBigUInt64LE(fieldDataStart + 8);
+                        }
+                        foundZip64 = true;
+                        break;
+                    }
+                    cursor = fieldEnd;
+                }
+                if (!foundZip64) {
+                    return { ok: false, status: 400, error: 'Invalid or corrupted zip file' };
+                }
+
+                const declared64 = compression === 0 && comp64 > uncomp64 ? comp64 : uncomp64;
+                if (maxUnzippedBig > 0n) {
+                    declaredTotalBig += declared64;
+                    if (declared64 > maxUnzippedBig || declaredTotalBig > maxUnzippedBig) {
+                        return {
+                            ok: false,
+                            status: 413,
+                            error: `Uncompressed zip exceeds max allowed size (${maxUnzippedBytes} bytes)`,
+                        };
+                    }
+                }
+                if (comp64 > BigInt(len - dataStart)) {
+                    return { ok: false, status: 400, error: 'Invalid or corrupted zip file' };
+                }
+                pos = dataStart + Number(comp64);
+                ddState = 0;
+                continue;
+            }
+
+            if (hasDataDescriptor) {
+                ddState = rawCompSize === 0xFFFFFFFF ? -2 : -1;
+                pos = dataStart;
+                continue;
+            }
+
+            const declared = Math.max(rawUncompSize, compression === 0 ? rawCompSize : 0);
+            if (maxUnzippedBig > 0n) {
+                declaredTotalBig += BigInt(declared);
+                if (BigInt(declared) > maxUnzippedBig || declaredTotalBig > maxUnzippedBig) {
+                    return {
+                        ok: false,
+                        status: 413,
+                        error: `Uncompressed zip exceeds max allowed size (${maxUnzippedBytes} bytes)`,
+                    };
+                }
+            }
+            if (dataStart + rawCompSize > len) {
+                return { ok: false, status: 400, error: 'Invalid or corrupted zip file' };
+            }
+            pos = dataStart + rawCompSize;
+            ddState = 0;
+            continue;
+        }
+
+        if (ddState < 0) {
+            if (sig === 0x08074b50) {
+                pos += ddState === -2 ? 20 : 12;
+                ddState = 0;
+                continue;
+            }
+            if (sig === 0x02014b50) {
+                pos += 4;
+                ddState = 0;
+                continue;
+            }
+        }
+
+        pos += 1;
+    }
+
+    return { ok: true };
+}
+
 app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res, { replacesData: true })) return;
-    if (importInProgress) {
-        res.status(409).json({ error: 'Another import is already in progress' });
+    const conflict = backupImportConflict({ allowYieldingCompress: true });
+    if (conflict) {
+        res.status(409).json(conflict);
         return;
     }
     importInProgress = true;
@@ -7070,22 +7585,149 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
         const zipBuffer = Buffer.concat(chunks);
 
         const fflate = require('fflate');
-        let unzipped;
+        const maxUnzippedBytes = BACKUP_IMPORT_MAX_BYTES > 0 ? BACKUP_IMPORT_MAX_BYTES : DEFAULT_BACKUP_IMPORT_MAX_BYTES;
+
+        let hasZipEocd = false;
+        if (zipBuffer.length >= 22) {
+            const minOffset = Math.max(0, zipBuffer.length - 65558);
+            for (let i = zipBuffer.length - 22; i >= minOffset; i--) {
+                if (zipBuffer.readUInt32LE(i) === 0x06054b50) {
+                    hasZipEocd = true;
+                    break;
+                }
+            }
+        }
+        if (!hasZipEocd) {
+            res.status(400).json({ error: 'Invalid or corrupted zip file' });
+            return;
+        }
+
+        const lfhValidation = validateZipLocalFileHeaders(zipBuffer, maxUnzippedBytes);
+        if (!lfhValidation.ok) {
+            res.status(lfhValidation.status).json({ error: lfhValidation.error });
+            return;
+        }
+
+        const unzippedEntries = new Map();
+        const seenEntryNames = new Set();
+        const seenNormalizedKeys = new Set();
+        let estimatedUnzipped = 0;
+        let actualUnzipped = 0;
+        let zipTooLarge = false;
+        let zipError = null;
+        let zipDuplicateError = null;
+
+        const unzipper = new fflate.Unzip((file) => {
+            if (zipTooLarge || zipError || zipDuplicateError) return;
+            const origSize = Number.isFinite(file.originalSize) ? file.originalSize : 0;
+            const storedSize = file.compression === 0 && Number.isFinite(file.size) ? file.size : 0;
+            const declaredSize = Math.max(origSize, storedSize);
+            if (maxUnzippedBytes > 0) {
+                estimatedUnzipped += declaredSize;
+                if (declaredSize > maxUnzippedBytes || estimatedUnzipped > maxUnzippedBytes) {
+                    zipTooLarge = true;
+                    unzippedEntries.clear();
+                    return;
+                }
+            }
+
+            const basename = path.basename(file.name);
+            const isHexEntry = hexRegex.test(basename);
+            let normalizedKey = null;
+            if (isHexEntry) {
+                try {
+                    normalizedKey = Buffer.from(basename, 'hex').toString('utf-8');
+                } catch { /* invalid hex filename */ }
+            }
+            if (normalizedKey && !normalizedKey.startsWith('config/')) {
+                if (seenNormalizedKeys.has(normalizedKey)) {
+                    zipDuplicateError = `Duplicate normalized key in save folder: ${normalizedKey}`;
+                    unzippedEntries.clear();
+                    return;
+                }
+                seenNormalizedKeys.add(normalizedKey);
+            }
+            if (!file.name.endsWith('/')) {
+                if (seenEntryNames.has(file.name)) {
+                    zipDuplicateError = `Duplicate entry in zip file: ${file.name}`;
+                    unzippedEntries.clear();
+                    return;
+                }
+                seenEntryNames.add(file.name);
+            }
+
+            const fileChunks = isHexEntry ? [] : null;
+            let fileBytes = 0;
+
+            file.ondata = (err, data, final) => {
+                if (zipTooLarge || zipError || zipDuplicateError) return;
+                if (err) {
+                    zipError = err;
+                    return;
+                }
+                if (data && data.length > 0) {
+                    actualUnzipped += data.length;
+                    if (maxUnzippedBytes > 0 && actualUnzipped > maxUnzippedBytes) {
+                        zipTooLarge = true;
+                        if (fileChunks) fileChunks.length = 0;
+                        unzippedEntries.clear();
+                        if (typeof file.terminate === 'function') {
+                            file.terminate();
+                        }
+                        return;
+                    }
+                    if (fileChunks) {
+                        fileChunks.push(Buffer.from(data));
+                        fileBytes += data.length;
+                    }
+                }
+                if (final && fileChunks && fileBytes > 0) {
+                    if (unzippedEntries.has(file.name)) {
+                        zipDuplicateError = zipDuplicateError || `Duplicate entry in zip file: ${file.name}`;
+                        unzippedEntries.clear();
+                        return;
+                    }
+                    unzippedEntries.set(file.name, Buffer.concat(fileChunks, fileBytes));
+                }
+            };
+            file.start();
+        });
+        unzipper.register(fflate.UnzipPassThrough);
+        unzipper.register(fflate.UnzipInflate);
+
+        const zipBytes = new Uint8Array(zipBuffer.buffer, zipBuffer.byteOffset, zipBuffer.byteLength);
+        const unzipChunkBytes = maxUnzippedBytes > 0
+            ? Math.max(128, Math.min(4096, Math.floor(maxUnzippedBytes / 512)))
+            : 65536;
         try {
-            unzipped = fflate.unzipSync(new Uint8Array(zipBuffer));
-        } catch {
+            for (let offset = 0; offset < zipBytes.length; offset += unzipChunkBytes) {
+                const end = Math.min(offset + unzipChunkBytes, zipBytes.length);
+                unzipper.push(zipBytes.subarray(offset, end), end === zipBytes.length);
+                if (zipTooLarge || zipError || zipDuplicateError) break;
+            }
+        } catch (err) {
+            if (!zipTooLarge && !zipDuplicateError) zipError = err;
+        }
+        if (zipTooLarge) {
+            res.status(413).json({ error: `Uncompressed zip exceeds max allowed size (${maxUnzippedBytes} bytes)` });
+            return;
+        }
+        if (zipDuplicateError) {
+            res.status(400).json({ error: zipDuplicateError });
+            return;
+        }
+        if (zipError) {
             res.status(400).json({ error: 'Invalid or corrupted zip file' });
             return;
         }
 
         const entries = [];
-        for (const [entryPath, data] of Object.entries(unzipped)) {
-            if (data.length === 0) continue;
+        for (const [entryPath, data] of unzippedEntries.entries()) {
             const basename = path.basename(entryPath);
             if (!hexRegex.test(basename)) continue;
             try {
                 const key = Buffer.from(basename, 'hex').toString('utf-8');
-                entries.push({ key, value: Buffer.from(data) });
+                entries.push({ key, value: data });
             } catch { /* invalid hex filename */ }
         }
 
@@ -7095,9 +7737,22 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
         }
 
         const result = await importHexEntries(entries);
-        res.json({ ok: true, imported: result.imported });
+        if (result.migrationMarkerWritten === false) {
+            res.json({
+                ok: true,
+                imported: result.imported,
+                committed: true,
+                migrationMarkerWritten: false,
+                warning: result.warning,
+            });
+        } else {
+            res.json({ ok: true, imported: result.imported });
+        }
     } catch (error) {
-        res.status(400).json({ error: error.message || 'Import failed' });
+        const status = error?.status || (error?.code === 'INLAY_BACKUP_PENDING' ? 409 : 400);
+        const body = { error: error.message || 'Import failed' };
+        if (error?.code === 'INLAY_BACKUP_PENDING' || error?.code === 'BACKUP_OPERATION_ACTIVE') body.code = error.code;
+        res.status(status).json(body);
     } finally {
         stall.stop();
         importInProgress = false;
@@ -7536,12 +8191,13 @@ const INLAY_REF_RE = /\{\{(?:inlay|inlayed|inlayeddata)::(.+?)\}\}/g;
 
 // Bump when addInlayRefCounts reads more fields: archive index rows counted
 // by an older version are counted again from their payload.
-const INLAY_REFS_VERSION = 2;
+const INLAY_REFS_VERSION = 3;
 
 // Counts every place a chat keeps an inlay token: each message's text and its
 // other swipes, and the chat's script variables (image-generation triggers
-// store the token there). Mirrors scanLocalInlayReferences in inlays.ts.
-function addInlayRefCounts(refCounts, chats) {
+// store the token there), including unopened cold-storage chats. Mirrors
+// scanLocalInlayReferences in inlays.ts.
+function addInlayRefCounts(refCounts, chats, { failOnMissingCold = false } = {}) {
     let messages = 0;
     const scan = (text) => {
         if (typeof text !== 'string') return;
@@ -7551,12 +8207,9 @@ function addInlayRefCounts(refCounts, chats) {
             refCounts[m[1]] = (refCounts[m[1]] ?? 0) + 1;
         }
     };
-    for (const chat of Array.isArray(chats) ? chats : []) {
-        if (chat?.scriptstate && typeof chat.scriptstate === 'object') {
-            for (const value of Object.values(chat.scriptstate)) scan(value);
-        }
-        if (!Array.isArray(chat?.message)) continue;
-        for (const msg of chat.message) {
+    const scanMessages = (list) => {
+        if (!Array.isArray(list)) return;
+        for (const msg of list) {
             if (typeof msg?.data !== 'string') continue;
             messages++;
             scan(msg.data);
@@ -7564,6 +8217,38 @@ function addInlayRefCounts(refCounts, chats) {
                 for (const swipe of msg.swipes) scan(swipe);
             }
         }
+    };
+    for (const chat of Array.isArray(chats) ? chats : []) {
+        if (chat?.scriptstate && typeof chat.scriptstate === 'object') {
+            for (const value of Object.values(chat.scriptstate)) scan(value);
+        }
+        if (isColdStorageChat(chat)) {
+            const key = chat.message[0].data.slice(COLD_STORAGE_HEADER.length);
+            let entry;
+            try {
+                entry = readColdStorageJsonEntry(key, { allowPlainJsonFallback: true });
+            } catch (err) {
+                if (failOnMissingCold) throw new Error(`cold-storage chat unreadable: ${key} (${err?.message || err})`);
+                logger.warn(`[Inlay] cold-storage chat unreadable: ${key}: ${err?.message || err}`);
+                continue;
+            }
+            if (!entry) {
+                if (failOnMissingCold) throw new Error(`cold-storage chat missing: ${key}`);
+                logger.warn(`[Inlay] cold-storage chat missing: ${key}`);
+                continue;
+            }
+            const coldData = entry.coldData;
+            if (Array.isArray(coldData)) {
+                scanMessages(coldData);
+            } else {
+                if (coldData?.scriptstate && typeof coldData.scriptstate === 'object') {
+                    for (const value of Object.values(coldData.scriptstate)) scan(value);
+                }
+                scanMessages(coldData?.message);
+            }
+            continue;
+        }
+        scanMessages(chat?.message);
     }
     return messages;
 }
@@ -7586,7 +8271,7 @@ app.get('/api/inlays/references', async (req, res, next) => {
             for (const charChats of fullChatStore.values()) {
                 const list = Array.from(charChats.values());
                 chats += list.length;
-                totalMessages += addInlayRefCounts(refCounts, list);
+                totalMessages += addInlayRefCounts(refCounts, list, { failOnMissingCold: true });
             }
             let archived = 0;
             for (const meta of listArchiveMetas()) {
@@ -7598,15 +8283,16 @@ app.get('/api/inlays/references', async (req, res, next) => {
                     throw new Error(`archive index lacks inlay references: ${archiveRowId(meta.chaId, meta.archivedAt)}`);
                 }
                 if (meta.inlayRefsVersion !== INLAY_REFS_VERSION) {
-                    // Counted by an older scanner that missed swipes and script
-                    // variables: count again from the payload, once. An
+                    // Counted by an older scanner that missed swipes, script
+                    // variables or cold-storage chats: count again once. An
                     // unreadable payload keeps its old counts, as before.
                     try {
                         const decoded = await decodeArchivePayload(meta.chaId, meta.archivedAt);
                         if (decoded) {
-                            refs = Object.create(null);
-                            addInlayRefCounts(refs, decoded.payload.character.chats);
-                            kvSet(archiveMetaKey(meta.chaId, meta.archivedAt), Buffer.from(JSON.stringify({ ...meta, inlayRefs: refs, inlayRefsVersion: INLAY_REFS_VERSION }), 'utf-8'));
+                            const rescanned = Object.create(null);
+                            addInlayRefCounts(rescanned, decoded.payload.character.chats, { failOnMissingCold: true });
+                            kvSet(archiveMetaKey(meta.chaId, meta.archivedAt), Buffer.from(JSON.stringify({ ...meta, inlayRefs: rescanned, inlayRefsVersion: INLAY_REFS_VERSION }), 'utf-8'));
+                            refs = rescanned;
                         }
                     } catch (err) {
                         logger.warn(`[Inlay] archive ${archiveRowId(meta.chaId, meta.archivedAt)} kept its old inlay counts: ${err?.message || err}`);
@@ -7671,6 +8357,18 @@ async function writeArchiveRow(db, chaId, { acceptLostChats = false } = {}) {
         return { ok: false, status: 500, error: `Archive verification failed: ${err?.message || err}`, code: 'ARCHIVE_VERIFY_FAILED' };
     }
     const { chats: fullChats, ...card } = full;
+    // Scan with fail-closed cold storage: a cold body that is unavailable
+    // while the row is written must not stamp its (possibly empty) counts as
+    // a complete version-3 index — /api/inlays/references then rescans the
+    // row once the body returns, and an incomplete scan stays retryable.
+    const inlayCounts = Object.create(null);
+    let inlayRefsComplete = true;
+    try {
+        addInlayRefCounts(inlayCounts, fullChats, { failOnMissingCold: true });
+    } catch (err) {
+        inlayRefsComplete = false;
+        logger.warn(`[Inlay] archive ${archiveRowId(chaId, archivedAt)} scanned without all chat bodies: ${err?.message || err}`);
+    }
     const meta = {
         v: ARCHIVE_FORMAT_VERSION,
         chaId,
@@ -7686,8 +8384,8 @@ async function writeArchiveRow(db, chaId, { acceptLostChats = false } = {}) {
         // about which fields hold asset references.
         assetRefs: Array.from(buildUncleanableSet({ characters: [full] })),
         // Inlay references of the archived chats, for /api/inlays/references.
-        inlayRefs: (() => { const counts = Object.create(null); addInlayRefCounts(counts, fullChats); return counts; })(),
-        inlayRefsVersion: INLAY_REFS_VERSION,
+        inlayRefs: inlayCounts,
+        inlayRefsVersion: inlayRefsComplete ? INLAY_REFS_VERSION : INLAY_REFS_VERSION - 1,
     };
     kvSet(archiveMetaKey(chaId, archivedAt), Buffer.from(JSON.stringify(meta), 'utf-8'));
     logger.info(`[Archive] deactivated ${chaId}@${archivedAt} (${encoded.length} bytes, ${meta.chatCount} chats, ${meta.assetRefs.length} asset refs)`);
@@ -8035,6 +8733,9 @@ function buildUncleanableSet(dbObj, { includeModuleAssets = true } = {}) {
     };
     if (!dbObj) return set;
     add(dbObj.customBackground);
+    if (Array.isArray(dbObj.themePresets)) {
+        for (const preset of dbObj.themePresets) add(preset?.customBackground);
+    }
     add(dbObj.userIcon);
     // Notification sounds. Bundled-preset values (e.g. "bell") are not asset
     // paths and just add a basename that matches no stored asset.
@@ -9034,46 +9735,9 @@ app.post('/api/db/snapshots/restore', async (req, res, next) => {
             // A delete may have run while this waited in the queue. Copying a
             // missing snapshot is a silent no-op that would still wipe the
             // live plugin storage below, so stop here instead.
-            if (kvSize(key) === null) {
+            if (!await applySnapshotToLiveDb(key)) {
                 snapshotMissing = true;
                 return;
-            }
-            // Blob and plugin rows come back together: the live plugin set is
-            // replaced by exactly the snapshot's (empty for a pre-split
-            // snapshot, whose data the decode below re-splits from the blob).
-            sqliteDb.transaction(() => {
-                kvCopyValue(key, DB_BLOB_KEY);
-                pluginStorage.restoreFrom(snapshotPluginId(key));
-                assetManifestStore.clearAll();
-            })();
-            // The flush above may have left one snapshot over the limits
-            // while the restored one was protected.
-            trimSnapshotsToLimits();
-            invalidateDbCache();
-            sessionLock.revokeAll();
-            // Snapshot may pre-date the remote-block migration. Clear the marker
-            // so migrateRemoteBlocksIfNeeded re-evaluates against the restored
-            // bytes instead of skipping based on the prior post-migration state.
-            kvDel(REMOTE_MIGRATION_MARKER_KEY);
-            // Pre-warm chat store from the just-restored blob so subsequent
-            // /api/read fetches and patch-sync baselines see the new data.
-            // Use decodeDatabaseWithPersistentChatIds so it runs the migration
-            // (now unmarked) and refreshes stale raw if the snapshot was a
-            // REMOTE-block format.
-            try {
-                const raw = kvGet(DB_BLOB_KEY);
-                if (raw) {
-                    const dbObj = await decodeDatabaseWithPersistentChatIds(raw, {
-                        createBackup: false,
-                    });
-                    await initChatStoreFromDisk(dbObj);
-                    // Migration may have rewritten database.bin — etag must
-                    // reflect the post-migration bytes the next /api/read sends.
-                    const finalRaw = kvGet(DB_BLOB_KEY);
-                    if (finalRaw) dbEtag = computeBufferEtag(Buffer.from(finalRaw));
-                }
-            } catch (e) {
-                logger.warn('[Snapshot restore] post-restore decode failed:', e?.message || e);
             }
         });
         if (snapshotMissing) {
@@ -9169,19 +9833,22 @@ const COMPRESS_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'bmp']);
 
 app.post('/api/inlays/compress', sessionAuthMiddleware, async (req, res) => {
     if (!checkActiveSession(req, res)) return;
-    const quality = typeof req.body?.quality === 'number' ? req.body.quality : 85;
-
-    res.writeHead(200, {
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
-        'Connection': 'keep-alive',
-    });
+    if (!reserveBackupSource(res, { yieldToImport: true })) return;
+    const rawQuality = req.body?.quality;
+    const quality = typeof rawQuality === 'number' && Number.isFinite(rawQuality)
+        ? Math.min(100, Math.max(1, Math.round(rawQuality)))
+        : 85;
 
     const send = (data) => {
         res.write(`data: ${JSON.stringify(data)}\n\n`);
     };
 
     try {
+        res.writeHead(200, {
+            'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache',
+            'Connection': 'keep-alive',
+        });
         const files = await listInlayFiles();
         const imageFiles = [];
 
@@ -9200,6 +9867,11 @@ app.post('/api/inlays/compress', sessionAuthMiddleware, async (req, res) => {
         const vips = await getVips()
 
         for (let i = 0; i < imageFiles.length; i++) {
+            if (importInProgress) {
+                send({ type: 'error', message: 'Compression stopped because an import started' });
+                res.end();
+                return;
+            }
             const entry = imageFiles[i];
             try {
                 const original = await fs.readFile(entry.filePath);
@@ -9234,6 +9906,9 @@ app.post('/api/inlays/compress', sessionAuthMiddleware, async (req, res) => {
         send({ type: 'done', total, compressed, skipped, totalSaved });
     } catch (err) {
         send({ type: 'error', message: err?.message || 'Unknown error' });
+    } finally {
+        backupSourceUsers--;
+        inlayCompressUsers--;
     }
 
     res.end();
@@ -9852,8 +10527,14 @@ app.use((err, req, res, next) => {
     if (res.headersSent) return next(err);
     // Body parsers reject an oversized body with type 'entity.too.large'; keep
     // its 413 so the client can show the size message instead of a generic one.
-    const status = err?.type === 'entity.too.large' ? 413 : 500;
-    res.status(status).json({ error: err?.message || 'internal server error' });
+    const status = err?.type === 'entity.too.large'
+        ? 413
+        : (typeof err?.status === 'number' && err.status >= 400 && err.status < 600
+            ? err.status
+            : (typeof err?.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 600 ? err.statusCode : 500));
+    const body = { error: err?.message || 'internal server error' };
+    if (err?.code && typeof err.code === 'string') body.code = err.code;
+    res.status(status).json(body);
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -9888,6 +10569,10 @@ async function getHttpsOptions() {
 
 async function startServer() {
     try {
+        // Recover before migration can create an empty inlays directory,
+        // and before stale tabs can write to a newly committed database.
+        await inlayRestore.recover(() => sessionLock.revokeAll());
+        dropBackupStagingTable();
         await migrateInlaysToFilesystem();
         await migrateRemoteBlocksIfNeeded();
         const port = process.env.PORT || 6001;

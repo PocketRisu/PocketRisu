@@ -92,4 +92,18 @@
 
 ---
 
+## 가져오기 용량 한도
+
+스트리밍 `.bin` 백업 가져오기와 Save 폴더 ZIP 업로드는 서로 다른 환경 변수를 사용합니다(바이트 단위, 양의 안전 정수):
+
+| 변수 | 기본값 | 적용 대상 |
+| --- | --- | --- |
+| `RISU_BACKUP_STREAM_MAX_BYTES` | `4294967296` (4 GiB) | 스트리밍 `.bin` 백업 가져오기 (`/api/backup/import`, `/api/backup/import/prepare`) |
+| `RISU_BACKUP_IMPORT_MAX_BYTES` | `536870912` (512 MiB) | Save 폴더 ZIP 업로드 및 압축 해제 크기 (`/api/migrate/save-folder/upload`) |
+
+이전에 `.bin` 백업 크기 한도를 조정하기 위해 `RISU_BACKUP_IMPORT_MAX_BYTES`를 설정했다면 해당 값을 `RISU_BACKUP_STREAM_MAX_BYTES`로 옮긴 뒤 서버를 재시작하세요. 잘못된 값이나 0 이하, 정수가 아닌 값은 기본 한도로 대체됩니다.
+
+
+---
+
 ← [README로 돌아가기](../../i18n/README.ko.md)

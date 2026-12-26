@@ -161,6 +161,19 @@ async function uploadZip(client: RisuClient, blob: Buffer): Promise<Response> {
   })
 }
 
+// Each ZIP replacement snapshots the old DB even during the backup cooldown.
+// Release those references on the test server to create actual orphan chunks.
+async function removeImportSnapshots(client: RisuClient): Promise<void> {
+  const res = await client.fetch('/api/db/snapshots')
+  expect(res.status).toBe(200)
+  const { snapshots } = await res.json() as { snapshots: Array<{ key: string }> }
+  expect(snapshots.length).toBeGreaterThan(0)
+  for (const { key } of snapshots) {
+    const del = await client.fetch(`/api/db/snapshots?key=${encodeURIComponent(key)}`, { method: 'DELETE' })
+    expect(del.status).toBe(200)
+  }
+}
+
 async function getStats(client: RisuClient): Promise<any> {
   const res = await client.fetch('/api/db/stats')
   expect(res.status).toBe(200)
@@ -283,9 +296,10 @@ describe('chunking lifecycle (real server, low threshold)', () => {
   })
 
   test('optimize reclaims orphan chunks left by re-imports', async () => {
-    const { client } = await boot() // default cooldown → 2nd import takes no snapshot
-    await uploadZip(client, bigDbBlob('AAA')) // v1 chunked
-    await uploadZip(client, bigDbBlob('BBB')) // v2 chunked; v1's chunks now unreferenced
+    const { client } = await boot()
+    expect((await uploadZip(client, bigDbBlob('AAA'))).status).toBe(200)
+    expect((await uploadZip(client, bigDbBlob('BBB'))).status).toBe(200)
+    await removeImportSnapshots(client)
 
     const before = await getStats(client)
     expect(before.chunks.orphanBytes).toBeGreaterThan(0)
@@ -507,9 +521,11 @@ describe('manual batched orphan chunk cleanup (POST /api/db/chunks/purge-orphans
   })
 
   test('reclaims orphan chunks without VACUUM, drops orphanBytes to 0, and increases sqlite.reclaimable', async () => {
-    const { client } = await boot() // default backup cooldown -> 2nd upload leaves v1 chunks orphaned
+    const { client } = await boot()
     expect((await uploadZip(client, bigDbBlob('V1'))).status).toBe(200)
     expect((await uploadZip(client, bigDbBlob('V2'))).status).toBe(200)
+    expect((await getStats(client)).chunks.orphanBytes).toBe(0)
+    await removeImportSnapshots(client)
 
     const before = await getStats(client)
     expect(before.chunks.liveChunked).toBe(true)
@@ -545,12 +561,12 @@ describe('manual batched orphan chunk cleanup (POST /api/db/chunks/purge-orphans
       POCKETRISU_CHUNK_GC_BATCH_SIZE: '1',
       NODE_OPTIONS: `--require ${CHUNK_GC_PRELOAD}`,
     })
-    const sessionCookie = await acquireSessionCookie(client)
-
-    // Create orphan chunks across overwrites so GC spans multiple batches.
+    // Retire enough previous versions for GC to span multiple batches.
     for (let i = 1; i <= 5; i++) {
       expect((await uploadZip(client, denseDbBlob(i))).status).toBe(200)
     }
+    await removeImportSnapshots(client)
+    const sessionCookie = await acquireSessionCookie(client)
     const before = await getStats(client)
     expect(before.chunks.orphanBytes).toBeGreaterThan(200_000)
 

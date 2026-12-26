@@ -381,10 +381,15 @@ export async function ImportFromSaveZip() {
                     alertWait(`Uploading ${file.name}... (${progress}%)`)
                 })
 
-                alertStore.set({
-                    type: "wait",
-                    msg: `${language.importSaveFolderSuccess} (${result.imported} files). Refreshing...`
-                })
+                if (result.migrationMarkerWritten === false) {
+                    alertError(result.warning || 'Import completed, but the migration marker could not be written. Clean up save files only after retrying successfully. The app will now reload.')
+                    await waitAlert()
+                } else {
+                    alertStore.set({
+                        type: "wait",
+                        msg: `${language.importSaveFolderSuccess} (${result.imported} files). Refreshing...`
+                    })
+                }
                 location.search = ''
                 location.reload()
             } catch (error) {
