@@ -186,6 +186,8 @@ curl -fsSL https://raw.githubusercontent.com/PocketRisu/PocketRisu/main/install.
 
 安裝完成後會顯示狀態訊息。
 
+> **在同一個資料夾重新安裝前**，請先停止伺服器，並將重要檔案備份到安裝資料夾以外的位置。安裝指令稿也會保留舊備份位置中的伺服器備份（`risu-backup-數字.bin`）。如果 `save/risuai.db` 連結經過即將刪除的路徑，或備份路徑與新版應用程式檔案衝突，指令稿會在移動檔案前停止。請檢查提示中的路徑，將相關資料移至安全位置，更新連結或備份設定後再試。
+
 ### 啟動伺服器
 
 ```bash

@@ -186,6 +186,8 @@ curl -fsSL https://raw.githubusercontent.com/PocketRisu/PocketRisu/main/install.
 
 Se muestra un mensaje de estado cuando finaliza la instalación.
 
+> **Antes de reinstalar en la misma carpeta**, detén el servidor y guarda una copia de los archivos importantes fuera de la instalación. El instalador también conserva las copias del servidor (`risu-backup-<dígitos>.bin`) en sus ubicaciones anteriores. Si el enlace `save/risuai.db` pasa por una ruta que se eliminaría o si una ruta de copia entra en conflicto con archivos de la nueva versión, la instalación se detiene antes de mover archivos. Revisa las rutas indicadas, traslada los datos afectados a un lugar seguro y actualiza el enlace o la ruta de las copias antes de volver a intentarlo.
+
 ### Iniciar el servidor
 
 ```bash

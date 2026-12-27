@@ -184,6 +184,8 @@ curl -fsSL https://raw.githubusercontent.com/PocketRisu/PocketRisu/main/install.
 
 설치가 완료되면 안내 메시지가 표시됩니다.
 
+> **같은 폴더에 재설치할 때** 서버를 종료하고 중요한 파일을 설치 폴더 밖에 백업하세요. 설치기는 이전 저장 위치에 남은 서버 백업(`risu-backup-숫자.bin`)도 보존합니다. `save/risuai.db` 링크가 삭제될 경로를 거치거나 백업 경로가 새 앱 파일과 충돌하면 파일을 옮기기 전에 중단합니다. 표시된 경로를 확인하고 DB 또는 백업을 안전한 위치로 옮긴 뒤 링크나 백업 설정을 갱신하세요.
+
 ### 서버 시작
 
 ```bash

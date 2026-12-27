@@ -186,6 +186,8 @@ curl -fsSL https://raw.githubusercontent.com/PocketRisu/PocketRisu/main/install.
 
 Eine Statusmeldung wird angezeigt, wenn die Installation abgeschlossen ist.
 
+> **Vor der Neuinstallation im selben Ordner** den Server stoppen und wichtige Dateien außerhalb des Installationsordners sichern. Das Skript erhält auch Serversicherungen (`risu-backup-<Ziffern>.bin`) an früheren Speicherorten. Wenn der Link `save/risuai.db` über einen Pfad führt, der gelöscht würde, oder ein Sicherungspfad mit neuen Programmdateien kollidiert, stoppt die Installation vor dem Verschieben der Dateien. Prüfen Sie die angezeigten Pfade, verschieben Sie die betroffenen Daten an einen sicheren Ort und passen Sie den Link oder den Sicherungspfad an.
+
 ### Server starten
 
 ```bash

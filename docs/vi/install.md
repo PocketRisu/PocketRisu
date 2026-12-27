@@ -186,6 +186,8 @@ curl -fsSL https://raw.githubusercontent.com/PocketRisu/PocketRisu/main/install.
 
 Thông báo trạng thái hiển thị khi cài đặt hoàn tất.
 
+> **Trước khi cài đặt lại vào cùng thư mục**, hãy dừng máy chủ và sao lưu các tệp quan trọng ra ngoài thư mục cài đặt. Trình cài đặt cũng giữ các bản sao lưu máy chủ (`risu-backup-<chữ số>.bin`) ở những vị trí cũ. Nếu liên kết `save/risuai.db` đi qua đường dẫn sắp bị xóa hoặc đường dẫn sao lưu xung đột với tệp của phiên bản mới, trình cài đặt sẽ dừng trước khi di chuyển tệp. Hãy kiểm tra các đường dẫn được báo, chuyển dữ liệu liên quan đến nơi an toàn và cập nhật liên kết hoặc đường dẫn sao lưu trước khi thử lại.
+
 ### Khởi động máy chủ
 
 ```bash

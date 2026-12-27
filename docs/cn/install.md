@@ -186,6 +186,8 @@ curl -fsSL https://raw.githubusercontent.com/PocketRisu/PocketRisu/main/install.
 
 安装完成后会显示状态消息。
 
+> **在同一目录重新安装前**，请先停止服务器，并将重要文件备份到安装目录之外。安装脚本也会保留旧备份位置中的服务器备份（`risu-backup-数字.bin`）。如果 `save/risuai.db` 链接经过将被删除的路径，或备份路径与新版应用文件冲突，脚本会在移动文件前停止。请检查提示中的路径，将相关数据移到安全位置，更新链接或备份设置后再试。
+
 ### 启动服务器
 
 ```bash

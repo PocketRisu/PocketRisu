@@ -184,6 +184,8 @@ curl -fsSL https://raw.githubusercontent.com/PocketRisu/PocketRisu/main/install.
 
 A status message is shown when installation finishes.
 
+> **Before reinstalling into the same folder**, stop the server and back up important files outside the installation. The installer also keeps server backups (`risu-backup-<digits>.bin`) in former backup locations. If a `save/risuai.db` link depends on a path that would be removed, or a backup path conflicts with new app files, installation stops before moving any files. Check the reported paths, move the affected data to a safe location and update the link or backup setting before retrying.
+
 ### Start Server
 
 ```bash

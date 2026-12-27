@@ -108,16 +108,12 @@ list_present_items() {
     printf '%s' "$found"
 }
 
-# Helper: verify standard preserved paths are safe to move/restore (no
-# internal/dangling symlinks or symlinked ancestors that reinstall would break)
-# and, if save/__backup_path names a folder inside INSTALL_DIR, return its
-# top-level segment after physically resolving both paths (walking up to the
-# deepest existing ancestor so non-existent leaf dirs work on macOS BSD and
-# Linux without GNU `realpath -m`). Exits non-zero if verification fails so
-# the caller stops before moving or removing INSTALL_DIR.
-custom_backup_keep_entry() {
+# Validate links and emit NUL-separated backup roots only after the entire
+# reinstall plan is safe. No data moves until this command succeeds.
+plan_reinstall() {
     local base_dir="$1"
     local marker="$base_dir/save/__backup_path"
+    local release_dir="$2"
     node -e '
         const fs = require("fs");
         const path = require("path");
@@ -125,6 +121,7 @@ custom_backup_keep_entry() {
             ? fs.realpathSync.native
             : fs.realpathSync;
         const MANAGED = new Set(["server", "dist", "scripts", "bin", "node_modules", ".update-tmp"]);
+        const BACKUP_FILENAME = /^risu-backup-\d+\.bin$/;
         const STANDARD_TOP_LINKS = new Set(["save", "backups"]);
         const STANDARD_PATHS = [
             "save",
@@ -254,21 +251,22 @@ custom_backup_keep_entry() {
 
         const baseInput = process.argv[1];
         const markerPath = process.argv[2];
+        const releaseDir = process.argv[3];
         const isCaseInsensitive = process.platform === "win32" || detectCaseInsensitive(baseInput);
         const resolvedBase = resolvePhysical(baseInput);
-        const cmpBase = isCaseInsensitive ? resolvedBase.toLowerCase() : resolvedBase;
+        const key = name => isCaseInsensitive ? name.toLowerCase() : name;
+        const cmpBase = key(resolvedBase);
         const basePrefix = cmpBase.endsWith(path.sep) ? cmpBase : cmpBase + path.sep;
         const baseStats = [lstatOrNull(resolvedBase), statOrNull(baseInput)].filter(Boolean);
 
         function isInsideBase(candidatePath, candidateStat) {
-            const resolved = path.resolve(candidatePath);
-            const cmp = isCaseInsensitive ? resolved.toLowerCase() : resolved;
+            const cmp = key(path.resolve(candidatePath));
             if (cmp === cmpBase || cmp.startsWith(basePrefix)) return true;
             if (candidateStat && isSameStatAny(candidateStat, baseStats)) return true;
             return false;
         }
 
-        function checkSymlinkTargetOutsideBase(linkPath, label) {
+        function checkSymlinkTarget(linkPath, label, unsafe = isInsideBase) {
             let rawTarget;
             try {
                 rawTarget = fs.readlinkSync(linkPath);
@@ -292,7 +290,7 @@ custom_backup_keep_entry() {
                 if (seg === "." || seg === "") continue;
                 if (seg === "..") {
                     current = path.dirname(current);
-                    if (isInsideBase(current, lstatOrNull(current))) {
+                    if (unsafe(current, lstatOrNull(current))) {
                         fail(label + " symlink traverses inside install directory: " + linkPath + " -> " + rawTarget);
                     }
                     continue;
@@ -302,8 +300,8 @@ custom_backup_keep_entry() {
                 if (!lst) {
                     fail(label + " symlink target does not exist (dangling): " + linkPath + " -> " + rawTarget);
                 }
-                if (isInsideBase(next, lst)) {
-                    fail(label + " symlink depends on a path inside the install directory: " + linkPath + " -> " + rawTarget);
+                if (unsafe(next, lst)) {
+                    fail(label + " symlink depends on a path inside the install directory: " + linkPath + " -> " + rawTarget + " (via " + next + ")");
                 }
                 if (lst.isSymbolicLink()) {
                     hops += 1;
@@ -331,7 +329,7 @@ custom_backup_keep_entry() {
                 } catch (err) {
                     fail(label + " symlink target cannot be resolved: " + next + " (" + ((err && err.message) || err) + ")");
                 }
-                if (isInsideBase(realNext, lstatOrNull(realNext))) {
+                if (unsafe(realNext, lstatOrNull(realNext))) {
                     fail(label + " symlink resolves inside install directory: " + linkPath + " -> " + realNext);
                 }
                 current = next;
@@ -342,7 +340,7 @@ custom_backup_keep_entry() {
             } catch (err) {
                 fail(label + " symlink is dangling or unresolvable: " + linkPath + " (" + ((err && err.message) || err) + ")");
             }
-            if (isInsideBase(finalReal, lstatOrNull(finalReal))) {
+            if (unsafe(finalReal, lstatOrNull(finalReal))) {
                 fail(label + " symlink resolves inside install directory: " + linkPath + " -> " + finalReal);
             }
             if (!firstIsAbsolute) {
@@ -366,7 +364,7 @@ custom_backup_keep_entry() {
                         if (i < parts.length - 1) {
                             fail("cannot safely preserve " + rel + ": ancestor " + next + " is a symlink");
                         }
-                        checkSymlinkTargetOutsideBase(next, rel);
+                        checkSymlinkTarget(next, rel);
                         break;
                     }
                     cur = next;
@@ -391,9 +389,9 @@ custom_backup_keep_entry() {
                 const next = path.join(current, seg);
                 const lst = lstatOrNull(next);
                 if (!lst) break;
-                const nextIsBase = isSameStatAny(lst, baseStats) || (isCaseInsensitive ? next.toLowerCase() : next) === cmpBase;
+                const nextIsBase = isSameStatAny(lst, baseStats) || key(next) === cmpBase;
                 if (enteredBase && !nextIsBase && lst.isSymbolicLink()) {
-                    const cmpSeg = isCaseInsensitive ? seg.toLowerCase() : seg;
+                    const cmpSeg = key(seg);
                     const parentMatchesBase = isSameStatAny(statOrNull(current), baseStats);
                     if (!(STANDARD_TOP_LINKS.has(cmpSeg) && parentMatchesBase)) {
                         fail("custom backup path traverses symlink inside install directory: " + next);
@@ -440,62 +438,138 @@ custom_backup_keep_entry() {
             }
         }
 
-        // Always validate standard paths (even when save/__backup_path is absent).
+        function configuredBackupTop() {
+            if (!lstatOrNull(markerPath)) return;
+            let raw;
+            try {
+                raw = fs.readFileSync(markerPath, "utf-8").trim();
+            } catch (err) {
+                fail("cannot read " + markerPath + ": " + ((err && err.message) || err));
+            }
+            if (!raw) return;
+            if (!path.isAbsolute(raw)) {
+                fail("custom backup path is not absolute: " + raw);
+            }
+
+            checkCustomBackupRawSymlinks(raw);
+            const rawStat = lstatOrNull(raw);
+            const resolvedBackup = resolvePhysical(raw);
+
+            const cmpBackup = key(resolvedBackup);
+
+            if (cmpBackup === cmpBase) {
+                fail("custom backup path resolves to the install directory itself: " + raw);
+            }
+            if (!cmpBackup.startsWith(basePrefix)) return;
+            const rel = resolvedBackup.slice(resolvedBase.endsWith(path.sep) ? resolvedBase.length : resolvedBase.length + 1);
+            if (!rel || rel === "." || hasParentRef(rel) || path.isAbsolute(rel)) {
+                fail("could not safely determine relative custom backup path for: " + raw);
+            }
+            const top = rel.split(splitSep)[0];
+            if (!top || top === "." || top === ".." || /[\r\n]/.test(top)) {
+                fail("could not safely determine top-level custom backup directory for: " + raw);
+            }
+            const cmpTop = key(top);
+            if (MANAGED.has(cmpTop)) {
+                fail("custom backup path is inside managed app directory \"" + top + "\": " + raw);
+            }
+            if (STANDARD_TOP_LINKS.has(cmpTop)) return;
+            const topInResolved = path.join(resolvedBase, top);
+            const topInInput = path.join(baseInput, top);
+            const hasTopResolved = Boolean(lstatOrNull(topInResolved));
+            const hasTopInput = Boolean(lstatOrNull(topInInput));
+            if (rawStat && (!hasTopResolved || !hasTopInput)) {
+                fail("configured backup exists but computed keep entry \"" + top + "\" was not found under " + baseInput);
+            }
+            if (!hasTopResolved || !hasTopInput) return;
+            return top;
+        }
+
+        const backupRoots = new Map();
+
+        function keepBackupRoot(top, source) {
+            const name = key(top);
+            if (MANAGED.has(name) || name === ".installed-manifest" || name === ".installed-version"
+                || lstatOrNull(path.join(releaseDir, top))) {
+                fail("Backup path conflicts with application files: " + source
+                    + ". Move the backups outside the installation and update the backup path before retrying.");
+            }
+            backupRoots.set(name, top);
+        }
+
+        function readEntries(dir) {
+            try {
+                return fs.readdirSync(dir, { withFileTypes: true });
+            } catch (err) {
+                fail("Cannot verify user data in " + dir + ": " + err.message);
+            }
+        }
+
+        // The marker only records the current location. Match the same regular
+        // files as the server backup list, without following directory links.
+        function findServerBackup(dir) {
+            const pending = [dir];
+            const certificate = key(path.join(resolvedBase, "server/node/ssl/certificate"));
+            while (pending.length) {
+                const parent = pending.pop();
+                for (const entry of readEntries(parent)) {
+                    if (entry.isFile() && BACKUP_FILENAME.test(entry.name)) {
+                        return path.join(parent, entry.name);
+                    }
+                    if (entry.isDirectory()) {
+                        const child = path.join(parent, entry.name);
+                        if (key(child) !== certificate) pending.push(child);
+                    }
+                }
+            }
+        }
+
+        function collectBackupRoots() {
+            const configured = configuredBackupTop();
+            if (configured) keepBackupRoot(configured, path.join(resolvedBase, configured));
+            for (const entry of readEntries(resolvedBase)) {
+                const name = key(entry.name);
+                if (STANDARD_TOP_LINKS.has(name) || backupRoots.has(name)) continue;
+                const item = path.join(resolvedBase, entry.name);
+                if (entry.isDirectory()) {
+                    const backup = findServerBackup(item);
+                    if (backup) keepBackupRoot(entry.name, backup);
+                } else if (entry.isFile() && BACKUP_FILENAME.test(entry.name)) {
+                    keepBackupRoot(entry.name, item);
+                }
+            }
+        }
+
+        // A regular save directory can contain a linked SQLite file. Its raw
+        // path (including intermediate links and "..") must survive as well.
+        function checkSaveLinks() {
+            const save = path.join(resolvedBase, "save");
+            if (!lstatOrNull(save)) return;
+            const physicalSave = realpath(save);
+            function willBeRemoved(candidate, stat) {
+                if (!isInsideBase(candidate, stat) || isSameStatAny(stat, baseStats)) return false;
+                const top = key(path.resolve(candidate)).slice(basePrefix.length).split(path.sep)[0];
+                return !STANDARD_TOP_LINKS.has(top) && !backupRoots.has(top);
+            }
+            // Check the main, job and log databases and their SQLite sidecars.
+            // A directory link to external storage changes the base of relative links.
+            for (const entry of readEntries(physicalSave)) {
+                if (!entry.isSymbolicLink()) continue;
+                const name = key(entry.name);
+                if (name !== "__backup_path" && !/\.db(?:-(?:wal|shm|journal))?$/.test(name)) continue;
+                checkSymlinkTarget(path.join(physicalSave, entry.name), "save/" + entry.name, willBeRemoved);
+            }
+        }
+
+        if (isInsideBase(realpath(releaseDir))) {
+            fail("Set TMPDIR outside the install directory before reinstalling: " + releaseDir);
+        }
         checkStandardPaths();
-
-        if (!lstatOrNull(markerPath)) {
-            process.exit(0);
-        }
-        let raw;
-        try {
-            raw = fs.readFileSync(markerPath, "utf-8").trim();
-        } catch (err) {
-            fail("cannot read " + markerPath + ": " + ((err && err.message) || err));
-        }
-        if (!raw) process.exit(0);
-        if (!path.isAbsolute(raw)) {
-            fail("custom backup path is not absolute: " + raw);
-        }
-
-        checkCustomBackupRawSymlinks(raw);
-        const rawStat = lstatOrNull(raw);
-        const resolvedBackup = resolvePhysical(raw);
-
-        const cmpBackup = isCaseInsensitive ? resolvedBackup.toLowerCase() : resolvedBackup;
-
-        if (cmpBackup === cmpBase) {
-            fail("custom backup path resolves to the install directory itself: " + raw);
-        }
-        if (!cmpBackup.startsWith(basePrefix)) {
-            process.exit(0);
-        }
-        const rel = resolvedBackup.slice(resolvedBase.endsWith(path.sep) ? resolvedBase.length : resolvedBase.length + 1);
-        if (!rel || rel === "." || hasParentRef(rel) || path.isAbsolute(rel)) {
-            fail("could not safely determine relative custom backup path for: " + raw);
-        }
-        const top = rel.split(splitSep)[0];
-        if (!top || top === "." || top === ".." || /[\r\n]/.test(top)) {
-            fail("could not safely determine top-level custom backup directory for: " + raw);
-        }
-        const cmpTop = isCaseInsensitive ? top.toLowerCase() : top;
-        if (MANAGED.has(cmpTop)) {
-            fail("custom backup path is inside managed app directory \"" + top + "\": " + raw);
-        }
-        if (cmpTop === "save" || cmpTop === "backups") {
-            process.exit(0);
-        }
-        const topInResolved = path.join(resolvedBase, top);
-        const topInInput = path.join(baseInput, top);
-        const hasTopResolved = Boolean(lstatOrNull(topInResolved));
-        const hasTopInput = Boolean(lstatOrNull(topInInput));
-        if (rawStat && (!hasTopResolved || !hasTopInput)) {
-            fail("configured backup exists but computed keep entry \"" + top + "\" was not found under " + baseInput);
-        }
-        if (!hasTopResolved || !hasTopInput) {
-            process.exit(0);
-        }
-        process.stdout.write(top);
-    ' "$base_dir" "$marker"
+        collectBackupRoots();
+        checkSaveLinks();
+        // A final empty record distinguishes a complete plan from a short read.
+        fs.writeFileSync(1, [...backupRoots.values(), ""].join("\0") + "\0");
+    ' "$base_dir" "$marker" "$release_dir"
 }
 
 # ── Install ────────────────────────────────────────────────────────────────────
@@ -508,7 +582,6 @@ KEEP_PATH="$(dirname "$INSTALL_DIR")/.$(basename "$INSTALL_DIR")-reinstall-keep"
 # after the last): remove it so it does not block this run.
 rmdir "$KEEP_PATH" 2>/dev/null || true
 
-CUSTOM_BACKUP_KEEP=""
 if [ -e "$KEEP_PATH" ]; then
     # Left by an interrupted install: put it into this one.
     if [ -d "$INSTALL_DIR" ]; then
@@ -524,11 +597,9 @@ elif [ -d "$INSTALL_DIR" ]; then
     warn "$INSTALL_DIR already exists."
     prompt_yn "Overwrite? (existing save/, backups/, certs, and .env will be preserved) [y/N]: " || error "Aborted."
 
-    if ! CUSTOM_BACKUP_KEEP=$(custom_backup_keep_entry "$INSTALL_DIR"); then
-        error "Could not safely verify existing user data or custom backup path in $INSTALL_DIR. Nothing was moved or removed. Inspect or fix any symlinks or backup path settings before reinstalling."
-    fi
-    if [ -n "$CUSTOM_BACKUP_KEEP" ] && [ ! -e "$INSTALL_DIR/$CUSTOM_BACKUP_KEEP" ] && [ ! -L "$INSTALL_DIR/$CUSTOM_BACKUP_KEEP" ]; then
-        error "Computed custom backup entry \"$CUSTOM_BACKUP_KEEP\" was not found under $INSTALL_DIR. Nothing was moved or removed."
+    BACKUP_PLAN="$TMP_DIR/backup-roots"
+    if ! plan_reinstall "$INSTALL_DIR" "$EXTRACTED_DIR" > "$BACKUP_PLAN"; then
+        error "Could not safely verify existing user data or backup paths in $INSTALL_DIR. Nothing was moved or removed. Stop the server and check the paths above. Keep linked database files inside save/ or outside the installation before retrying."
     fi
     KEEP_DIR="$KEEP_PATH"
     mkdir "$KEEP_DIR"
@@ -547,10 +618,12 @@ elif [ -d "$INSTALL_DIR" ]; then
     if [ -f "$INSTALL_DIR/bin/cloudflared" ]; then
         mv "$INSTALL_DIR/bin/cloudflared" "$KEEP_DIR/cloudflared"
     fi
-    if [ -n "$CUSTOM_BACKUP_KEEP" ] && [ "$CUSTOM_BACKUP_KEEP" != "save" ] && [ "$CUSTOM_BACKUP_KEEP" != "backups" ] && { [ -e "$INSTALL_DIR/$CUSTOM_BACKUP_KEEP" ] || [ -L "$INSTALL_DIR/$CUSTOM_BACKUP_KEEP" ]; }; then
+    while true; do
+        IFS= read -r -d '' top || error "Incomplete backup plan. Existing installation was not removed."
+        [ -n "$top" ] || break
         mkdir -p "$KEEP_DIR/custom-backup"
-        mv "$INSTALL_DIR/$CUSTOM_BACKUP_KEEP" "$KEEP_DIR/custom-backup/$CUSTOM_BACKUP_KEEP"
-    fi
+        mv "$INSTALL_DIR/$top" "$KEEP_DIR/custom-backup/$top"
+    done < "$BACKUP_PLAN"
     rm -rf "$INSTALL_DIR"
 fi
 
@@ -590,13 +663,13 @@ if [ -n "$KEEP_DIR" ]; then
     if [ -d "$KEEP_DIR/custom-backup" ]; then
         for cb in "$KEEP_DIR/custom-backup"/* "$KEEP_DIR/custom-backup"/.[!.]* "$KEEP_DIR/custom-backup"/..?*; do
             [ -e "$cb" ] || [ -L "$cb" ] || continue
-            cb_name=$(basename "$cb")
+            cb_name=${cb##*/}
             if [ ! -e "$INSTALL_DIR/$cb_name" ] && [ ! -L "$INSTALL_DIR/$cb_name" ]; then
                 mv "$cb" "$INSTALL_DIR/$cb_name"
-                info "Restored custom backup directory: $cb_name/"
+                info "Restored backup path: $cb_name"
             else
                 CUSTOM_BACKUP_UNRESTORED=1
-                warn "Could not restore custom backup directory \"$cb_name\" (collides with a release entry); kept in $KEEP_DIR/custom-backup/$cb_name"
+                warn "Could not restore backup path \"$cb_name\" (collides with a release entry); kept in $KEEP_DIR/custom-backup/$cb_name"
             fi
         done
         rmdir "$KEEP_DIR/custom-backup" 2>/dev/null || CUSTOM_BACKUP_UNRESTORED=1
