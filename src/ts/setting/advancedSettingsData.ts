@@ -1,5 +1,6 @@
 import type { SettingItem } from './types';
 import { loadPlugins } from '../plugins/plugins.svelte';
+import { ReloadGUIPointer } from '../stores.svelte';
 
 // Advanced settings, split into four tabs (AdvancedSettings.svelte). Items
 // that belong to another page moved there with their ids unchanged:
@@ -45,6 +46,11 @@ export const advancedPromptTextItems: SettingItem[] = [
     {
         id: 'adv.genTime', type: 'number', labelKey: 'genTimes', bindKey: 'genTime',
         helpKey: 'genTimes', options: { min: 0, max: 4096 }
+    },
+    {
+        id: 'adv.legacyCBS', type: 'check', labelKey: 'useLegacyCBS', bindKey: 'useLegacyCBS',
+        helpKey: 'useLegacyCBS', classes: 'mt-4',
+        onChange: () => ReloadGUIPointer.update((v) => v + 1)
     },
     { id: 'adv.sayNothing', type: 'check', labelKey: 'sayNothing', bindKey: 'useSayNothing', helpKey: 'sayNothing', classes: 'mt-4' },
     {

@@ -43,6 +43,9 @@ importers:
       '@mlc-ai/web-tokenizers':
         specifier: ^0.1.6
         version: 0.1.6
+      '@panpka/rapidcbs':
+        specifier: ^0.3.3
+        version: 0.3.3
       '@protontech/crypto':
         specifier: 2.2.0
         version: 2.2.0(patch_hash=618e06298d530afbd6f519eaad7d2cd99832f6d08f327eedf69f233727b7899c)(@types/node@22.19.3)(typescript@5.9.3)
@@ -869,6 +872,9 @@ packages:
 
   '@oxc-project/types@0.154.0':
     resolution: {integrity: sha512-KYOUGQFlLWR+s4QMV2Q9ko38TZm7EdO87Qm7rvZLqk/webse/cDjtyxKhg/47l0byCbs/k46LT8qc4PKjAikzA==}
+
+  '@panpka/rapidcbs@0.3.3':
+    resolution: {integrity: sha512-jHfhvBRzZL9QXZQAh/tJ+5EvJ3zNy6N3/R8bIZp9lhp9LyMwzuf9wQnUjaHWYkcFPdmiKTBfSp7LGYrFJLLgcw==}
 
   '@popperjs/core@2.11.8':
     resolution: {integrity: sha512-P1st0aksCrn9sGZhp8GMYwBnQsbvAWsZAX44oXNNvLHGqAOcoVxmjZiohstwQ7SqKnbR47akdNi+uleWD8+g6A==}
@@ -3584,6 +3590,8 @@ snapshots:
       typescript: 5.9.3
 
   '@oxc-project/types@0.154.0': {}
+
+  '@panpka/rapidcbs@0.3.3': {}
 
   '@popperjs/core@2.11.8': {}
 

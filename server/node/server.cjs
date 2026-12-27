@@ -1485,6 +1485,8 @@ app.use('/assets', express.static(path.join(process.cwd(), 'dist/assets'), {
     maxAge: '1y',
     immutable: true,
 }));
+// RapidCBS emits /logo2.png for {{risu}}. Keep CBS output and saved variables intact.
+app.get('/logo2.png', (_req, res) => res.sendFile(path.join(process.cwd(), 'dist/legacy-logo.png')));
 app.use(express.static(path.join(process.cwd(), 'dist'), {index: false, maxAge: 0}));
 app.use(express.json({ limit: '100mb' }));
 

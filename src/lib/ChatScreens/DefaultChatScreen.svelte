@@ -1,8 +1,11 @@
 <script lang="ts">
     import { getActiveHypaV3Preset } from "src/ts/process/memory/memoryPresets";
 
+    import OnboardingModal from '../Others/OnboardingModal.svelte';
+    import OnboardingFloatingButton from '../Others/OnboardingFloatingButton.svelte';
+    import { getActiveOnboarding, isOnboardingPending } from 'src/ts/onboarding';
     import Suggestion from './Suggestion.svelte';
-    import { CameraIcon, ChevronUpIcon, ChevronDownIcon, ChevronsUpIcon, ChevronsDownIcon, DatabaseIcon, GlobeIcon, ImagePlusIcon, LanguagesIcon, Laugh, MenuIcon, MicOffIcon, PackageIcon, Plus, RefreshCcwIcon, ReplyIcon, Send, StepForwardIcon, XIcon, BrainIcon, ArrowDown, ZapIcon, Maximize2, Minimize2 } from "@lucide/svelte";
+    import { CompassIcon, ChevronRightIcon, CameraIcon, ChevronUpIcon, ChevronDownIcon, ChevronsUpIcon, ChevronsDownIcon, DatabaseIcon, GlobeIcon, ImagePlusIcon, LanguagesIcon, Laugh, MenuIcon, MicOffIcon, PackageIcon, Plus, RefreshCcwIcon, ReplyIcon, Send, StepForwardIcon, XIcon, BrainIcon, ArrowDown, ZapIcon, Maximize2, Minimize2 } from "@lucide/svelte";
     import ShDropdownMenu from 'src/lib/UI/GUI/ShDropdownMenu.svelte';
     import ShDropdownMenuTrigger from 'src/lib/UI/GUI/ShDropdownMenuTrigger.svelte';
     import ShDropdownMenuContent from 'src/lib/UI/GUI/ShDropdownMenuContent.svelte';
@@ -84,6 +87,16 @@ import { isMobile } from 'src/ts/platform'
     let currentCharacter = $derived(DBState.db.characters[$selectedCharID])
     let currentChatSlot = $derived(currentCharacter?.chats[currentCharacter.chatPage])
     let currentChatReady = $derived(!!currentChatSlot && !currentChatSlot._placeholder)
+    const activeOnboarding = $derived(currentChatReady ? getActiveOnboarding(currentCharacter) : null)
+    let onboardingTarget = $state.raw<ChatData | null>(null)
+    function openOnboarding() {
+        if (activeOnboarding) onboardingTarget = currentChatSlot
+    }
+    $effect(() => {
+        if (onboardingTarget && (onboardingTarget !== currentChatSlot || !activeOnboarding)) {
+            onboardingTarget = null
+        }
+    })
     let currentChat = $derived(currentChatReady ? currentChatSlot.message : [])
     let currentChatFmIndex = $derived(currentChatReady ? (currentChatSlot.fmIndex ?? -1) : -1)
 
@@ -1204,6 +1217,11 @@ import { isMobile } from 'src/ts/platform'
                                     <DatabaseIcon /><span>{language.chatList}</span>
                                 </ShDropdownMenuItem>
                             {/if}
+                            {#if activeOnboarding}
+                                <ShDropdownMenuItem onSelect={openOnboarding}>
+                                    <CompassIcon /><span>{language.onboarding}</span>
+                                </ShDropdownMenuItem>
+                            {/if}
                             {#each additionalChatMenu as menu}
                                 <ShDropdownMenuItem onSelect={() => { menu.callback() }}>
                                     <PluginDefinedIcon ico={menu} /><span>{menu.name}</span>
@@ -1482,6 +1500,20 @@ import { isMobile } from 'src/ts/platform'
                 {/if}
             {:else}
 
+            {#if isOnboardingPending(currentCharacter, currentChatSlot)}
+                <div class="mx-4 my-2 flex justify-center">
+                    <button class="w-full max-w-xl flex items-center gap-3 px-4 py-3 rounded-md border border-darkborderc bg-darkbg text-left text-textcolor hover:bg-selected transition-colors"
+                        onclick={openOnboarding}>
+                        <CompassIcon size={20} class="shrink-0" />
+                        <span class="flex flex-col min-w-0 flex-1">
+                            <span class="text-sm font-semibold">{language.onboardingAvailable}</span>
+                            <span class="text-xs text-textcolor2">{language.onboardingAvailableDesc}</span>
+                        </span>
+                        <ChevronRightIcon size={18} class="shrink-0" />
+                    </button>
+                </div>
+            {/if}
+
             {#if chatFoldedStateMessageIndex.index !== -1}
                 <button class="w-full flex justify-center max-w-full p-4">
                     <Button className="max-w-xl w-full" onclick={() => {
@@ -1564,8 +1596,15 @@ import { isMobile } from 'src/ts/platform'
     {/if}
 </div>
 
-{#if additionalFloatingActionButtons.length > 0}
-    <div class="fixed top-4 right-4 flex flex-col gap-3 z-50">
+{#if activeOnboarding && onboardingTarget === currentChatSlot}
+    <OnboardingModal onclose={() => { onboardingTarget = null }} />
+{/if}
+
+{#if additionalFloatingActionButtons.length > 0 || activeOnboarding?.floatingButton}
+    <div class="fixed top-4 right-4 flex flex-col items-end gap-3 z-50">
+        {#if activeOnboarding?.floatingButton}
+            <OnboardingFloatingButton char={currentCharacter} onboarding={activeOnboarding} onclick={openOnboarding} />
+        {/if}
         {#each additionalFloatingActionButtons as button}
             <button class="bg-primary text-white px-4 py-2 rounded-full shadow-lg flex items-center gap-2 hover:bg-primary/90 transition-colors" onclick={() => {
                 button.callback()

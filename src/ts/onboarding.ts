@@ -1,8 +1,128 @@
 import { v4 } from 'uuid'
-import type { CharacterOnboarding } from './storage/database.svelte'
+import type { character, CharacterOnboarding, Chat, OnboardingQuestion } from './storage/database.svelte'
+import { getChatVar, setChatVarOf } from './parser/chatVar.svelte'
 
-// Upstream's onboarding module (450a598aa). PocketRisu only carries the card
-// data through import/export for now, so only the normalizer is taken.
+export const onboardingVarNameAttr = 'risu-change-var-name'
+export const onboardingVarValueAttr = 'risu-change-var-value'
+export const onboardingVarModeAttr = 'risu-change-var-mode'
+export const onboardingActionAttr = 'risu-onboarding-action'
+
+export function createOnboarding(): CharacterOnboarding {
+    return {
+        enabled: true,
+        mode: 'form',
+        title: '',
+        description: '',
+        questions: [],
+        html: '',
+        fullCustomHTML: false,
+        floatingButton: false,
+        floatingButtonHTML: '',
+    }
+}
+
+export function createOnboardingQuestion(): OnboardingQuestion {
+    return {
+        id: v4(),
+        title: '',
+        description: '',
+        type: 'single',
+        varName: '',
+        required: false,
+        options: [{ label: '', value: '' }],
+    }
+}
+
+/** The character's onboarding, or null when it is disabled or has nothing to show. */
+export function getActiveOnboarding(char: character | undefined): CharacterOnboarding | null {
+    if (!char) {
+        return null
+    }
+    const onboarding = char.onboarding
+    if (!onboarding?.enabled) {
+        return null
+    }
+    if (onboarding.mode === 'html') {
+        return onboarding.html?.trim() ? onboarding : null
+    }
+    return onboarding.questions?.length > 0 ? onboarding : null
+}
+
+export function isOnboardingPending(char: character | undefined, chat: Chat | undefined): boolean {
+    return !!chat && !chat._placeholder && !chat.onboardingDone && getActiveOnboarding(char) !== null
+}
+
+/** Reads the current value of a chat variable, or undefined when it is unset. */
+export function readOnboardingVar(varName: string): string | undefined {
+    const value = getChatVar(varName)
+    return value === 'null' ? undefined : value
+}
+
+/** Multiple-choice answers are stored as a JSON array, the same format CBS array functions use. */
+export function parseMultipleValue(value: string | undefined): string[] {
+    if (!value) {
+        return []
+    }
+    try {
+        const parsed = JSON.parse(value)
+        if (Array.isArray(parsed)) {
+            return parsed.map((v) => String(v))
+        }
+    } catch {}
+    return [value]
+}
+
+export function stringifyMultipleValue(values: string[]): string {
+    return JSON.stringify(values)
+}
+
+export function toggleMultipleValue(current: string | undefined, value: string): string {
+    const values = parseMultipleValue(current)
+    const index = values.indexOf(value)
+    if (index === -1) {
+        values.push(value)
+    } else {
+        values.splice(index, 1)
+    }
+    return stringifyMultipleValue(values)
+}
+
+export function getOptionValue(option: { label: string, value: string }): string {
+    return option.value !== '' ? option.value : option.label
+}
+
+export function readFormAnswers(questions: OnboardingQuestion[]): Record<string, string> {
+    const answers: Record<string, string> = Object.create(null)
+    for (const question of questions) {
+        if (!question.varName) {
+            continue
+        }
+        const value = readOnboardingVar(question.varName)
+        if (value !== undefined) {
+            answers[question.varName] = value
+        }
+    }
+    return answers
+}
+
+export function isQuestionAnswered(question: OnboardingQuestion, answers: Record<string, string>): boolean {
+    const value = Object.hasOwn(answers, question.varName) ? answers[question.varName] : undefined
+    if (question.type === 'multiple') {
+        return parseMultipleValue(value).length > 0
+    }
+    return !!value && value.trim() !== ''
+}
+
+/** Writes the answers to the current chat's variables and marks its onboarding as done. */
+export function applyOnboardingAnswers(chat: Chat, answers: Record<string, string>) {
+    if (chat._placeholder) return
+    for (const [varName, value] of Object.entries(answers)) {
+        if (varName) {
+            setChatVarOf(chat, varName, value)
+        }
+    }
+    chat.onboardingDone = true
+}
 
 /** Coerces onboarding data from an imported card into a well-formed shape, or undefined. */
 export function normalizeOnboarding(raw: unknown): CharacterOnboarding | undefined {
@@ -18,7 +138,9 @@ export function normalizeOnboarding(raw: unknown): CharacterOnboarding | undefin
         title: str(data.title),
         description: str(data.description),
         html: str(data.html),
+        fullCustomHTML: data.fullCustomHTML === true,
         floatingButton: data.floatingButton === true,
+        floatingButtonHTML: str(data.floatingButtonHTML),
         questions: questions.filter((q) => q && typeof q === 'object').map((q) => ({
             id: str(q.id) || v4(),
             title: str(q.title),

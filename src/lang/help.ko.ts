@@ -7,6 +7,10 @@
  */
 
 export const helpKo = {
+        "onboarding": "온보딩은 채팅을 시작하기 전에 사용자가 선택지를 고를 수 있게 해주는 간단한 설문입니다. 각 답변은 채팅 변수에 저장되며 `{{getvar::이름}}`이나 트리거에서 사용할 수 있습니다.\n\n사용자가 완료하거나 건너뛰기 전까지 채팅에 온보딩을 여는 배너가 표시됩니다. 채팅 메뉴에서 다시 열 수도 있습니다.\n\n**폼** 모드에서는 선택지와 텍스트 질문을 만들 수 있습니다. 다중 선택 답변은 JSON 배열로 저장됩니다.\n\n**HTML** 모드에서는 직접 레이아웃을 작성할 수 있습니다. 채팅 메시지와 동일하게 정화되며 `<style>`을 지원합니다. 요소에 `risu-change-var-name=\"변수명\"`과 `risu-change-var-value=\"값\"`을 추가하면 클릭 시 변수가 설정되고, 클릭된 요소에는 `selected` 클래스가 붙습니다. `<input>`, `<select>`, `<textarea>`에서는 입력값이 변수에 저장됩니다.",
+        "onboardingHTML": "채팅 메시지와 동일하게 정화되며 `<style>`과 실시간 CBS를 지원합니다.\n\n- `risu-change-var-name` / `risu-change-var-value`: 클릭 시 채팅 변수 설정 (`.selected` 클래스 적용)\n- `risu-change-var-mode=\"toggle\"`: JSON 배열에 값 토글\n- `risu-onboarding-action=\"done|skip|close\"`: 완료/건너뛰기/닫기 동작 실행\n- `<input>`, `<select>`, `<textarea>`에 `risu-change-var-name`: 입력값 바인딩",
+        "onboardingFullCustomHTML": "기본 팝업 테두리와 버튼을 제거하여 HTML이 화면 전체를 직접 구성하도록 합니다.",
+        "onboardingFloatingButtonHTML": "비어 있지 않으면 기본 플로팅 버튼 대신 표시됩니다. CBS와 `<style>`을 지원합니다.",
         "loreBookScanGreeting": "현재 채팅에서 선택한 첫 메시지를 가장 오래된 한 건으로 셉니다. 검색 깊이가 5라면 일반 메시지가 4개일 때까지 포함합니다. 비활성화했거나 이전 메시지와 함께 제외한 첫 메시지는 검색하지 않습니다.",
         "model": "채팅의 메인 LLM 모델입니다. 모든 응답 생성에 사용됩니다.\n\n현재 메인 모델이 OpenAI/Claude/Gemini/오픈소스인지에 따라 아래 표시되는 API 키, URL, 파라미터 영역이 바뀝니다.",
         "submodel": "보조 모델은 메인 응답이 아닌 부가 작업(감정 이미지 분석, 자동 응답 제안, 번역, 요약 등)에 사용됩니다. 메인 모델보다 가볍고 저렴한 모델을 선택하면 비용 절감이 큽니다.",
@@ -226,6 +230,7 @@ export const helpKo = {
         "rememberToolUsage": "모델이 도구(검색·이미지 생성 등)를 사용한 결과를 채팅에 남기고, 이후 응답에 참고 정보로 활용할 수 있게 합니다. 끄면 도구 결과가 일회성으로 처리됩니다.",
         "bookmark": "채팅 메시지에 북마크 표시를 달고 메뉴에서 모아볼 수 있게 합니다. 긴 채팅에서 중요 메시지를 빠르게 다시 찾을 때 사용합니다.",
         "simplifiedToolUse": "도구(tool) 호출 결과를 채팅에 단순화된 형태로 표시합니다. 도구 raw output이 길거나 복잡할 때 가독성을 위해 사용합니다.",
+        "useLegacyCBS": "기본 엔진은 RapidCBS입니다. 기존 캐릭터의 조건문이나 변수 값이 예상과 다르게 동작하면 이 옵션을 켜서 이전 JavaScript 파서를 사용하세요.",
         "useTokenizerCaching": "같은 텍스트의 토큰 수를 다시 계산하지 않고 캐시된 결과를 사용합니다. 채팅이 길수록 성능이 크게 향상되며 일반적으로 켜두는 것을 권장합니다.",
         "auxModelUnderModelSettings": "보조 모델 선택 UI를 별도 위치 대신 메인 모델 설정 바로 아래 보이도록 정렬합니다. 한 화면에서 두 모델을 같이 비교/조정하고 싶을 때 켜세요.",
         "pluginDevelopMode": "플러그인을 직접 작성할 때 사용합니다. 호출 로그·재로드·hot-reload 등 개발 보조 기능이 활성화됩니다. 일반 사용자는 끄세요.",

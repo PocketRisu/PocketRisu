@@ -8,6 +8,7 @@ import { hydrateAssetListsForCbs } from './assetListHydration';
 import { assetUrl } from '../storage/assetUrl';
 import { isNodeServer } from "src/ts/platform"
 import { getChatVar, setChatVar, getGlobalChatVar } from './chatVar.svelte';
+import { tryRapidCBS } from './rapidcbs';
 import { processScriptFull } from '../process/scripts';
 import { get } from 'svelte/store';
 import css, { type CssAtRuleAST } from '@adobe/css-tools'
@@ -1124,6 +1125,34 @@ const trimPurifyConfig = {
     ADD_ATTR: ["allow", "allowfullscreen", "frameborder", "scrolling", "risu-ctrl" ,"risu-btn", 'risu-form', 'risu-trigger', 'risu-mark', 'risu-id', 'x-hl-lang', 'x-hl-text', 'data-inlay-id', 'data-inlay-type', 'data-inlay-pending'],
 }
 
+// Onboarding HTML can bind clicks/inputs to chat variables, so it gets the
+// regular message config plus the onboarding attributes. Messages never do.
+const onboardingPurifyConfig = {
+    ...trimPurifyConfig,
+    ADD_ATTR: [
+        ...trimPurifyConfig.ADD_ATTR,
+        'risu-change-var-name',
+        'risu-change-var-value',
+        'risu-change-var-mode',
+        'risu-onboarding-action',
+    ],
+}
+
+/**
+ * Renders a character's onboarding HTML: assets and CBS are resolved, then it
+ * goes through the same DOMPurify + <style> scoping as chat messages.
+ * Scoped styles are prefixed with `.chattext`, so the caller must render the
+ * result inside a `.chattext` element.
+ */
+export async function parseOnboardingHTML(data:string, char:character){
+    data = await parseAdditionalAssets(data ?? '', char, 'normal', { ch: -1 })
+    data = risuChatParser(data, { chara: char })
+    data = parseInlayAssets(data)
+    data = encodeStyle(data)
+    // Keep the binding attributes out of the regular message cache.
+    return trimMarkdownUncached(data, !!DBState.db.hideAllImages, onboardingPurifyConfig)
+}
+
 // LRU cache for DOMPurify + decodeStyle results.
 // Chat re-renders hit the same message text repeatedly; this avoids redundant DOM parsing.
 const trimCache = new Map<string, string>()
@@ -1152,13 +1181,13 @@ export function trimMarkdown(data:string, { themeHiddenImages = true } = {}){
     return cached
 }
 
-function trimMarkdownUncached(data:string, themeImages:boolean){
+function trimMarkdownUncached(data:string, themeImages:boolean, config = trimPurifyConfig){
     // Without a <risu-style> there is nothing to decode, so the plain string
     // result is already final. Note the tag itself is not trusted input:
     // risu-style is in ADD_TAGS, so cards, model output and user scripts can
     // author one directly. Only its position in the parsed tree is relied on.
     if(!data.includes('<risu-style') && !themeImages){
-        return DOMPurify.sanitize(data, trimPurifyConfig)
+        return DOMPurify.sanitize(data, config)
     }
 
     // Decoded CSS must never be handed back to the HTML sanitizer as <style>
@@ -1169,7 +1198,7 @@ function trimMarkdownUncached(data:string, themeImages:boolean){
     // RETURN_DOM hands back the sanitized <body>, typed as Node. It is null only
     // for empty input, which the guard above already excludes.
     const root = DOMPurify.sanitize(data, {
-        ...trimPurifyConfig,
+        ...config,
         RETURN_DOM: true,
     }) as HTMLElement | null
     if(!root){
@@ -1969,19 +1998,13 @@ export function risuChatParser(da:string, arg:{
     if (da == null) return ''
     const chatID = arg.chatID ?? -1
     const db = arg.db ?? DBState.db
-    const aChara = arg.chara
-    let chara:character|string = null
+    let chara = arg.chara || null
+    if(arg.tokenizeAccurate && !chara && !db.characters?.[get(selectedCharID)]){
+        chara = 'bot'
+    }
 
-    if(aChara){
-        chara = aChara
-    }
-    if(arg.tokenizeAccurate){
-        const db = arg.db ?? DBState.db
-        const selchar = chara ?? db.characters[get(selectedCharID)]
-        if(!selchar){
-            chara = 'bot'
-        }
-    }
+    const rapid = tryRapidCBS(da, arg, db, chara)
+    if (rapid !== null) return rapid
 
     let pointer = 0;
     let nested:string[] = [""]

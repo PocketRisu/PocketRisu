@@ -11,6 +11,19 @@
  */
 
 export const helpEn = {
+        onboarding:
+            "Onboarding lets users pick options before a chat starts, like a short form. Each answer is saved to a chat variable, usable with `{{getvar::name}}` or triggers.\n\n" +
+            "Until the user finishes or skips it, the chat shows a banner that opens the onboarding. It can be reopened from the chat menu.\n\n" +
+            "**Form** mode builds choices and text questions. Multiple-choice answers are saved as a JSON array.\n\n" +
+            "**HTML** mode lets you write your own layout. It is sanitized like chat messages, and `<style>` is supported. Add `risu-change-var-name=\"varname\"` and `risu-change-var-value=\"value\"` to any element to set the variable when it is clicked; the clicked element gets the `selected` class. On `<input>`, `<select>` and `<textarea>`, the variable follows the input's value.",
+        onboardingHTML:
+            "Sanitized like chat messages with `<style>` and live CBS support.\n\n" +
+            "- `risu-change-var-name` / `risu-change-var-value`: set chat variable on click (`.selected` class applied)\n" +
+            "- `risu-change-var-mode=\"toggle\"`: toggle value in a JSON array\n" +
+            "- `risu-onboarding-action=\"done|skip|close\"`: trigger modal actions\n" +
+            "- `<input>`, `<select>`, `<textarea>` with `risu-change-var-name`: bind input value",
+        onboardingFullCustomHTML: "Removes the default popup frame and buttons so your HTML controls the entire viewport.",
+        onboardingFloatingButtonHTML: "Replaces the default floating button when not blank. Supports CBS and `<style>`.",
         loreBookScanGreeting: "Counts this chat’s selected greeting as the oldest message within the search depth. A depth of 5 includes it until there are 5 other messages. Disabled or excluded greetings are skipped.",
         model: "Model option is a main model used in chat.",
         submodel: "Auxiliary Model is a model that used in analyzing emotion images and auto suggestions and etc. gpt3.5 is recommended.",
@@ -376,6 +389,8 @@ export const helpEn = {
             "Enable bookmarks on chat messages and collect them in the menu. Useful for finding important messages in long chats.",
         simplifiedToolUse:
             "Show tool-call results in a simplified chat-friendly format. Use this when raw tool output is too long or noisy.",
+        useLegacyCBS:
+            "RapidCBS is the default engine. Turn this on to use the previous JavaScript parser if conditions or variables behave unexpectedly in an existing character.",
         useTokenizerCaching:
             "Cache token counts for repeated text instead of recalculating them. This improves performance in long chats and is generally safe to keep enabled.",
         auxModelUnderModelSettings:
