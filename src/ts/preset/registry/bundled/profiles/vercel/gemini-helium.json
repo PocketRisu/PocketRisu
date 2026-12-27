@@ -1,0 +1,136 @@
+{
+  "id": "vercel:gemini-helium",
+  "version": 1,
+  "updatedAt": 1797616209896,
+  "displayName": "Gemini Helium",
+  "displayNameI18n": {
+    "ko": "Gemini Helium"
+  },
+  "providerBaseId": "vercel",
+  "description": "Gemini Helium via Vercel AI Gateway (google/gemini-helium).",
+  "descriptionI18n": {
+    "ko": "Gemini Helium (Vercel AI Gateway, google/gemini-helium)."
+  },
+  "tags": [
+    "vercel",
+    "gemini"
+  ],
+  "sortOrder": 603,
+  "modelId": "google/gemini-helium",
+  "endpoint": {
+    "kind": "static",
+    "url": "https://ai-gateway.vercel.sh/v1/chat/completions"
+  },
+  "auth": {
+    "kind": "bearer",
+    "fields": [
+      "apiKey"
+    ]
+  },
+  "defaults": {},
+  "schema": [
+    {
+      "key": "reasoning_effort",
+      "type": "string",
+      "label": "Reasoning Effort",
+      "description": "Reasoning depth. The gateway maps this to each model's native thinking config (e.g. Gemini thinkingLevel/thinkingBudget, OpenAI reasoning effort).",
+      "enum": [
+        {
+          "value": "minimal",
+          "label": "Minimal"
+        },
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "medium",
+          "label": "Medium"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        },
+        {
+          "value": "xhigh",
+          "label": "Extra High"
+        }
+      ],
+      "mapsTo": {
+        "target": "body",
+        "path": "reasoning.effort"
+      },
+      "descriptionI18n": {
+        "ko": "추론(사고) 강도. 게이트웨이가 모델별 thinking 설정(Gemini thinkingLevel/thinkingBudget, OpenAI reasoning effort 등)으로 변환합니다."
+      }
+    },
+    {
+      "key": "max_tokens",
+      "type": "integer",
+      "label": "Max Tokens",
+      "min": 1,
+      "mapsTo": {
+        "target": "body",
+        "path": "max_tokens"
+      },
+      "default": 32768,
+      "max": 65536
+    }
+  ],
+  "uiSchema": {
+    "groups": [],
+    "fields": [
+      {
+        "key": "temperature",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 1
+      },
+      {
+        "key": "top_p",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 3
+      },
+      {
+        "key": "frequency_penalty",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 4
+      },
+      {
+        "key": "presence_penalty",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 5
+      }
+    ]
+  },
+  "capabilities": [
+    "streaming",
+    "reasoning",
+    "vision",
+    "tools",
+    "json"
+  ],
+  "sourceUrls": [
+    "https://ai-gateway.vercel.sh/v1/models",
+    "https://vercel.com/docs/ai-gateway",
+    "https://aistudio.google.com/docs/whats-new-gemini-helium"
+  ],
+  "limits": {
+    "known": true,
+    "contextWindowTokens": 1048576,
+    "sourceUrls": [
+      "https://ai-gateway.vercel.sh/v1/models",
+      "https://aistudio.google.com/docs/models/gemini-helium"
+    ],
+    "maxOutputTokens": 65536
+  },
+  "recommendedTokenizer": "gemma",
+  "profileStatus": "current"
+}
