@@ -1601,7 +1601,7 @@ import { isMobile } from 'src/ts/platform'
 {/if}
 
 {#if additionalFloatingActionButtons.length > 0 || activeOnboarding?.floatingButton}
-    <div class="fixed top-4 right-4 flex flex-col gap-3 z-50">
+    <div class="fixed top-4 right-4 flex flex-col items-end gap-3 z-50">
         {#if activeOnboarding?.floatingButton}
             <OnboardingFloatingButton char={currentCharacter} onboarding={activeOnboarding} onclick={openOnboarding} />
         {/if}
