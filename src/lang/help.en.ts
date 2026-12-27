@@ -376,6 +376,8 @@ export const helpEn = {
             "Enable bookmarks on chat messages and collect them in the menu. Useful for finding important messages in long chats.",
         simplifiedToolUse:
             "Show tool-call results in a simplified chat-friendly format. Use this when raw tool output is too long or noisy.",
+        useRapidCBS:
+            "Process CBS with the RapidCBS engine. Bots with compute-heavy CBS run much faster.",
         useTokenizerCaching:
             "Cache token counts for repeated text instead of recalculating them. This improves performance in long chats and is generally safe to keep enabled.",
         auxModelUnderModelSettings:

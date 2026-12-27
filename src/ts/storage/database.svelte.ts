@@ -1667,6 +1667,7 @@ export interface Database{
     enableRemoteSaving?:boolean
     blockquoteStyling?:boolean
     dynamicModelRegistry?:boolean
+    useRapidCBS?:boolean
     nodeOnlyScrollButtonType?:'four'|'two'|'off'
     nodeOnlyHideRecentChats?:boolean
     // Deactivated characters (src/ts/characterArchive.ts). Their bodies live
