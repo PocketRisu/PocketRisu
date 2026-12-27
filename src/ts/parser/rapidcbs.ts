@@ -13,6 +13,7 @@ import { getCachedFullAssetManifest } from "../storage/assetManifestCache";
 import {
 	appVer,
 	type Chat,
+	type Database,
 	type character,
 	type loreBook,
 	type Message,
@@ -42,18 +43,29 @@ interface RenderArgs
 			ParserArg,
 			"chatID" | "chara" | "consistantChar" | "cbsConditions" | "role"
 		> {
+	db: Database;
+	modelInfo?: ReturnType<typeof getModelInfo>;
 	pendingVars: Map<string, string | undefined>;
 	lists: Partial<Record<ListKey, readonly unknown[]>>;
 }
 
-const selected = () => DBState.db.characters?.[get(selectedCharID)];
-const selectedChat = () => {
-	const char = selected();
+const selected = (db: Database) => db.characters?.[get(selectedCharID)];
+const selectedChat = (db: Database) => {
+	const char = selected(db);
 	return char?.chats?.[char.chatPage];
 };
-const argCharacter = ({ chara }: RenderArgs): character =>
-	chara && typeof chara !== "string" ? chara : selected();
-const model = () => getModelInfo(DBState.db.aiModel);
+const argCharacter = ({ chara, db }: RenderArgs): character | undefined =>
+	chara && typeof chara !== "string" ? chara : selected(db);
+const characterText = (
+	args: RenderArgs,
+	field: "personality" | "desc" | "scenario" | "exampleMessage",
+) => {
+	const char = argCharacter(args);
+	// Missing fields on older cards are blank. Without a card, leave the tag unresolved.
+	return char ? char[field] ?? "" : undefined;
+};
+const model = (args: RenderArgs) =>
+	(args.modelInfo ??= getModelInfo(args.db.aiModel));
 const findModule = (name: string) =>
 	getModules().find((module) => module.namespace === name);
 const moduleAssets = (name: string) => {
@@ -62,25 +74,29 @@ const moduleAssets = (name: string) => {
 		module?.assets ?? getCachedFullAssetManifest(module?.assetManifest?.id)
 	);
 };
-const characterAssets = () =>
-	selected()?.additionalAssets ??
-	getCachedFullAssetManifest(selected()?.additionalAssetManifest?.id);
+const characterAssets = (char: character | undefined) =>
+	char?.additionalAssets ??
+	getCachedFullAssetManifest(char?.additionalAssetManifest?.id);
 
 const texts: Record<TextKey, (args: RenderArgs) => string | undefined> = {
 	userName: (args) => (args.consistantChar ? "username" : getUserName()),
 	persona: () => getPersonaPrompt(),
-	charName: (args) =>
-		args.consistantChar ? "botname" : selected()?.nickname || selected()?.name ||
-			(typeof args.chara === "string" ? args.chara : args.chara?.name),
-	charId: () => selected()?.chaId,
-	chatId: () => selectedChat()?.id,
-	personality: (args) => argCharacter(args)?.personality ?? "",
-	description: (args) => argCharacter(args)?.desc ?? "",
-	scenario: (args) => argCharacter(args)?.scenario ?? "",
-	exampleMsg: (args) => argCharacter(args)?.exampleMessage ?? "",
-	authorNote: () => {
-		if (selectedChat()?.note) return selectedChat()?.note;
-		for (const item of DBState.db.promptTemplate ?? []) {
+	charName: ({ consistantChar, db, chara }) => {
+		if (consistantChar) return "botname";
+		const char = selected(db);
+		if (char) return char.nickname || char.name;
+		return typeof chara === "string" ? chara : chara?.name;
+	},
+	charId: ({ db }) => selected(db)?.chaId,
+	chatId: ({ db }) => selectedChat(db)?.id,
+	personality: (args) => characterText(args, "personality"),
+	description: (args) => characterText(args, "desc"),
+	scenario: (args) => characterText(args, "scenario"),
+	exampleMsg: (args) => characterText(args, "exampleMessage"),
+	authorNote: ({ db }) => {
+		const note = selectedChat(db)?.note;
+		if (note) return note;
+		for (const item of db.promptTemplate ?? []) {
 			if (item.type === "authornote" && item.defaultText)
 				return item.defaultText;
 		}
@@ -88,48 +104,49 @@ const texts: Record<TextKey, (args: RenderArgs) => string | undefined> = {
 	},
 	currentRole: (args) => args.cbsConditions?.chatRole || undefined,
 	defaultRole: (args) => args.role,
-	greeting: () => {
-		const chat = selectedChat();
+	greeting: ({ db }) => {
+		const chat = selectedChat(db);
 		if (!chat) return undefined;
 		// An older chat may still point to a deleted alternate greeting.
 		return (chat.fmIndex === -1
-			? selected()?.firstMessage
-			: selected()?.alternateGreetings?.[chat.fmIndex]) ?? "";
+			? selected(db)?.firstMessage
+			: selected(db)?.alternateGreetings?.[chat.fmIndex]) ?? "";
 	},
-	greetingIndex: () => selectedChat()?.fmIndex?.toString(),
-	mainPrompt: () => DBState.db.mainPrompt ?? "",
-	jailbreak: () => DBState.db.jailbreak ?? "",
-	globalNote: () => DBState.db.globalNote ?? "",
+	greetingIndex: ({ db }) => selectedChat(db)?.fmIndex?.toString(),
+	mainPrompt: ({ db }) => db.mainPrompt,
+	jailbreak: ({ db }) => db.jailbreak,
+	globalNote: ({ db }) => db.globalNote,
 	triggerId: () => get(CurrentTriggerIdStore) ?? undefined,
 	version: () => appVer,
 	platform: () => "node",
-	hostLanguage: () => DBState.db.language,
+	hostLanguage: ({ db }) => db.language,
 	browserLanguage: () => navigator.language,
 	screenWidth: () => window.innerWidth.toString(),
 	screenHeight: () => window.innerHeight.toString(),
-	maxContext: () => DBState.db.maxContext?.toString(),
-	modelFullName: () => model().name ?? model().id,
-	modelShortName: () => model().shortName ?? model().name ?? model().id,
-	modelInternalId: () => model().internalID ?? model().id,
-	mainModel: () => DBState.db.aiModel,
-	auxModel: () => DBState.db.subModel,
-	modelFormat: () => model().format.toString(),
-	modelProvider: () => model().provider.toString(),
-	modelTokenizer: () => model().tokenizer.toString(),
+	maxContext: ({ db }) => db.maxContext?.toString(),
+	modelFullName: (args) => model(args).name ?? model(args).id,
+	modelShortName: (args) => model(args).shortName ?? model(args).name ?? model(args).id,
+	modelInternalId: (args) => model(args).internalID ?? model(args).id,
+	mainModel: ({ db }) => db.aiModel,
+	auxModel: ({ db }) => db.subModel,
+	modelFormat: (args) => model(args).format?.toString(),
+	modelProvider: (args) => model(args).provider?.toString(),
+	modelTokenizer: (args) => model(args).tokenizer?.toString(),
 };
 
 const bools: Record<BoolKey, (args: RenderArgs) => boolean> = {
-	isGroup: () => !selected(),
+	isGroup: ({ db }) => !selected(db),
 	isCharGroup: () => false,
 	isMobile: () => false,
 	isGreeting: (args) => !!args.cbsConditions?.firstmsg,
-	jailbreakOn: () => !!DBState.db.jailbreakToggle,
-	canPrefill: () => {
-		const { format, flags } = model();
+	jailbreakOn: ({ db }) => !!db.jailbreakToggle,
+	canPrefill: (args) => {
+		if (!args.db.aiModel) return false;
+		const { format, flags } = model(args);
 		return format === LLMFormat.Anthropic ||
 			format === LLMFormat.AnthropicLegacy
 			? flags.includes(LLMFlags.hasPrefill)
-			: DBState.db.aiModel.startsWith("claude");
+			: args.db.aiModel.startsWith("claude");
 	},
 };
 
@@ -137,20 +154,28 @@ const lists: Record<
 	ListKey,
 	(args: RenderArgs) => readonly unknown[] | undefined
 > = {
-	messages: () => selectedChat()?.message,
-	messageTexts: () => selectedChat()?.message,
-	messageRoles: () => selectedChat()?.message,
-	emotions: () => selected()?.emotionImages,
-	assets: () => characterAssets(),
-	displays: () => {
-		if (!selected()?.prebuiltAssetCommand) return [];
-		const excludes = selected()?.prebuiltAssetExclude ?? [];
+	messages: ({ db }) => selectedChat(db)?.message,
+	messageTexts: ({ db }) => selectedChat(db)?.message,
+	messageRoles: ({ db }) => selectedChat(db)?.message,
+	emotions: ({ db }) => selected(db)?.emotionImages,
+	assets: ({ db }) => characterAssets(selected(db)),
+	displays: ({ db }) => {
+		const char = selected(db);
+		if (!char) return undefined;
+		if (!char.prebuiltAssetCommand) return [];
+		const excludes = char.prebuiltAssetExclude ?? [];
 		return (
-			characterAssets()?.filter((asset) => !excludes.includes(asset[1])) ?? []
+			characterAssets(char)?.filter((asset) => !excludes.includes(asset[1])) ?? []
 		);
 	},
-	charLorebooks: (args) => argCharacter(args)?.globalLore ?? [],
-	chatLorebooks: () => selectedChat()?.localLore ?? [],
+	charLorebooks: (args) => {
+		const char = argCharacter(args);
+		return char ? char.globalLore ?? [] : undefined;
+	},
+	chatLorebooks: ({ db }) => {
+		const chat = selectedChat(db);
+		return chat ? chat.localLore ?? [] : undefined;
+	},
 	moduleLorebooks: () => getModuleLorebooks(),
 };
 
@@ -177,6 +202,7 @@ const host: RCBSHost<RenderArgs> = {
 		return item === undefined ? undefined : listItems[key](item as never);
 	},
 	getListLen: (key, args) => list(key, args)?.length,
+	// Like upstream, chat variables belong to the active chat even with a supplied DB.
 	setChatVar: (key, value, args) => {
 		args.pendingVars.set(key, value);
 	},
@@ -187,22 +213,22 @@ const host: RCBSHost<RenderArgs> = {
 			getChatVarOf(
 				{ scriptstate: {} } as Chat,
 				key,
-				selected()?.defaultVariables,
+				selected(DBState.db)?.defaultVariables,
 			)
 		);
 	},
 	getGlobalVar: (key) => getGlobalChatVar(key),
 	getCurrIndex: ({ chatID }) => (chatID >= 0 ? chatID : undefined),
-	getLastMsg: (role, end) => {
-		const messages = selectedChat()?.message;
+	getLastMsg: (role, end, { db }) => {
+		const messages = selectedChat(db)?.message;
 		if (!messages) return undefined;
 		for (let i = Math.min(end, messages.length) - 1; i >= 0; i--) {
 			if (messages[i]?.role === role) return i;
 		}
 		return undefined;
 	},
-	getMsgTime: (at) => {
-		const message = selectedChat()?.message[at];
+	getMsgTime: (at, { db }) => {
+		const message = selectedChat(db)?.message?.[at];
 		return message && (message.time ?? null);
 	},
 	isModuleEnabled: (name) => findModule(name) !== undefined,
@@ -224,8 +250,13 @@ export async function loadRapidCBS(): Promise<void> {
 	}
 }
 
-export function tryRapidCBS(text: string, arg: ParserArg): string | null {
-	if (!ready || (arg.db ?? DBState.db)?.useLegacyCBS) return null;
+export function tryRapidCBS(
+	text: string,
+	arg: ParserArg,
+	db: Database,
+	chara: character | string | null,
+): string | null {
+	if (!ready || db?.useLegacyCBS) return null;
 	// The legacy parser is calling itself, so let it finish.
 	if (arg.functions || arg.var || arg.callStack) return null;
 	const pendingVars: RenderArgs["pendingVars"] = new Map();
@@ -233,6 +264,8 @@ export function tryRapidCBS(text: string, arg: ParserArg): string | null {
 	try {
 		output = rcbsChatParser<RenderArgs>(text, {
 			...arg,
+			db,
+			chara,
 			compat: "panpka",
 			pendingVars,
 			lists: {},
@@ -245,7 +278,7 @@ export function tryRapidCBS(text: string, arg: ParserArg): string | null {
 		console.error("RapidCBS failed, using the legacy CBS parser", error);
 		return null;
 	}
-	if (pendingVars.size && selectedChat()) {
+	if (pendingVars.size && selectedChat(DBState.db)) {
 		for (const [key, value] of pendingVars) setChatVar(key, value);
 	}
 	return output;

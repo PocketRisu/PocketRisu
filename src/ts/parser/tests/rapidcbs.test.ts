@@ -157,6 +157,67 @@ describe('with the engine loaded', () => {
     expect(rcbsChatParser).toHaveReturned()
   })
 
+  test('uses the upstream bot placeholder only when counting tokens without a character', () => {
+    DBState.db = createDb() as unknown as Database
+    DBState.db.characters = []
+    const template = '{{char}}|{{main_prompt}}|{{description}}'
+    expect(risuChatParser(template, { tokenizeAccurate: true })).toBe('bot|main bot|{{description}}')
+    expect(risuChatParser('{{char}}', { tokenizeAccurate: true, consistantChar: true })).toBe('botname')
+    expect(risuChatParser('{{char}}', { tokenizeAccurate: true, chara: 'Preview' })).toBe('Preview')
+    expect(risuChatParser('{{char}}')).toBe('{{char}}')
+    expect(rcbsChatParser).toHaveReturnedTimes(4)
+  })
+
+  test('reads prompts, model and language from the supplied database for this render only', () => {
+    DBState.db = createDb() as unknown as Database
+    const db = {
+      ...createDb(),
+      mainPrompt: 'custom {{char}}',
+      jailbreak: 'custom JB',
+      jailbreakToggle: true,
+      globalNote: 'custom note',
+      promptTemplate: [{ type: 'authornote', defaultText: 'custom AN' }],
+      aiModel: 'gpt-4o',
+      subModel: 'gpt-4o-mini',
+      maxContext: 8192,
+      language: 'ko',
+    } as unknown as Database
+    db.characters[0].name = 'Other'
+    const template = '{{main_prompt}}|{{jb}}|{{jbtoggled}}|{{global_note}}|{{author_note}}|{{model}}|{{axmodel}}|{{maxcontext}}|{{metadata::language}}'
+    expect(risuChatParser(template, { db })).toBe('custom Other|custom JB|1|custom note|custom AN|gpt-4o|gpt-4o-mini|8192|ko')
+    expect(risuChatParser('{{main_prompt}}|{{maxcontext}}')).toBe('main Bot|4000')
+    expect(rcbsChatParser).toHaveReturnedTimes(2)
+  })
+
+  test('uses the supplied character and chat for history, assets and token counting', () => {
+    DBState.db = createDb() as unknown as Database
+    const db = createDb() as unknown as Database
+    const char = db.characters[0]
+    char.name = 'Other'
+    char.firstMessage = 'hello {{char}}'
+    char.additionalAssets = [['other', 'other.png', 'png']]
+    const chat = char.chats[0]
+    chat.note = 'note for {{char}}'
+    chat.message = [{ role: 'user', data: 'hello there', time: 1700000000000 }]
+    expect(risuChatParser('{{description}}|{{author_note}}|{{assetlist}}|{{previoususerchat}}|{{messageunixtimearray}}', { db, chatID: 1 }))
+      .toBe('desc Other|note for Other|["other"]|hello there|["1700000000000"]')
+    const history = JSON.parse(risuChatParser('{{history}}', { db }))
+    expect(history.map((item: string) => JSON.parse(item).data)).toEqual(['hello Other', 'hello there'])
+    db.characters = []
+    expect(risuChatParser('{{char}}', { db, tokenizeAccurate: true })).toBe('bot')
+    expect(rcbsChatParser).toHaveReturnedTimes(3)
+  })
+
+  test('keeps chat variable writes on the active chat as upstream does with a supplied database', () => {
+    DBState.db = createDb() as unknown as Database
+    const db = createDb() as unknown as Database
+    db.characters[0].chats[0].scriptstate.$hp = '40'
+    expect(risuChatParser('{{addvar::hp::1}}{{getvar::hp}}', { db, runVar: true })).toBe('8')
+    expect(DBState.db.characters[0].chats[0].scriptstate.$hp).toBe('8')
+    expect(db.characters[0].chats[0].scriptstate.$hp).toBe('40')
+    expect(rcbsChatParser).toHaveReturned()
+  })
+
   test('reads cached character and module manifests and respects display exclusions', () => {
     DBState.db = createDb() as unknown as Database
     const char = DBState.db.characters[0]

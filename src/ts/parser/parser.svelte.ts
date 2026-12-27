@@ -1968,23 +1968,15 @@ export function risuChatParser(da:string, arg:{
     cbsConditions?:CbsConditions
 } = {}):string{
     if (da == null) return ''
-    const rapid = tryRapidCBS(da, arg)
-    if (rapid !== null) return rapid
     const chatID = arg.chatID ?? -1
     const db = arg.db ?? DBState.db
-    const aChara = arg.chara
-    let chara:character|string = null
+    let chara = arg.chara || null
+    if(arg.tokenizeAccurate && !chara && !db.characters?.[get(selectedCharID)]){
+        chara = 'bot'
+    }
 
-    if(aChara){
-        chara = aChara
-    }
-    if(arg.tokenizeAccurate){
-        const db = arg.db ?? DBState.db
-        const selchar = chara ?? db.characters[get(selectedCharID)]
-        if(!selchar){
-            chara = 'bot'
-        }
-    }
+    const rapid = tryRapidCBS(da, arg, db, chara)
+    if (rapid !== null) return rapid
 
     let pointer = 0;
     let nested:string[] = [""]
