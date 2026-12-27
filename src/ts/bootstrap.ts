@@ -53,6 +53,7 @@ export async function loadData() {
             } catch (error) {
                 console.warn('[bootstrap] account import status failed:', error)
             }
+            const rapidCBSInit = loadRapidCBS()
             let createdFreshDatabase = false
             {
                 await forageStorage.Init()
@@ -164,9 +165,6 @@ export async function loadData() {
                 // Node-only build skips the onboarding screen and lands on the main UI directly.
                 db.didFirstSetup = true
             }
-            if (db.useRapidCBS) {
-                await loadRapidCBS()
-            }
             if (db.botSettingAtStart) {
                 botMakerMode.set(true)
             }
@@ -183,6 +181,7 @@ export async function loadData() {
             } catch (err) {
                 console.warn('[bootstrap] boot backup reminder failed:', err)
             }
+            await rapidCBSInit
             loadedStore.set(true)
 
             selectedCharID.set(-1)

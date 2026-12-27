@@ -3,6 +3,7 @@ import { initPanpkaRcbs, rcbsChatParser } from '@panpka/rapidcbs'
 import { writable } from 'svelte/store'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 import type { Database } from '../../storage/database.svelte'
+import { cacheFullAssetManifest } from '../../storage/assetManifestCache'
 import { DBState } from '../../stores.svelte'
 import { risuChatParser } from '../parser.svelte'
 import { loadRapidCBS } from '../rapidcbs'
@@ -96,16 +97,16 @@ const createDb = () => ({
   language: 'en',
 })
 
-const render = (text: string, useRapidCBS: boolean, arg: Parameters<typeof risuChatParser>[1] = {}) => {
-  DBState.db = { ...createDb(), useRapidCBS } as unknown as Database
+const render = (text: string, useLegacyCBS: boolean, arg: Parameters<typeof risuChatParser>[1] = {}) => {
+  DBState.db = { ...createDb(), useLegacyCBS } as unknown as Database
   const output = risuChatParser(text, { chatID: 1, runVar: true, ...arg })
   return { output, variables: DBState.db.characters[0].chats[0].scriptstate }
 }
 
 const expectSame = (text: string, arg?: Parameters<typeof risuChatParser>[1]) => {
-  const builtIn = render(text, false, arg)
+  const builtIn = render(text, true, arg)
   expect(rcbsChatParser).not.toHaveBeenCalled()
-  expect(render(text, true, arg)).toEqual(builtIn)
+  expect(render(text, false, arg)).toEqual(builtIn)
   expect(rcbsChatParser).toHaveBeenCalledOnce()
   expect(rcbsChatParser).toHaveReturned()
   return builtIn
@@ -121,7 +122,7 @@ test('keeps using the legacy parser when the engine fails to load', async () => 
   vi.mocked(initPanpkaRcbs).mockRejectedValueOnce(new Error('no wasm'))
   await loadRapidCBS()
 
-  expect(render('{{setvar::hp::1}}{{user}}', true)).toEqual({ output: 'User', variables: { $hp: '1' } })
+  expect(render('{{setvar::hp::1}}{{user}}', false)).toEqual({ output: 'User', variables: { $hp: '1' } })
   expect(rcbsChatParser).not.toHaveBeenCalled()
   expect(error).toHaveBeenCalledOnce()
   error.mockRestore()
@@ -130,15 +131,78 @@ test('keeps using the legacy parser when the engine fails to load', async () => 
 describe('with the engine loaded', () => {
   beforeEach(loadRapidCBS)
 
-  test('is off by default', () => {
+  test('defaults to upstream lazy #when and switches immediately to legacy evaluation', () => {
     DBState.db = createDb() as unknown as Database
-    expect(risuChatParser('{{user}}')).toBe('User')
-    expect(rcbsChatParser).not.toHaveBeenCalled()
+    const text = '{{#when::1}}{{setvar::v::yes}}{{:else}}{{setvar::v::no}}{{/when}}{{getvar::v}}'
+    const chat = DBState.db.characters[0].chats[0]
+    expect(risuChatParser(text, { runVar: true })).toBe('yes')
+    expect(chat.scriptstate.$v).toBe('yes')
+    DBState.db.useLegacyCBS = true
+    expect(risuChatParser(text, { runVar: true })).toBe('no')
+    expect(chat.scriptstate.$v).toBe('no')
+    DBState.db.useLegacyCBS = false
+    expect(risuChatParser(text, { runVar: true })).toBe('yes')
+    expect(rcbsChatParser).toHaveBeenCalledTimes(2)
   })
 
-  test('stores the same variable as the legacy parser from both #when branches', () => {
-    const text = '{{#when::1}}{{setvar::v::yes}}{{:else}}{{setvar::v::no}}{{/when}}{{getvar::v}}'
-    expect(expectSame(text).variables).toEqual({ $hp: '7', $v: 'no' })
+  test('keeps upstream #pure and timestamp semantics', () => {
+    expect(render('{{#func f}}hi{{/func}}{{#pure}}{{call::f}}{{/pure}}', false).output).toBe('{{call::f}}')
+    expect(render('{{date::YYYY::1700000000000}}', false).output).toBe('2023')
+  })
+
+  test('runs CBS without a selected character and discards writes without a chat', () => {
+    DBState.db = createDb() as unknown as Database
+    DBState.db.characters = []
+    expect(risuChatParser('{{setvar::v::1}}{{char}} {{#if 1}}ok{{/}}', { chara: 'Preview', runVar: true })).toBe('Preview ok')
+    expect(rcbsChatParser).toHaveReturned()
+  })
+
+  test('reads cached character and module manifests and respects display exclusions', () => {
+    DBState.db = createDb() as unknown as Database
+    const char = DBState.db.characters[0]
+    const mod = DBState.db.modules[0]
+    const manifest = { id: 'rapidcbs-char', count: 2, version: 1, sha256: 'test' }
+    char.additionalAssets = undefined
+    char.additionalAssetManifest = manifest
+    mod.id = 'manifest-module'
+    DBState.db.enabledModules = [mod.id]
+    mod.assets = undefined
+    mod.assetManifest = { ...manifest, id: 'rapidcbs-mod', count: 1 }
+    cacheFullAssetManifest(manifest.id, [['shown', 'path', 'png'], ['hidden', 'path2', 'png']])
+    cacheFullAssetManifest(mod.assetManifest.id, [['icon', 'path3', 'png']])
+    expect(risuChatParser('{{assetlist}}|{{chardisplayasset}}|{{moduleassetlist::ns}}')).toBe(
+      '["shown","hidden"]|["shown"]|["icon"]',
+    )
+    expect(rcbsChatParser).toHaveReturned()
+  })
+
+  test('keeps history usable after the selected alternate greeting is deleted', () => {
+    DBState.db = createDb() as unknown as Database
+    const chat = DBState.db.characters[0].chats[0]
+    chat.fmIndex = 0
+    const history = JSON.parse(risuChatParser('{{history}}')).map((item: string) => JSON.parse(item).data)
+    expect(history).toEqual(['', 'one Bot', 'two 7'])
+    expect(rcbsChatParser).toHaveReturned()
+  })
+
+  test('preserves literal HTML and uses the upstream logo path inside nested expressions', () => {
+    const html = '<img src="/logo2.png">'
+    const result = render('{{setvar::v::' + html + '}}{{getvar::v}}', false)
+    expect(result.output).toBe(html)
+    expect(result.variables.$v).toBe(html)
+    const logo = render('{{risu}}', false).output
+    expect(logo).toContain('/logo2.png')
+    expect(render('{{length::{{risu}}}}', false).output).toBe(String(logo.length))
+  })
+
+  test.each([
+    ['depth budget', 'ERROR: Call stack limit reached'],
+    ['alloc budget', 'ERROR: Allocation limit reached'],
+  ])('stops at the upstream %s limit without replaying writes', (reason, message) => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    vi.mocked(rcbsChatParser).mockImplementationOnce(() => { throw new Error('RCBS: ' + reason + ' exceeded') })
+    expect(render('{{addvar::hp::1}}', false)).toEqual({ output: message, variables: { $hp: '7' } })
+    error.mockRestore()
   })
 
   test.each([
@@ -154,7 +218,6 @@ describe('with the engine loaded', () => {
     '{{setvar::fallback}}{{getvar::fallback}} {{setvar::hp}}{{getvar::hp}}',
     '{{#each [1,2,3] as n}}{{addvar::hp::{{slot::n}}}}{{getvar::hp}},{{/each}}{{#if 0}}{{setvar::skipped::1}}{{/if}}',
     '{{#func f a}}{{setvar::hp::{{arg::0}}}}{{/func}}{{call::f::9}}{{getvar::hp}}',
-    '{{risu}} {{risu::60}}{{setvar::logo::{{risu}}}}{{getvar::logo}}',
   ])('matches the legacy parser: %s', (text) => {
     expectSame(text)
   })
@@ -174,16 +237,16 @@ describe('with the engine loaded', () => {
       throw new Error('failed after the writes')
     })
 
-    expect(render('{{addvar::hp::1}}{{getvar::hp}}', true)).toEqual({ output: '8', variables: { $hp: '8' } })
+    expect(render('{{addvar::hp::1}}{{getvar::hp}}', false)).toEqual({ output: '8', variables: { $hp: '8' } })
     expect(rcbsChatParser).toHaveBeenCalledOnce()
     expect(error).toHaveBeenCalledOnce()
     error.mockRestore()
   })
 
   test('leaves calls with parser state to the legacy parser', () => {
-    render('{{user}}', true, { var: {} })
-    render('{{user}}', true, { functions: new Map() })
-    render('{{user}}', true, { callStack: 1 })
+    render('{{user}}', false, { var: {} })
+    render('{{user}}', false, { functions: new Map() })
+    render('{{user}}', false, { callStack: 1 })
     expect(rcbsChatParser).not.toHaveBeenCalled()
   })
 })

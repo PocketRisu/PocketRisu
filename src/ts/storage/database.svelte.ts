@@ -777,6 +777,7 @@ export function setDatabase(data:Database){
     data.hamburgerButtonBottom ??= false
     data.hideLeftBarCollapseButton ??= false
     data.dynamicModelRegistry ??= true
+    data.useLegacyCBS ??= false
     data.saveSignatures ??= false
     data.nodeOnlyScrollButtonType ??= 'four'
     data.nodeOnlyHideRecentChats ??= false
@@ -1667,7 +1668,7 @@ export interface Database{
     enableRemoteSaving?:boolean
     blockquoteStyling?:boolean
     dynamicModelRegistry?:boolean
-    useRapidCBS?:boolean
+    useLegacyCBS?:boolean
     nodeOnlyScrollButtonType?:'four'|'two'|'off'
     nodeOnlyHideRecentChats?:boolean
     // Deactivated characters (src/ts/characterArchive.ts). Their bodies live

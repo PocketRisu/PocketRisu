@@ -1,6 +1,5 @@
 import type { SettingItem } from './types';
 import { loadPlugins } from '../plugins/plugins.svelte';
-import { loadRapidCBS } from '../parser/rapidcbs';
 import { ReloadGUIPointer } from '../stores.svelte';
 
 // Advanced settings, split into four tabs (AdvancedSettings.svelte). Items
@@ -47,6 +46,11 @@ export const advancedPromptTextItems: SettingItem[] = [
     {
         id: 'adv.genTime', type: 'number', labelKey: 'genTimes', bindKey: 'genTime',
         helpKey: 'genTimes', options: { min: 0, max: 4096 }
+    },
+    {
+        id: 'adv.legacyCBS', type: 'check', labelKey: 'useLegacyCBS', bindKey: 'useLegacyCBS',
+        helpKey: 'useLegacyCBS', classes: 'mt-4',
+        onChange: () => ReloadGUIPointer.update((v) => v + 1)
     },
     { id: 'adv.sayNothing', type: 'check', labelKey: 'sayNothing', bindKey: 'useSayNothing', helpKey: 'sayNothing', classes: 'mt-4' },
     {
@@ -167,14 +171,6 @@ export const advancedDevToolItems: SettingItem[] = [
 /** Developer & experimental tab — Experimental section (flask-marked items; most show only with "show experimental") */
 export const advancedExperimentalItems: SettingItem[] = [
     { id: 'adv.claudeBatch', type: 'check', labelKey: 'claudeBatching', bindKey: 'claudeBatching', helpKey: 'claudeBatching', showExperimental: true, classes: 'mt-4' },
-    {
-        id: 'adv.rapidCbs', type: 'check', labelKey: 'useRapidCBS', bindKey: 'useRapidCBS',
-        helpKey: 'useRapidCBS', showExperimental: true, classes: 'mt-4',
-        onChange: async (enabled) => {
-            if (enabled) await loadRapidCBS()
-            ReloadGUIPointer.update((v) => v + 1)
-        }
-    },
     {
         id: 'adv.exp.googleToken', type: 'check', labelKey: 'googleCloudTokenization', bindKey: 'googleClaudeTokenizing',
         condition: (ctx) => ctx.db.useExperimental, helpKey: 'googleCloudTokenization', showExperimental: true, classes: 'mt-4'

@@ -1812,7 +1812,7 @@ export const languageKorean = {
   customModels: "커스텀 모델",
   igpPrompt: "IGP 프롬프트",
   useTokenizerCaching: "토크나이저 캐싱",
-  useRapidCBS: "RapidCBS 사용",
+  useLegacyCBS: "구버전 CBS 파서 사용",
   hypaMemoryV3Modal: "하이파 V3 모달",
   showMenuHypaMemoryModal: "메뉴에서 하이파 모달 보이기",
   promptInfoInsideChat: "채팅에 프롬프트 정보 추가하기",

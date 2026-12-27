@@ -46,8 +46,11 @@ interface RenderArgs
 	lists: Partial<Record<ListKey, readonly unknown[]>>;
 }
 
-const selected = () => DBState.db.characters[get(selectedCharID)];
-const selectedChat = () => selected().chats[selected().chatPage];
+const selected = () => DBState.db.characters?.[get(selectedCharID)];
+const selectedChat = () => {
+	const char = selected();
+	return char?.chats?.[char.chatPage];
+};
 const argCharacter = ({ chara }: RenderArgs): character =>
 	chara && typeof chara !== "string" ? chara : selected();
 const model = () => getModelInfo(DBState.db.aiModel);
@@ -60,22 +63,23 @@ const moduleAssets = (name: string) => {
 	);
 };
 const characterAssets = () =>
-	selected().additionalAssets ??
-	getCachedFullAssetManifest(selected().additionalAssetManifest?.id);
+	selected()?.additionalAssets ??
+	getCachedFullAssetManifest(selected()?.additionalAssetManifest?.id);
 
 const texts: Record<TextKey, (args: RenderArgs) => string | undefined> = {
 	userName: (args) => (args.consistantChar ? "username" : getUserName()),
 	persona: () => getPersonaPrompt(),
 	charName: (args) =>
-		args.consistantChar ? "botname" : selected().nickname || selected().name,
-	charId: () => selected().chaId,
-	chatId: () => selectedChat().id,
-	personality: (args) => argCharacter(args).personality ?? "",
-	description: (args) => argCharacter(args).desc ?? "",
-	scenario: (args) => argCharacter(args).scenario ?? "",
-	exampleMsg: (args) => argCharacter(args).exampleMessage ?? "",
+		args.consistantChar ? "botname" : selected()?.nickname || selected()?.name ||
+			(typeof args.chara === "string" ? args.chara : args.chara?.name),
+	charId: () => selected()?.chaId,
+	chatId: () => selectedChat()?.id,
+	personality: (args) => argCharacter(args)?.personality ?? "",
+	description: (args) => argCharacter(args)?.desc ?? "",
+	scenario: (args) => argCharacter(args)?.scenario ?? "",
+	exampleMsg: (args) => argCharacter(args)?.exampleMessage ?? "",
 	authorNote: () => {
-		if (selectedChat().note) return selectedChat().note;
+		if (selectedChat()?.note) return selectedChat()?.note;
 		for (const item of DBState.db.promptTemplate ?? []) {
 			if (item.type === "authornote" && item.defaultText)
 				return item.defaultText;
@@ -85,12 +89,14 @@ const texts: Record<TextKey, (args: RenderArgs) => string | undefined> = {
 	currentRole: (args) => args.cbsConditions?.chatRole || undefined,
 	defaultRole: (args) => args.role,
 	greeting: () => {
-		const { fmIndex } = selectedChat();
-		return fmIndex === -1
-			? selected().firstMessage
-			: selected().alternateGreetings[fmIndex];
+		const chat = selectedChat();
+		if (!chat) return undefined;
+		// An older chat may still point to a deleted alternate greeting.
+		return (chat.fmIndex === -1
+			? selected()?.firstMessage
+			: selected()?.alternateGreetings?.[chat.fmIndex]) ?? "";
 	},
-	greetingIndex: () => selectedChat().fmIndex?.toString(),
+	greetingIndex: () => selectedChat()?.fmIndex?.toString(),
 	mainPrompt: () => DBState.db.mainPrompt ?? "",
 	jailbreak: () => DBState.db.jailbreak ?? "",
 	globalNote: () => DBState.db.globalNote ?? "",
@@ -113,7 +119,7 @@ const texts: Record<TextKey, (args: RenderArgs) => string | undefined> = {
 };
 
 const bools: Record<BoolKey, (args: RenderArgs) => boolean> = {
-	isGroup: () => false,
+	isGroup: () => !selected(),
 	isCharGroup: () => false,
 	isMobile: () => false,
 	isGreeting: (args) => !!args.cbsConditions?.firstmsg,
@@ -131,20 +137,20 @@ const lists: Record<
 	ListKey,
 	(args: RenderArgs) => readonly unknown[] | undefined
 > = {
-	messages: () => selectedChat().message,
-	messageTexts: () => selectedChat().message,
-	messageRoles: () => selectedChat().message,
-	emotions: () => selected().emotionImages,
+	messages: () => selectedChat()?.message,
+	messageTexts: () => selectedChat()?.message,
+	messageRoles: () => selectedChat()?.message,
+	emotions: () => selected()?.emotionImages,
 	assets: () => characterAssets(),
 	displays: () => {
-		if (!selected().prebuiltAssetCommand) return [];
-		const excludes = selected().prebuiltAssetExclude ?? [];
+		if (!selected()?.prebuiltAssetCommand) return [];
+		const excludes = selected()?.prebuiltAssetExclude ?? [];
 		return (
 			characterAssets()?.filter((asset) => !excludes.includes(asset[1])) ?? []
 		);
 	},
-	charLorebooks: (args) => argCharacter(args).globalLore ?? [],
-	chatLorebooks: () => selectedChat().localLore ?? [],
+	charLorebooks: (args) => argCharacter(args)?.globalLore ?? [],
+	chatLorebooks: () => selectedChat()?.localLore ?? [],
 	moduleLorebooks: () => getModuleLorebooks(),
 };
 
@@ -181,21 +187,23 @@ const host: RCBSHost<RenderArgs> = {
 			getChatVarOf(
 				{ scriptstate: {} } as Chat,
 				key,
-				selected().defaultVariables,
+				selected()?.defaultVariables,
 			)
 		);
 	},
 	getGlobalVar: (key) => getGlobalChatVar(key),
-	getCurrIndex: ({ chatID = -1 }) => (chatID === -1 ? undefined : chatID),
+	getCurrIndex: ({ chatID }) => (chatID >= 0 ? chatID : undefined),
 	getLastMsg: (role, end) => {
-		const index = selectedChat().message.findLastIndex(
-			(message, i) => i < end && message.role === role,
-		);
-		return index === -1 ? undefined : index;
+		const messages = selectedChat()?.message;
+		if (!messages) return undefined;
+		for (let i = Math.min(end, messages.length) - 1; i >= 0; i--) {
+			if (messages[i]?.role === role) return i;
+		}
+		return undefined;
 	},
 	getMsgTime: (at) => {
-		const message = selectedChat().message[at];
-		return message && (message.time || null);
+		const message = selectedChat()?.message[at];
+		return message && (message.time ?? null);
 	},
 	isModuleEnabled: (name) => findModule(name) !== undefined,
 	getModuleAsset: (name, at) => moduleAssets(name)?.[at]?.[0],
@@ -216,11 +224,8 @@ export async function loadRapidCBS(): Promise<void> {
 	}
 }
 
-const fixLogo = (text: string | undefined) =>
-	text?.replaceAll('<img src="/logo2.png"', '<img src="/legacy-logo.png"');
-
 export function tryRapidCBS(text: string, arg: ParserArg): string | null {
-	if (!ready || !DBState.db.useRapidCBS || !selected()) return null;
+	if (!ready || (arg.db ?? DBState.db)?.useLegacyCBS) return null;
 	// The legacy parser is calling itself, so let it finish.
 	if (arg.functions || arg.var || arg.callStack) return null;
 	const pendingVars: RenderArgs["pendingVars"] = new Map();
@@ -228,14 +233,20 @@ export function tryRapidCBS(text: string, arg: ParserArg): string | null {
 	try {
 		output = rcbsChatParser<RenderArgs>(text, {
 			...arg,
-			compat: "compat",
+			compat: "panpka",
 			pendingVars,
 			lists: {},
 		});
 	} catch (error) {
+		// As upstream does, stop on resource limits instead of replaying the same input in JS.
+		const message = error instanceof Error ? error.message : String(error);
+		if (message.includes("depth budget")) return "ERROR: Call stack limit reached";
+		if (message.includes("alloc budget")) return "ERROR: Allocation limit reached";
 		console.error("RapidCBS failed, using the legacy CBS parser", error);
 		return null;
 	}
-	for (const [key, value] of pendingVars) setChatVar(key, fixLogo(value));
-	return fixLogo(output);
+	if (pendingVars.size && selectedChat()) {
+		for (const [key, value] of pendingVars) setChatVar(key, value);
+	}
+	return output;
 }

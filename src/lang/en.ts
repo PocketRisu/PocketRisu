@@ -1682,7 +1682,7 @@ export const languageEnglish = {
     customModels: "Custom Models",
     igpPrompt: "IGP Prompt",
     useTokenizerCaching: "Tokenizer Caching",
-    useRapidCBS: "Use RapidCBS",
+    useLegacyCBS: "Use Legacy CBS Parser",
     hypaMemoryV3Modal: "Hypa V3 Modal",
     showMenuHypaMemoryModal: "Show Menu Hypa Modal",
     promptInfoInsideChat: "Add Prompt Info to Chat",
