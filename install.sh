@@ -43,7 +43,7 @@ info "Latest version: $TAG"
 TARBALL_URL="https://github.com/$REPO/archive/refs/tags/$TAG.tar.gz"
 TMP_DIR=$(mktemp -d)
 KEEP_DIR=""
-trap 'rm -rf "$TMP_DIR"; if [ -n "$KEEP_DIR" ] && [ -d "$KEEP_DIR" ]; then warn "Your save/ and backups/ are kept in $KEEP_DIR"; fi' EXIT
+trap 'rm -rf "$TMP_DIR"; if [ -n "$KEEP_DIR" ] && [ -d "$KEEP_DIR" ]; then warn "Preserved data from this interrupted install is kept in $KEEP_DIR. Do NOT delete either $KEEP_DIR or $INSTALL_DIR until you verify both locations."; fi' EXIT
 
 info "Downloading $TAG..."
 if command -v curl >/dev/null 2>&1; then
@@ -56,12 +56,447 @@ info "Extracting..."
 tar -xzf "$TMP_DIR/release.tar.gz" -C "$TMP_DIR"
 # Match both PocketRisu-* (current) and Risuai-NodeOnly-* (legacy repo name)
 # in case an older script encounters a redirected source archive.
-# Use find rather than ls: ls exits non-zero when one branch has no match,
-# which `set -euo pipefail` would propagate and abort the script.
-EXTRACTED_DIR=$(find "$TMP_DIR" -maxdepth 1 -type d \
-    \( -name 'PocketRisu-*' -o -name 'Risuai-NodeOnly-*' \) \
-    -print -quit)
+# Avoid GNU-only `find -quit` so BSD find on macOS works.
+EXTRACTED_DIR=""
+for d in "$TMP_DIR"/PocketRisu-* "$TMP_DIR"/Risuai-NodeOnly-*; do
+    if [ -d "$d" ]; then
+        EXTRACTED_DIR="$d"
+        break
+    fi
+done
 [ -d "$EXTRACTED_DIR" ] || error "Extraction failed."
+
+# Helper: prompt from /dev/tty when available so `curl ... | bash` works.
+prompt_yn() {
+    local prompt="$1"
+    local reply=""
+    printf "%s" "$prompt"
+    if { : </dev/tty; } 2>/dev/null; then
+        read -r reply </dev/tty || reply=""
+    else
+        read -r reply || reply=""
+    fi
+    [ "$reply" = "y" ] || [ "$reply" = "Y" ]
+}
+
+# Helper: download URL to path using curl or wget.
+download_file() {
+    local url="$1"
+    local dest="$2"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$url" -o "$dest" 2>/dev/null
+    else
+        wget -qO "$dest" "$url" 2>/dev/null
+    fi
+}
+
+# Helper: format a comma-separated list of candidate paths that exist under dir.
+list_present_items() {
+    local dir="$1"
+    shift
+    local found=""
+    local item
+    for item in "$@"; do
+        if [ -e "$dir/$item" ] || [ -L "$dir/$item" ]; then
+            if [ -n "$found" ]; then
+                found="$found, $item"
+            else
+                found="$item"
+            fi
+        fi
+    done
+    printf '%s' "$found"
+}
+
+# Helper: verify standard preserved paths are safe to move/restore (no
+# internal/dangling symlinks or symlinked ancestors that reinstall would break)
+# and, if save/__backup_path names a folder inside INSTALL_DIR, return its
+# top-level segment after physically resolving both paths (walking up to the
+# deepest existing ancestor so non-existent leaf dirs work on macOS BSD and
+# Linux without GNU `realpath -m`). Exits non-zero if verification fails so
+# the caller stops before moving or removing INSTALL_DIR.
+custom_backup_keep_entry() {
+    local base_dir="$1"
+    local marker="$base_dir/save/__backup_path"
+    node -e '
+        const fs = require("fs");
+        const path = require("path");
+        const realpath = typeof fs.realpathSync.native === "function"
+            ? fs.realpathSync.native
+            : fs.realpathSync;
+        const MANAGED = new Set(["server", "dist", "scripts", "bin", "node_modules", ".update-tmp"]);
+        const STANDARD_TOP_LINKS = new Set(["save", "backups"]);
+        const STANDARD_PATHS = [
+            "save",
+            "backups",
+            path.join("server", "node", "ssl", "certificate"),
+            ".env",
+            path.join("bin", "cloudflared"),
+        ];
+        const MAX_SYMLINK_HOPS = 40;
+        const splitSep = path.sep === "\\" ? /[\\/]+/ : path.sep;
+
+        function fail(msg) {
+            process.stderr.write(msg + "\n");
+            process.exit(1);
+        }
+
+        function isSameStat(a, b) {
+            if (!a || !b || a.ino === undefined || b.ino === undefined || a.dev === undefined || b.dev === undefined) {
+                return false;
+            }
+            const zeroIno = typeof a.ino === "bigint" ? 0n : 0;
+            return a.ino !== zeroIno && b.ino !== zeroIno && a.dev === b.dev && a.ino === b.ino;
+        }
+
+        function isSameStatAny(lst, list) {
+            if (!lst) return false;
+            for (const s of list) {
+                if (isSameStat(lst, s)) return true;
+            }
+            return false;
+        }
+
+        function lstatOrNull(p) {
+            try {
+                return fs.lstatSync(p);
+            } catch (err) {
+                if (err && err.code === "ENOENT") return null;
+                fail("cannot inspect path: " + p + " (" + ((err && err.message) || err) + ")");
+            }
+        }
+
+        function statOrNull(p) {
+            try {
+                return fs.statSync(p);
+            } catch (err) {
+                if (err && err.code === "ENOENT") return null;
+                fail("cannot stat path: " + p + " (" + ((err && err.message) || err) + ")");
+            }
+        }
+
+        function detectCaseInsensitive(dirPath) {
+            let cur = path.resolve(dirPath);
+            for (let i = 0; i < 6; i += 1) {
+                const base = path.basename(cur);
+                const altBase = base === base.toUpperCase() ? base.toLowerCase() : base.toUpperCase();
+                if (altBase !== base) {
+                    try {
+                        return isSameStat(fs.lstatSync(cur), fs.lstatSync(path.join(path.dirname(cur), altBase)));
+                    } catch (err) {
+                        if (err && err.code === "ENOENT") {
+                            if (fs.existsSync(cur)) return false;
+                        } else {
+                            return process.platform === "win32";
+                        }
+                    }
+                }
+                const parent = path.dirname(cur);
+                if (parent === cur) break;
+                cur = parent;
+            }
+            return process.platform === "win32";
+        }
+
+        function hasParentRef(p) {
+            return p.split(splitSep).includes("..");
+        }
+
+        function splitPathParts(p) {
+            const parsed = path.parse(p);
+            const rest = p.slice(parsed.root.length);
+            const parts = rest ? rest.split(splitSep).filter(Boolean) : [];
+            return { root: parsed.root, parts };
+        }
+
+        function resolvePhysical(inputPath) {
+            if (!inputPath || typeof inputPath !== "string") {
+                fail("empty path");
+            }
+            if (hasParentRef(inputPath)) {
+                try {
+                    return realpath(inputPath);
+                } catch (err) {
+                    fail("cannot safely resolve path with .. component: " + inputPath + " (" + ((err && err.message) || err) + ")");
+                }
+            }
+            let current = path.resolve(inputPath);
+            const tail = [];
+            for (;;) {
+                try {
+                    const real = realpath(current);
+                    const result = tail.length ? path.join(real, ...tail) : real;
+                    if (hasParentRef(result)) {
+                        fail("unresolved .. component after resolving: " + inputPath);
+                    }
+                    return result;
+                } catch (err) {
+                    if (!err || err.code !== "ENOENT") {
+                        fail("cannot resolve path: " + current + " (" + ((err && err.message) || err) + ")");
+                    }
+                    try {
+                        fs.lstatSync(current);
+                        fail("dangling or unresolvable symlink at: " + current);
+                    } catch (lstErr) {
+                        if (!lstErr || lstErr.code !== "ENOENT") {
+                            fail("cannot inspect path: " + current + " (" + ((lstErr && lstErr.message) || lstErr) + ")");
+                        }
+                    }
+                    const parent = path.dirname(current);
+                    if (parent === current) {
+                        fail("cannot resolve filesystem root for: " + inputPath);
+                    }
+                    tail.unshift(path.basename(current));
+                    current = parent;
+                }
+            }
+        }
+
+        const baseInput = process.argv[1];
+        const markerPath = process.argv[2];
+        const isCaseInsensitive = process.platform === "win32" || detectCaseInsensitive(baseInput);
+        const resolvedBase = resolvePhysical(baseInput);
+        const cmpBase = isCaseInsensitive ? resolvedBase.toLowerCase() : resolvedBase;
+        const basePrefix = cmpBase.endsWith(path.sep) ? cmpBase : cmpBase + path.sep;
+        const baseStats = [lstatOrNull(resolvedBase), statOrNull(baseInput)].filter(Boolean);
+
+        function isInsideBase(candidatePath, candidateStat) {
+            const resolved = path.resolve(candidatePath);
+            const cmp = isCaseInsensitive ? resolved.toLowerCase() : resolved;
+            if (cmp === cmpBase || cmp.startsWith(basePrefix)) return true;
+            if (candidateStat && isSameStatAny(candidateStat, baseStats)) return true;
+            return false;
+        }
+
+        function checkSymlinkTargetOutsideBase(linkPath, label) {
+            let rawTarget;
+            try {
+                rawTarget = fs.readlinkSync(linkPath);
+            } catch (err) {
+                fail("cannot read symlink " + label + " at " + linkPath + ": " + ((err && err.message) || err));
+            }
+            const firstIsAbsolute = path.isAbsolute(rawTarget);
+            let current;
+            let remaining;
+            if (firstIsAbsolute) {
+                const parsed = splitPathParts(rawTarget);
+                current = parsed.root;
+                remaining = [...parsed.parts];
+            } else {
+                current = path.dirname(linkPath);
+                remaining = rawTarget.split(splitSep).filter(Boolean);
+            }
+            let hops = 1;
+            while (remaining.length > 0) {
+                const seg = remaining.shift();
+                if (seg === "." || seg === "") continue;
+                if (seg === "..") {
+                    current = path.dirname(current);
+                    if (isInsideBase(current, lstatOrNull(current))) {
+                        fail(label + " symlink traverses inside install directory: " + linkPath + " -> " + rawTarget);
+                    }
+                    continue;
+                }
+                const next = path.join(current, seg);
+                const lst = lstatOrNull(next);
+                if (!lst) {
+                    fail(label + " symlink target does not exist (dangling): " + linkPath + " -> " + rawTarget);
+                }
+                if (isInsideBase(next, lst)) {
+                    fail(label + " symlink depends on a path inside the install directory: " + linkPath + " -> " + rawTarget);
+                }
+                if (lst.isSymbolicLink()) {
+                    hops += 1;
+                    if (hops > MAX_SYMLINK_HOPS) {
+                        fail(label + " symlink chain exceeds max hops: " + linkPath);
+                    }
+                    let hopTarget;
+                    try {
+                        hopTarget = fs.readlinkSync(next);
+                    } catch (err) {
+                        fail("cannot read symlink " + next + ": " + ((err && err.message) || err));
+                    }
+                    if (path.isAbsolute(hopTarget)) {
+                        const parsed = splitPathParts(hopTarget);
+                        current = parsed.root;
+                        remaining.unshift(...parsed.parts);
+                    } else {
+                        remaining.unshift(...hopTarget.split(splitSep).filter(Boolean));
+                    }
+                    continue;
+                }
+                let realNext;
+                try {
+                    realNext = realpath(next);
+                } catch (err) {
+                    fail(label + " symlink target cannot be resolved: " + next + " (" + ((err && err.message) || err) + ")");
+                }
+                if (isInsideBase(realNext, lstatOrNull(realNext))) {
+                    fail(label + " symlink resolves inside install directory: " + linkPath + " -> " + realNext);
+                }
+                current = next;
+            }
+            let finalReal;
+            try {
+                finalReal = realpath(linkPath);
+            } catch (err) {
+                fail(label + " symlink is dangling or unresolvable: " + linkPath + " (" + ((err && err.message) || err) + ")");
+            }
+            if (isInsideBase(finalReal, lstatOrNull(finalReal))) {
+                fail(label + " symlink resolves inside install directory: " + linkPath + " -> " + finalReal);
+            }
+            if (!firstIsAbsolute) {
+                const inputParentStat = statOrNull(path.dirname(path.resolve(baseInput)));
+                const realParentStat = statOrNull(path.dirname(resolvedBase));
+                if (!isSameStat(inputParentStat, realParentStat)) {
+                    fail(label + " is a relative symlink and install dir parent differs from its physical parent; cannot safely move to sibling staging dir: " + linkPath + " -> " + rawTarget);
+                }
+            }
+        }
+
+        function checkStandardPaths() {
+            for (const rel of STANDARD_PATHS) {
+                const parts = rel.split(path.sep);
+                let cur = baseInput;
+                for (let i = 0; i < parts.length; i += 1) {
+                    const next = path.join(cur, parts[i]);
+                    const lst = lstatOrNull(next);
+                    if (!lst) break;
+                    if (lst.isSymbolicLink()) {
+                        if (i < parts.length - 1) {
+                            fail("cannot safely preserve " + rel + ": ancestor " + next + " is a symlink");
+                        }
+                        checkSymlinkTargetOutsideBase(next, rel);
+                        break;
+                    }
+                    cur = next;
+                }
+            }
+        }
+
+        function checkCustomBackupRawSymlinks(rawPath) {
+            const parsed = splitPathParts(rawPath);
+            let current = parsed.root;
+            let enteredBase = isInsideBase(current, lstatOrNull(current));
+            let hops = 0;
+            const remaining = [...parsed.parts];
+            while (remaining.length > 0) {
+                const seg = remaining.shift();
+                if (seg === "." || seg === "") continue;
+                if (seg === "..") {
+                    current = path.dirname(current);
+                    enteredBase = isInsideBase(current, lstatOrNull(current));
+                    continue;
+                }
+                const next = path.join(current, seg);
+                const lst = lstatOrNull(next);
+                if (!lst) break;
+                const nextIsBase = isSameStatAny(lst, baseStats) || (isCaseInsensitive ? next.toLowerCase() : next) === cmpBase;
+                if (enteredBase && !nextIsBase && lst.isSymbolicLink()) {
+                    const cmpSeg = isCaseInsensitive ? seg.toLowerCase() : seg;
+                    const parentMatchesBase = isSameStatAny(statOrNull(current), baseStats);
+                    if (!(STANDARD_TOP_LINKS.has(cmpSeg) && parentMatchesBase)) {
+                        fail("custom backup path traverses symlink inside install directory: " + next);
+                    }
+                    hops += 1;
+                    if (hops > MAX_SYMLINK_HOPS) {
+                        fail("custom backup path symlink chain exceeds max hops: " + next);
+                    }
+                    let realNext;
+                    try {
+                        realNext = realpath(next);
+                    } catch (err) {
+                        fail("dangling or unresolvable symlink at: " + next);
+                    }
+                    if (isInsideBase(realNext, lstatOrNull(realNext))) {
+                        fail("custom backup path traverses symlink pointing inside install directory: " + next + " -> " + realNext);
+                    }
+                    current = realNext;
+                    enteredBase = false;
+                    continue;
+                }
+                if (lst.isSymbolicLink()) {
+                    hops += 1;
+                    if (hops > MAX_SYMLINK_HOPS) {
+                        fail("custom backup path symlink chain exceeds max hops: " + next);
+                    }
+                    let realNext;
+                    try {
+                        realNext = realpath(next);
+                    } catch (err) {
+                        fail("dangling or unresolvable symlink at: " + next);
+                    }
+                    current = realNext;
+                    enteredBase = isInsideBase(current, lstatOrNull(current));
+                    if (enteredBase && !(isSameStatAny(lstatOrNull(current), baseStats))) {
+                        fail("custom backup path traverses external symlink pointing inside install directory: " + next + " -> " + realNext);
+                    }
+                    continue;
+                }
+                current = next;
+                if (nextIsBase) {
+                    enteredBase = true;
+                }
+            }
+        }
+
+        // Always validate standard paths (even when save/__backup_path is absent).
+        checkStandardPaths();
+
+        if (!lstatOrNull(markerPath)) {
+            process.exit(0);
+        }
+        let raw;
+        try {
+            raw = fs.readFileSync(markerPath, "utf-8").trim();
+        } catch (err) {
+            fail("cannot read " + markerPath + ": " + ((err && err.message) || err));
+        }
+        if (!raw) process.exit(0);
+        if (!path.isAbsolute(raw)) {
+            fail("custom backup path is not absolute: " + raw);
+        }
+
+        checkCustomBackupRawSymlinks(raw);
+        const rawStat = lstatOrNull(raw);
+        const resolvedBackup = resolvePhysical(raw);
+
+        const cmpBackup = isCaseInsensitive ? resolvedBackup.toLowerCase() : resolvedBackup;
+
+        if (cmpBackup === cmpBase) {
+            fail("custom backup path resolves to the install directory itself: " + raw);
+        }
+        if (!cmpBackup.startsWith(basePrefix)) {
+            process.exit(0);
+        }
+        const rel = resolvedBackup.slice(resolvedBase.endsWith(path.sep) ? resolvedBase.length : resolvedBase.length + 1);
+        if (!rel || rel === "." || hasParentRef(rel) || path.isAbsolute(rel)) {
+            fail("could not safely determine relative custom backup path for: " + raw);
+        }
+        const top = rel.split(splitSep)[0];
+        if (!top || top === "." || top === ".." || /[\r\n]/.test(top)) {
+            fail("could not safely determine top-level custom backup directory for: " + raw);
+        }
+        const cmpTop = isCaseInsensitive ? top.toLowerCase() : top;
+        if (MANAGED.has(cmpTop)) {
+            fail("custom backup path is inside managed app directory \"" + top + "\": " + raw);
+        }
+        if (cmpTop === "save" || cmpTop === "backups") {
+            process.exit(0);
+        }
+        const topInResolved = path.join(resolvedBase, top);
+        const topInInput = path.join(baseInput, top);
+        const hasTopResolved = Boolean(lstatOrNull(topInResolved));
+        const hasTopInput = Boolean(lstatOrNull(topInInput));
+        if (rawStat && (!hasTopResolved || !hasTopInput)) {
+            fail("configured backup exists but computed keep entry \"" + top + "\" was not found under " + baseInput);
+        }
+        if (!hasTopResolved || !hasTopInput) {
+            process.exit(0);
+        }
+        process.stdout.write(top);
+    ' "$base_dir" "$marker"
+}
 
 # ── Install ────────────────────────────────────────────────────────────────────
 
@@ -73,22 +508,28 @@ KEEP_PATH="$(dirname "$INSTALL_DIR")/.$(basename "$INSTALL_DIR")-reinstall-keep"
 # after the last): remove it so it does not block this run.
 rmdir "$KEEP_PATH" 2>/dev/null || true
 
+CUSTOM_BACKUP_KEEP=""
 if [ -e "$KEEP_PATH" ]; then
     # Left by an interrupted install: put it into this one.
     if [ -d "$INSTALL_DIR" ]; then
-        if [ -d "$INSTALL_DIR/save" ] || [ -d "$INSTALL_DIR/backups" ]; then
-            error "$KEEP_PATH is left from an interrupted install, and $INSTALL_DIR has its own save/ or backups/ too. Keep the ones you want somewhere safe, remove $KEEP_PATH, run again, then move them back into $INSTALL_DIR."
-        fi
-        error "$KEEP_PATH holds the save/ and backups/ of an interrupted install. Remove $INSTALL_DIR, which has neither, then run again to restore them."
+        KEPT_ITEMS=$(list_present_items "$KEEP_PATH" save backups ssl-certificate .env cloudflared custom-backup)
+        REMAINING_ITEMS=$(list_present_items "$INSTALL_DIR" save backups server/node/ssl/certificate .env bin/cloudflared)
+        KEPT_SUMMARY="${KEPT_ITEMS:-unknown items}"
+        REMAINING_SUMMARY="${REMAINING_ITEMS:-none of the standard paths detected}"
+        error "Interrupted install detected. Do NOT delete either $KEEP_PATH or $INSTALL_DIR yet — each location may hold unique data. Already moved to $KEEP_PATH: $KEPT_SUMMARY. Still present in $INSTALL_DIR: $REMAINING_SUMMARY (plus check for any custom backup directory). Back up and reconcile both locations (copy any remaining files you want to keep from $INSTALL_DIR into a safe place or $KEEP_PATH) before retrying."
     fi
     KEEP_DIR="$KEEP_PATH"
-    info "Found save/ and backups/ kept by an interrupted install; they will be restored."
+    info "Found user data kept by an interrupted install; it will be restored."
 elif [ -d "$INSTALL_DIR" ]; then
     warn "$INSTALL_DIR already exists."
-    printf "Overwrite? (existing save/ and backups/ data will be preserved) [y/N]: "
-    read -r answer
-    [ "$answer" = "y" ] || [ "$answer" = "Y" ] || error "Aborted."
+    prompt_yn "Overwrite? (existing save/, backups/, certs, and .env will be preserved) [y/N]: " || error "Aborted."
 
+    if ! CUSTOM_BACKUP_KEEP=$(custom_backup_keep_entry "$INSTALL_DIR"); then
+        error "Could not safely verify existing user data or custom backup path in $INSTALL_DIR. Nothing was moved or removed. Inspect or fix any symlinks or backup path settings before reinstalling."
+    fi
+    if [ -n "$CUSTOM_BACKUP_KEEP" ] && [ ! -e "$INSTALL_DIR/$CUSTOM_BACKUP_KEEP" ] && [ ! -L "$INSTALL_DIR/$CUSTOM_BACKUP_KEEP" ]; then
+        error "Computed custom backup entry \"$CUSTOM_BACKUP_KEEP\" was not found under $INSTALL_DIR. Nothing was moved or removed."
+    fi
     KEEP_DIR="$KEEP_PATH"
     mkdir "$KEEP_DIR"
     if [ -d "$INSTALL_DIR/save" ]; then
@@ -97,23 +538,74 @@ elif [ -d "$INSTALL_DIR" ]; then
     if [ -d "$INSTALL_DIR/backups" ]; then
         mv "$INSTALL_DIR/backups" "$KEEP_DIR/backups"
     fi
+    if [ -d "$INSTALL_DIR/server/node/ssl/certificate" ]; then
+        mv "$INSTALL_DIR/server/node/ssl/certificate" "$KEEP_DIR/ssl-certificate"
+    fi
+    if [ -f "$INSTALL_DIR/.env" ]; then
+        mv "$INSTALL_DIR/.env" "$KEEP_DIR/.env"
+    fi
+    if [ -f "$INSTALL_DIR/bin/cloudflared" ]; then
+        mv "$INSTALL_DIR/bin/cloudflared" "$KEEP_DIR/cloudflared"
+    fi
+    if [ -n "$CUSTOM_BACKUP_KEEP" ] && [ "$CUSTOM_BACKUP_KEEP" != "save" ] && [ "$CUSTOM_BACKUP_KEEP" != "backups" ] && { [ -e "$INSTALL_DIR/$CUSTOM_BACKUP_KEEP" ] || [ -L "$INSTALL_DIR/$CUSTOM_BACKUP_KEEP" ]; }; then
+        mkdir -p "$KEEP_DIR/custom-backup"
+        mv "$INSTALL_DIR/$CUSTOM_BACKUP_KEEP" "$KEEP_DIR/custom-backup/$CUSTOM_BACKUP_KEEP"
+    fi
     rm -rf "$INSTALL_DIR"
 fi
 
+# Capture the release manifest before moving into place so the first update.sh
+# knows which entries are app-managed and can evacuate user-file conflicts.
+ls -A "$EXTRACTED_DIR" > "$TMP_DIR/new-manifest"
+
+mkdir -p "$(dirname "$INSTALL_DIR")"
 mv "$EXTRACTED_DIR" "$INSTALL_DIR"
+cp "$TMP_DIR/new-manifest" "$INSTALL_DIR/.installed-manifest"
 
 # Restore user data
 if [ -n "$KEEP_DIR" ]; then
-    if [ -d "$KEEP_DIR/save" ]; then
+    if [ -e "$KEEP_DIR/save" ] || [ -L "$KEEP_DIR/save" ]; then
         mv "$KEEP_DIR/save" "$INSTALL_DIR/save"
         info "Restored existing save/ data."
     fi
-    if [ -d "$KEEP_DIR/backups" ]; then
+    if [ -e "$KEEP_DIR/backups" ] || [ -L "$KEEP_DIR/backups" ]; then
         mv "$KEEP_DIR/backups" "$INSTALL_DIR/backups"
         info "Restored existing backups/ data."
     fi
-    # Everything is back; a stray file left in it must not stop the install.
-    rmdir "$KEEP_DIR" 2>/dev/null || warn "Remove $KEEP_DIR before the next install (save/ and backups/ are already restored)."
+    if [ -e "$KEEP_DIR/ssl-certificate" ] || [ -L "$KEEP_DIR/ssl-certificate" ]; then
+        mkdir -p "$INSTALL_DIR/server/node/ssl"
+        mv "$KEEP_DIR/ssl-certificate" "$INSTALL_DIR/server/node/ssl/certificate"
+        info "Restored existing TLS certificates."
+    fi
+    if [ -e "$KEEP_DIR/.env" ] || [ -L "$KEEP_DIR/.env" ]; then
+        mv "$KEEP_DIR/.env" "$INSTALL_DIR/.env"
+        info "Restored existing .env file."
+    fi
+    if [ -e "$KEEP_DIR/cloudflared" ] || [ -L "$KEEP_DIR/cloudflared" ]; then
+        mkdir -p "$INSTALL_DIR/bin"
+        mv "$KEEP_DIR/cloudflared" "$INSTALL_DIR/bin/cloudflared"
+        info "Restored existing bin/cloudflared."
+    fi
+    CUSTOM_BACKUP_UNRESTORED=0
+    if [ -d "$KEEP_DIR/custom-backup" ]; then
+        for cb in "$KEEP_DIR/custom-backup"/* "$KEEP_DIR/custom-backup"/.[!.]* "$KEEP_DIR/custom-backup"/..?*; do
+            [ -e "$cb" ] || [ -L "$cb" ] || continue
+            cb_name=$(basename "$cb")
+            if [ ! -e "$INSTALL_DIR/$cb_name" ] && [ ! -L "$INSTALL_DIR/$cb_name" ]; then
+                mv "$cb" "$INSTALL_DIR/$cb_name"
+                info "Restored custom backup directory: $cb_name/"
+            else
+                CUSTOM_BACKUP_UNRESTORED=1
+                warn "Could not restore custom backup directory \"$cb_name\" (collides with a release entry); kept in $KEEP_DIR/custom-backup/$cb_name"
+            fi
+        done
+        rmdir "$KEEP_DIR/custom-backup" 2>/dev/null || CUSTOM_BACKUP_UNRESTORED=1
+    fi
+    if [ "$CUSTOM_BACKUP_UNRESTORED" -eq 1 ]; then
+        warn "Some custom backup data was NOT restored and remains in $KEEP_DIR/custom-backup/. Do NOT delete $KEEP_DIR until you inspect and restore it."
+    elif ! rmdir "$KEEP_DIR" 2>/dev/null; then
+        warn "Some items remain in $KEEP_DIR and were NOT restored (including any unresolved files or symlinks). Do NOT delete $KEEP_DIR until you inspect and reconcile both $KEEP_DIR and $INSTALL_DIR."
+    fi
     KEEP_DIR=""
 fi
 
@@ -132,10 +624,8 @@ pnpm prune --prod
 echo "$TAG" > "$INSTALL_DIR/.installed-version"
 
 # ── Optional: install cloudflared for remote access ──────────────────────────
-if ! command -v cloudflared >/dev/null 2>&1; then
-    printf "Install cloudflared for remote access? [y/N]: "
-    read -r cfanswer
-    if [ "$cfanswer" = "y" ] || [ "$cfanswer" = "Y" ]; then
+if ! command -v cloudflared >/dev/null 2>&1 && [ ! -x "$INSTALL_DIR/bin/cloudflared" ]; then
+    if prompt_yn "Install cloudflared for remote access? [y/N]: "; then
         CF_OS=$(uname -s | tr '[:upper:]' '[:lower:]')
         CF_ARCH_RAW=$(uname -m)
         case "$CF_ARCH_RAW" in
@@ -148,11 +638,12 @@ if ! command -v cloudflared >/dev/null 2>&1; then
             mkdir -p "$INSTALL_DIR/bin"
             if [ "$CF_OS" = "darwin" ]; then
                 CF_URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-${CF_ARCH}.tgz"
+                CF_TGZ="$TMP_DIR/cloudflared.tgz"
                 info "Installing cloudflared..."
-                if curl -fsSL "$CF_URL" -o /tmp/cloudflared.tgz 2>/dev/null; then
-                    tar -xzf /tmp/cloudflared.tgz -C "$INSTALL_DIR/bin/"
+                if download_file "$CF_URL" "$CF_TGZ"; then
+                    tar -xzf "$CF_TGZ" -C "$INSTALL_DIR/bin/"
                     chmod +x "$CF_DEST"
-                    rm -f /tmp/cloudflared.tgz
+                    rm -f "$CF_TGZ"
                     info "cloudflared installed successfully."
                 else
                     warn "Failed to install cloudflared. Remote access feature will be unavailable."
@@ -160,7 +651,7 @@ if ! command -v cloudflared >/dev/null 2>&1; then
             else
                 CF_URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${CF_ARCH}"
                 info "Installing cloudflared..."
-                if curl -fsSL "$CF_URL" -o "$CF_DEST" 2>/dev/null; then
+                if download_file "$CF_URL" "$CF_DEST"; then
                     chmod +x "$CF_DEST"
                     info "cloudflared installed successfully."
                 else

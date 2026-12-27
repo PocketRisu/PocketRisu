@@ -16,7 +16,10 @@ corepack enable
 corepack install --global pnpm@10
 
 echo "[3/5] Termux wake lock (best effort)..."
-termux-wake-lock 2>/dev/null || true
+if command -v termux-wake-lock >/dev/null 2>&1; then
+    termux-wake-lock 2>/dev/null || true
+    trap 'termux-wake-unlock 2>/dev/null || true' EXIT
+fi
 
 # Workaround for Termux nodejs-lts: its gyp config references android_ndk_path
 # without defining it, so native module builds (better-sqlite3 etc.) fail with

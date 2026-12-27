@@ -129,13 +129,32 @@ docker compose up -d
 
 ### 업데이트
 
+> **`risuai-backups` 볼륨 추가 시 1회성 마이그레이션**: 이전 `docker-compose.yml` 구성에서는 서버 백업이 컨테이너의 쓰기 가능한 계층(`/app/backups`)에 저장되어 컨테이너를 재생성하면 사라집니다. `risuai-backups:/app/backups` 볼륨이 추가된 새 `docker-compose.yml`로 업데이트하기 전에 기존 백업을 먼저 복사해 두세요.
+>
+> ```bash
+> # 1. 기존 컨테이너의 백업을 호스트 임시 폴더로 복사
+> docker cp risuai-nodeonly:/app/backups ./backups-migration
+>
+> # 2. docker-compose.yml을 업데이트하고 새 볼륨으로 컨테이너 재생성
+> curl -L https://raw.githubusercontent.com/PocketRisu/PocketRisu/main/docker-compose.yml -o docker-compose.yml
+> docker compose pull && docker compose up -d
+>
+> # 3. 백업 파일을 새 risuai-backups 볼륨으로 복사
+> docker cp ./backups-migration/. risuai-nodeonly:/app/backups/
+>
+> # 4. ./backups-migration을 삭제하기 전에 복원된 백업을 확인
+> docker exec risuai-nodeonly ls -la /app/backups
+> ```
+>
+> 컨테이너 안에서 사용자 지정 백업 경로(`/app/save/__backup_path`에 기록됨)를 사용 중이라면 `/app/backups` 대신 해당 경로에서 복사하고, `docker-compose.yml`에 별도 볼륨을 마운트하세요. 앱(설정 > 시스템 > 백업)에서 복원된 백업이 정상적으로 보이고 읽히는지 확인하기 전에는 임시 폴더(`./backups-migration`)를 삭제하지 마세요.
+
 ```bash
 docker compose pull && docker compose up -d
 ```
 
 ### 데이터 위치
 
-채팅·캐릭터 등 모든 데이터는 Docker 볼륨(`risuai-save`)에 저장됩니다. 업데이트해도 데이터는 유지됩니다.
+채팅·캐릭터 등 모든 데이터는 Docker 볼륨 `risuai-save`(`/app/save`)에, 서버 백업은 `risuai-backups`(`/app/backups`)에 저장됩니다. 업데이트해도 데이터는 유지됩니다.
 
 공개 이용 통계를 표시하거나 조회하지 않으려면 서버 환경 변수에 `RISU_PUBLIC_STATS_CHECK=false`를 설정하고 재시작하세요. 업데이트 확인은 `RISU_UPDATE_CHECK`로 따로 설정합니다.
 

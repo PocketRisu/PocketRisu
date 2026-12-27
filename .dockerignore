@@ -1,5 +1,8 @@
 node_modules
 save
+backups
+.env
+server/node/ssl/certificate
 .git
 .github
 .claude
