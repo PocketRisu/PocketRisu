@@ -7,10 +7,12 @@ const {
   validTimestamp,
   latestMessageTime,
   isColdStorageChat,
+  isColdStorageCharacter,
   collectColdStorageKeys,
   resolveChatActivity,
   computeCharacterRecentActivity,
   jsonUtf8Bytes,
+  expandColdStorageCharacterReadOnly,
   expandColdStorageChatReadOnly,
   estimateChatUtf8Bytes,
   estimateCharacterCardUtf8Bytes,
@@ -351,6 +353,7 @@ describe('characterActivity', () => {
       }
       const restoredChat = {
         ...coldChat,
+        lastDate: 1_700_000_005_000,
         message: coldPayload.message,
         hypaV3Data: coldPayload.hypaV3Data,
         scriptstate: coldPayload.scriptstate,
@@ -450,6 +453,168 @@ describe('characterActivity', () => {
           additionalAssets: manifestItems,
         }), 'utf-8'),
       )
+    })
+
+    it('matches restoreColdStorageChat lastDate rules across undated, legacy array, object, negative/zero, and newer stub timestamps', () => {
+      const legacyArrayChat = Object.freeze({
+        id: 'c-arr-nodate',
+        name: 'Legacy Array',
+        message: Object.freeze([{ role: 'char', data: `${COLD_STORAGE_HEADER}arr-nodate`, time: 9_999_999 }]),
+      })
+      const expandedArr = expandColdStorageChatReadOnly(legacyArrayChat, () => ({
+        coldData: [
+          { role: 'user', data: 'a', time: 20_000 },
+          { role: 'char', data: 'b', time: 55_000 },
+        ],
+      }))
+      expect(expandedArr?.lastDate).toBe(55_000)
+      expect('lastDate' in legacyArrayChat).toBe(false)
+
+      const objNoDateChat = Object.freeze({
+        id: 'c-obj-nodate',
+        name: 'Object NoDate',
+        message: Object.freeze([{ role: 'char', data: `${COLD_STORAGE_HEADER}obj-nodate` }]),
+      })
+      const expandedObj = expandColdStorageChatReadOnly(objNoDateChat, () => ({
+        coldData: {
+          message: [{ role: 'user', data: 'hello', time: 77_000 }],
+          scriptstate: { k: 'v' },
+        },
+      }))
+      expect(expandedObj?.lastDate).toBe(77_000)
+      expect(expandedObj?.scriptstate).toEqual({ k: 'v' })
+
+      // Undated cold chat keeps lastDate absent.
+      const undatedChat = {
+        id: 'c-undated',
+        message: [{ role: 'char', data: `${COLD_STORAGE_HEADER}undated`, time: 9_999_999 }],
+      }
+      const expandedUndated = expandColdStorageChatReadOnly(undatedChat, () => ({
+        coldData: { message: [{ role: 'user', data: 'no time here' }] },
+      }))
+      expect('lastDate' in expandedUndated!).toBe(false)
+
+      // Zero or negative lastDate stays untouched when messages are undated, and is replaced by positive msg.time.
+      const negChatUndated = {
+        id: 'c-neg-undated',
+        lastDate: -50,
+        message: [{ role: 'char', data: `${COLD_STORAGE_HEADER}neg-undated` }],
+      }
+      expect(expandColdStorageChatReadOnly(negChatUndated, () => ({
+        coldData: [{ role: 'user', data: 'x' }],
+      }))?.lastDate).toBe(-50)
+
+      const zeroChatDated = {
+        id: 'c-zero-dated',
+        lastDate: 0,
+        message: [{ role: 'char', data: `${COLD_STORAGE_HEADER}zero-dated` }],
+      }
+      expect(expandColdStorageChatReadOnly(zeroChatDated, () => ({
+        coldData: [{ role: 'user', data: 'x', time: 42_000 }],
+      }))?.lastDate).toBe(42_000)
+
+      // Existing newer lastDate wins over older message timestamps.
+      const newerStubChat = {
+        id: 'c-newer',
+        lastDate: 90_000,
+        message: [{ role: 'char', data: `${COLD_STORAGE_HEADER}newer` }],
+      }
+      expect(expandColdStorageChatReadOnly(newerStubChat, () => ({
+        coldData: [{ role: 'user', data: 'x', time: 40_000 }],
+      }))?.lastDate).toBe(90_000)
+    })
+  })
+
+  describe('expandColdStorageCharacterReadOnly', () => {
+    const oldTs = 1_700_000_000_000
+    const recentTs = oldTs + 4 * 86_400_000
+
+    it('expands legacy and modern cold character stubs read-only with restoreColdStorageCharacter semantics', () => {
+      const calls: Array<{ key: string; options: any }> = []
+      const body = {
+        chaId: 'cold-char-1',
+        name: 'Cold Character',
+        desc: 'Full body description',
+        lastInteraction: oldTs,
+        trashTime: oldTs,
+        chats: [{ message: [{ role: 'user', data: 'kept', time: oldTs }] }],
+      }
+      const reader = (key: string, options?: any) => {
+        calls.push({ key, options })
+        return { coldData: { character: body } }
+      }
+
+      // 1. Legacy stub omitting both lastInteraction and trashTime inherits body trash/activity state.
+      const legacyStub = Object.freeze({
+        chaId: 'cold-char-1',
+        name: 'Stub',
+        coldstorage: 'key-1',
+        coldStoragedChats: ['c1'],
+        chats: Object.freeze([{ message: [{ role: 'char', data: '', time: Date.now() }] }]),
+      })
+      expect(isColdStorageCharacter(legacyStub)).toBe(true)
+      const expandedLegacy = expandColdStorageCharacterReadOnly(legacyStub, reader)
+      expect(expandedLegacy).not.toBeNull()
+      expect(expandedLegacy!.desc).toBe('Full body description')
+      expect(expandedLegacy!.lastInteraction).toBe(oldTs)
+      expect(expandedLegacy!.trashTime).toBe(oldTs)
+      expect('coldstorage' in expandedLegacy!).toBe(false)
+      expect('coldStoragedChats' in expandedLegacy!).toBe(false)
+      expect(calls).toEqual([{ key: 'key-1', options: { migrateLegacy: false } }])
+
+      // 2. Modern stub with lastInteraction and omitted trashTime keeps stub lastInteraction and clears body trashTime.
+      const restoredStub = {
+        chaId: 'cold-char-1',
+        name: 'Stub',
+        coldstorage: 'key-1',
+        lastInteraction: recentTs,
+        chats: [],
+      }
+      const expandedRestored = expandColdStorageCharacterReadOnly(restoredStub, reader)
+      expect(expandedRestored!.lastInteraction).toBe(recentTs)
+      expect('trashTime' in expandedRestored!).toBe(false)
+
+      // 3. Modern stub with explicit trashTime preserves both timestamps.
+      const redeletedStub = {
+        chaId: 'cold-char-1',
+        name: 'Stub',
+        coldstorage: 'key-1',
+        lastInteraction: oldTs,
+        trashTime: recentTs,
+        chats: [],
+      }
+      const expandedRedel = expandColdStorageCharacterReadOnly(redeletedStub, reader)
+      expect(expandedRedel!.lastInteraction).toBe(oldTs)
+      expect(expandedRedel!.trashTime).toBe(recentTs)
+
+      // 4. Explicit null trashTime clears body trashTime.
+      const explicitClearStub = {
+        chaId: 'cold-char-1',
+        name: 'Stub',
+        coldstorage: 'key-1',
+        trashTime: null,
+        chats: [],
+      }
+      const expandedCleared = expandColdStorageCharacterReadOnly(explicitClearStub, reader)
+      expect(expandedCleared!.lastInteraction).toBe(oldTs)
+      expect('trashTime' in expandedCleared!).toBe(false)
+    })
+
+    it('fails closed on missing, corrupt, invalid-shape, or chaId-mismatched cold character entries', () => {
+      const stub = { chaId: 'cold-char-x', name: 'Stub', coldstorage: 'k-x', chats: [] }
+      expect(isColdStorageCharacter({ chaId: 'plain' })).toBe(false)
+      expect(expandColdStorageCharacterReadOnly(stub, () => null)).toBeNull()
+      expect(expandColdStorageCharacterReadOnly(stub, () => { throw new Error('corrupt') })).toBeNull()
+      expect(expandColdStorageCharacterReadOnly(stub, () => ({ coldData: null }))).toBeNull()
+      expect(expandColdStorageCharacterReadOnly(stub, () => ({ coldData: { character: [] } }))).toBeNull()
+      expect(expandColdStorageCharacterReadOnly(stub, () => ({ coldData: { character: 'bad' } }))).toBeNull()
+      expect(expandColdStorageCharacterReadOnly(stub, () => ({
+        coldData: { character: { chaId: 'different-id', name: 'Impostor', chats: [] } },
+      }))).toBeNull()
+      expect(expandColdStorageCharacterReadOnly({ chaId: 'cold-char-x', coldstorage: 123 as any }, () => ({
+        coldData: { character: { chaId: 'cold-char-x', chats: [] } },
+      }))).toBeNull()
+      expect(expandColdStorageCharacterReadOnly(stub, null)).toBeNull()
     })
   })
 })

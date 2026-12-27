@@ -604,4 +604,659 @@ describe('CharacterManager delayed activity response + same-session save', () =>
         expect(visibleRowTexts(target).join(' ')).not.toContain('Fresh After Restart')
         expect(visibleRowTexts(target).join(' ')).toContain('Still Stale After Restart')
     })
+
+    test('checks ?view=revision on window focus / visibilitychange, discards stale 65d activity after an external write, and skips redundant refetches when revision is unchanged', async () => {
+        const now = Date.now()
+        const sixtyFiveDaysAgo = now - 65 * DAY_MS
+
+        mockState.db = {
+            characters: [
+                {
+                    chaId: 'char-ext-65d',
+                    name: 'Externally Updated Char',
+                    image: '',
+                    chats: [{ id: 'chat-0', _stub: true }],
+                    lastInteraction: sixtyFiveDaysAgo,
+                    creation_date: sixtyFiveDaysAgo,
+                },
+            ],
+            nodeOnlyArchivedCharacters: [],
+            nodeOnlyHiddenCharacterIds: [],
+            nodeOnlyPinnedCharacterIds: [],
+            characterOrder: ['char-ext-65d'],
+            roundIcons: false,
+        }
+
+        let serverRev = 3
+        let activityCalls = 0
+        let revisionCalls = 0
+        mockState.authFetch.mockImplementation((url: string) => {
+            if (url === '/api/db/stats/characters?view=revision') {
+                revisionCalls += 1
+                return Promise.resolve(makeJsonResponse({
+                    view: 'revision',
+                    epoch: 'epoch-ext',
+                    revision: serverRev,
+                }, {
+                    'x-character-stats-epoch': 'epoch-ext',
+                    'x-character-stats-revision': String(serverRev),
+                }))
+            }
+            if (url === '/api/db/stats/characters?view=activity') {
+                activityCalls += 1
+                const recentActivity = serverRev >= 4 ? now : sixtyFiveDaysAgo
+                return Promise.resolve(makeJsonResponse({
+                    view: 'activity',
+                    epoch: 'epoch-ext',
+                    revision: serverRev,
+                    characters: [{ chaId: 'char-ext-65d', archivedAt: null, recentActivity }],
+                }, {
+                    'x-character-stats-epoch': 'epoch-ext',
+                    'x-character-stats-revision': String(serverRev),
+                }))
+            }
+            throw new Error(`Unexpected authFetch URL: ${url}`)
+        })
+
+        const target = document.createElement('div')
+        document.body.appendChild(target)
+        component = mount(CharacterManager, { target, props: { inline: true } })
+        await flushUi()
+
+        selectUnusedFilter(target, '60')
+        await flushUi()
+        expect(activityCalls).toBe(1)
+        expect(target.textContent).toContain('unusedSummary(1,0,0)')
+        expect(visibleRowTexts(target).join(' ')).toContain('Externally Updated Char')
+
+        // Focus with unchanged server revision MUST NOT trigger a redundant ?view=activity fetch.
+        window.dispatchEvent(new Event('focus'))
+        await flushUi()
+        expect(revisionCalls).toBe(1)
+        expect(activityCalls).toBe(1)
+
+        // External write bumps server revision directly (client mutationRev remains 0).
+        serverRev = 4
+        Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true })
+        document.dispatchEvent(new Event('visibilitychange'))
+        await flushUi()
+
+        expect(revisionCalls).toBe(2)
+        expect(activityCalls).toBe(2)
+        expect(getCharacterActivityMutationRev()).toBe(0)
+        expect(target.textContent).toContain('unusedSummary(0,0,0)')
+        expect(visibleRowTexts(target).join(' ')).not.toContain('Externally Updated Char')
+    })
+
+    test('aborts an in-flight delayed 65d activity fetch when ?view=revision on focus reveals a newer external write, and deduplicates overlapping revision checks', async () => {
+        const now = Date.now()
+        const sixtyFiveDaysAgo = now - 65 * DAY_MS
+
+        mockState.db = {
+            characters: [
+                {
+                    chaId: 'char-ext-inflight',
+                    name: 'In-Flight External Char',
+                    image: '',
+                    chats: [{ id: 'chat-0', _stub: true }],
+                    lastInteraction: sixtyFiveDaysAgo,
+                    creation_date: sixtyFiveDaysAgo,
+                },
+            ],
+            nodeOnlyArchivedCharacters: [],
+            nodeOnlyHiddenCharacterIds: [],
+            nodeOnlyPinnedCharacterIds: [],
+            characterOrder: ['char-ext-inflight'],
+            roundIcons: false,
+        }
+
+        const delayedActivity = makeDeferred<Response>()
+        const delayedRevision = makeDeferred<Response>()
+        let activityCalls = 0
+        let revisionCalls = 0
+        mockState.authFetch.mockImplementation((url: string) => {
+            if (url === '/api/db/stats/characters?view=activity') {
+                activityCalls += 1
+                if (activityCalls === 1) return delayedActivity.promise
+                return Promise.resolve(makeJsonResponse({
+                    view: 'activity',
+                    epoch: 'epoch-inflight',
+                    revision: 8,
+                    characters: [{ chaId: 'char-ext-inflight', archivedAt: null, recentActivity: now }],
+                }, {
+                    'x-character-stats-epoch': 'epoch-inflight',
+                    'x-character-stats-revision': '8',
+                }))
+            }
+            if (url === '/api/db/stats/characters?view=revision') {
+                revisionCalls += 1
+                return delayedRevision.promise
+            }
+            throw new Error(`Unexpected authFetch URL: ${url}`)
+        })
+
+        const target = document.createElement('div')
+        document.body.appendChild(target)
+        component = mount(CharacterManager, { target, props: { inline: true } })
+        await flushUi()
+
+        expect(activityCalls).toBe(1)
+
+        // Dispatch both visibilitychange and focus concurrently: revision check must dedupe to 1 call.
+        Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true })
+        document.dispatchEvent(new Event('visibilitychange'))
+        window.dispatchEvent(new Event('focus'))
+        expect(revisionCalls).toBe(1)
+
+        delayedRevision.resolve(makeJsonResponse({
+            view: 'revision',
+            epoch: 'epoch-inflight',
+            revision: 8,
+        }, {
+            'x-character-stats-epoch': 'epoch-inflight',
+            'x-character-stats-revision': '8',
+        }))
+        await flushUi()
+
+        // Release the delayed stale 65d response after the fresh revision=8 fetch already completed.
+        delayedActivity.resolve(makeJsonResponse({
+            view: 'activity',
+            epoch: 'epoch-inflight',
+            revision: 7,
+            characters: [{ chaId: 'char-ext-inflight', archivedAt: null, recentActivity: sixtyFiveDaysAgo }],
+        }, {
+            'x-character-stats-epoch': 'epoch-inflight',
+            'x-character-stats-revision': '7',
+        }))
+        await flushUi()
+
+        expect(activityCalls).toBe(2)
+        selectUnusedFilter(target, '60')
+        await flushUi()
+        expect(target.textContent).toContain('unusedSummary(0,0,0)')
+        expect(visibleRowTexts(target).join(' ')).not.toContain('In-Flight External Char')
+    })
+
+    test('fails silently when ?view=revision errors or returns an unsupported payload without clearing loaded stats', async () => {
+        const now = Date.now()
+        const ninetyDaysAgo = now - 90 * DAY_MS
+
+        mockState.db = {
+            characters: [
+                {
+                    chaId: 'char-rev-silent',
+                    name: 'Stable Char',
+                    image: '',
+                    chats: [{ id: 'chat-0', _stub: true }],
+                    lastInteraction: ninetyDaysAgo,
+                    creation_date: ninetyDaysAgo,
+                },
+            ],
+            nodeOnlyArchivedCharacters: [],
+            nodeOnlyHiddenCharacterIds: [],
+            nodeOnlyPinnedCharacterIds: [],
+            characterOrder: ['char-rev-silent'],
+            roundIcons: false,
+        }
+
+        let activityCalls = 0
+        mockState.authFetch.mockImplementation((url: string) => {
+            if (url === '/api/db/stats/characters?view=activity') {
+                activityCalls += 1
+                return Promise.resolve(makeJsonResponse({
+                    view: 'activity',
+                    epoch: 'epoch-silent',
+                    revision: 2,
+                    characters: [{ chaId: 'char-rev-silent', archivedAt: null, recentActivity: ninetyDaysAgo }],
+                }))
+            }
+            if (url === '/api/db/stats/characters?view=revision') {
+                return Promise.resolve(makeJsonResponse({ error: 'not found' }, {}, 404))
+            }
+            throw new Error(`Unexpected authFetch URL: ${url}`)
+        })
+
+        const target = document.createElement('div')
+        document.body.appendChild(target)
+        component = mount(CharacterManager, { target, props: { inline: true } })
+        await flushUi()
+
+        selectUnusedFilter(target, '60')
+        await flushUi()
+        expect(visibleRowTexts(target).join(' ')).toContain('Stable Char')
+
+        window.dispatchEvent(new Event('focus'))
+        await flushUi()
+
+        expect(activityCalls).toBe(1)
+        expect(target.textContent).not.toContain('activityStatsLoadFailed')
+        expect(visibleRowTexts(target).join(' ')).toContain('Stable Char')
+    })
+
+    test('schedules a follow-up revision probe when focus arrives during a pending probe and never rolls back a newer server epoch', async () => {
+        const now = Date.now()
+        const sixtyFiveDaysAgo = now - 65 * DAY_MS
+
+        mockState.db = {
+            characters: [
+                {
+                    chaId: 'char-overlap-probe',
+                    name: 'Overlapping Probe Char',
+                    image: '',
+                    chats: [{ id: 'chat-0', _stub: true }],
+                    lastInteraction: sixtyFiveDaysAgo,
+                    creation_date: sixtyFiveDaysAgo,
+                },
+            ],
+            nodeOnlyArchivedCharacters: [],
+            nodeOnlyHiddenCharacterIds: [],
+            nodeOnlyPinnedCharacterIds: [],
+            characterOrder: ['char-overlap-probe'],
+            roundIcons: false,
+        }
+
+        const firstProbe = makeDeferred<Response>()
+        const staleEpochProbe = makeDeferred<Response>()
+        let revisionCalls = 0
+        let activityCalls = 0
+        mockState.authFetch.mockImplementation((url: string) => {
+            if (url === '/api/db/stats/characters?view=activity') {
+                activityCalls += 1
+                if (activityCalls === 1) {
+                    return Promise.resolve(makeJsonResponse({
+                        view: 'activity',
+                        epoch: 'epoch-A',
+                        revision: 3,
+                        characters: [{ chaId: 'char-overlap-probe', archivedAt: null, recentActivity: sixtyFiveDaysAgo }],
+                    }, { 'x-character-stats-epoch': 'epoch-A', 'x-character-stats-revision': '3' }))
+                }
+                if (activityCalls === 2) {
+                    return Promise.resolve(makeJsonResponse({
+                        view: 'activity',
+                        epoch: 'epoch-A',
+                        revision: 4,
+                        characters: [{ chaId: 'char-overlap-probe', archivedAt: null, recentActivity: now }],
+                    }, { 'x-character-stats-epoch': 'epoch-A', 'x-character-stats-revision': '4' }))
+                }
+                return Promise.resolve(makeJsonResponse({
+                    view: 'activity',
+                    epoch: 'epoch-B',
+                    revision: 1,
+                    characters: [{ chaId: 'char-overlap-probe', archivedAt: null, recentActivity: now }],
+                }, { 'x-character-stats-epoch': 'epoch-B', 'x-character-stats-revision': '1' }))
+            }
+            if (url === '/api/db/stats/characters?view=revision') {
+                revisionCalls += 1
+                if (revisionCalls === 1) return firstProbe.promise
+                if (revisionCalls === 2) {
+                    return Promise.resolve(makeJsonResponse({
+                        view: 'revision',
+                        epoch: 'epoch-A',
+                        revision: 4,
+                    }, { 'x-character-stats-epoch': 'epoch-A', 'x-character-stats-revision': '4' }))
+                }
+                return staleEpochProbe.promise
+            }
+            throw new Error(`Unexpected authFetch URL: ${url}`)
+        })
+
+        const target = document.createElement('div')
+        document.body.appendChild(target)
+        component = mount(CharacterManager, { target, props: { inline: true } })
+        await flushUi()
+
+        selectUnusedFilter(target, '60')
+        await flushUi()
+        expect(visibleRowTexts(target).join(' ')).toContain('Overlapping Probe Char')
+
+        // Start first focus probe (captures stale rev 3).
+        window.dispatchEvent(new Event('focus'))
+        await flushUi()
+        expect(revisionCalls).toBe(1)
+
+        // While first probe is still pending, an external write lands and user focuses again in a new turn.
+        window.dispatchEvent(new Event('focus'))
+        await flushUi()
+
+        // First probe finishes with rev 3 -> must immediately fire queued follow-up probe which sees rev 4!
+        firstProbe.resolve(makeJsonResponse({
+            view: 'revision',
+            epoch: 'epoch-A',
+            revision: 3,
+        }, { 'x-character-stats-epoch': 'epoch-A', 'x-character-stats-revision': '3' }))
+        await flushUi()
+
+        expect(revisionCalls).toBe(2)
+        expect(activityCalls).toBe(2)
+        expect(visibleRowTexts(target).join(' ')).not.toContain('Overlapping Probe Char')
+
+        // Start a 3rd probe from epoch-A, then a local save lands on restarted server epoch-B before probe resolves.
+        window.dispatchEvent(new Event('focus'))
+        await flushUi()
+        expect(revisionCalls).toBe(3)
+
+        const saveStorage = createTestNodeStorage(async () =>
+            makeJsonResponse({ success: true }, {
+                'x-character-stats-epoch': 'epoch-B',
+                'x-character-stats-revision': '1',
+            }),
+        )
+        await saveStorage.saveChatContent('char-overlap-probe', 0, 'chat-0', {
+            id: 'chat-0',
+            message: [{ role: 'user', data: 'after restart', time: now }],
+        })
+        expect(getKnownServerStatsEpoch()).toBe('epoch-B')
+        expect(getKnownServerStatsRevision()).toBe(1)
+
+        // Late epoch-A probe resolves -> MUST NOT roll back epoch-B to epoch-A!
+        staleEpochProbe.resolve(makeJsonResponse({
+            view: 'revision',
+            epoch: 'epoch-A',
+            revision: 4,
+        }, { 'x-character-stats-epoch': 'epoch-A', 'x-character-stats-revision': '4' }))
+        await flushUi()
+
+        expect(getKnownServerStatsEpoch()).toBe('epoch-B')
+    })
+
+    test('does not redundantly refetch when initial activity is pending during an unchanged focus probe or when concurrent activity & size both return the same newer revision', async () => {
+        const now = Date.now()
+        const sixtyFiveDaysAgo = now - 65 * DAY_MS
+
+        mockState.db = {
+            characters: [
+                {
+                    chaId: 'char-no-redundant',
+                    name: 'No Redundant Refetch',
+                    image: '',
+                    chats: [{ id: 'chat-0', _stub: true }],
+                    lastInteraction: sixtyFiveDaysAgo,
+                    creation_date: sixtyFiveDaysAgo,
+                },
+            ],
+            nodeOnlyArchivedCharacters: [],
+            nodeOnlyHiddenCharacterIds: [],
+            nodeOnlyPinnedCharacterIds: [],
+            characterOrder: ['char-no-redundant'],
+            roundIcons: false,
+        }
+
+        const initialActivity = makeDeferred<Response>()
+        const initialSize = makeDeferred<Response>()
+        let activityCalls = 0
+        let sizeCalls = 0
+        let revisionCalls = 0
+        mockState.authFetch.mockImplementation((url: string) => {
+            if (url === '/api/db/stats/characters?view=activity') {
+                activityCalls += 1
+                return initialActivity.promise
+            }
+            if (url === '/api/db/stats/characters?view=size') {
+                sizeCalls += 1
+                return initialSize.promise
+            }
+            if (url === '/api/db/stats/characters?view=revision') {
+                revisionCalls += 1
+                return Promise.resolve(makeJsonResponse({
+                    view: 'revision',
+                    epoch: 'epoch-same',
+                    revision: 4,
+                }, { 'x-character-stats-epoch': 'epoch-same', 'x-character-stats-revision': '4' }))
+            }
+            throw new Error(`Unexpected authFetch URL: ${url}`)
+        })
+
+        const target = document.createElement('div')
+        document.body.appendChild(target)
+        component = mount(CharacterManager, { target, props: { inline: true } })
+        await flushUi()
+
+        // Switch sort to 'size' via ShSelect combobox while initial activity is still in flight so both run concurrently.
+        const comboboxes = [...target.querySelectorAll<HTMLElement>('[role="combobox"]')]
+        expect(comboboxes.length).toBeGreaterThan(0)
+        comboboxes[0].click()
+        await flushUi()
+        const sizeOption = [...document.querySelectorAll<HTMLElement>('[role="option"]')]
+            .find((el) => (el.textContent ?? '').includes('sortByEstimatedSize'))
+        expect(sizeOption).toBeDefined()
+        sizeOption!.click()
+        await flushUi()
+
+        expect(activityCalls).toBe(1)
+        expect(sizeCalls).toBe(1)
+
+        // Focus fires while both are pending with unknown baseline -> revision probe reports rev 4.
+        window.dispatchEvent(new Event('focus'))
+        await flushUi()
+        expect(revisionCalls).toBe(1)
+        expect(activityCalls).toBe(1)
+        expect(sizeCalls).toBe(1)
+
+        // Both concurrent responses return rev 4 -> both accepted cleanly with ZERO redundant refetches!
+        initialActivity.resolve(makeJsonResponse({
+            view: 'activity',
+            epoch: 'epoch-same',
+            revision: 4,
+            characters: [{ chaId: 'char-no-redundant', archivedAt: null, recentActivity: sixtyFiveDaysAgo }],
+        }, { 'x-character-stats-epoch': 'epoch-same', 'x-character-stats-revision': '4' }))
+        await flushUi()
+
+        initialSize.resolve(makeJsonResponse({
+            view: 'size',
+            estimated: true,
+            epoch: 'epoch-same',
+            revision: 4,
+            characters: [{ chaId: 'char-no-redundant', archivedAt: null, totalBytes: 2048 }],
+        }, { 'x-character-stats-epoch': 'epoch-same', 'x-character-stats-revision': '4' }))
+        await flushUi()
+
+        expect(activityCalls).toBe(1)
+        expect(sizeCalls).toBe(1)
+        expect(target.textContent).toContain('~2.0 KB')
+    })
+
+    test('refreshes stale activity@3 even when a concurrent size@5 response supersedes a delayed focus probe@4', async () => {
+        const now = Date.now()
+        const sixtyFiveDaysAgo = now - 65 * DAY_MS
+
+        mockState.db = {
+            characters: [
+                {
+                    chaId: 'char-superseded-probe',
+                    name: 'Superseded Probe Target',
+                    image: '',
+                    chats: [{ id: 'chat-0', _stub: true }],
+                    lastInteraction: sixtyFiveDaysAgo,
+                    creation_date: sixtyFiveDaysAgo,
+                },
+            ],
+            nodeOnlyArchivedCharacters: [],
+            nodeOnlyHiddenCharacterIds: [],
+            nodeOnlyPinnedCharacterIds: [],
+            characterOrder: ['char-superseded-probe'],
+            roundIcons: false,
+        }
+
+        const delayedProbe = makeDeferred<Response>()
+        let activityCalls = 0
+        let sizeCalls = 0
+        let revisionCalls = 0
+        mockState.authFetch.mockImplementation((url: string) => {
+            if (url === '/api/db/stats/characters?view=activity') {
+                activityCalls += 1
+                if (activityCalls === 1) {
+                    return Promise.resolve(makeJsonResponse({
+                        view: 'activity',
+                        epoch: 'epoch-sup',
+                        revision: 3,
+                        characters: [{ chaId: 'char-superseded-probe', archivedAt: null, recentActivity: sixtyFiveDaysAgo }],
+                    }, { 'x-character-stats-epoch': 'epoch-sup', 'x-character-stats-revision': '3' }))
+                }
+                return Promise.resolve(makeJsonResponse({
+                    view: 'activity',
+                    epoch: 'epoch-sup',
+                    revision: 5,
+                    characters: [{ chaId: 'char-superseded-probe', archivedAt: null, recentActivity: now }],
+                }, { 'x-character-stats-epoch': 'epoch-sup', 'x-character-stats-revision': '5' }))
+            }
+            if (url === '/api/db/stats/characters?view=size') {
+                sizeCalls += 1
+                return Promise.resolve(makeJsonResponse({
+                    view: 'size',
+                    estimated: true,
+                    epoch: 'epoch-sup',
+                    revision: 5,
+                    characters: [{ chaId: 'char-superseded-probe', archivedAt: null, totalBytes: 4096 }],
+                }, { 'x-character-stats-epoch': 'epoch-sup', 'x-character-stats-revision': '5' }))
+            }
+            if (url === '/api/db/stats/characters?view=revision') {
+                revisionCalls += 1
+                return delayedProbe.promise
+            }
+            throw new Error(`Unexpected authFetch URL: ${url}`)
+        })
+
+        const target = document.createElement('div')
+        document.body.appendChild(target)
+        component = mount(CharacterManager, { target, props: { inline: true } })
+        await flushUi()
+
+        selectUnusedFilter(target, '60')
+        await flushUi()
+        expect(activityCalls).toBe(1)
+        expect(target.textContent).toContain('unusedSummary(1,0,0)')
+        expect(visibleRowTexts(target).join(' ')).toContain('Superseded Probe Target')
+
+        // Focus starts a probe that will eventually resolve with rev 4.
+        window.dispatchEvent(new Event('focus'))
+        await flushUi()
+        expect(revisionCalls).toBe(1)
+
+        // User switches sort to size; size returns rev 5 ahead of the delayed probe@4.
+        const comboboxes = [...target.querySelectorAll<HTMLElement>('[role="combobox"]')]
+        comboboxes[0].click()
+        await flushUi()
+        const sizeOption = [...document.querySelectorAll<HTMLElement>('[role="option"]')]
+            .find((el) => (el.textContent ?? '').includes('sortByEstimatedSize'))
+        sizeOption!.click()
+        await flushUi()
+
+        // Delayed probe@4 finally arrives after known rev is already 5 -> must not roll back or leave activity stale.
+        delayedProbe.resolve(makeJsonResponse({
+            view: 'revision',
+            epoch: 'epoch-sup',
+            revision: 4,
+        }, { 'x-character-stats-epoch': 'epoch-sup', 'x-character-stats-revision': '4' }))
+        await flushUi()
+
+        expect(sizeCalls).toBe(1)
+        expect(activityCalls).toBe(2)
+        expect(getKnownServerStatsRevision()).toBe(5)
+        expect(target.textContent).toContain('unusedSummary(0,0,0)')
+        expect(visibleRowTexts(target).join(' ')).not.toContain('Superseded Probe Target')
+    })
+
+    test.each(['activity-first', 'size-first'] as const)(
+        'accepts concurrent activity@4 and size@4 with zero redundant refetches when baseline revision 3 is already known (%s)',
+        async (order) => {
+            const now = Date.now()
+            const sixtyFiveDaysAgo = now - 65 * DAY_MS
+
+            mockState.db = {
+                characters: [
+                    {
+                        chaId: 'char-known-concurrent',
+                        name: 'Known Baseline Concurrent',
+                        image: '',
+                        chats: [{ id: 'chat-0', _stub: true }],
+                        lastInteraction: sixtyFiveDaysAgo,
+                        creation_date: sixtyFiveDaysAgo,
+                    },
+                ],
+                nodeOnlyArchivedCharacters: [],
+                nodeOnlyHiddenCharacterIds: [],
+                nodeOnlyPinnedCharacterIds: [],
+                characterOrder: ['char-known-concurrent'],
+                roundIcons: false,
+            }
+
+            // Pre-seed known server baseline (epoch-known, revision 3) from an earlier save.
+            const seedStorage = createTestNodeStorage(async () =>
+                makeJsonResponse({ success: true }, {
+                    'x-character-stats-epoch': 'epoch-known',
+                    'x-character-stats-revision': '3',
+                }),
+            )
+            await seedStorage.saveChatContent('char-known-concurrent', 0, 'chat-0', {
+                id: 'chat-0',
+                message: [{ role: 'user', data: 'seed', time: sixtyFiveDaysAgo }],
+            })
+            expect(getKnownServerStatsEpoch()).toBe('epoch-known')
+            expect(getKnownServerStatsRevision()).toBe(3)
+
+            const actDeferred = makeDeferred<Response>()
+            const sizeDeferred = makeDeferred<Response>()
+            let activityCalls = 0
+            let sizeCalls = 0
+            mockState.authFetch.mockImplementation((url: string) => {
+                if (url === '/api/db/stats/characters?view=activity') {
+                    activityCalls += 1
+                    return actDeferred.promise
+                }
+                if (url === '/api/db/stats/characters?view=size') {
+                    sizeCalls += 1
+                    return sizeDeferred.promise
+                }
+                throw new Error(`Unexpected authFetch URL: ${url}`)
+            })
+
+            const target = document.createElement('div')
+            document.body.appendChild(target)
+            component = mount(CharacterManager, { target, props: { inline: true } })
+            await flushUi()
+
+            const comboboxes = [...target.querySelectorAll<HTMLElement>('[role="combobox"]')]
+            comboboxes[0].click()
+            await flushUi()
+            const sizeOption = [...document.querySelectorAll<HTMLElement>('[role="option"]')]
+                .find((el) => (el.textContent ?? '').includes('sortByEstimatedSize'))
+            sizeOption!.click()
+            await flushUi()
+
+            expect(activityCalls).toBe(1)
+            expect(sizeCalls).toBe(1)
+
+            const resolveActivity = () => actDeferred.resolve(makeJsonResponse({
+                view: 'activity',
+                epoch: 'epoch-known',
+                revision: 4,
+                characters: [{ chaId: 'char-known-concurrent', archivedAt: null, recentActivity: now }],
+            }, { 'x-character-stats-epoch': 'epoch-known', 'x-character-stats-revision': '4' }))
+
+            const resolveSize = () => sizeDeferred.resolve(makeJsonResponse({
+                view: 'size',
+                estimated: true,
+                epoch: 'epoch-known',
+                revision: 4,
+                characters: [{ chaId: 'char-known-concurrent', archivedAt: null, totalBytes: 3072 }],
+            }, { 'x-character-stats-epoch': 'epoch-known', 'x-character-stats-revision': '4' }))
+
+            if (order === 'activity-first') {
+                resolveActivity()
+                await flushUi()
+                resolveSize()
+                await flushUi()
+            } else {
+                resolveSize()
+                await flushUi()
+                resolveActivity()
+                await flushUi()
+            }
+
+            expect(activityCalls).toBe(1)
+            expect(sizeCalls).toBe(1)
+            expect(getKnownServerStatsRevision()).toBe(4)
+            expect(target.textContent).toContain('~3.0 KB')
+        },
+    )
 })

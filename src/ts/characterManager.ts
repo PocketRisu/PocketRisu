@@ -296,19 +296,42 @@ export function parseStatsEpoch(value: unknown): string | null {
 
 /**
  * Decide whether a completed stats response predates an activity-affecting
- * save completed in the same session and must be discarded and refetched.
+ * save or a newer observed server revision and must be discarded and refetched.
  *
  * Server revision comparison is scoped to the same server boot epoch so a
- * server restart (new epoch, fresh lower counter) never traps an open tab.
+ * server restart (new epoch, fresh lower counter) never traps an open tab,
+ * while concurrent GETs that both already reflect the latest observed
+ * `(epoch, revision)` are accepted without redundant refetches.
  */
 export function shouldDiscardActivityResponse(check: ActivityResponseStalenessCheck): boolean {
     if (check.currentMutationRev !== check.startMutationRev) return true
-    if (check.currentKnownServerRev !== check.startKnownServerRev) return true
-    if ((check.currentKnownServerEpoch ?? null) !== (check.startKnownServerEpoch ?? null)) return true
+    const startEpoch = check.startKnownServerEpoch ?? null
+    const currentEpoch = check.currentKnownServerEpoch ?? null
+    const respEpoch = check.responseEpoch ?? null
+
+    if (currentEpoch !== startEpoch) {
+        if (currentEpoch !== null && respEpoch !== currentEpoch) return true
+        if (check.currentKnownServerRev > 0) {
+            if (check.responseRevision === null || check.responseRevision < check.currentKnownServerRev) {
+                return true
+            }
+        }
+        return false
+    }
+
     const epochChanged =
-        check.responseEpoch != null
-        && check.currentKnownServerEpoch != null
-        && check.responseEpoch !== check.currentKnownServerEpoch
+        respEpoch !== null
+        && currentEpoch !== null
+        && respEpoch !== currentEpoch
+
+    if (check.currentKnownServerRev !== check.startKnownServerRev) {
+        if (epochChanged) return false
+        if (check.responseRevision === null || check.responseRevision < check.currentKnownServerRev) {
+            return true
+        }
+        return false
+    }
+
     if (
         !epochChanged
         && check.responseRevision !== null

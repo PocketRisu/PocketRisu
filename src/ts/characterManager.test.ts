@@ -377,13 +377,28 @@ describe('parseStatsEpoch, parseStatsRevision & shouldDiscardActivityResponse', 
             responseRevision: 4,
         })).toBe(true)
 
-        // Known server revision advanced while request was in flight.
+        // Known server revision advanced while request was in flight (e.g. concurrent GET or revision probe):
+        // accept a response already at or above the newer revision, discard older/unversioned responses.
         expect(shouldDiscardActivityResponse({
             startMutationRev: 1,
             currentMutationRev: 1,
             startKnownServerRev: 4,
             currentKnownServerRev: 5,
             responseRevision: 5,
+        })).toBe(false)
+        expect(shouldDiscardActivityResponse({
+            startMutationRev: 1,
+            currentMutationRev: 1,
+            startKnownServerRev: 4,
+            currentKnownServerRev: 5,
+            responseRevision: 4,
+        })).toBe(true)
+        expect(shouldDiscardActivityResponse({
+            startMutationRev: 1,
+            currentMutationRev: 1,
+            startKnownServerRev: 4,
+            currentKnownServerRev: 5,
+            responseRevision: null,
         })).toBe(true)
 
         // Delayed response carries an older server revision than already saved in this session (same epoch).
@@ -410,7 +425,7 @@ describe('parseStatsEpoch, parseStatsRevision & shouldDiscardActivityResponse', 
             responseEpoch: 'epoch-b',
         })).toBe(false)
 
-        // Known server epoch changed while the request was in flight (save landed on new server boot): discard.
+        // Known server epoch changed while the request was in flight: discard old-epoch responses, accept new-epoch fresh ones.
         expect(shouldDiscardActivityResponse({
             startMutationRev: 5,
             currentMutationRev: 5,
@@ -420,6 +435,26 @@ describe('parseStatsEpoch, parseStatsRevision & shouldDiscardActivityResponse', 
             startKnownServerEpoch: 'epoch-a',
             currentKnownServerEpoch: 'epoch-b',
             responseEpoch: 'epoch-a',
+        })).toBe(true)
+        expect(shouldDiscardActivityResponse({
+            startMutationRev: 5,
+            currentMutationRev: 5,
+            startKnownServerRev: 50,
+            currentKnownServerRev: 2,
+            responseRevision: 2,
+            startKnownServerEpoch: 'epoch-a',
+            currentKnownServerEpoch: 'epoch-b',
+            responseEpoch: 'epoch-b',
+        })).toBe(false)
+        expect(shouldDiscardActivityResponse({
+            startMutationRev: 5,
+            currentMutationRev: 5,
+            startKnownServerRev: 50,
+            currentKnownServerRev: 2,
+            responseRevision: 1,
+            startKnownServerEpoch: 'epoch-a',
+            currentKnownServerEpoch: 'epoch-b',
+            responseEpoch: 'epoch-b',
         })).toBe(true)
     })
 })

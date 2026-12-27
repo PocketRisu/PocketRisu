@@ -50,6 +50,8 @@ const {
     personaOwnerId,
 } = require('./assetManifestMigration.cjs');
 const {
+    isColdStorageCharacter,
+    expandColdStorageCharacterReadOnly,
     computeCharacterRecentActivity,
     collectColdStorageKeys,
     jsonUtf8Bytes,
@@ -8019,12 +8021,32 @@ function hasAnyArchivePayload(chaId) {
     return listArchivePayloadKeysFor(chaId).length > 0;
 }
 
+function validateArchiveMetaSchema(meta, chaId, archivedAt) {
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return false;
+    if (meta.chaId !== chaId || meta.archivedAt !== archivedAt) return false;
+    if (Object.hasOwn(meta, 'v') && meta.v !== ARCHIVE_FORMAT_VERSION) return false;
+    if (!Array.isArray(meta.assetRefs) || !meta.assetRefs.every((r) => typeof r === 'string')) return false;
+    if (Object.hasOwn(meta, 'bytes') && (typeof meta.bytes !== 'number' || !Number.isInteger(meta.bytes) || meta.bytes < 0)) {
+        return false;
+    }
+    if (Object.hasOwn(meta, 'chatCount') && (typeof meta.chatCount !== 'number' || !Number.isInteger(meta.chatCount) || meta.chatCount < 0)) {
+        return false;
+    }
+    if (Object.hasOwn(meta, 'chatIds') && (!Array.isArray(meta.chatIds) || !meta.chatIds.every((id) => typeof id === 'string'))) {
+        return false;
+    }
+    if (Object.hasOwn(meta, 'recentActivity') && (typeof meta.recentActivity !== 'number' || !Number.isFinite(meta.recentActivity) || meta.recentActivity < 0)) {
+        return false;
+    }
+    return true;
+}
+
 // Parsed archive-meta row, or null when absent. Throws on a malformed row.
 function readArchiveMeta(chaId, archivedAt) {
     const raw = kvGet(archiveMetaKey(chaId, archivedAt));
     if (!raw) return null;
     const meta = JSON.parse(Buffer.from(raw).toString('utf-8'));
-    if (!meta || typeof meta !== 'object' || meta.chaId !== chaId || meta.archivedAt !== archivedAt || !Array.isArray(meta.assetRefs)) {
+    if (!validateArchiveMetaSchema(meta, chaId, archivedAt)) {
         throw new Error(`archive index malformed: ${archiveRowId(chaId, archivedAt)}`);
     }
     return meta;
@@ -9412,13 +9434,7 @@ async function inspectArchivedCharacterForStats(stub) {
     if (metaRaw) {
         try {
             const parsed = JSON.parse(Buffer.from(metaRaw).toString('utf-8'));
-            if (
-                parsed
-                && typeof parsed === 'object'
-                && parsed.chaId === stub.chaId
-                && parsed.archivedAt === stub.archivedAt
-                && Array.isArray(parsed.assetRefs)
-            ) {
+            if (validateArchiveMetaSchema(parsed, stub.chaId, stub.archivedAt)) {
                 meta = parsed;
             }
         } catch {
@@ -9459,13 +9475,21 @@ async function inspectArchivedCharacterForStats(stub) {
     const fullChats = full.chats;
 
     // Cross-check decoded payload against archive-meta and DB stub.
-    if (typeof meta.bytes === 'number' && decoded.bytes !== meta.bytes) {
-        return { ok: false, meta, unavailable: 'ARCHIVE_UNAVAILABLE', decodedAttempted: true };
+    // Omitted legacy fields are permitted; present fields must have valid types and match.
+    if (Object.hasOwn(meta, 'bytes')) {
+        if (typeof meta.bytes !== 'number' || !Number.isInteger(meta.bytes) || meta.bytes < 0 || decoded.bytes !== meta.bytes) {
+            return { ok: false, meta, unavailable: 'ARCHIVE_UNAVAILABLE', decodedAttempted: true };
+        }
     }
-    if (typeof meta.chatCount === 'number' && fullChats.length !== meta.chatCount) {
-        return { ok: false, meta, unavailable: 'ARCHIVE_UNAVAILABLE', decodedAttempted: true };
+    if (Object.hasOwn(meta, 'chatCount')) {
+        if (typeof meta.chatCount !== 'number' || !Number.isInteger(meta.chatCount) || meta.chatCount < 0 || fullChats.length !== meta.chatCount) {
+            return { ok: false, meta, unavailable: 'ARCHIVE_UNAVAILABLE', decodedAttempted: true };
+        }
     }
-    if (Array.isArray(meta.chatIds)) {
+    if (Object.hasOwn(meta, 'chatIds')) {
+        if (!Array.isArray(meta.chatIds) || !meta.chatIds.every((id) => typeof id === 'string')) {
+            return { ok: false, meta, unavailable: 'ARCHIVE_UNAVAILABLE', decodedAttempted: true };
+        }
         const actualChatIds = fullChats.map((c) => c?.id).filter((id) => typeof id === 'string');
         if (actualChatIds.length !== meta.chatIds.length || actualChatIds.some((id, idx) => id !== meta.chatIds[idx])) {
             return { ok: false, meta, unavailable: 'ARCHIVE_UNAVAILABLE', decodedAttempted: true };
@@ -9479,15 +9503,15 @@ async function inspectArchivedCharacterForStats(stub) {
     }
 
     const actRes = computeCharacterRecentActivity(full, (chat) => chat, readColdStorageJsonEntry);
-    if (
-        typeof meta.recentActivity === 'number'
-        && (
-            !Number.isFinite(meta.recentActivity)
+    if (Object.hasOwn(meta, 'recentActivity')) {
+        if (
+            typeof meta.recentActivity !== 'number'
+            || !Number.isFinite(meta.recentActivity)
             || meta.recentActivity < 0
             || (actRes.recentActivity !== null && actRes.recentActivity !== meta.recentActivity)
-        )
-    ) {
-        return { ok: false, meta, unavailable: 'ARCHIVE_UNAVAILABLE', decodedAttempted: true };
+        ) {
+            return { ok: false, meta, unavailable: 'ARCHIVE_UNAVAILABLE', decodedAttempted: true };
+        }
     }
 
     const cardBytes = estimateCharacterCardUtf8Bytes(full);
@@ -9579,13 +9603,30 @@ async function handleCharacterStatsView(view, res) {
     let activeList;
     let archivedList;
     let chatMapSnapshot;
+    const failedColdChars = new WeakSet();
 
     if (captured.kind === 'warm') {
-        activeList = captured.activeList;
+        activeList = [];
+        let warmIdx = 0;
+        for (const c of captured.activeList) {
+            if (clientClosed) return;
+            if (isColdStorageCharacter(c)) {
+                const expanded = expandColdStorageCharacterReadOnly(c, readColdStorageJsonEntry);
+                if (!expanded) {
+                    failedColdChars.add(c);
+                    activeList.push(c);
+                } else {
+                    activeList.push(expanded);
+                }
+            } else {
+                activeList.push(c);
+            }
+            if (++warmIdx % STATS_YIELD_CHUNK === 0) await yieldEventLoop();
+        }
         archivedList = captured.archivedList;
         chatMapSnapshot = captured.chatMapSnapshot;
     } else {
-        const decoded = await decodeRisuSave(captured.raw);
+        const decoded = normalizeJSON(await decodeRisuSave(captured.raw));
         if (clientClosed) return;
         if (!decoded || typeof decoded !== 'object') {
             if (view === 'activity') {
@@ -9595,13 +9636,61 @@ async function handleCharacterStatsView(view, res) {
         }
         const rawChars = Array.isArray(decoded.characters) ? decoded.characters : [];
         // Keep decoded chat entries intact as the authoritative metadata (stub)
-        // input; resolveActiveChatForStats() overlays in-memory POSTed bodies
-        // from chatMapSnapshot without overwriting persisted `lastDate` metadata.
-        activeList = rawChars.map((c) => (
-            c && typeof c === 'object'
-                ? { ...c, chats: Array.isArray(c.chats) ? c.chats.slice() : c.chats }
-                : c
-        ));
+        // input; expand whole-character cold-storage stubs strictly read-only
+        // without mutating KV or triggering legacy migrations, and simulate
+        // first-load chat ID normalization in memory so pre-open and post-open
+        // byte counts match identically.
+        activeList = [];
+        let coldIdx = 0;
+        for (const c of rawChars) {
+            if (clientClosed) return;
+            if (!c || typeof c !== 'object') {
+                activeList.push(c);
+            } else if (isColdStorageCharacter(c)) {
+                const expanded = expandColdStorageCharacterReadOnly(c, readColdStorageJsonEntry);
+                if (!expanded) {
+                    const stubCopy = { ...c, chats: Array.isArray(c.chats) ? c.chats.slice() : c.chats };
+                    failedColdChars.add(stubCopy);
+                    activeList.push(stubCopy);
+                } else {
+                    activeList.push(expanded);
+                }
+            } else {
+                const validFolderIds = new Set((c.chatFolders ?? []).map((f) => f?.id).filter(Boolean));
+                const chats = Array.isArray(c.chats)
+                    ? c.chats.map((chat) => {
+                        if (chat && typeof chat === 'object' && chat.folderId && !validFolderIds.has(chat.folderId)) {
+                            return { ...chat, folderId: null };
+                        }
+                        return chat;
+                    })
+                    : c.chats;
+                activeList.push({ ...c, chats });
+            }
+            if (++coldIdx % STATS_YIELD_CHUNK === 0) await yieldEventLoop();
+        }
+        const seenIds = new Set();
+        for (const cha of activeList) {
+            if (!cha || typeof cha !== 'object') continue;
+            if (cha.chaId) seenIds.add(cha.chaId);
+            if (!Array.isArray(cha.chats)) continue;
+            if (failedColdChars.has(cha)) {
+                for (const chat of cha.chats) {
+                    if (chat && typeof chat === 'object' && chat.id) seenIds.add(chat.id);
+                }
+                continue;
+            }
+            cha.chats = cha.chats.map((chat) => {
+                if (!chat || typeof chat !== 'object') return chat;
+                if (!chat.id || seenIds.has(chat.id)) {
+                    const id = nodeCrypto.randomUUID();
+                    seenIds.add(id);
+                    return { ...chat, id };
+                }
+                seenIds.add(chat.id);
+                return chat;
+            });
+        }
         archivedList = archivedStubsOf(decoded).map((s) => ({ ...s }));
         chatMapSnapshot = captured.inMemoryChatSnapshot;
     }
@@ -9613,6 +9702,16 @@ async function handleCharacterStatsView(view, res) {
         for (const cha of activeList) {
             if (clientClosed) return;
             if (!cha) continue;
+            if (failedColdChars.has(cha)) {
+                characters.push({
+                    chaId: cha.chaId || '',
+                    archivedAt: null,
+                    recentActivity: null,
+                    unavailable: 'COLD_STORAGE_UNAVAILABLE',
+                });
+                if (++processed % STATS_YIELD_CHUNK === 0) await yieldEventLoop();
+                continue;
+            }
             const charChats = chatMapSnapshot.get(cha.chaId);
             const result = computeCharacterRecentActivity(
                 cha,
@@ -9711,6 +9810,17 @@ async function handleCharacterStatsView(view, res) {
                 imgBytes += sz;
                 claimed.add(bn);
             }
+        }
+
+        if (failedColdChars.has(cha)) {
+            characters.push({
+                chaId: cha.chaId || '',
+                archivedAt: null,
+                totalBytes: null,
+                unavailable: 'COLD_STORAGE_UNAVAILABLE',
+            });
+            if (++processed % STATS_YIELD_CHUNK === 0) await yieldEventLoop();
+            continue;
         }
 
         if (!manifestRes.ok) {
@@ -9817,6 +9927,14 @@ app.get('/api/db/stats/characters', async (req, res, next) => {
         const hasView = rawView !== undefined;
         if (hasView) {
             res.setHeader('Cache-Control', 'no-store');
+            if (rawView === 'revision') {
+                setCharacterStatsHeaders(res, characterStatsRevision);
+                return res.json({
+                    view: 'revision',
+                    epoch: serverStatsEpoch,
+                    revision: characterStatsRevision,
+                });
+            }
             if (rawView !== 'activity' && rawView !== 'size') {
                 return res.status(400).json({ error: 'Invalid stats view', code: 'INVALID_STATS_VIEW' });
             }

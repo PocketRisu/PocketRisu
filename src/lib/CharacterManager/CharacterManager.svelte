@@ -100,6 +100,15 @@
     let sizeReqSeq = 0;
     let activityAbort: AbortController | null = null;
     let sizeAbort: AbortController | null = null;
+    let appliedActivityEpoch: string | null = null;
+    let appliedActivityRev: number | null = null;
+    let appliedSizeEpoch: string | null = null;
+    let appliedSizeRev: number | null = null;
+    let revisionCheckInFlight = false;
+    let revisionCheckCoalescing = false;
+    let revisionCheckPending = false;
+    let revisionCheckSeq = 0;
+    let revisionCheckAbort: AbortController | null = null;
     const MAX_ACTIVITY_MISSING_RETRIES = 2;
     const MAX_STALE_STATS_RETRIES = 5;
     const ACTIVITY_RETRY_DELAY_MS = 1500;
@@ -175,6 +184,59 @@
         }
     }
 
+    function isServerStatsNewer(
+        baseEpoch: string | null,
+        baseRev: number | null,
+        respEpoch: string | null,
+        respRev: number | null,
+    ): boolean {
+        if (respEpoch !== null && baseEpoch !== null && respEpoch !== baseEpoch) {
+            return true;
+        }
+        if (respRev !== null && baseRev !== null && respRev > baseRev) {
+            return true;
+        }
+        if (respRev !== null && baseRev === null && baseEpoch !== null && respEpoch === baseEpoch) {
+            return true;
+        }
+        return false;
+    }
+
+    function reconcileAppliedStatsWithServer(
+        targetEpoch: string | null,
+        targetRev: number | null,
+    ) {
+        const activityStaleWhileReady =
+            activityById !== undefined
+            && isServerStatsNewer(appliedActivityEpoch, appliedActivityRev, targetEpoch, targetRev);
+        const sizeStaleWhileReady =
+            sizeById !== undefined
+            && isServerStatsNewer(appliedSizeEpoch, appliedSizeRev, targetEpoch, targetRev);
+
+        if (activityStaleWhileReady) {
+            activityRetryCounts.clear();
+            clearActivityRetryTimers();
+            activityById = undefined;
+            appliedActivityEpoch = null;
+            appliedActivityRev = null;
+            void fetchActivityStats(0);
+        }
+
+        if (sizeStaleWhileReady) {
+            clearSizeRetryTimer();
+            sizeAbort?.abort();
+            sizeReqSeq++;
+            sizeById = undefined;
+            appliedSizeEpoch = null;
+            appliedSizeRev = null;
+            sizeState = 'idle';
+            sizeError = null;
+            if (sort === 'size') {
+                void fetchSizeStats(0);
+            }
+        }
+    }
+
     async function fetchActivityStats(staleRetryCount = 0) {
         const seq = ++activityReqSeq;
         const startMutationRev = getCharacterActivityMutationRev();
@@ -213,6 +275,8 @@
                 activityRetryCounts.clear();
                 clearActivityRetryTimers();
                 activityById = undefined;
+                appliedActivityEpoch = null;
+                appliedActivityRev = null;
                 activityError = language.activityStatsLoadFailed;
                 activityState = 'error';
                 return;
@@ -233,6 +297,8 @@
                 }
             }
             activityById = next;
+            appliedActivityEpoch = respEpoch;
+            appliedActivityRev = respRev;
             for (const id of next.keys()) {
                 activityRetryCounts.delete(id);
                 const timer = activityRetryTimers.get(id);
@@ -243,6 +309,7 @@
             }
             unusedEvalNow = Date.now();
             activityState = 'ready';
+            reconcileAppliedStatsWithServer(respEpoch, respRev);
         } catch (err) {
             if (!mounted || seq !== activityReqSeq) return;
             if (controller.signal.aborted) return;
@@ -295,6 +362,8 @@
                     return;
                 }
                 sizeById = undefined;
+                appliedSizeEpoch = null;
+                appliedSizeRev = null;
                 sizeError = language.sizeStatsLoadFailed;
                 sizeState = 'error';
                 return;
@@ -319,6 +388,8 @@
                     return;
                 }
                 sizeById = undefined;
+                appliedSizeEpoch = null;
+                appliedSizeRev = null;
                 sizeError = language.sizeStatsLoadFailed;
                 sizeState = 'error';
                 return;
@@ -334,12 +405,102 @@
                 }
             }
             sizeById = next;
+            appliedSizeEpoch = respEpoch;
+            appliedSizeRev = respRev;
             sizeState = 'ready';
+            reconcileAppliedStatsWithServer(respEpoch, respRev);
         } catch (err) {
             if (!mounted || seq !== sizeReqSeq) return;
             if (controller.signal.aborted) return;
             sizeError = err instanceof Error ? err.message : String(err);
             sizeState = 'error';
+        }
+    }
+
+    async function checkServerStatsRevision() {
+        if (!mounted) return;
+        if (revisionCheckInFlight) {
+            if (!revisionCheckCoalescing) {
+                revisionCheckPending = true;
+            }
+            return;
+        }
+        revisionCheckInFlight = true;
+        revisionCheckCoalescing = true;
+        Promise.resolve().then(() => {
+            revisionCheckCoalescing = false;
+        });
+        const seq = ++revisionCheckSeq;
+        const startMutationRev = getCharacterActivityMutationRev();
+        const startKnownEpoch = getKnownServerStatsEpoch();
+        const startKnownRev = getKnownServerStatsRevision();
+        const controller = new AbortController();
+        revisionCheckAbort = controller;
+        try {
+            const res = await forageStorage.authFetch('/api/db/stats/characters?view=revision', {
+                signal: controller.signal,
+            }, true, false);
+            if (!mounted || seq !== revisionCheckSeq || controller.signal.aborted) return;
+            if (!res || !res.ok) return;
+            let data: { view?: string; epoch?: string; revision?: number } | null = null;
+            try {
+                data = await res.json() as { view?: string; epoch?: string; revision?: number };
+            } catch {
+                return;
+            }
+            if (!mounted || seq !== revisionCheckSeq || controller.signal.aborted) return;
+            if (!data || data.view !== 'revision') return;
+            const respRev = parseStatsRevision(data.revision)
+                ?? parseStatsRevision(res.headers.get('x-character-stats-revision'));
+            const respEpoch = parseStatsEpoch(data.epoch)
+                ?? parseStatsEpoch(res.headers.get('x-character-stats-epoch'));
+            if (respRev === null && respEpoch === null) return;
+
+            // Drop probe values superseded by a newer local save, server restart
+            // epoch, or higher revision observed while this probe was in flight
+            // so an older probe can never roll back a newer boot epoch or revision.
+            // Still reconcile applied caches against the newer known epoch/revision.
+            const currentKnownEpoch = getKnownServerStatsEpoch();
+            const currentKnownRev = getKnownServerStatsRevision();
+            if (getCharacterActivityMutationRev() !== startMutationRev) return;
+            const supersededByEpoch =
+                currentKnownEpoch !== startKnownEpoch
+                && (
+                    (currentKnownEpoch !== null && respEpoch !== currentKnownEpoch)
+                    || (currentKnownRev > 0 && (respRev === null || respRev < currentKnownRev))
+                );
+            const epochChanged =
+                respEpoch !== null
+                && currentKnownEpoch !== null
+                && respEpoch !== currentKnownEpoch;
+            const supersededByRev =
+                currentKnownEpoch === startKnownEpoch
+                && currentKnownRev > startKnownRev
+                && !epochChanged
+                && (respRev === null || respRev < currentKnownRev);
+
+            if (supersededByEpoch || supersededByRev) {
+                reconcileAppliedStatsWithServer(
+                    currentKnownEpoch,
+                    currentKnownRev > 0 ? currentKnownRev : null,
+                );
+                return;
+            }
+
+            syncServerStatsEpoch(respEpoch, respRev);
+            reconcileAppliedStatsWithServer(respEpoch, respRev);
+        } catch {
+            // Fail-silent on network/abort/unsupported mock so existing UI stays intact.
+        } finally {
+            if (seq === revisionCheckSeq) {
+                revisionCheckInFlight = false;
+                revisionCheckCoalescing = false;
+                if (revisionCheckAbort === controller) revisionCheckAbort = null;
+                if (mounted && revisionCheckPending) {
+                    revisionCheckPending = false;
+                    void checkServerStatsRevision();
+                }
+            }
         }
     }
 
@@ -360,7 +521,21 @@
     }
 
     onMount(() => {
+        const onVisibilityChange = () => {
+            if (document.visibilityState === 'visible') {
+                void checkServerStatsRevision();
+            }
+        };
+        const onWindowFocus = () => {
+            void checkServerStatsRevision();
+        };
+        document.addEventListener('visibilitychange', onVisibilityChange);
+        window.addEventListener('focus', onWindowFocus);
         void fetchActivityStats(0);
+        return () => {
+            document.removeEventListener('visibilitychange', onVisibilityChange);
+            window.removeEventListener('focus', onWindowFocus);
+        };
     });
 
     $effect(() => {
@@ -371,12 +546,16 @@
             activityRetryCounts.clear();
             clearActivityRetryTimers();
             activityById = undefined;
+            appliedActivityEpoch = null;
+            appliedActivityRev = null;
             void fetchActivityStats(0);
             if (sizeState === 'ready' || sizeState === 'error' || sizeState === 'loading') {
                 clearSizeRetryTimer();
                 sizeAbort?.abort();
                 sizeReqSeq++;
                 sizeById = undefined;
+                appliedSizeEpoch = null;
+                appliedSizeRev = null;
                 sizeState = 'idle';
                 sizeError = null;
                 if (sort === 'size') {
@@ -415,6 +594,8 @@
                 sizeAbort?.abort();
                 sizeReqSeq++;
                 sizeById = undefined;
+                appliedSizeEpoch = null;
+                appliedSizeRev = null;
                 sizeState = 'idle';
                 sizeError = null;
                 if (sort === 'size') {
@@ -426,7 +607,9 @@
 
     $effect(() => {
         if (sort === 'size' && sizeState === 'idle') {
-            void fetchSizeStats();
+            untrack(() => {
+                void fetchSizeStats();
+            });
         }
     });
 
@@ -495,6 +678,11 @@
         mounted = false;
         activityAbort?.abort();
         sizeAbort?.abort();
+        revisionCheckAbort?.abort();
+        revisionCheckSeq++;
+        revisionCheckInFlight = false;
+        revisionCheckCoalescing = false;
+        revisionCheckPending = false;
         clearActivityRetryTimers();
         clearSizeRetryTimer();
         // Leaving the manager never keeps a stale selection around.

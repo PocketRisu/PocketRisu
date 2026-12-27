@@ -174,9 +174,64 @@ function jsonUtf8Bytes(value) {
 }
 
 /**
+ * Check whether a character stub points to a whole-character cold-storage entry.
+ *
+ * @param {unknown} character
+ * @returns {boolean}
+ */
+function isColdStorageCharacter(character) {
+    return Boolean(character && typeof character === 'object' && character.coldstorage);
+}
+
+/**
+ * Expand a whole-character cold-storage stub strictly read-only (never mutating
+ * `character` or triggering legacy KV migrations), matching
+ * `restoreColdStorageCharacter` identity, `lastInteraction`, and `trashTime`
+ * preservation rules. Returns `null` when the entry is missing, corrupt,
+ * malformed, or has a mismatched `chaId`.
+ *
+ * @param {Record<string, any> | null | undefined} character
+ * @param {((key: string, options?: { migrateLegacy?: boolean }) => unknown) | null | undefined} readColdEntry
+ * @returns {Record<string, any> | null}
+ */
+function expandColdStorageCharacterReadOnly(character, readColdEntry) {
+    if (!character || typeof character !== 'object') return null;
+    const key = character.coldstorage;
+    if (typeof key !== 'string' || !key || typeof readColdEntry !== 'function') return null;
+    let entry;
+    try {
+        entry = readColdEntry(key, { migrateLegacy: false });
+    } catch {
+        return null;
+    }
+    if (!entry || typeof entry !== 'object') return null;
+    const coldData = 'coldData' in entry ? entry.coldData : entry;
+    const body = coldData && typeof coldData === 'object' ? coldData.character : null;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+    if (typeof character.chaId !== 'string' || !character.chaId || body.chaId !== character.chaId) {
+        return null;
+    }
+    const { lastInteraction, trashTime } = character;
+    const hasActivity = Number.isFinite(lastInteraction) && lastInteraction >= 0;
+    const tracksTrashState = hasActivity || Object.hasOwn(character, 'trashTime');
+    const expanded = { ...character, ...body };
+    if (hasActivity) expanded.lastInteraction = lastInteraction;
+    if (tracksTrashState) {
+        if (Number.isFinite(trashTime) && trashTime > 0) expanded.trashTime = trashTime;
+        else delete expanded.trashTime;
+    }
+    delete expanded.coldstorage;
+    delete expanded.coldStoragedChats;
+    if (Array.isArray(expanded.chats)) {
+        expanded.chats = expanded.chats.slice();
+    }
+    return expanded;
+}
+
+/**
  * Expand a cold-storage sentinel chat into its restored shape strictly
  * read-only (never mutating `chat` or triggering legacy KV migrations),
- * matching `restoreColdStorageChat` field semantics.
+ * matching `restoreColdStorageChat` field and `lastDate` semantics.
  *
  * @param {Record<string, any> | null | undefined} chat
  * @param {((key: string, options?: { migrateLegacy?: boolean }) => unknown) | null | undefined} readColdEntry
@@ -194,17 +249,21 @@ function expandColdStorageChatReadOnly(chat, readColdEntry) {
     }
     if (!entry || typeof entry !== 'object') return null;
     const coldData = 'coldData' in entry ? entry.coldData : entry;
-    if (Array.isArray(coldData)) {
-        return { ...chat, message: coldData };
-    }
-    if (coldData && typeof coldData === 'object' && Array.isArray(coldData.message)) {
-        const expanded = { ...chat, message: coldData.message };
+    const messages = Array.isArray(coldData) ? coldData : coldData?.message;
+    if (!Array.isArray(messages)) return null;
+    const expanded = { ...chat, message: messages };
+    if (!Array.isArray(coldData)) {
         if (coldData.hypaV3Data) expanded.hypaV3Data = coldData.hypaV3Data;
         if (coldData.scriptstate) expanded.scriptstate = coldData.scriptstate;
         if (coldData.localLore) expanded.localLore = coldData.localLore;
-        return expanded;
     }
-    return null;
+    let lastDate = Number.isFinite(expanded.lastDate) ? expanded.lastDate : 0;
+    for (let i = 0; i < messages.length; i++) {
+        const t = messages[i]?.time;
+        if (Number.isFinite(t) && t > lastDate) lastDate = t;
+    }
+    if (lastDate > 0) expanded.lastDate = lastDate;
+    return expanded;
 }
 
 /**
@@ -299,10 +358,12 @@ module.exports = {
     validTimestamp,
     latestMessageTime,
     isColdStorageChat,
+    isColdStorageCharacter,
     collectColdStorageKeys,
     resolveChatActivity,
     computeCharacterRecentActivity,
     jsonUtf8Bytes,
+    expandColdStorageCharacterReadOnly,
     expandColdStorageChatReadOnly,
     estimateChatUtf8Bytes,
     estimateCharacterCardUtf8Bytes,

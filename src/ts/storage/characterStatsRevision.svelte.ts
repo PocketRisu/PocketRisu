@@ -63,20 +63,27 @@ export function noteCharacterActivitySaved(
 }
 
 /**
- * Synchronize the observed server boot epoch after a non-stale GET stats
- * response arrives from a restarted server process, without bumping the local
- * mutation counter.
+ * Synchronize the observed server boot epoch and monotonic revision after a
+ * non-stale GET stats or revision check response arrives, without bumping the
+ * local mutation counter.
  */
 export function syncServerStatsEpoch(
     serverEpochHeader?: string | null,
     serverRevisionHeader?: string | number | null,
 ): void {
     const parsedEpoch = parseStatsEpochHeader(serverEpochHeader)
-    if (parsedEpoch === null) return
     const parsedRev = parseStatsRevisionHeader(serverRevisionHeader)
-    if (_knownServerEpoch !== parsedEpoch) {
-        _knownServerEpoch = parsedEpoch
-        _knownServerRev = parsedRev ?? 0
+    if (parsedEpoch !== null) {
+        if (_knownServerEpoch !== parsedEpoch) {
+            _knownServerEpoch = parsedEpoch
+            _knownServerRev = parsedRev ?? 0
+        } else if (parsedRev !== null && parsedRev > _knownServerRev) {
+            _knownServerRev = parsedRev
+        }
+        return
+    }
+    if (parsedRev !== null && _knownServerEpoch === null && parsedRev > _knownServerRev) {
+        _knownServerRev = parsedRev
     }
 }
 

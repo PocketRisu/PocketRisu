@@ -14,6 +14,7 @@ import { spawnServer, type ServerHandle } from './helpers/spawnServer.js'
 import { createClient, type RisuClient } from './helpers/client.js'
 import { encodeBackup } from './helpers/encode.js'
 import { decodeBackup } from './helpers/decode.js'
+import { createSeedBackup } from './helpers/seed.js'
 import { decodeRisuDat } from './helpers/normalize.js'
 
 const utils = require('../../server/node/utils.cjs') as typeof import('../../server/node/utils.cjs')
@@ -415,8 +416,8 @@ describe('character manager stats projections', () => {
     expect(open0.status).toBe(200)
     const restored0 = await utils.decodeRisuSave(Buffer.from(await open0.arrayBuffer())) as any
     expect(restored0.message).toEqual(coldPayload0.message)
-    // Must preserve original historical lastDate instead of fabricating Date.now().
-    expect(restored0.lastDate).toBe(historicalLastDate)
+    // Restores max(finite chat.lastDate, all finite msg.time): 45d > 90d list date.
+    expect(restored0.lastDate).toBe(historicalMsgTime)
 
     const open1 = await client.fetch('/api/chat-content/cold-chat-char/1', {
       headers: { 'x-chat-id': 'cold-chat-1' },
@@ -424,8 +425,8 @@ describe('character manager stats projections', () => {
     expect(open1.status).toBe(200)
     const restored1 = await utils.decodeRisuSave(Buffer.from(await open1.arrayBuffer())) as any
     expect(restored1.message).toEqual(coldPayload1)
-    // Must preserve absent lastDate key instead of fabricating Date.now().
-    expect('lastDate' in restored1).toBe(false)
+    // No list date, so message timestamp populates lastDate without fabricating Date.now().
+    expect(restored1.lastDate).toBe(now - 70 * DAY_MS)
 
     // Post-restore ?view=activity must match pre-open down to the millisecond.
     const postRes = await client.fetch('/api/db/stats/characters?view=activity')
@@ -1394,5 +1395,474 @@ describe('character manager stats projections', () => {
       totalBytes: null,
       unavailable: 'COLD_STORAGE_UNAVAILABLE',
     })
+  })
+
+  test('cold path expands whole-character cold storage read-only before first DB open, matches post-open activity & size identically, and fails closed on broken cold characters while preserving shared-asset attribution', async () => {
+    const now = Date.now()
+    const ninetyOneDaysAgo = now - 91 * DAY_MS
+    const fortyDaysAgo = now - 40 * DAY_MS
+    const longKoreanDesc = '한글'.repeat(48_000)
+    const sharedAssetBytes = Buffer.alloc(4_321, 0x55)
+
+    const seed = createSeedBackup({
+      characterCount: 0,
+      coldStorageCharacters: [
+        {
+          name: 'LegacyCold',
+          coldKey: 'legacy-cold-key',
+          fullData: {
+            character: {
+              chaId: 'cold-char-legacy-cold-key',
+              type: 'character',
+              name: 'LegacyCold',
+              desc: longKoreanDesc,
+              firstMessage: 'hi',
+              image: '',
+              lastInteraction: ninetyOneDaysAgo,
+              chats: [{
+                name: 'Chat 1',
+                note: '',
+                localLore: [],
+                message: [{ role: 'user', data: 'old message', time: ninetyOneDaysAgo }],
+              }],
+            },
+          },
+        },
+        {
+          name: 'ModernCold',
+          coldKey: 'modern-cold-key',
+          skeleton: { lastInteraction: fortyDaysAgo },
+          fullData: {
+            character: {
+              chaId: 'cold-char-modern-cold-key',
+              type: 'character',
+              name: 'ModernCold',
+              desc: longKoreanDesc,
+              firstMessage: 'hello',
+              image: '',
+              lastInteraction: ninetyOneDaysAgo,
+              trashTime: ninetyOneDaysAgo,
+              chats: [{
+                name: 'Chat 1',
+                note: '',
+                localLore: [],
+                message: [{ role: 'user', data: 'older message', time: ninetyOneDaysAgo }],
+              }],
+            },
+          },
+        },
+        {
+          name: 'BrokenMissingCold',
+          coldKey: 'missing-cold-key',
+          fullData: null,
+        },
+        {
+          name: 'BrokenMismatchCold',
+          coldKey: 'mismatch-cold-key',
+          fullData: {
+            character: {
+              chaId: 'wrong-character-id',
+              type: 'character',
+              name: 'Wrong',
+              chats: [],
+            },
+          },
+        },
+      ],
+    })
+
+    // Unpack seed backup and write raw database.bin + coldstorage/<key>.json directly into SQLite
+    // BEFORE first DB open so stats run strictly on the cold path.
+    const entries = decodeBackup(seed)
+    const dbEntry = entries.find((e) => e.name === 'database.risudat')!
+    const dbObj = await utils.decodeRisuSave(dbEntry.data) as any
+    // Attach a shared image to BrokenMissingCold's stub and add a normal trailing character sharing it.
+    const brokenStub = dbObj.characters.find((c: any) => c.chaId === 'cold-char-missing-cold-key')
+    brokenStub.image = 'assets/shared-cold.png'
+    dbObj.characters.push({
+      chaId: 'trailing-owner',
+      type: 'character',
+      name: 'Trailing',
+      desc: 'shares asset with broken cold stub',
+      firstMessage: 'yo',
+      image: 'assets/shared-cold.png',
+      lastInteraction: fortyDaysAgo,
+      chats: [{ id: 'trail-chat-0', name: 'Chat', note: '', localLore: [], message: [{ role: 'user', data: 'hi', time: fortyDaysAgo }] }],
+      chatPage: 0,
+    })
+
+    const srv = await spawnServer()
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+
+    withSqlite(srv.cwd, (db) => {
+      const insert = db.prepare('INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)')
+      insert.run('database/database.bin', encodeDb(dbObj))
+      insert.run('assets/shared-cold.png', sharedAssetBytes)
+      for (const e of entries) {
+        if (e.name.startsWith('coldstorage/')) {
+          insert.run(e.name, e.data)
+        }
+      }
+    })
+
+    // Pre-open ?view=activity and ?view=size on cold path (never opens/mutates DB).
+    const preActRes = await client.fetch('/api/db/stats/characters?view=activity')
+    expect(preActRes.status).toBe(200)
+    const preAct = await preActRes.json() as any
+    const preActMap = new Map(preAct.characters.map((c: any) => [c.chaId, c]))
+    expect(preActMap.get('cold-char-legacy-cold-key')).toEqual({
+      chaId: 'cold-char-legacy-cold-key',
+      archivedAt: null,
+      recentActivity: ninetyOneDaysAgo,
+    })
+    expect(preActMap.get('cold-char-modern-cold-key')).toEqual({
+      chaId: 'cold-char-modern-cold-key',
+      archivedAt: null,
+      recentActivity: fortyDaysAgo,
+    })
+    expect(preActMap.get('cold-char-missing-cold-key')).toEqual({
+      chaId: 'cold-char-missing-cold-key',
+      archivedAt: null,
+      recentActivity: null,
+      unavailable: 'COLD_STORAGE_UNAVAILABLE',
+    })
+    expect(preActMap.get('cold-char-mismatch-cold-key')).toEqual({
+      chaId: 'cold-char-mismatch-cold-key',
+      archivedAt: null,
+      recentActivity: null,
+      unavailable: 'COLD_STORAGE_UNAVAILABLE',
+    })
+
+    const preSizeRes = await client.fetch('/api/db/stats/characters?view=size')
+    expect(preSizeRes.status).toBe(200)
+    const preSize = await preSizeRes.json() as any
+    const preSizeMap = new Map(preSize.characters.map((c: any) => [c.chaId, c]))
+    expect(preSizeMap.get('cold-char-legacy-cold-key').totalBytes).toBeGreaterThan(280_000)
+    expect(preSizeMap.get('cold-char-modern-cold-key').totalBytes).toBeGreaterThan(280_000)
+    expect(preSizeMap.get('cold-char-missing-cold-key')).toEqual({
+      chaId: 'cold-char-missing-cold-key',
+      archivedAt: null,
+      totalBytes: null,
+      unavailable: 'COLD_STORAGE_UNAVAILABLE',
+    })
+    expect(preSizeMap.get('cold-char-mismatch-cold-key')).toEqual({
+      chaId: 'cold-char-mismatch-cold-key',
+      archivedAt: null,
+      totalBytes: null,
+      unavailable: 'COLD_STORAGE_UNAVAILABLE',
+    })
+    // Trailing character MUST NOT absorb the shared asset owned by the earlier broken cold stub.
+    const trailingPreBytes = preSizeMap.get('trailing-owner').totalBytes as number
+    expect(trailingPreBytes).toBeLessThan(sharedAssetBytes.length)
+
+    // Legacy `.json` cold keys MUST remain untouched in KV after read-only pre-open stats.
+    const legacyKeysIntact = withSqlite(srv.cwd, (db) => [
+      'coldstorage/legacy-cold-key.json',
+      'coldstorage/modern-cold-key.json',
+    ].every((k) => Boolean(db.prepare('SELECT 1 FROM kv WHERE key = ?').get(k))))
+    expect(legacyKeysIntact).toBe(true)
+
+    // Now trigger first DB load via /api/read (runs restoreColdStorageCharactersInDb + dedupeCharacterAndChatIds).
+    await readDb(client)
+
+    const postActRes = await client.fetch('/api/db/stats/characters?view=activity')
+    expect(postActRes.status).toBe(200)
+    const postAct = await postActRes.json() as any
+    const postActMap = new Map(postAct.characters.map((c: any) => [c.chaId, c]))
+    expect(postActMap.get('cold-char-legacy-cold-key')).toEqual(preActMap.get('cold-char-legacy-cold-key'))
+    expect(postActMap.get('cold-char-modern-cold-key')).toEqual(preActMap.get('cold-char-modern-cold-key'))
+
+    const postSizeRes = await client.fetch('/api/db/stats/characters?view=size')
+    expect(postSizeRes.status).toBe(200)
+    const postSize = await postSizeRes.json() as any
+    const postSizeMap = new Map(postSize.characters.map((c: any) => [c.chaId, c]))
+    expect(postSizeMap.get('cold-char-legacy-cold-key')).toEqual(preSizeMap.get('cold-char-legacy-cold-key'))
+    expect(postSizeMap.get('cold-char-modern-cold-key')).toEqual(preSizeMap.get('cold-char-modern-cold-key'))
+    expect(postSizeMap.get('trailing-owner').totalBytes).toBe(trailingPreBytes)
+  })
+
+  test('cold chats lacking lastDate produce identical ?view=size byte counts before and after GET /api/chat-content for both legacy Array and Object payloads', async () => {
+    const now = Date.now()
+    const msgTimeArr = now - 55 * DAY_MS
+    const msgTimeObj = now - 35 * DAY_MS
+    const KEY_ARR = 'size-parity-arr'
+    const KEY_OBJ = 'size-parity-obj'
+    const KEY_UNDATED = 'size-parity-undated'
+
+    const database = {
+      characters: [{
+        chaId: 'cold-chat-size-parity',
+        type: 'character',
+        name: 'Cold Chat Size Parity',
+        desc: 'tests byte parity before and after chat-content restore',
+        firstMessage: 'hi',
+        image: '',
+        lastInteraction: now - 90 * DAY_MS,
+        chats: [
+          {
+            id: 'chat-arr',
+            name: 'Legacy Array NoDate',
+            note: '',
+            localLore: [],
+            message: [{ role: 'char', data: `${COLD_STORAGE_HEADER}${KEY_ARR}`, time: now }],
+          },
+          {
+            id: 'chat-obj',
+            name: 'Object NoDate',
+            note: '',
+            localLore: [],
+            message: [{ role: 'char', data: `${COLD_STORAGE_HEADER}${KEY_OBJ}`, time: now }],
+          },
+          {
+            id: 'chat-undated',
+            name: 'Undated Cold',
+            note: '',
+            localLore: [],
+            message: [{ role: 'char', data: `${COLD_STORAGE_HEADER}${KEY_UNDATED}`, time: now }],
+          },
+        ],
+        chatPage: 0,
+      }],
+      characterOrder: ['cold-chat-size-parity'],
+    }
+
+    const srv = await spawnServer()
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+
+    withSqlite(srv.cwd, (db) => {
+      const insert = db.prepare('INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)')
+      insert.run('database/database.bin', encodeDb(database))
+      insert.run(`coldstorage/${KEY_ARR}.json`, Buffer.from(JSON.stringify([
+        { role: 'user', data: '가나다라'.repeat(200), time: msgTimeArr },
+      ]), 'utf-8'))
+      insert.run(`coldstorage/${KEY_OBJ}.json`, Buffer.from(JSON.stringify({
+        message: [{ role: 'user', data: '마바사아'.repeat(200), time: msgTimeObj }],
+        scriptstate: { a: '1' },
+      }), 'utf-8'))
+      insert.run(`coldstorage/${KEY_UNDATED}.json`, Buffer.from(JSON.stringify({
+        message: [{ role: 'user', data: 'undated message' }],
+      }), 'utf-8'))
+    })
+
+    // Warm DB cache first, then measure ?view=size BEFORE opening any cold chats.
+    await readDb(client)
+    const preSize = await (await client.fetch('/api/db/stats/characters?view=size')).json() as any
+    const preBytes = preSize.characters.find((c: any) => c.chaId === 'cold-chat-size-parity')?.totalBytes as number
+    expect(preBytes).toBeGreaterThan(0)
+
+    // Open all 3 cold chats via GET /api/chat-content to trigger restoreColdStorageChat.
+    for (const [idx, chatId] of ['chat-arr', 'chat-obj', 'chat-undated'].entries()) {
+      const res = await client.fetch(`/api/chat-content/cold-chat-size-parity/${idx}`, {
+        headers: { 'x-chat-id': chatId },
+      })
+      expect(res.status).toBe(200)
+    }
+
+    // Post-open ?view=size MUST match pre-open byte-for-byte.
+    const postSize = await (await client.fetch('/api/db/stats/characters?view=size')).json() as any
+    const postBytes = postSize.characters.find((c: any) => c.chaId === 'cold-chat-size-parity')?.totalBytes as number
+    expect(postBytes).toBe(preBytes)
+  })
+
+  test('strict archive-meta schema validation rejects unsupported v and wrong field types while allowing omitted legacy optional fields', async () => {
+    const now = Date.now()
+    const ninetyDaysAgo = now - 90 * DAY_MS
+    const sharedBytes = Buffer.alloc(5_000, 0x61)
+
+    const archIds = [
+      'meta-bad-v99',
+      'meta-bad-bytes-str',
+      'meta-bad-chatcount-str',
+      'meta-bad-activity-str',
+      'meta-legacy-omitted',
+      'meta-v99-fallback-owner',
+    ]
+    const database = {
+      characters: archIds.map((chaId) => ({
+        chaId,
+        type: 'character',
+        name: chaId,
+        desc: 'strict archive meta test',
+        firstMessage: 'hi',
+        image: (chaId === 'meta-bad-v99' || chaId === 'meta-v99-fallback-owner')
+          ? 'assets/v99-shared.png'
+          : (chaId === 'meta-bad-bytes-str' || chaId === 'meta-legacy-omitted')
+            ? 'assets/bad-type-shared.png'
+            : '',
+        lastInteraction: ninetyDaysAgo,
+        chats: [{
+          id: `${chaId}-chat-0`,
+          name: 'Chat 0',
+          note: '',
+          localLore: [],
+          lastDate: ninetyDaysAgo,
+          message: [{ role: 'user', data: 'old', time: ninetyDaysAgo }],
+        }],
+        chatPage: 0,
+      })),
+      characterOrder: [...archIds],
+    }
+
+    const seed = encodeBackup([
+      { name: 'database.risudat', data: encodeDb(database) },
+      { name: 'v99-shared.png', data: sharedBytes },
+      { name: 'bad-type-shared.png', data: sharedBytes },
+    ])
+
+    const srv = await spawnServer()
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+    expect((await client.importBackup(seed)).ok).toBe(true)
+
+    const stubs: Record<string, any> = {}
+    for (const id of archIds) {
+      const res = await client.fetch(`/api/characters/${id}/archive`, { method: 'POST' })
+      expect(res.status).toBe(200)
+      stubs[id] = (await res.json() as any).stub
+    }
+
+    const beforePatch = await readDb(client)
+    expect((await sendPatch(client, [
+      { op: 'replace', path: '/characters', value: [] },
+      { op: 'add', path: '/nodeOnlyArchivedCharacters', value: archIds.map((id) => stubs[id]) },
+    ], beforePatch.hash)).status).toBe(200)
+
+    const mutateMeta = (id: string, fn: (m: any) => void) => {
+      const key = `archive-meta/${id}/${stubs[id].archivedAt}`
+      withSqlite(srv.cwd, (db) => {
+        const row = db.prepare('SELECT value FROM kv WHERE key = ?').get(key) as { value: Buffer }
+        const meta = JSON.parse(row.value.toString('utf-8'))
+        fn(meta)
+        db.prepare('UPDATE kv SET value = ? WHERE key = ?').run(Buffer.from(JSON.stringify(meta), 'utf-8'), key)
+      })
+    }
+
+    mutateMeta('meta-bad-v99', (m) => { m.v = 99 })
+    mutateMeta('meta-bad-bytes-str', (m) => { m.bytes = '12' })
+    mutateMeta('meta-bad-chatcount-str', (m) => { m.chatCount = '4' })
+    mutateMeta('meta-bad-activity-str', (m) => { m.recentActivity = '42' })
+    mutateMeta('meta-legacy-omitted', (m) => {
+      delete m.v
+      delete m.bytes
+      delete m.chatCount
+      delete m.recentActivity
+      delete m.chatIds
+    })
+
+    const actRes = await client.fetch('/api/db/stats/characters?view=activity')
+    expect(actRes.status).toBe(200)
+    const actBody = await actRes.json() as any
+    const actMap = new Map(actBody.characters.map((c: any) => [c.chaId, c]))
+
+    for (const badId of ['meta-bad-v99', 'meta-bad-bytes-str', 'meta-bad-chatcount-str', 'meta-bad-activity-str']) {
+      expect(actMap.get(badId)).toEqual({
+        chaId: badId,
+        archivedAt: stubs[badId].archivedAt,
+        recentActivity: null,
+        unavailable: 'ARCHIVE_UNAVAILABLE',
+      })
+    }
+    expect(actMap.get('meta-legacy-omitted')).toEqual({
+      chaId: 'meta-legacy-omitted',
+      archivedAt: stubs['meta-legacy-omitted'].archivedAt,
+      recentActivity: ninetyDaysAgo,
+    })
+
+    const sizeRes = await client.fetch('/api/db/stats/characters?view=size')
+    expect(sizeRes.status).toBe(200)
+    const sizeBody = await sizeRes.json() as any
+    const sizeMap = new Map(sizeBody.characters.map((c: any) => [c.chaId, c]))
+
+    for (const badId of ['meta-bad-v99', 'meta-bad-bytes-str', 'meta-bad-chatcount-str', 'meta-bad-activity-str']) {
+      expect(sizeMap.get(badId)).toEqual({
+        chaId: badId,
+        archivedAt: stubs[badId].archivedAt,
+        totalBytes: null,
+        unavailable: 'ARCHIVE_UNAVAILABLE',
+      })
+    }
+    // Invalid-type meta (bytes: "12") MUST NOT claim bad-type-shared.png, so subsequent valid archive inherits it.
+    expect(sizeMap.get('meta-legacy-omitted').totalBytes).toBeGreaterThan(sharedBytes.length)
+    // Unsupported v: 99 meta MUST NOT blindly claim v99-shared.png, so the subsequent archived owner receives it.
+    expect(sizeMap.get('meta-v99-fallback-owner').totalBytes).toBeGreaterThan(sharedBytes.length)
+  })
+
+  test('GET /api/db/stats/characters?view=revision returns lightweight epoch/revision and bumps on external POST /api/chat-content', async () => {
+    const now = Date.now()
+    const sixtyFiveDaysAgo = now - 65 * DAY_MS
+
+    const database = {
+      characters: [{
+        chaId: 'ext-rev-char',
+        type: 'character',
+        name: 'External Write Target',
+        desc: 'rev check',
+        firstMessage: 'hi',
+        image: '',
+        lastInteraction: sixtyFiveDaysAgo,
+        chats: [{
+          id: 'ext-chat-0',
+          name: 'Chat 0',
+          note: '',
+          localLore: [],
+          lastDate: sixtyFiveDaysAgo,
+          message: [{ role: 'user', data: 'old', time: sixtyFiveDaysAgo }],
+        }],
+        chatPage: 0,
+      }],
+      characterOrder: ['ext-rev-char'],
+    }
+
+    const srv = await spawnServer()
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+    expect((await client.importBackup(encodeBackup([{ name: 'database.risudat', data: encodeDb(database) }]))).ok).toBe(true)
+
+    const revBeforeRes = await client.fetch('/api/db/stats/characters?view=revision')
+    expect(revBeforeRes.status).toBe(200)
+    expect(revBeforeRes.headers.get('cache-control')).toBe('no-store')
+    const revBefore = await revBeforeRes.json() as { view: string; epoch: string; revision: number }
+    expect(revBefore.view).toBe('revision')
+    expect(typeof revBefore.epoch).toBe('string')
+    expect(revBefore.epoch.length).toBeGreaterThan(0)
+    expect(revBeforeRes.headers.get('x-character-stats-epoch')).toBe(revBefore.epoch)
+    expect(Number(revBeforeRes.headers.get('x-character-stats-revision'))).toBe(revBefore.revision)
+
+    // External direct POST /api/chat-content updates chat activity and bumps revision before responding.
+    const updatedChat = {
+      id: 'ext-chat-0',
+      name: 'Chat 0',
+      note: '',
+      localLore: [],
+      lastDate: now,
+      message: [
+        { role: 'user', data: 'old', time: sixtyFiveDaysAgo },
+        { role: 'user', data: 'new external write', time: now },
+      ],
+    }
+    const postRes = await client.fetch('/api/chat-content/ext-rev-char/0', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/octet-stream',
+        'x-chat-id': 'ext-chat-0',
+      },
+      body: new Uint8Array(encodeDb(updatedChat)),
+    })
+    expect(postRes.status).toBe(200)
+    const postRev = Number(postRes.headers.get('x-character-stats-revision'))
+    expect(postRev).toBeGreaterThan(revBefore.revision)
+
+    const revAfterRes = await client.fetch('/api/db/stats/characters?view=revision')
+    expect(revAfterRes.status).toBe(200)
+    const revAfter = await revAfterRes.json() as { view: string; epoch: string; revision: number }
+    expect(revAfter.epoch).toBe(revBefore.epoch)
+    expect(revAfter.revision).toBe(postRev)
+
+    const actAfter = await (await client.fetch('/api/db/stats/characters?view=activity')).json() as any
+    expect(actAfter.characters).toEqual([
+      { chaId: 'ext-rev-char', archivedAt: null, recentActivity: now },
+    ])
   })
 })
