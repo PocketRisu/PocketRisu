@@ -2314,6 +2314,8 @@ export function normalizeChat(chat: Partial<Chat>): Chat {
 }
 
 export interface Chat{
+    /** The user finished or skipped this chat’s onboarding. */
+    onboardingDone?:boolean
     message: Message[]
     note:string
     name:string
@@ -2389,8 +2391,7 @@ export interface OnboardingQuestion{
 
 /**
  * A creator-defined set of choices shown before a chat starts (upstream card
- * spec, `extensions.risuai.onboarding`). PocketRisu keeps the data through
- * card import/export but does not show it yet.
+ * spec, `extensions.risuai.onboarding`).
  */
 export interface CharacterOnboarding{
     enabled:boolean
@@ -2399,6 +2400,8 @@ export interface CharacterOnboarding{
     description?:string
     questions:OnboardingQuestion[]
     html?:string
+    fullCustomHTML?:boolean
+    floatingButtonHTML?:string
     /** Also shows a floating button on the chat screen that opens the onboarding. */
     floatingButton?:boolean
 }

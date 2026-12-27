@@ -13,14 +13,21 @@ function block(type: number, name: string, value: unknown) {
     return Buffer.concat([Buffer.from([type, 0, Buffer.byteLength(name)]), Buffer.from(name), length, bytes])
 }
 
+const onboarding = {
+    enabled: true, mode: 'html', questions: [], html: '<div>{{getvar::role}}</div>',
+    fullCustomHTML: true, floatingButton: true, floatingButtonHTML: '<b>Open</b>',
+}
 const chat = (id: string) => block(3, 'chat-a-' + id, {
-    v: 1, chaId: 'a', chatId: id, chat: { id, name: id, message: [{ role: 'char', data: id }] },
+    v: 1, chaId: 'a', chatId: id, chat: {
+        id, name: id, message: [{ role: 'char', data: id }],
+        ...(id === 'first' ? { onboardingDone: true, scriptstate: { $role: 'mage' } } : {}),
+    },
 })
 const save = Buffer.concat([
     Buffer.from('RISUSAVE\0'),
     block(1, 'root', { username: 'test', splitChatSaving: true }),
     chat('first'),
-    block(7, 'a', { chaId: 'a', name: 'Alice', type: 'character', chatPage: 1,
+    block(7, 'a', { chaId: 'a', name: 'Alice', type: 'character', chatPage: 1, onboarding,
         chats: { __risuSplitChats: 1, ids: ['second', 'first'] } }),
     chat('second'),
     chat('extra'),
@@ -43,6 +50,9 @@ test.each(['folder', 'backup'])('upstream split chats survive %s import and re-e
         const { raw } = normalizeBackup(await client.exportBackup())
         const [character] = raw.characters as any[]
         expect(character.chatPage).toBe(1)
+        expect(character.onboarding).toEqual(onboarding)
+        expect(character.chats[1]).toMatchObject({ onboardingDone: true, scriptstate: { $role: 'mage' } })
+        expect(character.chats[0].onboardingDone).toBeUndefined()
         expect(character.chats.map(c => [c.id, c.message[0].data])).toEqual([
             ['second', 'second'], ['first', 'first'], ['extra', 'extra'],
         ])
