@@ -281,9 +281,36 @@ function getRealpathFn() {
     return typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native : fs.realpathSync;
 }
 
+function detectCaseInsensitive(dirPath) {
+    let cur = path.resolve(dirPath);
+    for (let i = 0; i < 6; i += 1) {
+        const base = path.basename(cur);
+        const altBase = base === base.toUpperCase() ? base.toLowerCase() : base.toUpperCase();
+        if (altBase !== base) {
+            try {
+                return isSameStat(fs.lstatSync(cur), fs.lstatSync(path.join(path.dirname(cur), altBase)));
+            } catch (err) {
+                if (err && err.code === 'ENOENT') {
+                    if (fs.existsSync(cur)) return false;
+                } else {
+                    return isWin || process.platform === 'darwin';
+                }
+            }
+        }
+        const parent = path.dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+    }
+    return isWin || process.platform === 'darwin';
+}
+
+let cachedRootCaseInsensitive = null;
 function normalizePathForCompare(targetPath) {
     const resolved = path.resolve(targetPath);
-    return (isWin || process.platform === 'darwin') ? resolved.toLowerCase() : resolved;
+    if (cachedRootCaseInsensitive === null) {
+        cachedRootCaseInsensitive = isWin || detectCaseInsensitive(ROOT);
+    }
+    return cachedRootCaseInsensitive ? resolved.toLowerCase() : resolved;
 }
 
 function isInsideDir(candidatePath, normDir, dirPrefix) {
@@ -410,7 +437,7 @@ function symlinkChainTouchesDir(startPath, protectedDirs) {
             if (checkCandidateAndAncestors(directResolved)) return true;
 
             if (path.isAbsolute(rawTarget)) {
-                const parsedTarget = splitPathParts(path.resolve(rawTarget));
+                const parsedTarget = splitPathParts(rawTarget);
                 current = parsedTarget.root;
                 remaining.unshift(...parsedTarget.parts);
             } else {

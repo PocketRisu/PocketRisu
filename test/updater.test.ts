@@ -1306,6 +1306,51 @@ describe('scripts/updater.cjs recovery and finalization', () => {
     expect(fs.existsSync(independentNode)).toBe(true)
   })
 
+  test('absolute bin/node symlink keeping .. segments through .update-tmp/backup preserves backup and live Node', () => {
+    const root = makeTempDir('risu-updater-abs-dotdot-')
+    const platform: NodeJS.Platform = process.platform === 'win32' ? 'linux' : process.platform
+    createFakeInstall(root, { platform, version: 'v1.0.0', withBin: false, withServer: true, withCert: true })
+
+    const nodeRel = getBundledNodeRelPath(platform)
+    const nodeName = path.basename(nodeRel)
+    const liveNode = path.join(root, nodeRel)
+    const backupDir = path.join(root, '.update-tmp', 'backup')
+    const backupNode = path.join(backupDir, nodeRel)
+    const independentNode = path.join(root, 'independent', nodeName)
+    const backupContent = makeHealthyNodeContent('backup-node')
+    const independentContent = makeHealthyNodeContent('independent-node')
+    writeExecutableFile(backupNode, backupContent)
+    writeExecutableFile(independentNode, independentContent)
+
+    // Literal absolute symlink target preserving `..` segments through .update-tmp/backup.
+    // Note: construct with path.sep so we keep `.update-tmp/backup/../..` uncollapsed.
+    const absDotDotTarget = `${root}${path.sep}.update-tmp${path.sep}backup${path.sep}..${path.sep}..${path.sep}independent${path.sep}${nodeName}`
+    const usedReal = tryCreateFileSymlink(absDotDotTarget, liveNode)
+    if (usedReal && process.platform !== 'win32') {
+      expect(execFileSync(liveNode, ['--version'], { encoding: 'utf-8' }).trim()).toMatch(/^v\d+\.\d+\.\d+/)
+      expect(execFileSync(backupNode, ['--version'], { encoding: 'utf-8' }).trim()).toMatch(/^v\d+\.\d+\.\d+/)
+    }
+
+    const res = runUpdater(root, {
+      platform,
+      failDownload: true,
+      downloadStatus: 503,
+      symlinks: usedReal ? undefined : { [liveNode]: absDotDotTarget },
+    })
+    expect(res.status).not.toBe(0)
+    expect(res.stderr).toContain(backupDir)
+    expect(res.stderr).toContain('resolves inside')
+    expect(fs.existsSync(backupNode)).toBe(true)
+    expect(fs.readFileSync(backupNode, 'utf-8')).toBe(backupContent)
+    expect(fs.readFileSync(independentNode, 'utf-8')).toBe(independentContent)
+    if (usedReal) {
+      expect(fs.readFileSync(liveNode, 'utf-8')).toBe(independentContent)
+      if (process.platform !== 'win32') {
+        expect(execFileSync(liveNode, ['--version'], { encoding: 'utf-8' }).trim()).toMatch(/^v\d+\.\d+\.\d+/)
+      }
+    }
+  })
+
   test('intermediate directory symlink chain crossing .update-tmp preserves .update-tmp and keeps live Node working', () => {
     const linkType = process.platform === 'win32' ? 'junction' : 'dir'
     const root = makeTempDir('risu-updater-relay-chain-')
