@@ -1789,6 +1789,43 @@ describe('character manager stats projections', () => {
     expect(sizeMap.get('meta-v99-fallback-owner').totalBytes).toBeGreaterThan(sharedBytes.length)
   })
 
+  test.each(['assets/owner.png', 'remotes/owner.local.bin'])('refreshes stats when only %s is replaced', async (key) => {
+    const srv = await spawnServer()
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+    const db = {
+      characters: [{ chaId: 'owner', type: 'character', name: 'Owner', image: 'assets/owner.png', chats: [] }],
+      characterOrder: ['owner'],
+    }
+    expect((await client.importBackup(encodeBackup([{ name: 'database.risudat', data: encodeDb(db) }]))).ok).toBe(true)
+    const write = (path: string, bytes: number) => client.fetch('/api/write', {
+      method: 'POST',
+      headers: { 'content-type': 'application/octet-stream', 'file-path': hex(path) },
+      body: new Uint8Array(bytes),
+    })
+    const stats = async (view: 'size' | 'revision') => {
+      const res = await client.fetch(`/api/db/stats/characters?view=${view}`)
+      expect(res.status).toBe(200)
+      return await res.json() as { epoch: string; revision: number; characters: Array<{ totalBytes: number }> }
+    }
+
+    expect((await write(key, 32)).status).toBe(200)
+    const before = await stats('size')
+    expect((await write('drafts/unrelated', 256)).status).toBe(200)
+    expect((await stats('revision')).revision).toBe(before.revision)
+
+    const saved = await write(key, 4096)
+    expect(saved.status).toBe(200)
+    const probe = await stats('revision')
+    const after = await stats('size')
+    expect(after.characters[0].totalBytes - before.characters[0].totalBytes).toBe(4096 - 32)
+    expect(probe.epoch).toBe(before.epoch)
+    expect(probe.revision).toBeGreaterThan(before.revision)
+    expect(saved.headers.get('x-character-stats-revision')).toBe(String(probe.revision))
+    expect(saved.headers.get('x-character-stats-epoch')).toBe(probe.epoch)
+    expect(after.revision).toBe(probe.revision)
+  })
+
   test('GET /api/db/stats/characters?view=revision returns lightweight epoch/revision and bumps on external POST /api/chat-content', async () => {
     const now = Date.now()
     const sixtyFiveDaysAgo = now - 65 * DAY_MS

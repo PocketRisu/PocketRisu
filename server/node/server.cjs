@@ -110,7 +110,10 @@ function setCharacterStatsHeaders(res, revision = characterStatsRevision) {
 }
 function isCharacterStatsStorageKey(key) {
     return typeof key === 'string' && (
-        key.startsWith('archive/')
+        // The size view counts the underlying files even if the DB references stay unchanged.
+        key.startsWith('assets/')
+        || key.startsWith('remotes/')
+        || key.startsWith('archive/')
         || key.startsWith('archive-meta/')
         || key.startsWith('coldstorage/')
         || key.startsWith('cold/')

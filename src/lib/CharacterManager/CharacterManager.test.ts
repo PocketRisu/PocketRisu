@@ -777,6 +777,133 @@ describe('CharacterManager delayed activity response + same-session save', () =>
         expect(visibleRowTexts(target).join(' ')).not.toContain('In-Flight External Char')
     })
 
+    test.each(['headers', 'body'])('releases a stalled revision check waiting for %s and runs one queued check', async (stage) => {
+        const now = Date.now()
+        const old = now - 65 * DAY_MS
+        mockState.db = {
+            characters: [{ chaId: 'idle', name: 'Idle', image: '', chats: [], lastInteraction: old }],
+            nodeOnlyArchivedCharacters: [], nodeOnlyHiddenCharacterIds: [], nodeOnlyPinnedCharacterIds: [],
+            characterOrder: ['idle'], roundIcons: false,
+        }
+        const stalled = makeDeferred<Response>()
+        const signals: AbortSignal[] = []
+        let activityCalls = 0
+        mockState.authFetch.mockImplementation(async (url: string, init: RequestInit) => {
+            if (url.endsWith('view=activity')) {
+                activityCalls++
+                return makeJsonResponse({
+                    view: 'activity', epoch: 'boot', revision: activityCalls,
+                    characters: [{ chaId: 'idle', archivedAt: null, recentActivity: activityCalls === 1 ? old : now }],
+                })
+            }
+            signals.push(init.signal!)
+            if (signals.length > 1) return makeJsonResponse({ view: 'revision', epoch: 'boot', revision: 2 })
+            // Model a transport that ignores abort even after sending headers.
+            if (stage === 'headers') return stalled.promise
+            return { ok: true, json: async () => (await stalled.promise).json() }
+        })
+        const target = document.body.appendChild(document.createElement('div'))
+        component = mount(CharacterManager, { target, props: { inline: true } })
+        await flushUi()
+        selectUnusedFilter(target, '60')
+        await flushUi()
+        expect(visibleRowTexts(target).join(' ')).toContain('Idle')
+
+        vi.useFakeTimers()
+        try {
+            window.dispatchEvent(new Event('focus'))
+            await vi.advanceTimersByTimeAsync(100)
+            window.dispatchEvent(new Event('focus'))
+            window.dispatchEvent(new Event('focus'))
+            expect(signals).toHaveLength(1)
+            await vi.advanceTimersByTimeAsync(10_000)
+            expect(signals[0].aborted).toBe(true)
+            expect(signals).toHaveLength(2)
+            expect(activityCalls).toBe(2)
+            stalled.resolve(makeJsonResponse({ view: 'revision', epoch: 'obsolete', revision: 99 }))
+            await vi.advanceTimersByTimeAsync(20_000)
+            expect(signals).toHaveLength(2)
+            expect(getKnownServerStatsEpoch()).toBe('boot')
+            expect(getKnownServerStatsRevision()).toBe(2)
+            expect(visibleRowTexts(target).join(' ')).not.toContain('Idle')
+        } finally {
+            vi.useRealTimers()
+        }
+    })
+
+    test('coalesces local asset and remote writes while sorting by size and ignores failed writes', async () => {
+        mockState.db = {
+            characters: [{ chaId: 'owner', name: 'Owner', image: 'assets/owner.png', chats: [] }],
+            nodeOnlyArchivedCharacters: [], nodeOnlyHiddenCharacterIds: [], nodeOnlyPinnedCharacterIds: [],
+            characterOrder: ['owner'], roundIcons: false,
+        }
+        let revision = 1
+        let activityCalls = 0
+        let sizeCalls = 0
+        mockState.authFetch.mockImplementation(async (url: string) => {
+            const view = url.endsWith('view=size') ? 'size' : 'activity'
+            if (view === 'size') sizeCalls++
+            else activityCalls++
+            return makeJsonResponse({
+                view, epoch: 'boot', revision, estimated: true,
+                characters: [{ chaId: 'owner', archivedAt: null, recentActivity: 0, totalBytes: revision * 1024 }],
+            })
+        })
+        let fail = false
+        const storage = createTestNodeStorage(async () => {
+            if (fail) return makeJsonResponse({ error: 'failed' }, {}, 400)
+            return makeJsonResponse({ success: true }, {
+                'x-character-stats-revision': String(++revision), 'x-character-stats-epoch': 'boot',
+            })
+        })
+        const target = document.body.appendChild(document.createElement('div'))
+        component = mount(CharacterManager, { target, props: { inline: true } })
+        await flushUi()
+        const bytes = new Uint8Array([1])
+        await storage.setItem('assets/owner.png', bytes)
+        await flushUi()
+        expect(getKnownServerStatsRevision()).toBe(revision)
+        expect(getCharacterActivityMutationRev()).toBe(0)
+        expect(activityCalls).toBe(1)
+        expect(sizeCalls).toBe(0)
+
+        target.querySelector<HTMLElement>('[role="combobox"]')!.click()
+        await flushUi()
+        const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')]
+            .find(el => el.textContent?.includes('sortByEstimatedSize'))
+        option!.click()
+        await flushUi()
+        expect(sizeCalls).toBe(1)
+        const activityBefore = activityCalls
+
+        vi.useFakeTimers()
+        try {
+            fail = true
+            await expect(storage.setItem('assets/owner.png', bytes)).rejects.toBeDefined()
+            await vi.advanceTimersByTimeAsync(500)
+            expect(sizeCalls).toBe(1)
+            fail = false
+            for (const key of ['assets/owner.png', 'remotes/owner.local.bin', 'assets/owner.png']) {
+                await storage.setItem(key, bytes)
+                await vi.advanceTimersByTimeAsync(40)
+            }
+            expect(sizeCalls).toBe(1)
+            expect(activityCalls).toBe(activityBefore)
+            await vi.advanceTimersByTimeAsync(500)
+            expect(sizeCalls).toBe(2)
+            expect(getKnownServerStatsRevision()).toBe(revision)
+            for (const key of ['remotes/owner.local.bin', 'assets/owner.png']) {
+                const before = sizeCalls
+                await storage.setItem(key, bytes)
+                await vi.advanceTimersByTimeAsync(500)
+                expect(sizeCalls).toBe(before + 1)
+                expect(getKnownServerStatsRevision()).toBe(revision)
+            }
+        } finally {
+            vi.useRealTimers()
+        }
+    })
+
     test('fails silently when ?view=revision errors or returns an unsupported payload without clearing loaded stats', async () => {
         const now = Date.now()
         const ninetyDaysAgo = now - 90 * DAY_MS

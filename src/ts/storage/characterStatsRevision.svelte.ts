@@ -1,19 +1,23 @@
 /**
  * Reactive client-side revision tracker for character activity/size stats.
  *
- * Incremented only when an activity-affecting write succeeds (HTTP 2xx) so
- * CharacterManager can discard delayed pre-save stats responses and refetch
- * immediately without remounting. Server revisions are scoped to the server
+ * Successful local writes invalidate either both views or just file sizes.
+ * Server revisions are shared by both views and scoped to the server
  * process boot epoch so a server restart never traps an open tab behind an
  * older process's higher counter.
  */
 
 let _mutationRev = $state(0)
+let _assetMutationRev = $state(0)
 let _knownServerRev = $state(0)
 let _knownServerEpoch = $state<string | null>(null)
 
 export function getCharacterActivityMutationRev(): number {
     return _mutationRev
+}
+
+export function getCharacterAssetMutationRev(): number {
+    return _assetMutationRev
 }
 
 export function getKnownServerStatsRevision(): number {
@@ -46,27 +50,18 @@ export function noteCharacterActivitySaved(
     serverEpochHeader?: string | null,
 ): void {
     _mutationRev += 1
-    const parsedRev = parseStatsRevisionHeader(serverRevisionHeader)
-    const parsedEpoch = parseStatsEpochHeader(serverEpochHeader)
-    if (parsedEpoch !== null) {
-        if (_knownServerEpoch !== parsedEpoch) {
-            _knownServerEpoch = parsedEpoch
-            _knownServerRev = parsedRev ?? 0
-        } else if (parsedRev !== null && parsedRev > _knownServerRev) {
-            _knownServerRev = parsedRev
-        }
-        return
-    }
-    if (parsedRev !== null && _knownServerEpoch === null && parsedRev > _knownServerRev) {
-        _knownServerRev = parsedRev
-    }
+    syncServerStatsEpoch(serverEpochHeader, serverRevisionHeader)
 }
 
-/**
- * Synchronize the observed server boot epoch and monotonic revision after a
- * non-stale GET stats or revision check response arrives, without bumping the
- * local mutation counter.
- */
+export function noteCharacterAssetSaved(response: Response): void {
+    _assetMutationRev += 1
+    syncServerStatsEpoch(
+        response.headers.get('x-character-stats-epoch'),
+        response.headers.get('x-character-stats-revision'),
+    )
+}
+
+/** Observe the server epoch and revision without recording another local write. */
 export function syncServerStatsEpoch(
     serverEpochHeader?: string | null,
     serverRevisionHeader?: string | number | null,
@@ -89,6 +84,7 @@ export function syncServerStatsEpoch(
 
 export function resetCharacterStatsRevisionForTest(): void {
     _mutationRev = 0
+    _assetMutationRev = 0
     _knownServerRev = 0
     _knownServerEpoch = null
 }

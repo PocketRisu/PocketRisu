@@ -10,7 +10,7 @@ import { alertInput, waitAlert, notifyError } from "../alert"
 import { decodeRisuSave, encodeRisuSaveLegacy } from "./risuSave"
 import { normalizeChat } from "./database.svelte"
 import { setAssetVersion } from "./assetUrl"
-import { noteCharacterActivitySaved } from "./characterStatsRevision.svelte"
+import { noteCharacterActivitySaved, noteCharacterAssetSaved } from "./characterStatsRevision.svelte"
 import type { PatchServerTimings } from "./saveMetrics"
 
 function extractRequestPathname(input: RequestInfo | URL): string {
@@ -776,7 +776,9 @@ export class NodeStorage{
         if (key === 'database/database.bin') {
             this._lastDbWriteDiagnostics = parseHashDiagnostics(data)
         }
-        if (key === 'database/database.bin' || isActivityAffectingStorageKey(key)) {
+        if (key.startsWith('assets/') || key.startsWith('remotes/')) {
+            noteCharacterAssetSaved(da)
+        } else if (key === 'database/database.bin' || isActivityAffectingStorageKey(key)) {
             noteCharacterActivitySaved(
                 da.headers.get('x-character-stats-revision'),
                 da.headers.get('x-character-stats-epoch'),

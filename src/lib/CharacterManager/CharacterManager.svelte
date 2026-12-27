@@ -38,7 +38,7 @@
         UNUSED_DAY_OPTIONS, type ManagerEntry, type ManagerFilter, type ManagerSort, type UnusedDays,
     } from "src/ts/characterManager";
     import {
-        getCharacterActivityMutationRev, getKnownServerStatsEpoch, getKnownServerStatsRevision, syncServerStatsEpoch,
+        getCharacterActivityMutationRev, getCharacterAssetMutationRev, getKnownServerStatsEpoch, getKnownServerStatsRevision, syncServerStatsEpoch,
     } from "src/ts/storage/characterStatsRevision.svelte";
     import {
         createFolder, findPlacement, isFolderEntry, moveCharacterInFolder, moveCharacterToFolder,
@@ -104,11 +104,11 @@
     let appliedActivityRev: number | null = null;
     let appliedSizeEpoch: string | null = null;
     let appliedSizeRev: number | null = null;
-    let revisionCheckInFlight = false;
     let revisionCheckCoalescing = false;
     let revisionCheckPending = false;
-    let revisionCheckSeq = 0;
     let revisionCheckAbort: AbortController | null = null;
+    const REVISION_CHECK_TIMEOUT_MS = 10_000;
+    const ASSET_WRITE_DELAY_MS = 250;
     const MAX_ACTIVITY_MISSING_RETRIES = 2;
     const MAX_STALE_STATS_RETRIES = 5;
     const ACTIVITY_RETRY_DELAY_MS = 1500;
@@ -118,6 +118,7 @@
     let sizeRetryTimer: ReturnType<typeof setTimeout> | null = null;
     let lastSizeMembershipSig: string | null = null;
     let lastSeenActivityMutationRev = untrack(() => getCharacterActivityMutationRev());
+    let lastSeenAssetMutationRev = untrack(() => getCharacterAssetMutationRev());
 
     let search = $derived(externalSearch ?? searchLocal);
     let activityLoaded = $derived(activityById !== undefined);
@@ -222,19 +223,7 @@
             void fetchActivityStats(0);
         }
 
-        if (sizeStaleWhileReady) {
-            clearSizeRetryTimer();
-            sizeAbort?.abort();
-            sizeReqSeq++;
-            sizeById = undefined;
-            appliedSizeEpoch = null;
-            appliedSizeRev = null;
-            sizeState = 'idle';
-            sizeError = null;
-            if (sort === 'size') {
-                void fetchSizeStats(0);
-            }
-        }
+        if (sizeStaleWhileReady) invalidateSizeStats();
     }
 
     async function fetchActivityStats(staleRetryCount = 0) {
@@ -325,6 +314,38 @@
         }
     }
 
+    function scheduleSizeStats(delay: number, retryAttempt = 0, staleRetryCount = 0) {
+        const seq = sizeReqSeq;
+        sizeRetryTimer = setTimeout(() => {
+            sizeRetryTimer = null;
+            if (!mounted || seq !== sizeReqSeq) return;
+            if (sort !== 'size') {
+                sizeState = 'idle';
+                return;
+            }
+            void fetchSizeStats(retryAttempt, staleRetryCount);
+        }, delay);
+    }
+
+    function invalidateSizeStats(delay = 0) {
+        if (sizeState === 'idle') return;
+        clearSizeRetryTimer();
+        sizeAbort?.abort();
+        sizeReqSeq++;
+        sizeById = undefined;
+        appliedSizeEpoch = null;
+        appliedSizeRev = null;
+        sizeError = null;
+        if (sort !== 'size') {
+            sizeState = 'idle';
+        } else if (delay) {
+            sizeState = 'loading';
+            scheduleSizeStats(delay);
+        } else {
+            void fetchSizeStats();
+        }
+    }
+
     async function fetchSizeStats(retryAttempt = 0, staleRetryCount = 0) {
         clearSizeRetryTimer();
         const seq = ++sizeReqSeq;
@@ -375,16 +396,7 @@
             // archive/activate patch lands on the server never populates the cache.
             if (buildSizeResponseSignature(rows) !== membershipSig) {
                 if (retryAttempt < SIZE_MISMATCH_RETRY_DELAYS_MS.length) {
-                    const delay = SIZE_MISMATCH_RETRY_DELAYS_MS[retryAttempt];
-                    sizeRetryTimer = setTimeout(() => {
-                        sizeRetryTimer = null;
-                        if (!mounted || seq !== sizeReqSeq) return;
-                        if (sort !== 'size') {
-                            sizeState = 'idle';
-                            return;
-                        }
-                        void fetchSizeStats(retryAttempt + 1, staleRetryCount);
-                    }, delay);
+                    scheduleSizeStats(SIZE_MISMATCH_RETRY_DELAYS_MS[retryAttempt], retryAttempt + 1, staleRetryCount);
                     return;
                 }
                 sizeById = undefined;
@@ -419,28 +431,39 @@
 
     async function checkServerStatsRevision() {
         if (!mounted) return;
-        if (revisionCheckInFlight) {
+        if (revisionCheckAbort) {
             if (!revisionCheckCoalescing) {
                 revisionCheckPending = true;
             }
             return;
         }
-        revisionCheckInFlight = true;
         revisionCheckCoalescing = true;
         Promise.resolve().then(() => {
             revisionCheckCoalescing = false;
         });
-        const seq = ++revisionCheckSeq;
         const startMutationRev = getCharacterActivityMutationRev();
         const startKnownEpoch = getKnownServerStatsEpoch();
         const startKnownRev = getKnownServerStatsRevision();
         const controller = new AbortController();
         revisionCheckAbort = controller;
+        // A stalled request or response body must not block all future focus checks.
+        const timer = setTimeout(() => controller.abort(), REVISION_CHECK_TIMEOUT_MS);
+        const finish = () => {
+            clearTimeout(timer);
+            if (revisionCheckAbort !== controller) return;
+            revisionCheckAbort = null;
+            revisionCheckCoalescing = false;
+            if (mounted && revisionCheckPending) {
+                revisionCheckPending = false;
+                void checkServerStatsRevision();
+            }
+        };
+        controller.signal.addEventListener('abort', finish, { once: true });
         try {
             const res = await forageStorage.authFetch('/api/db/stats/characters?view=revision', {
                 signal: controller.signal,
             }, true, false);
-            if (!mounted || seq !== revisionCheckSeq || controller.signal.aborted) return;
+            if (!mounted || controller.signal.aborted) return;
             if (!res || !res.ok) return;
             let data: { view?: string; epoch?: string; revision?: number } | null = null;
             try {
@@ -448,7 +471,7 @@
             } catch {
                 return;
             }
-            if (!mounted || seq !== revisionCheckSeq || controller.signal.aborted) return;
+            if (!mounted || controller.signal.aborted) return;
             if (!data || data.view !== 'revision') return;
             const respRev = parseStatsRevision(data.revision)
                 ?? parseStatsRevision(res.headers.get('x-character-stats-revision'));
@@ -492,15 +515,8 @@
         } catch {
             // Fail-silent on network/abort/unsupported mock so existing UI stays intact.
         } finally {
-            if (seq === revisionCheckSeq) {
-                revisionCheckInFlight = false;
-                revisionCheckCoalescing = false;
-                if (revisionCheckAbort === controller) revisionCheckAbort = null;
-                if (mounted && revisionCheckPending) {
-                    revisionCheckPending = false;
-                    void checkServerStatsRevision();
-                }
-            }
+            controller.signal.removeEventListener('abort', finish);
+            finish();
         }
     }
 
@@ -540,28 +556,22 @@
 
     $effect(() => {
         const rev = getCharacterActivityMutationRev();
-        if (rev === lastSeenActivityMutationRev) return;
+        const assetRev = getCharacterAssetMutationRev();
+        const activityChanged = rev !== lastSeenActivityMutationRev;
+        if (!activityChanged && assetRev === lastSeenAssetMutationRev) return;
         lastSeenActivityMutationRev = rev;
+        lastSeenAssetMutationRev = assetRev;
         untrack(() => {
-            activityRetryCounts.clear();
-            clearActivityRetryTimers();
-            activityById = undefined;
-            appliedActivityEpoch = null;
-            appliedActivityRev = null;
-            void fetchActivityStats(0);
-            if (sizeState === 'ready' || sizeState === 'error' || sizeState === 'loading') {
-                clearSizeRetryTimer();
-                sizeAbort?.abort();
-                sizeReqSeq++;
-                sizeById = undefined;
-                appliedSizeEpoch = null;
-                appliedSizeRev = null;
-                sizeState = 'idle';
-                sizeError = null;
-                if (sort === 'size') {
-                    void fetchSizeStats(0);
-                }
+            if (activityChanged) {
+                activityRetryCounts.clear();
+                clearActivityRetryTimers();
+                activityById = undefined;
+                appliedActivityEpoch = null;
+                appliedActivityRev = null;
+                void fetchActivityStats(0);
             }
+            // Imports can write many files before saving the character itself.
+            invalidateSizeStats(activityChanged ? 0 : ASSET_WRITE_DELAY_MS);
         });
     });
 
@@ -588,21 +598,7 @@
         }
         if (sig === lastSizeMembershipSig) return;
         lastSizeMembershipSig = sig;
-        untrack(() => {
-            if (sizeState === 'ready' || sizeState === 'error' || sizeState === 'loading') {
-                clearSizeRetryTimer();
-                sizeAbort?.abort();
-                sizeReqSeq++;
-                sizeById = undefined;
-                appliedSizeEpoch = null;
-                appliedSizeRev = null;
-                sizeState = 'idle';
-                sizeError = null;
-                if (sort === 'size') {
-                    void fetchSizeStats(0);
-                }
-            }
-        });
+        untrack(() => invalidateSizeStats());
     });
 
     $effect(() => {
@@ -679,8 +675,6 @@
         activityAbort?.abort();
         sizeAbort?.abort();
         revisionCheckAbort?.abort();
-        revisionCheckSeq++;
-        revisionCheckInFlight = false;
         revisionCheckCoalescing = false;
         revisionCheckPending = false;
         clearActivityRetryTimers();
