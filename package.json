@@ -30,6 +30,7 @@
     "@lucide/svelte": "^0.562.0",
     "@mlc-ai/web-llm": "^0.2.80",
     "@mlc-ai/web-tokenizers": "^0.1.6",
+    "@panpka/rapidcbs": "^0.3.3",
     "@protontech/crypto": "2.2.0",
     "@protontech/drive-sdk": "0.23.0",
     "@risuai/ccardlib": "^0.4.2",

@@ -28,6 +28,7 @@ import {
     getDbBackups,
     checkCharOrder
 } from "./globalApi.svelte";
+import { loadRapidCBS } from "./parser/rapidcbs";
 import { registerModelDynamic } from "./model/modellist";
 import { initModelJobRecovery } from "./process/request/jobRecovery";
 import { convertStubsToPlaceholders } from "./storage/chatStorage";
@@ -162,6 +163,9 @@ export async function loadData() {
             if (!db.didFirstSetup) {
                 // Node-only build skips the onboarding screen and lands on the main UI directly.
                 db.didFirstSetup = true
+            }
+            if (db.useRapidCBS) {
+                await loadRapidCBS()
             }
             if (db.botSettingAtStart) {
                 botMakerMode.set(true)
