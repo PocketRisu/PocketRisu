@@ -10,7 +10,57 @@ import { alertInput, waitAlert, notifyError } from "../alert"
 import { decodeRisuSave, encodeRisuSaveLegacy } from "./risuSave"
 import { normalizeChat } from "./database.svelte"
 import { setAssetVersion } from "./assetUrl"
+import { noteCharacterActivitySaved, noteCharacterAssetSaved } from "./characterStatsRevision.svelte"
 import type { PatchServerTimings } from "./saveMetrics"
+
+function extractRequestPathname(input: RequestInfo | URL): string {
+    if (input instanceof URL) return input.pathname
+    const raw = typeof input === 'string'
+        ? input
+        : (typeof Request !== 'undefined' && input instanceof Request ? input.url : String(input))
+    try {
+        return new URL(raw, 'http://localhost').pathname
+    } catch {
+        return raw.split('?')[0]
+    }
+}
+
+function isActivityAffectingEndpoint(pathname: string): boolean {
+    if (pathname.startsWith('/api/chat-content/')) return true
+    if (pathname === '/api/characters/archive-batch') return true
+    if (pathname.startsWith('/api/characters/') && (pathname.endsWith('/archive') || pathname.endsWith('/activate'))) {
+        return true
+    }
+    if (
+        pathname === '/api/db/snapshots/restore'
+        || pathname === '/api/backup/import'
+        || pathname === '/api/backup/server/restore'
+        || pathname === '/api/db/archive/purge-orphans'
+    ) {
+        return true
+    }
+    return false
+}
+
+function isActivityAffectingStorageKey(key: string): boolean {
+    return key.startsWith('archive/')
+        || key.startsWith('archive-meta/')
+        || key.startsWith('coldstorage/')
+        || key.startsWith('cold/')
+        || key.startsWith('coldstorage_')
+}
+
+function patchTouchesCharacterStatsPaths(patch: unknown): boolean {
+    if (!Array.isArray(patch)) return false
+    const matches = (p: unknown): boolean => typeof p === 'string' && (
+        p === ''
+        || p === '/characters'
+        || p.startsWith('/characters/')
+        || p === '/nodeOnlyArchivedCharacters'
+        || p.startsWith('/nodeOnlyArchivedCharacters/')
+    )
+    return patch.some((op: any) => matches(op?.path) || matches(op?.from))
+}
 
 const AUTH_FETCH_TRANSIENT_MAX_RETRIES = 3
 const AUTH_FETCH_TRANSIENT_BASE_DELAY_MS = 500
@@ -640,6 +690,22 @@ export class NodeStorage{
             return this.authFetchOnce(input, init, false)
         }
 
+        if (response.ok) {
+            const method = (
+                init.method
+                ?? (typeof Request !== 'undefined' && input instanceof Request ? input.method : 'GET')
+            ).toUpperCase()
+            if (method === 'POST' || method === 'PUT' || method === 'DELETE') {
+                const pathname = extractRequestPathname(input)
+                if (isActivityAffectingEndpoint(pathname)) {
+                    noteCharacterActivitySaved(
+                        response.headers.get('x-character-stats-revision'),
+                        response.headers.get('x-character-stats-epoch'),
+                    )
+                }
+            }
+        }
+
         return response
     }
 
@@ -710,6 +776,14 @@ export class NodeStorage{
         if (key === 'database/database.bin') {
             this._lastDbWriteDiagnostics = parseHashDiagnostics(data)
         }
+        if (key.startsWith('assets/') || key.startsWith('remotes/')) {
+            noteCharacterAssetSaved(da)
+        } else if (key === 'database/database.bin' || isActivityAffectingStorageKey(key)) {
+            noteCharacterActivitySaved(
+                da.headers.get('x-character-stats-revision'),
+                da.headers.get('x-character-stats-epoch'),
+            )
+        }
     }
 
     /** Hashes of the view the last database.bin full write persisted; consumed once. */
@@ -779,6 +853,12 @@ export class NodeStorage{
         const data = await da.json()
         if(data.error){
             throw data.error
+        }
+        if (isActivityAffectingStorageKey(key)) {
+            noteCharacterActivitySaved(
+                da.headers.get('x-character-stats-revision'),
+                da.headers.get('x-character-stats-epoch'),
+            )
         }
     }
 
@@ -950,6 +1030,12 @@ export class NodeStorage{
         const serverTimings = data.timings && typeof data.timings === 'object'
             ? data.timings as PatchServerTimings
             : undefined
+        if (patchTouchesCharacterStatsPaths(patchData.patch)) {
+            noteCharacterActivitySaved(
+                da.headers.get('x-character-stats-revision'),
+                da.headers.get('x-character-stats-epoch'),
+            )
+        }
         return { success: true, etag: nextEtag, persistWarning, serverTimings }
     }
 
@@ -1278,7 +1364,13 @@ export class NodeStorage{
                 }
                 drainNdjson()
                 if (serverErrorMsg) reject(new BackupImportError(serverErrorMsg, serverErrorCode))
-                else if (result) resolve(result)
+                else if (result) {
+                    noteCharacterActivitySaved(
+                        xhr.getResponseHeader('x-character-stats-revision'),
+                        xhr.getResponseHeader('x-character-stats-epoch'),
+                    )
+                    resolve(result)
+                }
                 else reject(new Error('backup import: no result received'))
             }
 
