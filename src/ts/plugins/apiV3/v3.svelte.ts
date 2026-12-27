@@ -1,4 +1,6 @@
-import { allowedDbKeys, customProviderStore, getV2PluginAPIs, handlePluginInstallViaPlugin, pluginV2, type EditFunction, type PluginV2ProviderArgument, type PluginV2ProviderOptions, type RisuPlugin } from "../plugins.svelte";
+import { assertDbFieldFilter, dropFieldFilteredKeys, FIELD_FILTERED_KEYS_TAG, patchReadsDatabase, projectDbValue, type DbFieldFilter } from "./databaseFieldAccess";
+import { patchPluginDatabase } from "./pluginDatabasePatch";
+import { allowedDbKeys, customProviderStore, getV2PluginAPIs, handlePluginInstallViaPlugin, pluginV2, type EditFunction, type PluginV2ProviderArgument, type PluginV2ProviderOptions, type PluginV2ProviderResult, type RisuPlugin } from "../plugins.svelte";
 import { SandboxHost } from "./factory";
 import { getCurrentChat, getDatabase, normalizeChat } from "src/ts/storage/database.svelte";
 import { resolveClassicModelId } from "src/ts/process/request/modelPresetBinding";
@@ -45,6 +47,7 @@ import {
     type AfterTTSResult,
     type TTSHookFn,
 } from "src/ts/process/ttsHooks";
+import { HypaProcesser } from "src/ts/process/memory/hypamemory";
 import isEqual from "lodash/isEqual";
 
 /*
@@ -478,12 +481,68 @@ class SafeMutationRecord{
 
 type SafeMutationCallback = (mutations: SafeClassArray<SafeMutationRecord>) => void;
 
+class EmbeddingIndex {
+    #processer: HypaProcesser;
+    #checkPermission: () => Promise<boolean>;
+    // HypaProcesser.addText pushes cached vectors without checking what it already holds,
+    // and can push them before it fails. Texts are deduplicated here, and stay reserved
+    // once their vectors are in the index.
+    #indexedTexts = new Set<string>();
+    __classType = 'REMOTE_REQUIRED' as const;
+
+    constructor(processer: HypaProcesser, checkPermission: () => Promise<boolean>) {
+        this.#processer = processer;
+        this.#checkPermission = checkPermission;
+    }
+
+    public async addText(texts: string[]) {
+        if(!await this.#checkPermission()){
+            return;
+        }
+        if(!Array.isArray(texts) || !texts.every((text) => typeof text === 'string')){
+            throw new Error("texts must be an array of strings");
+        }
+        const newTexts = [...new Set(texts)].filter((text) => !this.#indexedTexts.has(text));
+        if(newTexts.length === 0){
+            return;
+        }
+        // Reserve before awaiting so concurrent calls with the same text do not both add it.
+        for(const text of newTexts){
+            this.#indexedTexts.add(text);
+        }
+        try {
+            await this.#processer.addText(newTexts);
+        } catch (error) {
+            const indexed = new Set(this.#processer.vectors.map((vector) => vector.content));
+            for(const text of newTexts){
+                if(!indexed.has(text)){
+                    this.#indexedTexts.delete(text);
+                }
+            }
+            throw error;
+        }
+    }
+
+    public async similaritySearchScored(query: string): Promise<[string, number][]> {
+        if(!await this.#checkPermission()){
+            return [];
+        }
+        if(typeof query !== 'string'){
+            throw new Error("query must be a string");
+        }
+        return await this.#processer.similaritySearchScored(query);
+    }
+}
+
 class SafeMutationObserver {
     #observer: MutationObserver;
     __classType = 'REMOTE_REQUIRED' as const;
     constructor(callback: SafeMutationCallback, pluginName: string = '') {
         this.#observer = new MutationObserver((mutations) => {
-            const safeMutations: SafeMutationRecordObject[] = mutations.map(mutation => {
+            const safeMutations: SafeMutationRecordObject[] = mutations.flatMap(mutation => {
+                const target = mutation.target instanceof HTMLElement ? mutation.target : mutation.target.parentElement
+                if (!(target instanceof HTMLElement)) return []
+
 
                 const elementMapHelper = (nodeList: NodeList): SafeElement[] => {
                     const elements: SafeElement[] = [];
@@ -495,13 +554,12 @@ class SafeMutationObserver {
                     return elements;
                 }
 
-                return {
+                return [{
                     type: mutation.type,
-                    target: new SafeElement(mutation.target as HTMLElement, pluginName),
+                    target: new SafeElement(target, pluginName),
                     addedNodes: elementMapHelper(mutation.addedNodes),
                     removedNodes: elementMapHelper(mutation.removedNodes)
-                    
-                }
+                }]
             })
 
             const safeClassed = new SafeClassArray<SafeMutationRecord>([]);
@@ -579,16 +637,24 @@ const unloadV3Plugin = async (pluginName: string) => {
         pluginUnloadCallbacks.delete(pluginName); 
         let promises: Promise<void>[] = [];
         for(const callback of callbacks){
-            const result = callback();
-            if(result instanceof Promise){
-                promises.push(result);
+            try {
+                const result = callback();
+                if(result instanceof Promise){
+                    promises.push(result.catch((error) => {
+                        console.error(`Error in unload callback for plugin ${pluginName}:`, error);
+                    }));
+                }
+            } catch (error) {
+                console.error(`Error in unload callback for plugin ${pluginName}:`, error);
             }
         }
 
-        await Promise.any([
-            Promise.all(promises),
-            sleep(1000) //timeout after 1 second
-        ])
+        if (promises.length > 0) {
+            await Promise.any([
+                Promise.all(promises),
+                sleep(1000) //timeout after 1 second
+            ])
+        }
     }
     for(let i = pluginEventListeners.length - 1; i >= 0; i--){
         const entry = pluginEventListeners[i];
@@ -600,6 +666,9 @@ const unloadV3Plugin = async (pluginName: string) => {
         instance?.host?.terminate();        
     } catch (error) {
         console.error(`Error terminating plugin ${pluginName}:`, error);
+    }
+    for (const frame of fullscreenPluginFrames) {
+        if (!frame.isConnected) fullscreenPluginFrames.delete(frame);
     }
 }
 
@@ -614,6 +683,7 @@ const pluginPermissionConsent = (permission: PluginPermission): string => {
         replacer: language.replacerPermissionConsent,
         provider: language.providerPermissionConsent,
         sendChat: language.sendChatConsent,
+        embedding: language.embeddingConsent,
         inlay: language.inlayPermissionConsent,
     }
     return consent[permission]
@@ -700,8 +770,26 @@ const authorizationHeaders = [
     'proxy-authorization',
 ]
 
+function projectionForSnapshot(key: string, options?: DbFieldFilter): DbFieldFilter | undefined {
+    if (!options || (key !== 'characters' && key !== 'modules')) return options
+    const assets = key === 'characters' ? 'additionalAssets' : 'assets'
+    const manifest = key === 'characters' ? 'additionalAssetManifest' : 'assetManifest'
+    const include = options.include?.[key]
+    const exclude = options.exclude?.[key]
+    if (include?.includes(assets)) return { include: { [key]: [...include, manifest] } }
+    if (exclude?.includes(assets)) return { exclude: { [key]: [...exclude, manifest] } }
+    return options
+}
+
 const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
 
+    const withoutFieldFilteredKeys = (newDb: any, apiName: string) => {
+        const { db, dropped } = dropFieldFilteredKeys(newDb)
+        for(const key of dropped){
+            console.warn(`Plugin "${plugin.name}" attempted to write field-filtered "${key}" using ${apiName}. The change was ignored. Use patchDatabase for partial updates.`);
+        }
+        return db
+    }
     const oldApis = getV2PluginAPIs();
     const getPluginScriptHash = createPluginScriptHashGetter(plugin.script, hasher)
     const getPermission = async (permissionDesc: PluginPermission, reconfirm: boolean|'periodically' = false) => {
@@ -713,17 +801,18 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
     // dialog was open, so applying it could put back an older copy over newer
     // messages. Rejecting (not returning) lets the plugin see that nothing was
     // written. The answer is kept, so the plugin's next write goes through.
+    const allowDbWrite = async () => {
+        const { granted, waited } = await pluginPermissionGate.requestDecision(plugin.name, await getPluginScriptHash(), 'dbWrite', 'periodically')
+        if (!granted) return false
+        if (waited) {
+            notifyInfo(language.dbWriteAllowedNextWrite.replace("{}", plugin.name))
+            throw new Error('dbWrite permission was just granted, so this write was not applied: the data may have changed while the user was asked. Read the data again and retry, or call requestPluginPermission("dbWrite") before writing.')
+        }
+        return true
+    }
     const withDbWrite = <A extends any[]>(write: (...args: A) => unknown) => {
         return async (...args: A): Promise<void> => {
-            const { granted, waited } = await pluginPermissionGate.requestDecision(plugin.name, await getPluginScriptHash(), 'dbWrite', 'periodically')
-            if(!granted){
-                return
-            }
-            if(waited){
-                notifyInfo(language.dbWriteAllowedNextWrite.replace("{}", plugin.name))
-                throw new Error('dbWrite permission was just granted, so this write was not applied: the data may have changed while the user was asked. Read the data again and retry, or call requestPluginPermission("dbWrite") before writing.')
-            }
-            await write(...args)
+            if (await allowDbWrite()) await write(...args)
         }
     }
     // Same character as oldApis.getChar/setChar, but with lazy assets filled
@@ -770,7 +859,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
         },
         getChar: getCharacterForPlugin,
         setChar: withDbWrite(setCharacterForPlugin),
-        addProvider: (name: string, func: (arg: PluginV2ProviderArgument, abortSignal?: AbortSignal) => Promise<{ success: boolean, content: string | ReadableStream<string> }>, options?: PluginV3ProviderOptions) => {
+        addProvider: (name: string, func: (arg: PluginV2ProviderArgument, abortSignal?: AbortSignal) => Promise<PluginV2ProviderResult>, options?: PluginV3ProviderOptions) => {
             console.warn(`[WARN] addProvider is a powerful API that can potentially be unsafe if used incorrectly. addProvider's functionality might be limited or changed in future updates to ensure security. please use other APIs if possible.`);
             let provs = get(customProviderStore)
             provs.push(name)
@@ -862,6 +951,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
         },
         removeRisuChatListener: oldApis.removeRisuChatListener,
         setDatabaseLite: withDbWrite((newDb: any) => {
+            newDb = withoutFieldFilteredKeys(newDb, 'setDatabaseLite');
             if(newDb && Object.hasOwn(newDb, 'plugins')){
                 if(import.meta.env.DEV && !isEqual(newDb.plugins, $state.snapshot(DBState.db.plugins))){
                     console.warn(`Plugin "${plugin.name}" attempted to modify the plugin list using setDatabaseLite. The change was ignored.`);
@@ -874,7 +964,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
 
             return oldApis.setDatabaseLite(newDb);
         }),
-        setDatabase: withDbWrite(oldApis.setDatabase),
+        setDatabase: withDbWrite((newDb: any) => oldApis.setDatabase(withoutFieldFilteredKeys(newDb, 'setDatabase'))),
         loadPlugins: oldApis.loadPlugins,
         readImage: oldApis.readImage,
         readInlay: async (id: string) => {
@@ -886,18 +976,25 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
         },
         saveAsset: oldApis.saveAsset,
         //Same functionality, but new implementation
-        getDatabase: async (includeOnly:string[]|'all' = 'all') => {
+        getDatabase: async (includeOnly:string[]|'all' = 'all', options?: DbFieldFilter) => {
+            assertDbFieldFilter(options, allowedDbKeys);
             const conf = await getPermission('db', 'periodically');
             if(!conf){
                 return null;
             }
             const db = DBState.db
-            let liteDB = {}
+            const liteDB: Record<string, any> = {}
+            const partial = new Set<string>()
             for(const key of allowedDbKeys){
                 if(includeOnly !== 'all' && !includeOnly.includes(key)){
                     continue;
                 }
-                (liteDB as any)[key] = $state.snapshot((db as any)[key]);
+                // Select before snapshotting so omitted chats and assets are
+                // neither cloned nor fetched. Resolve descriptors only for
+                // asset lists requested by the plugin.
+                const projected = projectDbValue(key, (db as any)[key], projectionForSnapshot(key, options))
+                if (projected.filtered) partial.add(key)
+                liteDB[key] = $state.snapshot(projected.value)
             }
             // Lazy asset manifests are filled here for modules, persona-embedded
             // modules (#80 follow-up) and characters — a plugin reading the
@@ -915,7 +1012,22 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
                     console.warn(`[RisuAI Plugin: ${plugin.name}] getDatabase() returns an empty pluginCustomStorage on PocketRisu. Read other plugins' values with pluginStorage.getItem(key), or allow full storage access for this plugin in Settings > Plugins. See docs/en/plugin-storage.md.`);
                 }
             }
+            // Hydrating a manifest or full plugin storage may add fields.
+            // Re-apply the public projection before the result crosses RPC.
+            if (options) {
+                for (const key of Object.keys(liteDB)) {
+                    const projected = projectDbValue(key, liteDB[key], options)
+                    liteDB[key] = projected.value
+                    if (projected.filtered) partial.add(key)
+                }
+            }
+            if (partial.size) liteDB[FIELD_FILTERED_KEYS_TAG] = [...partial]
             return liteDB;
+        },
+        patchDatabase: async (operations: unknown) => {
+            if (patchReadsDatabase(operations) && !(await getPermission('db', 'periodically'))) return false
+            if (!(await allowDbWrite())) return false
+            return patchPluginDatabase(() => DBState.db, operations, allowedDbKeys, key => recordOwner('save', key, plugin.name))
         },
 
         installPlugin: handlePluginInstallViaPlugin,
@@ -1227,7 +1339,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             )
             return {id: menuId};
         },
-        registerBodyIntercepter: async (callback: (body: any, type: string) => any) => {
+        registerBodyIntercepter: async (callback: (body: any, type: string) => any, options?: { nativeBody?: 'json' | 'text' }) => {
 
             if(await getPermission('replacer') === false){
                 return null;
@@ -1236,7 +1348,8 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             const id = v4();
             bodyIntercepterStore.push({
                 id,
-                callback
+                callback,
+                nativeBody: options?.nativeBody === 'json' ? 'json' : 'text',
             })
             addPluginUnloadCallback(plugin.name, () => {
                 const index = bodyIntercepterStore.findIndex(item => item.id === id);
@@ -1534,6 +1647,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             messages: OpenAIChat[]
             staticModel?: string
             allowPlugins?: boolean
+            abortSignal?: AbortSignal
         }) => {
             return requestChatDataMain({
                 formated: options.messages,
@@ -1548,7 +1662,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
                 // explicitly with `allowPlugins: true`, accepting responsibility
                 // for avoiding provider-to-provider call loops.
                 blockPlugins: !options.allowPlugins,
-            }, options.mode)
+            }, options.mode, options.abortSignal ?? null)
         },
         sendChat: async (message: string) => {
             const conf = await getPermission('sendChat');
@@ -1635,6 +1749,29 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
                     channel: channelName
                 });
             }
+        },
+        similaritySearchScored: async (query: string, documents: string[]) => {
+            const conf = await getPermission('embedding', 'periodically');
+            if(!conf){
+                return [];
+            }
+            if(typeof query !== 'string'){
+                throw new Error("query must be a string");
+            }
+            if(!Array.isArray(documents) || !documents.every((text) => typeof text === 'string')){
+                throw new Error("documents must be an array of strings");
+            }
+            const processer = new HypaProcesser();
+            await processer.addText([...new Set(documents)]);
+            return await processer.similaritySearchScored(query);
+        },
+        createEmbeddingIndex: async () => {
+            const conf = await getPermission('embedding', 'periodically');
+            if(!conf){
+                return null;
+            }
+            const processer = new HypaProcesser();
+            return new EmbeddingIndex(processer, () => getPermission('embedding', 'periodically'));
         },
         saveSecretHeader: async (key: string, value: string|string[]) => {
             //TODO: Implement server-side secret storage with write-only access for plugins, to enhance security when handling sensitive information like API keys.

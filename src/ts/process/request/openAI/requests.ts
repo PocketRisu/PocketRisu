@@ -33,6 +33,19 @@ import { applyAdditionalParameters, applyParameters, getAdditionalParameters } f
 
 import type { Contents, OpenAIChatExtra, OpenAIChatFull, ResponseInputItem, ResponseItem, ResponseOutputItem, ToolCall } from './types'
 
+const DEEPSEEK_THINK_END_TAG = '</think>'
+
+function splitDeepSeekThink(text: string): { content: string; reasoning: string } {
+    const endIdx = text.lastIndexOf(DEEPSEEK_THINK_END_TAG)
+    if (endIdx === -1) {
+        return { content: text, reasoning: '' }
+    }
+    return {
+        reasoning: text.slice(0, endIdx).replace(/<think>/g, ''),
+        content: text.slice(endIdx + DEEPSEEK_THINK_END_TAG.length),
+    }
+}
+
 export async function requestOpenAI(arg:RequestDataArgumentExtended):Promise<requestDataResponse>{
     let formatedChat:OpenAIChatExtra[] = []
     const formated = arg.formated
@@ -317,7 +330,8 @@ export async function requestOpenAI(arg:RequestDataArgumentExtended):Promise<req
                 const msg:OpenAIChatFull = (dat.choices[0].message)
                 return {
                     type: 'success',
-                    result: msg.content ?? ''
+                    result: msg.content ?? '',
+                    finishReason: dat.choices[0]?.finish_reason
                 }
             } catch (error) {                    
                 return {
@@ -586,16 +600,17 @@ export async function requestOpenAI(arg:RequestDataArgumentExtended):Promise<req
             }
         }
 
-        if (!da.headers.get('Content-Type').includes('text/event-stream')){
+        if (!da.headers.get('Content-Type')?.includes('text/event-stream')){
             return {
                 type: "fail",
                 result: await textifyReadableStream(da.body)
             }
         }
 
+        if (!da.body) return { type: 'fail', result: 'Empty stream response' }
         const transtream = getTranStream(arg)
 
-        da.body.pipeTo(transtream.writable)
+        da.body.pipeTo(transtream.writable).catch(() => {})
 
         return {
             type: 'streaming',
@@ -659,14 +674,11 @@ async function requestHTTPOpenAI(replacerURL:string,body:any, headers:Record<str
         let result = msg.content ?? ''
         if(arg.modelInfo.flags.includes(LLMFlags.deepSeekThinkingOutput)){
             console.log("Checking for reasoning content")
-            let reasoningContent = ""
-            result = result.replace(/(.*)\<\/think\>/gms, (m, p1) => {
-                reasoningContent = p1
-                return ""
-            })
+            const split = splitDeepSeekThink(result)
+            result = split.content
+            const reasoningContent = split.reasoning
             console.log(`Reasoning Content: ${reasoningContent}`)
             if(reasoningContent){
-                reasoningContent = reasoningContent.replace(/\<think\>/gms, '')
                 result = `<Thoughts>\n${reasoningContent}\n</Thoughts>\n${result}`
             }
         }
@@ -827,10 +839,11 @@ async function requestHTTPOpenAI(replacerURL:string,body:any, headers:Record<str
             }            
                     
             const result = processTextResponse(dat) ?? ''
-            
+
             return {
                 type: 'success',
-                result: result
+                result: result,
+                finishReason: dat.choices?.[0]?.finish_reason
             }
             
         } catch (error) {                    
@@ -1119,8 +1132,13 @@ export async function requestOpenAIResponseAPI(arg:RequestDataArgumentExtended):
 }
 
 function getTranStream(arg:RequestDataArgumentExtended):TransformStream<Uint8Array, StreamResponseChunk> {
-    let dataUint:Uint8Array|Buffer = new Uint8Array([])
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let readed:{[key:string]:string} = {}
     let reasoningContent = ""
+    let reasoningFromStructured = false
+    let streamDone = false
+    const toolCallsData:{[key:string]:any} = {}
     const db = getDatabase()
 
     const appendStreamingFragment = (current:string, incoming?:string) => {
@@ -1133,145 +1151,167 @@ function getTranStream(arg:RequestDataArgumentExtended):TransformStream<Uint8Arr
         return current + incoming
     }
 
+    const buildReadableState = () => {
+        const current:{[key:string]:string} = { ...readed }
+        if(Object.keys(toolCallsData).length > 0){
+            current["__tool_calls"] = JSON.stringify(toolCallsData)
+        }
+        return current
+    }
+
+    const emit = (control:TransformStreamDefaultController<StreamResponseChunk>) => {
+        const current = buildReadableState()
+        let currentReasoningContent = reasoningContent
+
+        if(arg.modelInfo.flags.includes(LLMFlags.deepSeekThinkingOutput) && !reasoningFromStructured){
+            const split = splitDeepSeekThink(current["0"] ?? '')
+            current["0"] = split.content
+            if(split.reasoning) currentReasoningContent = split.reasoning
+        }
+
+        if(arg.extractJson && (db.jsonSchemaEnabled || arg.schema)){
+            let JSONreaded:{[key:string]:string} = {}
+            for(const key in current){
+                JSONreaded[key] = key.startsWith('__') ? current[key] : extractJSON(current[key], arg.extractJson)
+            }
+            control.enqueue(JSONreaded)
+        }
+        else if(currentReasoningContent){
+            const chunk:Record<string,string> = {
+                "0": `<Thoughts>\n${currentReasoningContent}\n</Thoughts>\n${current["0"] ?? ''}`,
+            }
+            if(current["__tool_calls"]){
+                chunk["__tool_calls"] = current["__tool_calls"]
+            }
+            if(current["__finish_reason"]){
+                chunk["__finish_reason"] = current["__finish_reason"]
+            }
+            control.enqueue(chunk)
+        }
+        else{
+            control.enqueue(current)
+        }
+    }
+
+    const applyStreamData = (rawChunk:string) => {
+        if(rawChunk.trim() === "[DONE]"){
+            streamDone = true
+            return true
+        }
+
+        try {
+            const choices = JSON.parse(rawChunk).choices
+            for(const choice of choices){
+                const chunk = choice.delta?.content ?? choice.text
+                if(chunk){
+                    if(arg.multiGen){
+                        const ind = choice.index.toString()
+                        if(!readed[ind]){
+                            readed[ind] = ""
+                        }
+                        readed[ind] = appendStreamingFragment(readed[ind], chunk)
+                    }
+                    else{
+                        if(!readed["0"]){
+                            readed["0"] = ""
+                        }
+                        readed["0"] = appendStreamingFragment(readed["0"], chunk)
+                    }
+                }
+                if(choice.finish_reason && (!arg.multiGen || !choice.index)){
+                    readed["__finish_reason"] = choice.finish_reason
+                }
+                if(choice?.delta?.tool_calls){
+                    for(const toolCall of choice.delta.tool_calls) {
+                        const index = toolCall.index ?? 0
+                        const toolCallId = toolCall.id
+
+                        if(!toolCallsData[index]) {
+                            toolCallsData[index] = {
+                                id: toolCallId || null,
+                                type: 'function',
+                                function: {
+                                    name: null,
+                                    arguments: ''
+                                }
+                            }
+                        }
+
+                        if(toolCall.id) {
+                            toolCallsData[index].id = toolCall.id
+                        }
+                        if(toolCall.function?.name) {
+                            toolCallsData[index].function.name = toolCall.function.name
+                        }
+                        if(toolCall.function?.arguments) {
+                            toolCallsData[index].function.arguments = appendStreamingFragment(toolCallsData[index].function.arguments, toolCall.function.arguments)
+                        }
+                    }
+                }
+                const reasoningChunk = choice?.delta?.reasoning_content ?? choice?.delta?.reasoning
+                if(reasoningChunk){
+                    reasoningFromStructured = true
+                    reasoningContent = appendStreamingFragment(reasoningContent, reasoningChunk)
+                }
+            }
+            return true
+        } catch (error) {}
+
+        return false
+    }
+
+    const processBufferedEvents = (control:TransformStreamDefaultController<StreamResponseChunk>, final = false) => {
+        const events = buffer.split(/\r\n\r\n|\n\n|\r\r/)
+        buffer = events.pop() ?? ''
+
+        if(final && buffer.trim()){
+            events.push(buffer)
+            buffer = ''
+        }
+
+        let updated = false
+        for(const rawEvent of events){
+            const dataLines = rawEvent
+                .split(/\r\n|\r|\n/)
+                .filter((line) => line.startsWith("data:"))
+                .map((line) => line.replace(/^data:\s?/, ''))
+            if(dataLines.length === 0){
+                continue
+            }
+            updated = applyStreamData(dataLines.join('\n')) || updated
+            if(streamDone){
+                emit(control)
+                return true
+            }
+        }
+
+        if(updated){
+            emit(control)
+        }
+        return updated
+    }
+
     return new TransformStream<Uint8Array, StreamResponseChunk>({
         transform(chunk, control) {
-            const combined = new Uint8Array(dataUint.length + chunk.length);
-            combined.set(dataUint, 0);
-            combined.set(chunk, dataUint.length);
-            dataUint = Buffer.from(combined);
-            let JSONreaded:{[key:string]:string} = {}
-            reasoningContent = ""
-                        try {
-                const datas = dataUint.toString().split('\n')
-                let readed:{[key:string]:string} = {}
-                for(const data of datas){
-                    if(data.startsWith("data: ")){
-                        try {
-                            const rawChunk = data.replace("data: ", "")
-                            if(rawChunk === "[DONE]"){
-                                if(arg.modelInfo.flags.includes(LLMFlags.deepSeekThinkingOutput)){
-                                    readed["0"] = readed["0"].replace(/(.*)\<\/think\>/gms, (m, p1) => {
-                                        reasoningContent = p1
-                                        return ""
-                                    })
-                
-                                    if(reasoningContent){
-                                        reasoningContent = reasoningContent.replace(/\<think\>/gm, '')
-                                    }
-                                }                
-                                if(arg.extractJson && (db.jsonSchemaEnabled || arg.schema)){
-                                    for(const key in readed){
-                                        const extracted = extractJSON(readed[key], arg.extractJson)
-                                        JSONreaded[key] = extracted
-                                    }
-                                    console.log(JSONreaded)
-                                    control.enqueue(JSONreaded)
-                                }
-                                else if(reasoningContent){
-                                    control.enqueue({
-                                        "0": `<Thoughts>\n${reasoningContent}\n</Thoughts>\n${readed["0"]}`
-                                    })
-                                }
-                                else{
-                                    control.enqueue(readed)
-                                }
-                                return
-                            }
-                            const choices = JSON.parse(rawChunk).choices
-                            for(const choice of choices){
-                                const chunk = choice.delta.content ?? choice.text
-                                if(chunk){
-                                    if(arg.multiGen){
-                                        const ind = choice.index.toString()
-                                        if(!readed[ind]){
-                                            readed[ind] = ""
-                                        }
-                                        readed[ind] = appendStreamingFragment(readed[ind], chunk)
-                                    }
-                                    else{
-                                        if(!readed["0"]){
-                                            readed["0"] = ""
-                                        }
-                                        readed["0"] = appendStreamingFragment(readed["0"], chunk)
-                                    }
-                                }
-                                // Check for tool calls in the delta
-                                if(choice?.delta?.tool_calls){
-                                    if(!readed["__tool_calls"]){
-                                        readed["__tool_calls"] = JSON.stringify({})
-                                    }
-                                    const toolCallsData = JSON.parse(readed["__tool_calls"])
-                                    
-                                    for(const toolCall of choice.delta.tool_calls) {
-                                        const index = toolCall.index ?? 0
-                                        const toolCallId = toolCall.id
-                                        
-                                        // Initialize tool call data if not exists
-                                        if(!toolCallsData[index]) {
-                                            toolCallsData[index] = {
-                                                id: toolCallId || null,
-                                                type: 'function',
-                                                function: {
-                                                    name: null,
-                                                    arguments: ''
-                                                }
-                                            }
-                                        }
-                                        
-                                        // Update tool call data incrementally
-                                        if(toolCall.id) {
-                                            toolCallsData[index].id = toolCall.id
-                                        }
-                                        if(toolCall.function?.name) {
-                                            toolCallsData[index].function.name = toolCall.function.name
-                                        }
-                                        if(toolCall.function?.arguments) {
-                                            toolCallsData[index].function.arguments = appendStreamingFragment(toolCallsData[index].function.arguments, toolCall.function.arguments)
-                                        }
-                                    }
-                                    
-                                    readed["__tool_calls"] = JSON.stringify(toolCallsData)
-                                }
-                                const reasoningDelta = choice?.delta?.reasoning_content ?? choice?.delta?.reasoning
-                                if(reasoningDelta){
-                                    reasoningContent = appendStreamingFragment(reasoningContent, reasoningDelta)
-                                }
-                            }
-                        } catch (error) {}
-                    }
-                }
-                
-                if(arg.modelInfo.flags.includes(LLMFlags.deepSeekThinkingOutput)){
-                    readed["0"] = readed["0"].replace(/(.*)\<\/think\>/gms, (m, p1) => {
-                        reasoningContent = p1
-                        return ""
-                    })
-
-                    if(reasoningContent){
-                        reasoningContent = reasoningContent.replace(/\<think\>/gm, '')
-                    }
-                }
-                if(arg.extractJson && (db.jsonSchemaEnabled || arg.schema)){
-                    for(const key in readed){
-                        const extracted = extractJSON(readed[key], arg.extractJson)
-                        JSONreaded[key] = extracted
-                    }
-                    console.log(JSONreaded)
-                    control.enqueue(JSONreaded)
-                }
-                else if(reasoningContent){
-                    control.enqueue({
-                        "0": `<Thoughts>\n${reasoningContent}\n</Thoughts>\n${readed["0"]}`
-                    })
-                }
-                else{
-                    control.enqueue(readed)
-                }
-            } catch (error) {
-                
+            if(streamDone){
+                return
             }
-        }        
+            buffer += decoder.decode(chunk, { stream: true })
+            processBufferedEvents(control)
+        },
+        flush(control) {
+            if(streamDone){
+                return
+            }
+            buffer += decoder.decode()
+            processBufferedEvents(control, true)
+        }
     })
+}
+
+export const __testOpenAIRequestsAPI = {
+    getTranStream,
+    wrapToolStream,
 }
 
 function wrapToolStream(
@@ -1281,16 +1321,22 @@ function wrapToolStream(
     replacerURL:string,
     arg:RequestDataArgumentExtended
 ):ReadableStream<StreamResponseChunk> {
+    let reader = stream.getReader()
+    let cancelled = false
     return new ReadableStream<StreamResponseChunk>({
+        cancel(reason) {
+            cancelled = true
+            return reader.cancel(reason)
+        },
         async start(controller) {
 
             const db = getDatabase()
-            let reader = stream.getReader()
             let prefix = ''
             let lastValue
 
             while(true){
                 let {done, value} = await reader.read()
+                if (cancelled) return
 
                 let content = value?.['0'] || ''
                 if(done){
@@ -1376,6 +1422,7 @@ function wrapToolStream(
                         let errorFlag = true
                         
                         do {
+                            if (cancelled) return
                             attempt++
                             resRec = await fetchNative(replacerURL, {
                                 logCategory: 'llm',
@@ -1390,21 +1437,28 @@ function wrapToolStream(
                                 ...getLocalNetworkRequestOptions(replacerURL),
                             })
                             
-                            if(resRec.status == 200 && resRec.headers.get('Content-Type').includes('text/event-stream')) {
+                            if(resRec.status == 200 && resRec.headers.get('Content-Type')?.includes('text/event-stream')) {
                                 errorFlag = false
                                 break
                             }     
+                            await resRec.body?.cancel().catch(() => {})
                         } while (attempt <= db.requestRetrys) // Retry up to db.requestRetrys times
                         
+                        if (cancelled) {
+                            await resRec?.body?.cancel().catch(() => {})
+                            return
+                        }
                         if(errorFlag){
                             notifyError(`Failed to fetch model response after tool execution`)
                             return controller.close()
                         }
                         
+                        if (!resRec.body) return controller.close()
                         const transtream = getTranStream(arg)                    
-                        resRec.body.pipeTo(transtream.writable)
+                        resRec.body.pipeTo(transtream.writable).catch(() => {})
                         
                         reader = transtream.readable.getReader()
+                        lastValue = undefined
                         
                         prefix += (content && !db.simplifiedToolUse ? content + '\n\n' : '') + callCodes.join('\n\n')
                         controller.enqueue({"0": prefix})
@@ -1415,8 +1469,12 @@ function wrapToolStream(
                 }
                 
                 lastValue = value
-                
-                controller.enqueue({"0": (prefix ? prefix + '\n\n' : '') + content})
+
+                const chunk:StreamResponseChunk = {"0": (prefix ? prefix + '\n\n' : '') + content}
+                if(value?.['__finish_reason'] && !value['__tool_calls']){
+                    chunk['__finish_reason'] = value['__finish_reason']
+                }
+                controller.enqueue(chunk)
             }
         }
     })

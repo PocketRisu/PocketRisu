@@ -29,12 +29,20 @@
         }, 10);
     });
 
-    onMount(async () => {
-        await sleep(0)
-        document.addEventListener('click', close);
+    let mountTimer: ReturnType<typeof setTimeout> | null = null
+
+    onMount(() => {
+        mountTimer = setTimeout(() => {
+            mountTimer = null
+            document.addEventListener('click', close)
+        }, 0)
     })
 
     onDestroy(() => {
+        if (mountTimer !== null) {
+            clearTimeout(mountTimer)
+            mountTimer = null
+        }
         document.removeEventListener('click', close);
     })
 

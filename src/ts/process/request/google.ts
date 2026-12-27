@@ -699,6 +699,7 @@ async function requestGoogle(url:string, body:any, headers:{[key:string]:string}
             }
         }
 
+        if (!f.body) return { type: 'fail', result: 'Empty stream response' }
         const transtream = getTranStream({
             modelInfo: arg.modelInfo,
             saveSignature: arg.saveSignatures ?? false
@@ -740,7 +741,9 @@ async function requestGoogle(url:string, body:any, headers:{[key:string]:string}
     }
 
     let rDatas:{text: string, thought?: boolean}[] = [] 
+    let finishReason: string | undefined
     const processDataItem = async (data:any):Promise<GeminiPart[]> => {
+        finishReason = data?.candidates?.[0]?.finishReason ?? finishReason
         const parts = data?.candidates?.[0]?.content?.parts as GeminiPart[]
 
         if(parts){
@@ -970,7 +973,8 @@ async function requestGoogle(url:string, body:any, headers:{[key:string]:string}
         } else if(resRec.type === 'success'){
             return {
                 type: 'success',
-                result: result + '\n\n' + resRec.result
+                result: result + '\n\n' + resRec.result,
+                finishReason: resRec.finishReason
             }
         }
         
@@ -990,7 +994,8 @@ async function requestGoogle(url:string, body:any, headers:{[key:string]:string}
     console.log(result)
     return {
         type: 'success',
-        result: result
+        result: result,
+        finishReason
     }
 }
 
@@ -1018,91 +1023,153 @@ function getTranStream(args:{
     modelInfo:LLMModel,
     saveSignature:boolean
 }):TransformStream<Uint8Array, StreamResponseChunk> {
-    let buffer = '';
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let streamDone = false
+    const readed = initStreamState()
+    const toolCallsData: GeminiFunctionCall[] = []
     const { modelInfo, saveSignature } = args
-    return new TransformStream<Uint8Array, StreamResponseChunk>({
-        transform(chunk, control) {
-            buffer += new TextDecoder().decode(chunk);
-            const lines = buffer.split('\n');
 
-            let readed = initStreamState();
+    const buildReadableState = () => {
+        return {
+            ...readed,
+            "__tool_calls": JSON.stringify(toolCallsData)
+        }
+    }
 
-            try {
-                for (const line of lines) {
-                    if (line.startsWith('data: ')) {
-                        const dataStr = line.slice(6).trim();
-                        if (dataStr === '[DONE]') return;
-                    
-                        const jsonData = JSON.parse(dataStr);
-                        
-                        if (jsonData.candidates?.[0]?.content?.parts) {
-                            const parts = jsonData.candidates[0].content.parts;
-                            for (const part of parts) {
-                                if (part.text) {
-                                    readed["__thoughts"] += readed["__last_thought"];
-                                    readed["__last_thought"] = "";
-                                    if (part.thought){
-                                        readed["__last_thought"] = part.text;
-                                    }
-                                    else {
-                                        readed["0"] += part.text;
-                                    }
-                                    if (part.thoughtSignature) {
-                                        readed["__sign_text"] = part.thoughtSignature;
-                                        if(saveSignature){
-                                            //Its a promise, but we don't need to await it here
-                                            const sigId = v4()
-                                            saveInlayedSignature(sigId, {
-                                                source: modelInfo.internalID || modelInfo.id,
-                                                sourceFormat: modelInfo.format,
-                                                signatures: [{
-                                                    type: 'text',
-                                                    content: part.text,
-                                                }]
-                                            })
-                                            readed["0"] += `{{inlayeddata::${sigId}}}`;
-                                        }
-                                    }
-                                }
-                                if (part.functionCall) {
-                                    const toolCallsData = JSON.parse(readed["__tool_calls"]);
-                                    toolCallsData.push(part.functionCall);
-                                    readed["__tool_calls"] = JSON.stringify(toolCallsData);
-                                    if(part.thoughtSignature){
-                                        readed["__sign_function"] = part.thoughtSignature;
-                                        const sigId = v4()
+    const emit = (control:TransformStreamDefaultController<StreamResponseChunk>) => {
+        control.enqueue(buildReadableState())
+    }
 
-                                        if(saveSignature){
-                                            //Its a promise, but we don't need to await it here
-                                            saveInlayedSignature(sigId, {
-                                                source: modelInfo.internalID || modelInfo.id,
-                                                sourceFormat: modelInfo.format,
-                                                signatures: [{
-                                                    type: 'function',
-                                                    content: `${part.functionCall.name}(${JSON.stringify(part.functionCall.args)})`,
-                                                }]
-                                            })
-                                            readed["0"] += `{{inlayeddata::${sigId}}}`;
-                                        }
-                                    }
-                                }
+    const applyStreamData = (dataStr:string) => {
+        if(dataStr.trim() === '[DONE]'){
+            streamDone = true
+            return true
+        }
+
+        try {
+            const jsonData = JSON.parse(dataStr);
+
+            if (jsonData.candidates?.[0]?.finishReason) {
+                readed.__finish_reason = jsonData.candidates[0].finishReason
+            }
+            if (jsonData.candidates?.[0]?.content?.parts) {
+                const parts = jsonData.candidates[0].content.parts;
+                for (const part of parts) {
+                    if (part.text) {
+                        readed["__thoughts"] += readed["__last_thought"];
+                        readed["__last_thought"] = "";
+                        if (part.thought){
+                            readed["__last_thought"] = part.text;
+                        }
+                        else {
+                            readed["0"] += part.text;
+                        }
+                        if (part.thoughtSignature) {
+                            readed["__sign_text"] = part.thoughtSignature;
+                            if(saveSignature){
+                                //Its a promise, but we don't need to await it here
+                                const sigId = v4()
+                                saveInlayedSignature(sigId, {
+                                    source: modelInfo.internalID || modelInfo.id,
+                                    sourceFormat: modelInfo.format,
+                                    signatures: [{
+                                        type: 'text',
+                                        content: part.text,
+                                    }]
+                                })
+                                readed["0"] += `{{inlayeddata::${sigId}}}`;
                             }
                         }
+                    }
+                    if (part.functionCall) {
+                        toolCallsData.push(part.functionCall);
+                        if(part.thoughtSignature){
+                            readed["__sign_function"] = part.thoughtSignature;
+                            const sigId = v4()
 
-                        if(jsonData.usageMetadata){
-                            readed['__usageMetadata'] = JSON.stringify(jsonData.usageMetadata)
+                            if(saveSignature){
+                                //Its a promise, but we don't need to await it here
+                                saveInlayedSignature(sigId, {
+                                    source: modelInfo.internalID || modelInfo.id,
+                                    sourceFormat: modelInfo.format,
+                                    signatures: [{
+                                        type: 'function',
+                                        content: `${part.functionCall.name}(${JSON.stringify(part.functionCall.args)})`,
+                                    }]
+                                })
+                                readed["0"] += `{{inlayeddata::${sigId}}}`;
+                            }
                         }
-                        if(jsonData.modelStatus){
-                            readed['__modelStatus'] = JSON.stringify(jsonData.modelStatus)
-                        }
-                    } 
+                    }
                 }
-                control.enqueue(readed)
-            } catch (error) { 
+            }
 
+            if(jsonData.usageMetadata){
+                readed['__usageMetadata'] = JSON.stringify(jsonData.usageMetadata)
+            }
+            if(jsonData.modelStatus){
+                readed['__modelStatus'] = JSON.stringify(jsonData.modelStatus)
+            }
+            return true
+        } catch (error) {}
+
+        return false
+    }
+
+    const processBufferedEvents = (control:TransformStreamDefaultController<StreamResponseChunk>, final = false) => {
+        const events = buffer.split(/\r\n\r\n|\n\n|\r\r/)
+        buffer = events.pop() ?? ''
+
+        if(final && buffer.trim()){
+            events.push(buffer)
+            buffer = ''
+        }
+
+        let updated = false
+        for(const rawEvent of events){
+            const dataLines = rawEvent
+                .split(/\r\n|\r|\n/)
+                .filter((line) => line.startsWith('data:'))
+                .map((line) => line.replace(/^data:\s?/, ''))
+            if(dataLines.length === 0){
+                continue
+            }
+
+            updated = applyStreamData(dataLines.join('\n')) || updated
+            if(streamDone){
+                emit(control)
+                return true
             }
         }
+
+        if(updated){
+            emit(control)
+        }
+        return updated
+    }
+
+    return new TransformStream<Uint8Array, StreamResponseChunk>({
+        transform(chunk, control) {
+            if(streamDone){
+                return
+            }
+            buffer += decoder.decode(chunk, { stream: true })
+            processBufferedEvents(control)
+        },
+        flush(control) {
+            if(streamDone){
+                return
+            }
+            buffer += decoder.decode()
+            processBufferedEvents(control, true)
+        }
     });
+}
+
+export const __testGoogleRequestsAPI = {
+    getTranStream,
+    wrapToolStream,
 }
 
 function wrapToolStream(
@@ -1112,16 +1179,22 @@ function wrapToolStream(
     url:string,
     arg:RequestDataArgumentExtended
 ):ReadableStream<StreamResponseChunk> {
+    let reader = stream.getReader()
+    let cancelled = false
     return new ReadableStream<StreamResponseChunk>({
+        cancel(reason) {
+            cancelled = true
+            return reader.cancel(reason)
+        },
         async start(controller) {
 
             const db = getDatabase()
-            let reader = stream.getReader()
             let prefix = ''
             let lastValue = initStreamState()
 
             while(true){
                 let {done, value} = await reader.read()
+                if (cancelled) return
 
                 value = initStreamState(value)
 
@@ -1262,6 +1335,7 @@ function wrapToolStream(
                         let errorFlag = true
 
                         do {
+                            if (cancelled) return
                             attempt++
                             if (attempt > 1) {
                                 await geminiRetryBackoff(attempt - 1, arg.abortSignal)
@@ -1283,13 +1357,19 @@ function wrapToolStream(
                                 errorFlag = false
                                 break
                             }
+                            await resRec.body?.cancel().catch(() => {})
                         } while (attempt <= db.requestRetrys) // Retry up to db.requestRetrys times
 
+                        if (cancelled) {
+                            await resRec?.body?.cancel().catch(() => {})
+                            return
+                        }
                         if(errorFlag){
                             notifyError(`Failed to fetch model response after tool execution`)
                             return controller.close()
                         }
 
+                        if (!resRec.body) return controller.close()
                         const transtream = getTranStream({
                             modelInfo: arg.modelInfo,
                             saveSignature: arg.saveSignatures ?? false
@@ -1297,6 +1377,7 @@ function wrapToolStream(
                         resRec.body.pipeTo(transtream.writable).catch(() => {})
 
                         reader = transtream.readable.getReader()
+                        lastValue = initStreamState()
 
                         if(db.simplifiedToolUse) {
                             prefix += callCodes.join('\n\n')
@@ -1325,8 +1406,10 @@ function wrapToolStream(
                 
                 lastValue = value
 
+                const finish = value.__finish_reason && value.__tool_calls === "[]" ? { __finish_reason: value.__finish_reason } : {}
                 if(db.streamGeminiThoughts) {
                     controller.enqueue({
+                        ...finish,
                         "0": (prefix ? prefix + '\n\n' : '')
                             + (thoughts ? `<Thoughts>\n\n${thoughts}\n\n</Thoughts>\n\n` : '')
                             + (lastThought ? lastThought + '\n\n' : '') 
@@ -1335,6 +1418,7 @@ function wrapToolStream(
                 }
                 else {
                     controller.enqueue({
+                        ...finish,
                         "0": (prefix ? prefix + '\n\n' : '')
                             + (thoughts + lastThought ? `<Thoughts>\n\n${thoughts + lastThought}\n\n</Thoughts>\n\n` : '')
                             + content

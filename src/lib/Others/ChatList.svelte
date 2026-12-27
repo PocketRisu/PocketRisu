@@ -56,10 +56,10 @@
                         }
                         const d = await alertConfirm(`${language.removeConfirm}${chat.name}`)
                         if(d){
-                            changeChatTo(0)
                             let chats = DBState.db.characters[$selectedCharID].chats
                             chats.splice(i, 1)
                             DBState.db.characters[$selectedCharID].chats = chats
+                            changeChatTo(0)
                             void requestImmediateSave()
                         }
                     }} onkeydown={() => {

@@ -1,0 +1,126 @@
+{
+  "id": "vercel:claude-opus-56",
+  "version": 1,
+  "updatedAt": 1797959579201,
+  "displayName": "Claude Opus 5.6",
+  "displayNameI18n": {
+    "ko": "Claude Opus 5.6"
+  },
+  "providerBaseId": "vercel",
+  "description": "Claude Opus 5.6 via Vercel AI Gateway (anthropic/claude-opus-5.6).",
+  "descriptionI18n": {
+    "ko": "Claude Opus 5.6 (Vercel AI Gateway, anthropic/claude-opus-5.6)."
+  },
+  "tags": [
+    "vercel",
+    "claude",
+    "opus"
+  ],
+  "sortOrder": 604,
+  "modelId": "anthropic/claude-opus-5.6",
+  "endpoint": {
+    "kind": "static",
+    "url": "https://ai-gateway.vercel.sh/v1/chat/completions"
+  },
+  "auth": {
+    "kind": "bearer",
+    "fields": [
+      "apiKey"
+    ]
+  },
+  "defaults": {},
+  "schema": [
+    {
+      "key": "reasoning_effort",
+      "type": "string",
+      "label": "Reasoning Effort",
+      "mapsTo": {
+        "target": "body",
+        "path": "reasoning.effort"
+      },
+      "enum": [
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "medium",
+          "label": "Medium"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        },
+        {
+          "value": "xhigh",
+          "label": "Extra High"
+        },
+        {
+          "value": "max",
+          "label": "Max"
+        }
+      ]
+    }
+  ],
+  "uiSchema": {
+    "groups": [],
+    "fields": [
+      {
+        "key": "temperature",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 1
+      },
+      {
+        "key": "top_p",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 3
+      },
+      {
+        "key": "frequency_penalty",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 4
+      },
+      {
+        "key": "presence_penalty",
+        "widget": "slider",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 5
+      },
+      {
+        "key": "seed",
+        "widget": "number-input",
+        "visibility": "hidden",
+        "group": "generation",
+        "order": 7
+      }
+    ]
+  },
+  "capabilities": [
+    "streaming",
+    "reasoning",
+    "vision",
+    "tools",
+    "json"
+  ],
+  "sourceUrls": [
+    "https://ai-gateway.vercel.sh/v1/models",
+    "https://vercel.com/docs/ai-gateway"
+  ],
+  "limits": {
+    "known": true,
+    "contextWindowTokens": 1000000,
+    "sourceUrls": [
+      "https://ai-gateway.vercel.sh/v1/models"
+    ],
+    "maxOutputTokens": 128000
+  },
+  "recommendedTokenizer": "claude",
+  "profileStatus": "current"
+}

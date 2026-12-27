@@ -69,6 +69,8 @@ const MASK_PATTERNS = [
     { re: /Bearer\s+[A-Za-z0-9_.\-+/=]{10,}/gi, replacement: 'Bearer [REDACTED_TOKEN]' },
     // Authorization header values (non-JSON form)
     { re: /(Authorization\s*[:=]\s*)[^\s,;)}{]+/gi, replacement: '$1[REDACTED_TOKEN]' },
+    // URL query-string credentials (?key=..., &token=..., &api_key=..., etc.)
+    { re: /([?&](?:api[-_]?key|key|token|access[-_]?token|auth|secret|risu-auth)=)[^&#\s'"`]+/gi, replacement: '$1[REDACTED_API_KEY]' },
     // Header-style api key fields (x-api-key, api-key, api_key, apikey) — non-JSON form
     { re: /((?:x-)?api[-_]?key\s*[:=]\s*)['"]?[^'"\s,;)}{]+/gi, replacement: '$1[REDACTED_API_KEY]' },
     // Vendor-specific and generic secret-bearing JSON fields. Value-shape

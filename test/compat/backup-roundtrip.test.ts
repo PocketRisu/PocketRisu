@@ -9,7 +9,7 @@
  */
 import { describe, test, expect, afterAll } from 'vitest'
 import path from 'node:path'
-import { readFile } from 'node:fs/promises'
+import { cp, readFile } from 'node:fs/promises'
 import { spawnServer, type ServerHandle } from './helpers/spawnServer.js'
 import { createClient } from './helpers/client.js'
 import { createSeedBackup } from './helpers/seed.js'
@@ -731,6 +731,157 @@ describe('malformed import safety', () => {
     expect((await client.importBackup(next)).ok).toBe(true)
 
     expect(fingerprintAssets(await client.exportBackup())).toEqual(fingerprintAssets(next))
+  })
+
+  test('a backup rejected after the 16 MiB batch limit restores overwritten assets across restart', async () => {
+    const srv = await spawnServer()
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+
+    await client.importBackup(createSeedBackup({ characterCount: 1 }))
+    const writeRes = await client.fetch('/api/write', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/octet-stream',
+        'file-path': Buffer.from('assets/profile.png', 'utf-8').toString('hex'),
+      },
+      body: new Uint8Array(Buffer.from('original')),
+    })
+    expect(writeRes.status).toBe(200)
+    const before = normalizeBackup(await client.exportBackup())
+
+    const rejected = encodeBackup([
+      { name: 'profile.png', data: Buffer.from('changed') },
+      { name: 'big-asset.bin', data: Buffer.alloc(16 * 1024 * 1024, 0x42) },
+    ])
+    const result = await importViaNdjson(client, rejected)
+    expect(result.done).toBeUndefined()
+    expect(result.errors.length).toBeGreaterThanOrEqual(1)
+
+    const readKey = async (c: typeof client, key: string) =>
+      c.fetch('/api/read', {
+        headers: { 'file-path': Buffer.from(key, 'utf-8').toString('hex') },
+      })
+
+    const profileRes = await readKey(client, 'assets/profile.png')
+    expect(profileRes.status).toBe(200)
+    expect(Buffer.from(await profileRes.arrayBuffer()).toString('utf-8')).toBe('original')
+    const bigAfterFail = await readKey(client, 'assets/big-asset.bin')
+    expect(Buffer.from(await bigAfterFail.arrayBuffer()).length).toBe(0)
+    const afterExport = await client.exportBackup()
+    expect(normalizeBackup(afterExport).normalized.characters).toEqual(before.normalized.characters)
+    expect(decodeBackup(afterExport).some(e => e.name === 'big-asset.bin')).toBe(false)
+
+    // Verify rollback also holds after a full server restart.
+    const stopped = new Promise((resolve) => srv.child.once('exit', resolve))
+    srv.child.kill('SIGTERM')
+    await stopped
+
+    const restarted = await spawnServer({
+      seedSave: (saveDir) => cp(path.join(srv.cwd, 'save'), saveDir, { recursive: true }),
+    })
+    servers.push(restarted)
+    const afterRestart = await createClient(restarted.port, restarted.password)
+
+    const restartedProfile = await readKey(afterRestart, 'assets/profile.png')
+    expect(restartedProfile.status).toBe(200)
+    expect(Buffer.from(await restartedProfile.arrayBuffer()).toString('utf-8')).toBe('original')
+    const restartedBig = await readKey(afterRestart, 'assets/big-asset.bin')
+    expect(Buffer.from(await restartedBig.arrayBuffer()).length).toBe(0)
+    const restartedExport = await afterRestart.exportBackup()
+    expect(normalizeBackup(restartedExport).normalized.characters).toEqual(before.normalized.characters)
+    expect(decodeBackup(restartedExport).some(e => e.name === 'big-asset.bin')).toBe(false)
+  })
+
+  test('a valid multi-batch (>16 MiB) backup commits staged assets cleanly', async () => {
+    const srv = await spawnServer()
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+
+    await client.importBackup(createSeedBackup({ characterCount: 1, includeAssets: true }))
+    const writeRes = await client.fetch('/api/write', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/octet-stream',
+        'file-path': Buffer.from('assets/profile.png', 'utf-8').toString('hex'),
+      },
+      body: new Uint8Array(Buffer.from('original')),
+    })
+    expect(writeRes.status).toBe(200)
+
+    const bigAsset = Buffer.alloc(16 * 1024 * 1024, 0x5a)
+    const nextDb = createSeedBackup({ characterCount: 2 })
+    const valid = Buffer.concat([
+      encodeBackup([
+        { name: 'profile.png', data: Buffer.from('replaced') },
+        { name: 'big-asset.bin', data: bigAsset },
+      ]),
+      nextDb,
+    ])
+    const result = await importViaNdjson(client, valid)
+    expect(result.errors).toEqual([])
+    expect(result.done?.ok).toBe(true)
+
+    const profileRes = await client.fetch('/api/read', {
+      headers: { 'file-path': Buffer.from('assets/profile.png', 'utf-8').toString('hex') },
+    })
+    expect(profileRes.status).toBe(200)
+    expect(Buffer.from(await profileRes.arrayBuffer()).toString('utf-8')).toBe('replaced')
+
+    const bigRes = await client.fetch('/api/read', {
+      headers: { 'file-path': Buffer.from('assets/big-asset.bin', 'utf-8').toString('hex') },
+    })
+    expect(bigRes.status).toBe(200)
+    expect(Buffer.from(await bigRes.arrayBuffer()).equals(bigAsset)).toBe(true)
+
+    const staleRes = await client.fetch('/api/read', {
+      headers: { 'file-path': Buffer.from('assets/test-asset-0.png', 'utf-8').toString('hex') },
+    })
+    expect(Buffer.from(await staleRes.arrayBuffer()).length).toBe(0)
+
+    const afterExport = await client.exportBackup()
+    expect(normalizeBackup(afterExport).normalized.characterCount).toBe(2)
+    expect(decodeBackup(afterExport).some(e => e.name === 'test-asset-0.png')).toBe(false)
+  })
+
+  test('repeated overwrites of the same normalized key in a failing multi-batch import keep original bytes', async () => {
+    const srv = await spawnServer()
+    servers.push(srv)
+    const client = await createClient(srv.port, srv.password)
+
+    const coldId = '3e9fad85-8041-4f4e-ad51-6a7f8e9fa0b4'
+    await client.importBackup(createSeedBackup({
+      characterCount: 1,
+      coldStorageEntries: { [coldId]: { version: 'original' } },
+    }))
+    const beforeExport = await client.exportBackup()
+    const beforeEntry = decodeBackup(beforeExport).find(e => e.name.includes(coldId))
+    expect(beforeEntry).toBeDefined()
+    expect(JSON.parse(beforeEntry!.data.toString('utf-8'))).toEqual({ version: 'original' })
+
+    // Two distinct entry names normalize to the same coldstorage/<uuid> key across separate 16 MiB batches.
+    const rejected = Buffer.concat([
+      encodeBackup([
+        { name: `coldstorage/${coldId}.json`, data: Buffer.from(JSON.stringify({ version: 'changed-1' })) },
+        { name: 'pad-1.bin', data: Buffer.alloc(16 * 1024 * 1024, 0x11) },
+        { name: `coldstorage_${coldId}.json`, data: Buffer.from(JSON.stringify({ version: 'changed-2' })) },
+        { name: 'pad-2.bin', data: Buffer.alloc(16 * 1024 * 1024, 0x22) },
+      ]),
+    ])
+    const result = await importViaNdjson(client, rejected)
+    expect(result.done).toBeUndefined()
+    expect(result.errors.length).toBeGreaterThanOrEqual(1)
+
+    const afterExport = await client.exportBackup()
+    const afterEntry = decodeBackup(afterExport).find(e => e.name.includes(coldId))
+    expect(afterEntry).toBeDefined()
+    expect(JSON.parse(afterEntry!.data.toString('utf-8'))).toEqual({ version: 'original' })
+
+    const padRes = await client.fetch('/api/read', {
+      headers: { 'file-path': Buffer.from('assets/pad-1.bin', 'utf-8').toString('hex') },
+    })
+    expect(Buffer.from(await padRes.arrayBuffer()).length).toBe(0)
+    expect(decodeBackup(afterExport).some(e => e.name === 'pad-1.bin' || e.name === 'pad-2.bin')).toBe(false)
   })
 })
 

@@ -1,6 +1,7 @@
 /**
  * Pure helpers over `db.characterOrder` — the sidebar rail's mixed sequence of
- * character ids and folders — and over `db.nodeOnlyHiddenCharacterIds`.
+ * character ids and folders — and over `db.nodeOnlyHiddenCharacterIds` and
+ * `db.nodeOnlyPinnedCharacterIds`.
  *
  * Every function returns a new array and never mutates its inputs; folder
  * objects are copied with spread so fields other than `data` (color, image,
@@ -186,6 +187,32 @@ export function pruneHiddenCharacterIds(hidden: readonly string[], known: Readon
     const seen = new Set<string>()
     for (const id of hidden) {
         if (typeof id !== 'string' || seen.has(id) || !known.has(id)) continue
+        seen.add(id)
+        out.push(id)
+    }
+    return out
+}
+
+/** Add or remove ids from the protected-pin list (deduplicated, non-empty strings, order preserved). */
+export function setPinned(pinned: readonly string[], chaIds: readonly string[], value: boolean): string[] {
+    const set = new Set<string>()
+    for (const id of pinned) {
+        if (typeof id === 'string' && id.length > 0) set.add(id)
+    }
+    for (const id of chaIds) {
+        if (typeof id !== 'string' || id.length === 0) continue
+        if (value) set.add(id)
+        else set.delete(id)
+    }
+    return [...set]
+}
+
+/** Drop pinned ids that no longer exist anywhere (`known` = every live, trashed and deactivated chaId). */
+export function prunePinnedCharacterIds(pinned: readonly string[], known: ReadonlySet<string>): string[] {
+    const out: string[] = []
+    const seen = new Set<string>()
+    for (const id of pinned) {
+        if (typeof id !== 'string' || id.length === 0 || seen.has(id) || !known.has(id)) continue
         seen.add(id)
         out.push(id)
     }

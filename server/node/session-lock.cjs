@@ -56,12 +56,18 @@ function createSessionLock(opts = {}) {
     const MAX_TRACKED_BOOTS = 50;
 
     let active = storedHolder(opts.initialActive); // { id, lastWriteAt } | null
+    let lastStamp = active ? active.lastWriteAt : 0;
+    function nextStamp() {
+        const t = now();
+        lastStamp = t > lastStamp ? t : lastStamp + 1;
+        return lastStamp;
+    }
     function setActive(next) {
         active = next;
         onActiveChange(active);
     }
     function touchActive() {
-        active.lastWriteAt = now();
+        active.lastWriteAt = nextStamp();
         onActiveChange(active);
     }
     const boots = new Map(); // sessionId -> boot timestamp (insertion-ordered)
@@ -76,7 +82,7 @@ function createSessionLock(opts = {}) {
         boots.delete(id);
         claimedFrom.delete(id); // a claim the page now boots with is done
         // 0: booted before every write (see writeStarted).
-        boots.set(id, missedWrites ? 0 : now());
+        boots.set(id, missedWrites ? 0 : nextStamp());
         if (boots.size > MAX_TRACKED_BOOTS) {
             boots.delete(boots.keys().next().value);
         }
@@ -89,7 +95,7 @@ function createSessionLock(opts = {}) {
             return;
         }
         if (!active) {
-            setActive({ id, lastWriteAt: now() });
+            setActive({ id, lastWriteAt: nextStamp() });
         }
         // A re-register of the CURRENT active id (same-tab reload / OS tab
         // restore, with the client persisting its id) keeps the lock as-is.
@@ -102,7 +108,7 @@ function createSessionLock(opts = {}) {
         if (!active) {
             // A free lock is not for a page whose boot missed writes.
             if (boots.get(id) === 0) return { ok: false };
-            setActive({ id, lastWriteAt: now() });
+            setActive({ id, lastWriteAt: nextStamp() });
             return { ok: true };
         }
         if (active.id === id) {
@@ -112,7 +118,7 @@ function createSessionLock(opts = {}) {
         const boot = boots.get(id);
         const fresh = boot !== undefined && boot > active.lastWriteAt;
         if (fresh && userActive) {
-            setActive({ id, lastWriteAt: now() });
+            setActive({ id, lastWriteAt: nextStamp() });
             return { ok: true, tookOver: true };
         }
         if (fresh) {
@@ -128,7 +134,7 @@ function createSessionLock(opts = {}) {
     // holder included. A page loaded afterwards takes the lock with its first
     // user action.
     function revokeAll() {
-        setActive({ id: null, lastWriteAt: now() });
+        setActive({ id: null, lastWriteAt: nextStamp() });
     }
 
     // Every page loaded before now becomes stale, the previous holder
@@ -143,7 +149,7 @@ function createSessionLock(opts = {}) {
         if (claimedFrom.size > MAX_TRACKED_BOOTS) {
             claimedFrom.delete(claimedFrom.keys().next().value);
         }
-        setActive({ id, lastWriteAt: now() });
+        setActive({ id, lastWriteAt: nextStamp() });
         return true;
     }
 

@@ -59,6 +59,11 @@ export interface JobFetchOptions {
     outputTokens?: number
     maxContext?: number
     streaming: boolean
+    /** Snapshot of request-layer post-processing flags for terminal job recovery. */
+    escapeOutput?: boolean
+    decoupledStreaming?: boolean
+    /** Whether this generation continues the previous assistant message. */
+    isContinue?: boolean
     /** 'main' = chat generation (recoverable at boot, per-chat guard).
      *  'aux' = pipeline side request (translate / memory / …) riding the job
      *  transport only for its reconnectable stream — relay-only server-side. */
@@ -87,10 +92,29 @@ export async function authHeader(): Promise<Record<string, string>> {
     return { 'risu-auth': await forageStorage.createAuth() }
 }
 
+/** True when a job records an expected byte count and fewer bytes arrived. */
+export function isShortJobBody(bytesRead: number, expectedBytes: unknown): boolean {
+    return typeof expectedBytes === 'number' && Number.isFinite(expectedBytes) && bytesRead < expectedBytes
+}
+
 export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
     return (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
         const url = typeof input === 'string' ? input : input.toString()
         const signal = init?.signal ?? undefined
+
+        const cancelCreatedJobByGenId = () => {
+            if (!opts.generationId) return
+            void (async () => {
+                const listed = await fetch('/api/model-jobs?active=1', { headers: await authHeader() })
+                const { jobs } = await listed.json() as { jobs?: { id: string, chatId?: string, generationId?: string }[] }
+                const own = jobs?.find((job) => job.generationId === opts.generationId && job.chatId === opts.realChatId)
+                if (own) await fetch(`/api/model-jobs/${encodeURIComponent(own.id)}`, { method: 'DELETE', headers: await authHeader() })
+            })().catch(() => {})
+        }
+
+        if (signal?.aborted) {
+            throw new DOMException('The operation was aborted.', 'AbortError')
+        }
 
         // 1. Create the job. Infra failures fall back to the direct path;
         //    409 (chat already generating) must surface, never fall back.
@@ -114,12 +138,18 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                     maxContext: opts.maxContext,
                     kind: opts.jobKind ?? 'main',
                     streaming: opts.streaming,
+                    escapeOutput: opts.escapeOutput,
+                    decoupledStreaming: opts.decoupledStreaming,
+                    isContinue: opts.isContinue,
                     timeoutMs: opts.timeoutMs,
                 }),
                 signal,
             })
         } catch (err) {
-            if (signal?.aborted) throw err
+            if (signal?.aborted) {
+                cancelCreatedJobByGenId()
+                throw err
+            }
             console.warn('[ModelJob] job creation failed, falling back to direct request path', err)
             return opts.fallbackFetch(input, init)
         }
@@ -148,14 +178,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
             } catch (err) {
                 // Aborted while the create response was read: the job runs,
                 // but its id never arrived. Find it by this generation's id.
-                if (signal?.aborted && opts.generationId) {
-                    void (async () => {
-                        const listed = await fetch('/api/model-jobs?active=1', { headers: await authHeader() })
-                        const { jobs } = await listed.json() as { jobs?: { id: string, chatId?: string, generationId?: string }[] }
-                        const own = jobs?.find((job) => job.generationId === opts.generationId && job.chatId === opts.realChatId)
-                        if (own) await fetch(`/api/model-jobs/${own.id}`, { method: 'DELETE', headers: await authHeader() })
-                    })().catch(() => {})
-                }
+                if (signal?.aborted) cancelCreatedJobByGenId()
                 throw err
             }
         }
@@ -165,7 +188,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
         // signal). Fire-and-forget — abort must never hang on cleanup.
         const abortJob = () => {
             void (async () => {
-                await fetch(`/api/model-jobs/${jobId}`, { method: 'DELETE', headers: await authHeader() })
+                await fetch(`/api/model-jobs/${encodeURIComponent(jobId)}`, { method: 'DELETE', headers: await authHeader() })
             })().catch(() => {})
         }
         signal?.addEventListener('abort', abortJob, { once: true })
@@ -211,7 +234,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                 if (attempt > 0) {
                     await sleepAbortable(baseDelay * 2 ** (attempt - 1))
                 }
-                const res = await fetch(`/api/model-jobs/${jobId}/stream`, { headers: await authHeader(), signal })
+                const res = await fetch(`/api/model-jobs/${encodeURIComponent(jobId)}/stream`, { headers: await authHeader(), signal })
                 // Gateway-shaped statuses only (502/503/504, Cloudflare 52x,
                 // 408): a headerless 4xx/500 can also be the server's own
                 // auth/handler error and must stay definitive.
@@ -236,8 +259,14 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
         if (!streamRes.ok || upstreamStatus === null || !streamRes.body) {
             // Upstream never connected (or the stream endpoint failed) —
             // behave like a fetch network failure so the adapters' existing
-            // network-error handling applies unchanged.
+            // network-error handling applies unchanged. Claim a pre-header
+            // failure so recovery doesn't insert a duplicate error later.
             detach()
+            if (streamRes.headers.get('x-model-job-status') === 'failed') {
+                void (async () => {
+                    await fetch(`/api/model-jobs/${encodeURIComponent(jobId)}/claim`, { method: 'POST', headers: await authHeader() })
+                })().catch(() => {})
+            }
             throw new TypeError('model job upstream connection failed')
         }
 
@@ -272,7 +301,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
             for (let attempt = 0; attempt < RECONNECT_MAX_ATTEMPTS; attempt++) {
                 try {
                     await sleepAbortable(baseDelay * 2 ** attempt)
-                    const res = await fetch(`/api/model-jobs/${jobId}/stream`, { headers: await authHeader(), signal })
+                    const res = await fetch(`/api/model-jobs/${encodeURIComponent(jobId)}/stream`, { headers: await authHeader(), signal })
                     if (res.status === 404) return false // job rotated/deleted
                     if (!res.ok || !res.body) continue
                     reader = res.body.getReader()
@@ -288,7 +317,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
 
         const claim = () => {
             void (async () => {
-                await fetch(`/api/model-jobs/${jobId}/claim`, { method: 'POST', headers: await authHeader() })
+                await fetch(`/api/model-jobs/${encodeURIComponent(jobId)}/claim`, { method: 'POST', headers: await authHeader() })
             })().catch(() => {})
         }
 
@@ -329,22 +358,26 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                         detach()
                         throw abortError()
                     }
-                    let job: { status?: string, error?: string } | null = null
+                    let job: { status?: string, error?: string, bytes?: number } | null = null
                     try {
-                        const res = await fetch(`/api/model-jobs/${jobId}`, { headers: await authHeader() })
+                        const res = await fetch(`/api/model-jobs/${encodeURIComponent(jobId)}`, { headers: await authHeader() })
                         if (res.ok) job = await res.json()
                     } catch {
                         // Status check unreachable — same as a lost tail; the
                         // reattach path below covers it.
                     }
                     if (job?.status === 'done') {
-                        detach()
-                        controller.close()
-                        // Claim fire-and-forget: marks the job as collected so
-                        // Stage 4's discovery skips it. The tiny crash window
-                        // before the claim lands is covered by genId idempotency.
-                        claim()
-                        return
+                        const incomplete = skipRemaining > 0
+                            || isShortJobBody(bytesDelivered, job.bytes)
+                        if (!incomplete) {
+                            detach()
+                            controller.close()
+                            // Claim fire-and-forget: marks the job as collected so
+                            // Stage 4's discovery skips it. The tiny crash window
+                            // before the claim lands is covered by genId idempotency.
+                            claim()
+                            return
+                        }
                     }
                     if (job?.status === 'failed' || job?.status === 'aborted') {
                         detach()

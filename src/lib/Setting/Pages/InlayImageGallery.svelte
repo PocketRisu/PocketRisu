@@ -12,6 +12,7 @@
   import { SizeStore, InlayGallerySubmenuIndex } from 'src/ts/stores.svelte'
   import { alertConfirm, notifySuccess, notifyError, notifyInfo } from 'src/ts/alert'
   import { downloadFile } from 'src/ts/globalApi.svelte'
+  import { assetUrl } from 'src/ts/storage/assetUrl'
   import {
     getCharacterChatIndex,
     getInlayAssetBlob,
@@ -188,7 +189,7 @@
     viewerLoading = false
     viewerError = ''
     // Use direct /api/asset/ URL — browser handles caching via HTTP headers
-    viewerUrl = `/api/asset/${Buffer.from('inlay/' + id, 'utf-8').toString('hex')}`
+    viewerUrl = assetUrl('inlay/' + id)
   }
 
   function openViewer(id: string) {
@@ -265,10 +266,10 @@
     if (kept === null || kept.length === 0) return
     await removeInlayAsset(id)
     selection.delete(id)
+    const currentIndex = viewerId === id ? sortedItems.findIndex((item) => item.id === id) : -1
+    const nextItem = currentIndex >= 0 ? (sortedItems[currentIndex + 1] ?? sortedItems[currentIndex - 1] ?? null) : null
     allItems = allItems.filter((item) => item.id !== id)
     if (viewerId === id) {
-      const currentIndex = sortedItems.findIndex((item) => item.id === id)
-      const nextItem = sortedItems[currentIndex + 1] ?? sortedItems[currentIndex - 1] ?? null
       if (nextItem) openViewer(nextItem.id)
       else closeViewer()
     }
@@ -386,13 +387,18 @@
 
   const loadAssets = async () => {
     loading = true
-    const [items, index] = await Promise.all([
-      listInlayExplorerItems(),
-      Promise.resolve(getCharacterChatIndex()),
-    ])
-    allItems = items
-    characterIndex = index
-    loading = false
+    try {
+      const [items, index] = await Promise.all([
+        listInlayExplorerItems(),
+        Promise.resolve(getCharacterChatIndex()),
+      ])
+      allItems = items
+      characterIndex = index
+    } catch (err) {
+      notifyError(err instanceof Error ? err.message : String(err))
+    } finally {
+      loading = false
+    }
   }
   loadAssets()
 </script>
@@ -508,7 +514,7 @@
               onkeydown={(event) => handleCardKeydown(event, item.id)}
             >
               {#if item.type === 'image'}
-                <img alt={item.name} class="w-full h-full object-cover" src={`/api/asset/${Buffer.from('inlay_thumb/' + item.id, 'utf-8').toString('hex')}`} loading="lazy" />
+                <img alt={item.name} class="w-full h-full object-cover" src={assetUrl('inlay_thumb/' + item.id)} loading="lazy" />
               {:else}
                 <div class="w-full h-full flex items-center justify-center text-textcolor2/40">
                   <ImageIcon size={28} />

@@ -57,7 +57,6 @@
     import SideChatList from "./SideChatList.svelte";
   import { supportDialogOpen, supportEnabled, initSupport } from "src/ts/support";
 
-  import { sideBarSize } from "src/ts/gui/guisize";
   import DevTool from "./DevTool.svelte";
     import QuickSettingsGui from "../Others/QuickSettingsGUI.svelte";
     import PluginDefinedIcon from "../Others/PluginDefinedIcon.svelte";
@@ -85,12 +84,19 @@
   type sortTypeEntry = sortTypeNormal|sortTypeArchived
   type sortType =  sortTypeEntry|{type:'folder',folder:sortTypeEntry[],id:string, name:string, color:string, img?:string, icon?:string, display:FolderDisplayMode}
   let charImages: sortType[] = $state([]);
-  // Recently interacted characters for the home sidebar. Character-level
-  // `lastInteraction` is already in memory (no chat hydration needed), so this
-  // sort is cheap; the $derived is only read while on the home screen.
+  // Recently interacted or opened characters for the home sidebar. Character-level
+  // `lastInteraction` and `nodeOnlyLastOpenedAt` are already in memory (no chat
+  // hydration needed), so this sort is cheap; the $derived is only read while on
+  // the home screen.
   let recentChars = $derived(
     DBState.db.characters
-      .map((c, index) => ({ index, name: c.name, image: c.image, lastInteraction: c.lastInteraction ?? 0, trashTime: c.trashTime }))
+      .map((c, index) => ({
+        index,
+        name: c.name,
+        image: c.image,
+        lastInteraction: Math.max(c.lastInteraction ?? 0, c.nodeOnlyLastOpenedAt ?? 0),
+        trashTime: c.trashTime,
+      }))
       .filter((c) => c.lastInteraction > 0 && !c.trashTime)
       .sort((a, b) => b.lastInteraction - a.lastInteraction)
   );
@@ -187,7 +193,7 @@
           name: folder.name,
           color: folder.color,
           img: folder.imgFile,
-          icon: folder.nodeOnlyIcon,
+          icon: folder.nodeOnlyIcon ?? folder.icon,
           display: folderDisplayMode(folder),
         });
       }
@@ -502,15 +508,24 @@
   } | null = null
   let touchDragTimer = 0
   let touchStartPos = { x: 0, y: 0 }
+  let touchId: number | undefined
   let suppressNextClick = false
 
   function onTouchDragStart(data: DragData, e: TouchEvent & { currentTarget: HTMLElement }) {
+    cleanupTouchDrag()
+    if (e.touches.length !== 1) return
     const touch = e.touches[0]
+    touchId = touch.identifier
     touchStartPos = { x: touch.clientX, y: touch.clientY }
     const el = e.currentTarget
 
     if (touchDragTimer) clearTimeout(touchDragTimer)
     touchDragTimer = window.setTimeout(() => {
+      touchDragTimer = 0
+      if (!el.isConnected || !touchDragEnabled || hidden || $sideBarClosing || !$sideBarStore) {
+        cleanupTouchDrag()
+        return
+      }
       touchDragState = { data, element: el, ghost: null, highlighted: null }
       el.style.opacity = '0.4'
       try { navigator.vibrate?.(30) } catch {}
@@ -524,17 +539,18 @@
   }
 
   function onTouchDragMove(e: TouchEvent) {
+    if (touchId === undefined) return
     const touch = e.touches[0]
-
+    if (e.touches.length !== 1 || touch.identifier !== touchId || !e.cancelable) {
+      cleanupTouchDrag()
+      return
+    }
     if (!touchDragState) {
-      const dx = Math.abs(touch.clientX - touchStartPos.x)
-      const dy = Math.abs(touch.clientY - touchStartPos.y)
-      if (dx > 8 || dy > 8) {
-        if (touchDragTimer) { clearTimeout(touchDragTimer); touchDragTimer = 0 }
+      if (Math.hypot(touch.clientX - touchStartPos.x, touch.clientY - touchStartPos.y) > 8) {
+        cleanupTouchDrag()
       }
       return
     }
-
     e.preventDefault()
 
     if (touchDragState.ghost) {
@@ -553,7 +569,7 @@
       touchDragState.highlighted = null
     }
 
-    if (!el) return
+    if (!el || !(e.currentTarget as HTMLElement).contains(el)) return
     const spacer = el.closest('[data-spacer-index]') as HTMLElement | null
     const item = el.closest('[data-drag-index]') as HTMLElement | null
 
@@ -567,6 +583,7 @@
   }
 
   function cleanupTouchDrag() {
+    touchId = undefined
     if (touchDragTimer) { clearTimeout(touchDragTimer); touchDragTimer = 0 }
     if (!touchDragState) return false
     touchDragState.element.style.opacity = ''
@@ -579,55 +596,74 @@
   }
 
   function onTouchDragEnd(e: TouchEvent) {
-    if (touchDragTimer) { clearTimeout(touchDragTimer); touchDragTimer = 0 }
-    if (!touchDragState) return
-
+    const state = touchDragState
     const touch = e.changedTouches[0]
-
-    if (touchDragState.ghost) touchDragState.ghost.style.display = 'none'
-    const el = document.elementFromPoint(touch.clientX, touch.clientY)
-
-    const spacer = el?.closest('[data-spacer-index]') as HTMLElement | null
-    const item = el?.closest('[data-drag-index]') as HTMLElement | null
-
-    if (spacer) {
-      const idx = parseInt(spacer.dataset.spacerIndex!)
-      const folder = spacer.dataset.spacerFolder || undefined
-      inserter(touchDragState.data, { index: idx, folder })
-    } else if (item && item !== touchDragState.element) {
-      const idx = parseInt(item.dataset.dragIndex!)
-      const folder = item.dataset.dragFolder || undefined
-      createFolder(touchDragState.data, { index: idx, folder })
-    }
-
+    const active = touch && touch.identifier === touchId && e.touches.length === 0
     cleanupTouchDrag()
+    if (!state || !active || !touchDragEnabled || !state.element.isConnected) return
+
     suppressNextClick = true
     requestAnimationFrame(() => { suppressNextClick = false })
+    if (e.cancelable) e.preventDefault()
+    const el = document.elementFromPoint(touch.clientX, touch.clientY)
+    if (!el || !(e.currentTarget as HTMLElement).contains(el)) return
+
+    const spacer = el.closest<HTMLElement>('[data-spacer-index]')
+    const item = el.closest<HTMLElement>('[data-drag-index]')
+    if (spacer) {
+      inserter(state.data, { index: Number(spacer.dataset.spacerIndex), folder: spacer.dataset.spacerFolder || undefined })
+    } else if (item && item !== state.element) {
+      createFolder(state.data, { index: Number(item.dataset.dragIndex), folder: item.dataset.dragFolder || undefined })
+    }
   }
 
   function onTouchDragCancel() {
     cleanupTouchDrag()
   }
 
+  $effect(() => {
+    if (!touchDragEnabled || hidden || $sideBarClosing || !$sideBarStore) cleanupTouchDrag()
+  })
+
   function touchDragContainer(node: HTMLElement) {
     node.addEventListener('touchmove', onTouchDragMove, { passive: false })
-    node.addEventListener('touchend', onTouchDragEnd)
+    node.addEventListener('touchend', onTouchDragEnd, { passive: false })
+    window.addEventListener('blur', onTouchDragCancel)
     node.addEventListener('touchcancel', onTouchDragCancel)
     return {
       destroy() {
+        cleanupTouchDrag()
         node.removeEventListener('touchmove', onTouchDragMove)
+        window.removeEventListener('blur', onTouchDragCancel)
         node.removeEventListener('touchend', onTouchDragEnd)
         node.removeEventListener('touchcancel', onTouchDragCancel)
       }
     }
   }
 </script>
+<div
+  class="sidebar-layout-slot h-full shrink-0 overflow-hidden"
+  class:sidebar-edit-mode={editMode}
+  class:sidebar-rail-collapsed={$leftBarCollapsed && !DBState.db.menuSideBar}
+  class:dynamic-sidebar-slot={$DynamicGUI}
+  class:risu-sidebar-slot={!$sideBarClosing}
+  class:risu-sidebar-slot-close={$sideBarClosing}
+  class:hidden={hidden}
+  onanimationend={(event) => {
+    if (event.currentTarget !== event.target || !$sideBarClosing) {
+      return;
+    }
+    $sideBarClosing = false;
+    sideBarStore.set(false);
+  }}
+>
+<div
+  class="sidebar-motion-panel h-full flex shrink-0"
+>
 {#if DBState.db.menuSideBar}
 <div
   class="h-full w-20 min-w-20 flex-col items-center bg-bgcolor text-textcolor shadow-lg relative rs-sidebar"
   class:editMode
-  class:risu-sub-sidebar={$sideBarClosing}
-  class:risu-sub-sidebar-close={$sideBarClosing}
   class:hidden={hidden}
   class:flex={!hidden}
 >
@@ -698,8 +734,6 @@
   class="h-full w-20 min-w-20 flex-col items-center bg-bgcolor text-textcolor shadow-lg relative rs-sidebar"
   class:max-xs:hidden={$leftBarCollapsed}
   class:editMode
-  class:risu-sub-sidebar={$sideBarClosing}
-  class:risu-sub-sidebar-close={$sideBarClosing}
   class:hidden={hidden}
   class:flex={!hidden}
 >
@@ -1136,28 +1170,10 @@
 </div>
 {/if}
 <div
-  class="setting-area h-full max-xs:relative flex-col overflow-y-auto overflow-x-hidden bg-darkbg py-6 text-textcolor max-h-full"
-  class:risu-sidebar={!$sideBarClosing}
-  class:w-96={$sideBarSize === 0}
-  class:w-110={$sideBarSize === 1}
-  class:w-124={$sideBarSize === 2}
-  class:w-138={$sideBarSize === 3}
-  class:risu-sidebar-close={$sideBarClosing}
-  class:min-w-96={!$DynamicGUI && $sideBarSize === 0}
-  class:min-w-110={!$DynamicGUI && $sideBarSize === 1}
-  class:min-w-124={!$DynamicGUI && $sideBarSize === 2}
-  class:min-w-138={!$DynamicGUI && $sideBarSize === 3}
+  class="setting-area flex-1 min-w-0 overscroll-contain h-full max-xs:relative flex-col overflow-y-auto overflow-x-hidden bg-darkbg py-6 text-textcolor max-h-full"
   class:px-2={$DynamicGUI}
   class:px-4={!$DynamicGUI}
-  class:dynamic-sidebar={$DynamicGUI}
-  class:hidden={hidden}
   class:flex={!hidden}
-  onanimationend={() => {
-    if($sideBarClosing){
-      $sideBarClosing = false
-      sideBarStore.set(false)
-    }
-  }}
 >
   <button
     class="flex w-full justify-end text-textcolor"
@@ -1266,153 +1282,163 @@
   {/if}
 </div>
 
+</div>
+</div>
 {#if $DynamicGUI}
-    <div role="button" tabindex="0" class="grow h-full min-w-12"
-      class:max-xs:!min-w-8={!$leftBarCollapsed}
-      class:max-xs:!min-w-6={$leftBarCollapsed}
-      class:hidden={hidden} onclick={() => {
-      if($sideBarClosing){
-        return
-      }
-      $sideBarClosing = true;
-    }}
-      onkeydown={(e)=>{
-        if(e.key === 'Enter'){
-            e.currentTarget.click()
-        }
-      }}
-      class:sidebar-dark-animation={!$sideBarClosing}
-      class:sidebar-dark-close-animation={$sideBarClosing}>
-
-    </div>
-
+  <button type="button" class="sidebar-dismiss-area h-full" aria-label={language.close}
+    class:hidden={hidden}
+    onclick={() => { $sideBarClosing = true }}
+    class:sidebar-dark-animation={!$sideBarClosing}
+    class:sidebar-dark-close-animation={$sideBarClosing}
+  ></button>
 {/if}
 
 <style>
   .editMode {
     min-width: 6rem;
   }
-  @keyframes sidebar-transition {
-    from {
-      width: 0rem;
-    }
-    to {
-      width: var(--sidebar-size);
-    }
+  .sidebar-layout-slot {
+    --sidebar-rail-size: 5rem;
+    /* themes that put margins around the two panels set --sidebar-gutter-size to their sum */
+    --sidebar-natural-size: calc(var(--sidebar-size, 24rem) + var(--sidebar-rail-size) + var(--sidebar-gutter-size, 0rem));
+    --sidebar-total-size: var(--sidebar-natural-size);
+    width: var(--sidebar-total-size);
+    min-width: var(--sidebar-total-size);
   }
-  @keyframes sidebar-transition-close {
-    from {
-      width: var(--sidebar-size);
-      right:0rem;
-    }
-    to {
-      width: 0rem;
-      right: 10rem;
-    }
-  }
-  @keyframes sidebar-transition-non-dynamic {
-    from {
-      width: 0rem;
-      min-width: 0rem;
-    }
-    to {
-      width: var(--sidebar-size);
-      min-width: var(--sidebar-size);
-    }
-  }
-  @keyframes sidebar-transition-close-non-dynamic {
-    from {
-      width: var(--sidebar-size);
-      min-width: var(--sidebar-size);
-      right:0rem;
-    }
-    to {
-      width: 0rem;
-      min-width: 0rem;
-      right:3rem;
-    }
-  }
-  @keyframes sub-sidebar-transition {
-    from {
-      width: 0rem;
-      min-width: 0rem;
-    }
-    to {
-      width: 5rem;
-      min-width: 5rem;
-    }
-  }
-  @keyframes sub-sidebar-transition-close {
-    from {
-      width: 5rem;
-      min-width: 5rem;
-      max-width: 5rem;
-      right:0rem;
 
-    }
-    to {
-      width: 0rem;
-      min-width: 0rem;
-      max-width: 0rem;
-      right: 10rem;
-    }
+  .sidebar-motion-panel {
+    width: var(--sidebar-total-size);
+    min-width: var(--sidebar-total-size);
   }
-  @keyframes sidebar-dark-animation{
-    from {
-      background-color: rgba(0,0,0,0) !important;
-    }
-    to {
-      background-color: rgba(0,0,0,0.5) !important;
-    }
+
+  .sidebar-layout-slot.sidebar-edit-mode {
+    --sidebar-rail-size: 6rem;
   }
-  @keyframes sidebar-dark-closing-animation{
+
+  .dynamic-sidebar-slot {
+    --sidebar-dismiss-size: 3rem;
+    --sidebar-total-size: min(
+      var(--sidebar-natural-size),
+      calc(100vw - var(--sidebar-dismiss-size))
+    );
+  }
+
+  @keyframes sidebar-slot-open {
     from {
-      background-color: rgba(0,0,0,0.5) !important;
+      width: 0;
+      min-width: 0;
     }
     to {
-      background-color: rgba(0,0,0,0) !important;
+      width: var(--sidebar-total-size);
+      min-width: var(--sidebar-total-size);
     }
   }
 
-  .risu-sidebar:not(.dynamic-sidebar) {
-    animation-name: sidebar-transition-non-dynamic;
-    animation-duration: var(--risu-animation-speed);
-  }
-  .risu-sidebar-close:not(.dynamic-sidebar) {
-    animation-name: sidebar-transition-close-non-dynamic;
-    animation-duration: var(--risu-animation-speed);
-    position: relative;
-  }
-  .risu-sidebar.dynamic-sidebar {
-    animation-name: sidebar-transition;
-    animation-duration: var(--risu-animation-speed);
-  }
-  .risu-sidebar-close.dynamic-sidebar {
-    animation-name: sidebar-transition-close;
-    animation-duration: var(--risu-animation-speed);
-    position: relative;
-    right: 3rem;
+  @keyframes sidebar-slot-close {
+    from {
+      width: var(--sidebar-total-size);
+      min-width: var(--sidebar-total-size);
+    }
+    to {
+      width: 0;
+      min-width: 0;
+    }
   }
 
+  @keyframes sidebar-panel-open {
+    from {
+      transform: translateX(-100%);
+    }
+    to {
+      transform: translateX(0);
+    }
+  }
 
-  .risu-sub-sidebar {
-    animation-name: sub-sidebar-transition;
-    animation-duration: var(--risu-animation-speed);
+  @keyframes sidebar-panel-close {
+    from {
+      transform: translateX(0);
+    }
+    to {
+      transform: translateX(-100%);
+    }
   }
-  .risu-sub-sidebar-close {
-    animation-name: sub-sidebar-transition-close;
-    animation-duration: var(--risu-animation-speed);
-    position: relative;
+
+  @keyframes sidebar-dim-open {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
   }
-  .sidebar-dark-animation{
-    animation-name: sidebar-dark-transition;
-    animation-duration: var(--risu-animation-speed);
-    background-color: rgba(0,0,0,0.5)
+
+  @keyframes sidebar-dim-close {
+    from {
+      opacity: 1;
+    }
+    45%,
+    to {
+      opacity: 0;
+    }
   }
-  .sidebar-dark-close-animation{
-    animation-name: sidebar-dark-closing-transition;
-    animation-duration: var(--risu-animation-speed);
-    background-color: rgba(0,0,0,0)
+
+  .risu-sidebar-slot:not(.dynamic-sidebar-slot) {
+    animation: sidebar-slot-open var(--risu-animation-speed) ease;
+  }
+
+  .risu-sidebar-slot:not(.dynamic-sidebar-slot) .sidebar-motion-panel {
+    animation: sidebar-panel-open var(--risu-animation-speed) ease;
+  }
+
+  .risu-sidebar-slot-close:not(.dynamic-sidebar-slot) {
+    animation: sidebar-slot-close var(--risu-animation-speed) ease forwards;
+  }
+
+  .risu-sidebar-slot-close:not(.dynamic-sidebar-slot) .sidebar-motion-panel {
+    animation: sidebar-panel-close var(--risu-animation-speed) ease forwards;
+  }
+
+  .dynamic-sidebar-slot {
+    position: absolute;
+    inset: 0 auto 0 0;
+    z-index: 1;
+    overflow: hidden;
+  }
+
+  .dynamic-sidebar-slot.risu-sidebar-slot {
+    animation: sidebar-panel-open var(--risu-animation-speed) ease;
+  }
+
+  .dynamic-sidebar-slot.risu-sidebar-slot-close {
+    animation: sidebar-panel-close var(--risu-animation-speed) ease forwards;
+  }
+
+  .sidebar-dismiss-area {
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    min-width: 0;
+    background-color: rgba(0, 0, 0, 0.35);
+    touch-action: manipulation;
+    will-change: opacity;
+  }
+
+  .sidebar-dark-animation {
+    animation: sidebar-dim-open var(--risu-animation-speed) ease;
+    opacity: 1;
+  }
+
+  .sidebar-dark-close-animation {
+    animation: sidebar-dim-close var(--risu-animation-speed) ease forwards;
+    opacity: 0;
+  }
+
+  @media (width < 25rem) {
+    .dynamic-sidebar-slot { --sidebar-dismiss-size: 2rem; }
+    .dynamic-sidebar-slot.sidebar-rail-collapsed {
+      --sidebar-dismiss-size: 1.5rem;
+      --sidebar-rail-size: 0rem;
+    }
   }
   .hamburger-menu {
     scrollbar-width: none;
@@ -1422,6 +1448,7 @@
     display: none;
   }
   .character-list {
+    overscroll-behavior: contain;
     scrollbar-width: none;
   }
   .character-list::-webkit-scrollbar {

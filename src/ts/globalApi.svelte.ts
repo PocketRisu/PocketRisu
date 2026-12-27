@@ -1,3 +1,5 @@
+import { interceptBody } from "./process/request/bodyInterceptors"
+import { reloadAfterConfirmation } from "./leaveGuard"
 import { changeFullscreen, checkNullish, sleep } from "./util"
 import { v4 as uuidv4, v4 } from 'uuid';
 import { tick } from "svelte";
@@ -31,7 +33,7 @@ import { language } from "src/lang";
 import { startObserveDom } from "./observer.svelte";
 import { updateGuisize } from "./gui/guisize";
 import { deepTouch } from "./gui/deepTouch.svelte";
-import { pruneHiddenCharacterIds } from "./characterOrder";
+import { pruneHiddenCharacterIds, prunePinnedCharacterIds } from "./characterOrder";
 import { updateLorebooks, deselectCharacter } from "./characters";
 import { mergeServerDbWithTrackedLocalChanges, withTrackedCharacters, hasAmbiguousCharacterIds } from "./storage/rebaseMerge";
 import { generationStates, chatGenKey, notifyDatabaseRebased, abortGeneration } from "./process/generationState";
@@ -56,6 +58,7 @@ import {
     type RequestLogCategory, type RequestLogSource, type RequestLogRoute,
 } from "./requestLog";
 import { createManifestItemsLoader, getCachedFullAssetManifest } from './storage/assetManifestCache';
+import { assetUrl } from './storage/assetUrl';
 import { resolveNamesLocally } from './storage/assetNameLocalResolver';
 import { createAssetNameResolver, createBatchedResolve, type AssetNameHit } from './storage/assetNameResolver'
 import { addLog } from './log'
@@ -273,6 +276,23 @@ function buildTimeoutSignal(signal: AbortSignal | undefined, timeoutMs: number |
     }
 }
 
+const pendingSwImages = new Map<string, Promise<string>>()
+
+async function loadSwImage(loc: string) {
+    const encoded = Buffer.from(loc, 'utf-8').toString('hex')
+    const check = await fetch("/sw/check/" + encoded)
+    if (!check.ok || !(await check.json()).able) {
+        const file = await forageStorage.getItem(loc) as unknown as Uint8Array
+        if (!file?.byteLength) return ''
+        const response = await fetch("/sw/register/" + encoded, {
+            method: "POST",
+            body: file as BodyInit,
+        })
+        if (!response.ok || !(await response.json()).done) return ''
+    }
+    return "/sw/img/" + encoded
+}
+
 /**
  * Gets the source URL of a file.
  * 
@@ -284,45 +304,16 @@ export async function getFileSrc(loc: string) {
     // The browser will cache the response using HTTP Cache-Control headers,
     // so repeated renders (sidebar, chat) cost zero network after first load.
     if ((globalThis as any).__NODE__) {
-        return `/api/asset/${Buffer.from(loc, 'utf-8').toString('hex')}`
+        return assetUrl(loc)
     }
     try {
         if (usingSw) {
-            const encoded = Buffer.from(loc, 'utf-8').toString('hex')
-            let ind = fileCache.origin.indexOf(loc)
-            if (ind === -1) {
-                ind = fileCache.origin.length
-                fileCache.origin.push(loc)
-                fileCache.res.push('loading')
-                try {
-                    const hasCache: boolean = (await (await fetch("/sw/check/" + encoded)).json()).able
-                    if (hasCache) {
-                        fileCache.res[ind] = 'done'
-                        return "/sw/img/" + encoded
-                    }
-                    else {
-                        const f: Uint8Array = await forageStorage.getItem(loc) as unknown as Uint8Array
-                        await fetch("/sw/register/" + encoded, {
-                            method: "POST",
-                            body: f as any
-                        })
-                        fileCache.res[ind] = 'done'
-                        await sleep(10)
-                    }
-                    return "/sw/img/" + encoded
-                } catch (error) {
-
-                }
+            let load = pendingSwImages.get(loc)
+            if (!load) {
+                load = loadSwImage(loc).finally(() => pendingSwImages.delete(loc))
+                pendingSwImages.set(loc, load)
             }
-            else {
-                const f = fileCache.res[ind]
-                if (f === 'loading') {
-                    while (fileCache.res[ind] === 'loading') {
-                        await sleep(10)
-                    }
-                }
-                return "/sw/img/" + encoded
-            }
+            return await load
         }
         else {
             let ind = fileCache.origin.indexOf(loc)
@@ -425,6 +416,10 @@ export let requiresFullEncoderReload = $state({
 let requestImmediateSaveImpl: ((options?: {
     forceFullWrite?: boolean
 }) => Promise<void> | void) = () => {}
+let pendingEditsImpl = () => false
+export function hasPendingEdits(): boolean {
+    return pendingEditsImpl()
+}
 let flushSavesImpl: () => Promise<boolean> = async () => false
 let trackCharacterForSaveImpl: (chaId: string) => void = () => {}
 let trackChatForSaveImpl: (chaId: string, chatId: string) => void = () => {}
@@ -579,6 +574,7 @@ export async function saveDb() {
     // selected character, so it cannot answer that).
     let editSeq = 0
     let savedEditSeq = 0
+    pendingEditsImpl = () => editSeq > savedEditSeq
     const knownChatIdsByCharacter = new Map<string, Set<string>>(
         (getDatabase()?.characters ?? [])
             .filter(character => character?.chaId)
@@ -613,7 +609,7 @@ export async function saveDb() {
             alertClear()
             return false
         }
-        location.reload()
+        reloadAfterConfirmation({ editsHandled: true })
         return true
     }
     async function resolveSessionHandoff(kind: 'tab' | 'return', reason: string | null = null) {
@@ -633,14 +629,14 @@ export async function saveDb() {
                         marked = true
                     } catch { /* ask below */ }
                     if (marked) {
-                        location.reload()
+                        reloadAfterConfirmation({ editsHandled: true })
                         return
                     }
                 }
                 // An account import refuses every claim, so none is asked for.
                 if (reason === 'ACCOUNT_IMPORT_ACTIVE') {
                     await alertNormalWait(language.risuAccountImportActive)
-                    location.reload()
+                    reloadAfterConfirmation({ editsHandled: true })
                     return
                 }
                 // Only the button counts as the user's answer. The dialog
@@ -669,7 +665,7 @@ export async function saveDb() {
                 }
                 if (choice === 1) {
                     if (reason === 'ACCOUNT_IMPORT_ACTIVE') {
-                        location.reload()
+                        reloadAfterConfirmation({ editsHandled: true })
                         return
                     }
                     if (await claimAndReload()) return
@@ -1203,7 +1199,12 @@ export async function saveDb() {
         // their own.
         const mergeLatest = () => {
             const generating = generatingCharacters(db)
-            toSave = withTrackedCharacters(toSave, [...generating.keys(), ...changeTracker.character])
+            toSave = withTrackedCharacters({
+                ...toSave,
+                botPreset: toSave.botPreset || changeTracker.botPreset,
+                modules: toSave.modules || changeTracker.modules,
+                plugins: toSave.plugins || changeTracker.plugins,
+            }, [...generating.keys(), ...changeTracker.character])
             const merged = mergeServerDbWithTrackedLocalChanges(
                 latestDb, db, toSave, safeStructuredClone, convertStubsToPlaceholders, syncedArchivedIds, syncedBaselineDb, normalizeJSON,
                 changeTracker.chat,
@@ -1560,6 +1561,11 @@ export async function saveDb() {
                 timing.patchRequestMs = lap()
                 timing.server = patchResult.serverTimings
                 saved = patchResult.success
+                if (!saved && gotChannel) {
+                    // Server returned 423 and handed off this tab while patching:
+                    // skip the full-write fallback so the handoff modal opens promptly.
+                    return 'noop'
+                }
                 if (saved) {
                     // No full encode on a patch save: estimate the full-write
                     // payload from the patcher's per-entry JSON instead.
@@ -1758,7 +1764,7 @@ export async function saveDb() {
                     }
                 } else if (result === 'noop' && hasTrackedChanges(toSave)) {
                     requeueTrackedChanges(toSave)
-                    changed = true
+                    if (!gotChannel) changed = true
                 }
             } catch (error) {
                 recordSample('error')
@@ -1769,13 +1775,16 @@ export async function saveDb() {
                 lastAttemptTimedOut = isRequestTimeout(error)
                 requeueTrackedChanges(toSave)
                 if (error instanceof SaveRejectedError) {
-                    // Deterministic rejection: the generic backoff below would
-                    // only repeat the download/replay cycle (up to 30 full
-                    // downloads before this alert used to appear). Surface it
-                    // now; the changes stay queued for the next edit.
+                    // Deterministic rejection: stop retrying immediately until
+                    // the next user edit, while keeping edits made during the
+                    // rejected attempt queued to save.
                     console.error(error)
                     alertError(error)
                     savetrys = 0
+                    changed = !gotChannel && editSeq > editSeqAtStart
+                    return
+                }
+                if (gotChannel) {
                     return
                 }
                 savetrys += 1
@@ -2208,6 +2217,11 @@ export function getUncleanables(db: Database, uptype: 'basename' | 'pure' = 'bas
     }
 
     addUncleanable(db.customBackground);
+    if (Array.isArray(db.themePresets)) {
+        for (const preset of db.themePresets) {
+            addUncleanable(preset?.customBackground);
+        }
+    }
     addUncleanable(db.userIcon);
     // Uploaded notification sounds. Preset-id values (e.g. "bell") are not
     // asset paths, so they add a harmless basename that matches no stored asset.
@@ -2437,9 +2451,11 @@ export function checkCharOrder() {
         }
     }
 
-    // Sidebar-hidden ids: drop only ids that exist nowhere any more (trashed
-    // characters keep their flag so restoring them restores the hidden state).
-    if (Array.isArray(db.nodeOnlyHiddenCharacterIds) && db.nodeOnlyHiddenCharacterIds.length > 0) {
+    // Sidebar-hidden and protected-pin ids: drop only ids that exist nowhere any
+    // more (trashed characters keep their flag so restoring them restores state).
+    const hasHidden = Array.isArray(db.nodeOnlyHiddenCharacterIds) && db.nodeOnlyHiddenCharacterIds.length > 0
+    const hasPinned = Array.isArray(db.nodeOnlyPinnedCharacterIds) && db.nodeOnlyPinnedCharacterIds.length > 0
+    if (hasHidden || hasPinned) {
         const known = new Set<string>(charIdSet)
         for (const char of db.characters) {
             if (char?.chaId) known.add(char.chaId)
@@ -2447,9 +2463,17 @@ export function checkCharOrder() {
         for (const stub of db.nodeOnlyArchivedCharacters ?? []) {
             if (stub?.chaId) known.add(stub.chaId)
         }
-        const pruned = pruneHiddenCharacterIds(db.nodeOnlyHiddenCharacterIds, known)
-        if (pruned.length !== db.nodeOnlyHiddenCharacterIds.length) {
-            db.nodeOnlyHiddenCharacterIds = pruned
+        if (hasHidden) {
+            const pruned = pruneHiddenCharacterIds(db.nodeOnlyHiddenCharacterIds!, known)
+            if (pruned.length !== db.nodeOnlyHiddenCharacterIds!.length) {
+                db.nodeOnlyHiddenCharacterIds = pruned
+            }
+        }
+        if (hasPinned) {
+            const pruned = prunePinnedCharacterIds(db.nodeOnlyPinnedCharacterIds!, known)
+            if (pruned.length !== db.nodeOnlyPinnedCharacterIds!.length) {
+                db.nodeOnlyPinnedCharacterIds = pruned
+            }
         }
     }
 }
@@ -2774,7 +2798,7 @@ export async function fetchNative(url: string, arg: FetchNativeArgs): Promise<Re
     }
     // Logging wraps the transport rather than living inside it: fetchNativeRaw
     // returns from several branches (userscript / WS proxy job / proxy2 /
-    // direct), and the response body is a stream that must be tee'd exactly
+    // direct), and the response body is a stream that must be observed exactly
     // once. The scope handles both, and assembles the streamed text so the log
     // records the real response instead of a "Streamed Fetch" placeholder.
     const scope = createRequestLogScope({
@@ -2795,10 +2819,11 @@ export async function fetchNative(url: string, arg: FetchNativeArgs): Promise<Re
         return await logged(url, {
             method: arg.method ?? 'POST',
             headers: arg.headers,
+            signal: arg.signal,
             body: arg.body as BodyInit | undefined,
         })
     } finally {
-        // Fire-and-forget: close() waits for the tee'd body to finish
+        // Fire-and-forget: close() waits for the streamed body to finish
         // assembling, which outlives this return for a streamed response.
         void scope.close()
     }
@@ -2808,7 +2833,6 @@ async function fetchNativeRaw(url: string, arg: FetchNativeArgs, hooks?: {
     onRealBody?: (body: string) => void,
     onRoute?: (route: RequestLogRoute) => void,
 }): Promise<Response> {
-    const useInterceptor = !!arg.interceptor
     if (arg.body === undefined && (arg.method === 'POST' || arg.method === 'PUT')) {
         throw new Error('Body is required for POST and PUT requests')
     }
@@ -2822,17 +2846,9 @@ async function fetchNativeRaw(url: string, arg: FetchNativeArgs, hooks?: {
         realBody = undefined
     }
     else if (typeof arg.body === 'string') {
-        let body: string = arg.body
-        if(useInterceptor) {
-            for (const interceptor of bodyIntercepterStore) {
-                try {
-                    body = await interceptor.callback(body, arg.interceptor) || body
-                }
-                catch (e) {
-                    console.error(e)
-                }
-            }
-        }
+        const body = arg.interceptor && bodyIntercepterStore.length
+            ? await interceptBody(arg.body, arg.interceptor, bodyIntercepterStore, arg.signal)
+            : arg.body
         realBody = new TextEncoder().encode(body)
     }
     else if (arg.body instanceof Uint8Array) {

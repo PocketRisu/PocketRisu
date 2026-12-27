@@ -8,9 +8,9 @@
 // 3-day reconfirm, denials are remembered as well, and dialogs are shown one
 // at a time.
 
-export type PluginPermission = 'fetchLogs' | 'db' | 'dbWrite' | 'mainDom' | 'replacer' | 'provider' | 'sendChat' | 'inlay'
+export type PluginPermission = 'fetchLogs' | 'db' | 'dbWrite' | 'mainDom' | 'replacer' | 'provider' | 'sendChat' | 'embedding' | 'inlay'
 
-export const pluginPermissions: PluginPermission[] = ['fetchLogs', 'db', 'dbWrite', 'mainDom', 'replacer', 'provider', 'sendChat', 'inlay']
+export const pluginPermissions: PluginPermission[] = ['fetchLogs', 'db', 'dbWrite', 'mainDom', 'replacer', 'provider', 'sendChat', 'embedding', 'inlay']
 
 type PluginScriptHasher = (data: Uint8Array) => Promise<string>
 
@@ -63,7 +63,10 @@ export function createPluginPermissionGate(deps: PluginPermissionGateDeps) {
             // the removed 3-day reconfirm are dropped on the next write.
             if (typeof value === 'boolean') decisions.set(key, value)
         }
-    })()
+    })().catch((err) => {
+        loaded = null
+        throw err
+    })
 
     // Writes run in order and each sends the map as it is when it runs, so the
     // last write always carries every decision.

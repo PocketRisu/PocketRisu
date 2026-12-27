@@ -302,3 +302,10 @@ describe('pumpPresetStream', () => {
         }
     })
 })
+
+test('retains finish reason when the provider sends usage after the last text delta', async () => {
+    const controller = makeController()
+    await pumpPresetStream(genOf({ textDelta: 'reply' }, { finishReason: 'length' }, { usage: { completionTokens: 2 } }),
+        controller, { intervalMs: 50, formatReasoning: passthroughReasoning })
+    expect(controller.enqueued.at(-1)).toEqual({ '0': 'reply', __finish_reason: 'length' })
+})

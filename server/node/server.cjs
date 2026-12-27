@@ -25,15 +25,16 @@ const getVips = () => {
     return _vipsPromise
 }
 const { kvGet, kvSet, kvDel, kvList,
-        kvDelPrefix, kvListWithSizes, kvSize, kvGetUpdatedAt, kvCopyValue, clearEntities, checkpointWal,
-        gcChunks, reclaimableChunkBytes, isDbBlobChunked, snapshotFootprint, db: sqliteDb } = require('./db.cjs');
+        kvDelPrefix, kvListWithSizes, kvSize, kvGetUpdatedAt, kvCopyValue, clearEntities,
+        markSaveMigrationCompleted, checkpointWal,
+        gcChunks, beginChunkGc, gcChunkBatch, reclaimableChunkBytes, isDbBlobChunked, snapshotFootprint, db: sqliteDb } = require('./db.cjs');
 const {
     addLogBatch, queryLogs, clearLogs, countLogs,
     logger, installProcessHandlers, expressErrorMiddleware,
 } = require('./logs.cjs');
 const { createRequestLogs } = require('./request-logs.cjs');
 const { applyPatch } = require('fast-json-patch');
-const { decodeRisuSave, encodeRisuSaveLegacy, calculateHash, normalizeJSON, normalizeForwardHeaders, hasRemoteBlocks, hasSplitChatBlocks } = require('./utils.cjs');
+const { decodeRisuSave, encodeRisuSaveLegacy, encodeDatabase, calculateHash, normalizeJSON, normalizeForwardHeaders, hasRemoteBlocks, hasSplitChatBlocks } = require('./utils.cjs');
 const { createPatchHashCache, decodePointerSegment } = require('./patch-hash-cache.cjs');
 const { clonePatchSnapshot } = require('./patch-selective-clone.cjs');
 const pluginStorage = require('./plugin-storage-store.cjs');
@@ -48,7 +49,17 @@ const {
     characterOwnerId,
     personaOwnerId,
 } = require('./assetManifestMigration.cjs');
-const { spawn, execSync } = require('child_process');
+const {
+    isColdStorageCharacter,
+    expandColdStorageCharacterReadOnly,
+    computeCharacterRecentActivity,
+    collectColdStorageKeys,
+    jsonUtf8Bytes,
+    estimateChatUtf8Bytes,
+    estimateCharacterCardUtf8Bytes,
+    estimateCharacterChatsUtf8Bytes,
+} = require('./characterActivity.cjs');
+const { spawn, execSync, execFileSync } = require('child_process');
 const os = require('os');
 const { Readable, Transform } = require('stream');
 
@@ -76,11 +87,94 @@ const enablePatchSync = true;
 let dbCache = {};
 let saveTimers = {};
 const SAVE_INTERVAL = 5000;
+// These original SaveKV frames belong to the same on-disk database as
+// fullChatStore. Client DB reads, hashes and patches must never include them.
+let databaseSaveKV = new Map();
 let fullChatStore = null; // Map<chaId, Map<chatId, chatObject>> — lazy-initialized
 // chaId → archivedAt of characters activated in this process whose return to
 // `characters` the client has not saved yet. Their chats live only in
 // fullChatStore until then, so initChatStore carries them over (see there).
 const pendingActivations = new Map();
+// Monotonic revision counter scoped to this server process boot epoch so
+// CharacterManager can discard stale delayed stats responses without getting
+// trapped after a server restart resets the counter.
+const serverStatsEpoch = nodeCrypto.randomUUID();
+let characterStatsRevision = 1;
+function bumpCharacterStatsRevision() {
+    characterStatsRevision += 1;
+    return characterStatsRevision;
+}
+function setCharacterStatsHeaders(res, revision = characterStatsRevision) {
+    res.setHeader('x-character-stats-epoch', serverStatsEpoch);
+    res.setHeader('x-character-stats-revision', String(revision));
+}
+function isCharacterStatsStorageKey(key) {
+    return typeof key === 'string' && (
+        // The size view counts the underlying files even if the DB references stay unchanged.
+        key.startsWith('assets/')
+        || key.startsWith('remotes/')
+        || key.startsWith('archive/')
+        || key.startsWith('archive-meta/')
+        || key.startsWith('coldstorage/')
+        || key.startsWith('cold/')
+        || key.startsWith('coldstorage_')
+    );
+}
+function patchAffectsCharacterStats(patch) {
+    if (!Array.isArray(patch) || patch.length === 0) return false;
+    const matches = (p) => typeof p === 'string' && (
+        p === ''
+        || p === '/characters'
+        || p.startsWith('/characters/')
+        || p === '/nodeOnlyArchivedCharacters'
+        || p.startsWith('/nodeOnlyArchivedCharacters/')
+    );
+    return patch.some((op) => matches(op?.path) || matches(op?.from));
+}
+// Bounded scalar-only cache of integrity-verified archive stats (non-cold rows).
+// Keyed by `${chaId}/${archivedAt}:${rawSha256}:${metaSha256}:${stubBytes}:${stubChatCount}`
+// so decoded payloads are never retained and any 1-bit corruption misses cache.
+const ARCHIVE_STATS_CACHE_MAX = 2000;
+const archiveStatsCache = new Map();
+function sha256Hex(buf) {
+    return nodeCrypto.createHash('sha256').update(buf).digest('hex');
+}
+function setArchiveStatsCache(cacheKey, entry) {
+    if (archiveStatsCache.has(cacheKey)) {
+        archiveStatsCache.delete(cacheKey);
+    } else if (archiveStatsCache.size >= ARCHIVE_STATS_CACHE_MAX) {
+        const oldestKey = archiveStatsCache.keys().next().value;
+        if (oldestKey !== undefined) archiveStatsCache.delete(oldestKey);
+    }
+    archiveStatsCache.set(cacheKey, entry);
+}
+function invalidateArchiveStatsForChar(chaId) {
+    if (!chaId) return;
+    const prefix = `${chaId}/`;
+    for (const key of archiveStatsCache.keys()) {
+        if (key.startsWith(prefix)) archiveStatsCache.delete(key);
+    }
+}
+function invalidateArchiveStatsForKey(key) {
+    if (typeof key !== 'string') return;
+    if (key.startsWith('coldstorage/') || key.startsWith('cold/') || key.startsWith('coldstorage_')) {
+        archiveStatsCache.clear();
+        return;
+    }
+    const prefix = key.startsWith('archive/')
+        ? 'archive/'
+        : (key.startsWith('archive-meta/') ? 'archive-meta/' : null);
+    if (!prefix) return;
+    const parsed = parseArchiveRowKey(key, prefix);
+    if (parsed) {
+        const rowPrefix = `${parsed.rowId}:`;
+        for (const cacheKey of archiveStatsCache.keys()) {
+            if (cacheKey.startsWith(rowPrefix)) archiveStatsCache.delete(cacheKey);
+        }
+    } else {
+        archiveStatsCache.clear();
+    }
+}
 const databasePatchHashCache = createPatchHashCache(calculateHash);
 
 // ETag for database.bin
@@ -363,16 +457,58 @@ function createBackupAndRotate({ force = false } = {}) {
     return backupKey;
 }
 
+// Applies a snapshot's blob + its plugin-storage half to the live database
+// and rebuilds the in-memory state (cache, chat store, etag). Caller holds
+// the storage queue. Returns false when the snapshot no longer exists.
+async function applySnapshotToLiveDb(key) {
+    if (kvSize(key) === null) {
+        return false;
+    }
+    // Blob and plugin rows come back together: the live plugin set is
+    // replaced by exactly the snapshot's (empty for a pre-split snapshot,
+    // whose data the decode below re-splits from the blob).
+    sqliteDb.transaction(() => {
+        kvCopyValue(key, DB_BLOB_KEY);
+        pluginStorage.restoreFrom(snapshotPluginId(key));
+        assetManifestStore.clearAll();
+    })();
+    // A preceding flush may have left one snapshot over the limits while the
+    // restored one was protected.
+    trimSnapshotsToLimits();
+    invalidateDbCache();
+    sessionLock.revokeAll();
+    // Snapshot may pre-date the remote-block migration. Clear the marker so
+    // migrateRemoteBlocksIfNeeded re-evaluates against the restored bytes.
+    kvDel(REMOTE_MIGRATION_MARKER_KEY);
+    // Pre-warm chat store from the just-restored blob so subsequent /api/read
+    // fetches and patch-sync baselines see the new data.
+    try {
+        const raw = kvGet(DB_BLOB_KEY);
+        if (raw) {
+            const dbObj = await decodeDatabaseWithPersistentChatIds(raw, {
+                createBackup: false,
+            });
+            await initChatStoreFromDisk(dbObj);
+            // Migration may have rewritten database.bin — etag must reflect
+            // the post-migration bytes the next /api/read sends.
+            const finalRaw = kvGet(DB_BLOB_KEY);
+            if (finalRaw) dbEtag = computeBufferEtag(Buffer.from(finalRaw));
+        }
+    } catch (e) {
+        logger.warn('[Snapshot restore] post-restore decode failed:', e?.message || e);
+    }
+    return true;
+}
+
 // The flush that took the persist timer, while it is still writing.
 let dbFlushInFlight = null;
 
-async function flushPendingDb() {
-    // /api/read and export flush outside the storage queue. A flush that
-    // finds the timer already taken must wait for that write: a cold load
-    // right after would otherwise read the disk from before it.
+async function flushPendingDb(source = 'flush') {
+    // A flush that finds the timer already taken must wait for that write so
+    // a cold load or export right after never reads stale bytes from disk.
     while (dbFlushInFlight) await dbFlushInFlight.catch(() => {});
     if (!saveTimers[DB_HEX_KEY]) return;
-    const flush = writePendingDb();
+    const flush = writePendingDb(source);
     dbFlushInFlight = flush;
     try {
         await flush;
@@ -381,30 +517,49 @@ async function flushPendingDb() {
     }
 }
 
-async function writePendingDb() {
+async function writePendingDb(source = 'flush') {
     clearTimeout(saveTimers[DB_HEX_KEY]);
     delete saveTimers[DB_HEX_KEY];
     const cold = !dbCache[DB_HEX_KEY];
+    let didPersist = false;
     try {
         if (dbCache[DB_HEX_KEY]) {
             await persistDbCacheWithChats(DB_HEX_KEY, 'database/database.bin');
+            didPersist = true;
         } else if (fullChatStore && fullChatStore.size > 0) {
             // No stripped cache but chat store has data — merge and persist directly
             const raw = kvGet('database/database.bin');
             if (raw) {
-                const dbObj = normalizeJSON(await decodeRisuSave(raw));
+                const saveKV = new Map();
+                const dbObj = normalizeJSON(await decodeRisuSave(raw, { saveKV }));
                 const fullDb = hydrateDatabaseForDisk(stripDatabaseForClient(dbObj, { reconcileManifests: true }));
-                kvSet('database/database.bin', Buffer.from(encodeRisuSaveLegacy(fullDb)));
-                clearPersistFailure();
+                const encoded = encodeDatabase(fullDb, saveKV);
+                try {
+                    kvSet('database/database.bin', encoded);
+                } catch (err) {
+                    if (err && typeof err === 'object') {
+                        try { err.attemptedSize = encoded.length; } catch {}
+                    }
+                    throw err;
+                }
+                didPersist = true;
             }
         }
+        // Clear only when bytes were actually written so a no-op after a
+        // guard dropped dbCache never hides the recorded failure.
+        if (didPersist) clearPersistFailure();
     } catch (error) {
+        recordPersistFailure(error, source);
         // The timer was the only record that memory is ahead of disk.
-        if (cold) retryColdPersistLater('flush');
-        else retryDatabasePersistLater('flush');
+        if (cold) retryColdPersistLater(source);
+        else retryDatabasePersistLater(source);
         throw error;
     }
-    createBackupAndRotate();
+    try {
+        createBackupAndRotate();
+    } catch (backupErr) {
+        logger.warn(`[${source}] Backup rotation failed:`, backupErr);
+    }
 }
 
 // A failed persist used to drop its timer, so nothing wrote the pending
@@ -495,8 +650,11 @@ async function loadDbCacheIfMissing({ createBackup = false } = {}) {
 function invalidateDbCache() {
     delete dbCache[DB_HEX_KEY];
     fullChatStore = null;
+    databaseSaveKV = new Map();
     pendingActivations.clear();
     unlistedChatPosts.clear();
+    archiveStatsCache.clear();
+    bumpCharacterStatsRevision();
     if (saveTimers[DB_HEX_KEY]) {
         clearTimeout(saveTimers[DB_HEX_KEY]);
         delete saveTimers[DB_HEX_KEY];
@@ -587,7 +745,8 @@ async function decodeDatabaseWithPersistentChatIds(raw, options = {}) {
         const fresh = kvGet('database/database.bin');
         if (fresh) raw = fresh;
     }
-    const dbObj = normalizeJSON(await decodeRisuSave(raw));
+    const saveKV = new Map();
+    const dbObj = normalizeJSON(await decodeRisuSave(raw, { saveKV }));
     let needsPersist = false;
 
     const hadMissingIds = assignMissingChatIds(dbObj);
@@ -663,7 +822,7 @@ async function decodeDatabaseWithPersistentChatIds(raw, options = {}) {
 
     if (needsPersist) {
         try {
-            kvSet('database/database.bin', Buffer.from(encodeRisuSaveLegacy(dbObj)));
+            kvSet('database/database.bin', encodeDatabase(dbObj, saveKV));
         } catch (e) {
             // The split already committed to kv, so the decoded (emptied) DB is
             // the correct live state even if the blob could not be rewritten
@@ -672,7 +831,7 @@ async function decodeDatabaseWithPersistentChatIds(raw, options = {}) {
             if (!pluginSplit) throw e;
             logger.error('[PluginStorage] Blob persist after split failed; serving from kv', e);
             recordPersistFailure(e, 'decode:plugin-split');
-            return dbObj;
+            return { dbObj, saveKV };
         }
         if (createBackup) {
             createBackupAndRotate();
@@ -682,7 +841,7 @@ async function decodeDatabaseWithPersistentChatIds(raw, options = {}) {
         migrationResult.coldStorageFailed = coldRestoreResult.failed;
         migrationResult.pluginStorageColdFailed = (coldPluginResult?.failed || 0) + (leakedPluginResult?.failed || 0);
     }
-    return dbObj;
+    return { dbObj, saveKV };
 }
 
 /**
@@ -826,7 +985,7 @@ function carryPendingActivations(previous, dbObj) {
  * and the persist path refuses on its own when a row is unreadable.
  * Returns the database the store was built from.
  */
-async function initChatStoreFromDisk(dbObj) {
+async function initChatStoreFromDisk({ dbObj, saveKV }) {
     let db = dbObj;
     if (findUnmergedArchivedChats(dbObj).length > 0) {
         try {
@@ -836,6 +995,7 @@ async function initChatStoreFromDisk(dbObj) {
         }
     }
     initChatStore(db);
+    databaseSaveKV = saveKV;
     return db;
 }
 
@@ -933,9 +1093,8 @@ function reassembleFullDb(strippedDb) {
 //
 // NodeOnly never wanted this split (`disableRemoteSaving` is hardcoded to
 // true), so we one-shot convert any leftover REMOTE blocks to inline raw blocks
-// the first time a server with such data boots. The reencoded database.bin is
-// stored in legacy msgpack format, which has no block structure at all — so
-// the REMOTE code path becomes unreachable for future decodes.
+// the first time a server with such data boots. The re-encoded database.bin
+// contains no REMOTE pointers, including when it retains SaveKV blocks.
 //
 // Idempotent via a KV marker. The marker lives in KV (not on disk) so a backup
 // import — which wipes most KV prefixes and INSERTs a new database.bin — naturally
@@ -981,14 +1140,16 @@ async function migrateRemoteBlocksIfNeeded() {
     const backupKey = `migration-backup/pre-remote-fix-${Date.now()}.bin`;
     kvCopyValue('database/database.bin', backupKey);
 
+    const saveKV = new Map();
     const dbObj = await decodeRisuSave(raw, {
+        saveKV,
         resolveRemote: async (name) => {
             const value = kvGet(`remotes/${name}.local.bin`);
             return value || null;
         },
     });
 
-    const reEncoded = encodeRisuSaveLegacy(dbObj, 'compression');
+    const reEncoded = encodeDatabase(dbObj, saveKV, 'compression');
 
     // Single transaction so swap + marker move together.
     // remotes/ files are intentionally NOT deleted here: pre-migration
@@ -1001,7 +1162,7 @@ async function migrateRemoteBlocksIfNeeded() {
     // (NodeOnly's disableRemoteSaving = true on writes), so leaving them
     // costs a few MB of disk for full backup recoverability.
     sqliteDb.transaction(() => {
-        kvSet('database/database.bin', Buffer.from(reEncoded));
+        kvSet('database/database.bin', reEncoded);
         markRemoteMigrationDone();
     })();
 
@@ -1026,6 +1187,7 @@ async function ensureChatStore() {
     const raw = kvGet('database/database.bin');
     if (!raw) {
         fullChatStore = new Map();
+        databaseSaveKV = new Map();
         return;
     }
     const dbObj = await decodeDatabaseWithPersistentChatIds(raw, {
@@ -1189,7 +1351,7 @@ async function persistDbCacheWithChats(filePath, decodedKey) {
         }
     }
 
-    const data = Buffer.from(encodeRisuSaveLegacy(fullDb));
+    const data = encodeDatabase(fullDb, decodedKey === DB_BLOB_KEY ? databaseSaveKV : null);
     try {
         kvSet(decodedKey, data);
     } catch (err) {
@@ -1216,20 +1378,7 @@ function scheduleDatabasePersist(source = 'database', delay = SAVE_INTERVAL) {
     const timer = setTimeout(() => {
         queueStorageOperation(async () => {
             if (saveTimers[DB_HEX_KEY] !== timer) return;
-            let failed = false;
-            try {
-                await persistDbCacheWithChats(DB_HEX_KEY, 'database/database.bin');
-                clearPersistFailure();
-                try { createBackupAndRotate(); }
-                catch (backupError) { logger.warn(`[${source}] Backup rotation failed:`, backupError); }
-            } catch (error) {
-                logger.error(`[${source}] Error saving database.bin:`, error);
-                recordPersistFailure(error, source);
-                failed = true;
-            } finally {
-                if (saveTimers[DB_HEX_KEY] === timer) delete saveTimers[DB_HEX_KEY];
-            }
-            if (failed) retryDatabasePersistLater(source);
+            await flushPendingDb(source);
         }).catch((error) => logger.error(`[${source}] Storage queue failed:`, error));
     }, delay);
     saveTimers[DB_HEX_KEY] = timer;
@@ -1550,8 +1699,32 @@ if (existsSync(instanceIdPath)) {
 const authCodePath = path.join(process.cwd(), 'save', '__authcode')
 const inlayDir = path.join(savePath, 'inlays')
 const inlayMigrationMarker = path.join(inlayDir, '.migrated_to_fs')
+const { createInlayRestore } = require('./backup-inlay-restore.cjs');
+const inlayRestore = createInlayRestore({ db: sqliteDb, inlayDir, logger });
+// A second filesystem error may have prevented rollback. Don't serve or
+// modify a mixed save while the recovery copy is waiting for a restart.
+app.use('/api', (req, res, next) => {
+    if (inlayRestore.isBlocked()) {
+        return res.status(503).json({ error: 'Inlay recovery is incomplete. Preserve the save folder and restart the server.' });
+    }
+    next();
+});
 const hexRegex = /^[0-9a-fA-F]+$/;
-const BACKUP_IMPORT_MAX_BYTES = Number(process.env.RISU_BACKUP_IMPORT_MAX_BYTES ?? '0');
+const DEFAULT_BACKUP_IMPORT_MAX_BYTES = 512 * 1024 * 1024; // 512 MiB
+const configuredBackupImportMaxBytes = Number(process.env.RISU_BACKUP_IMPORT_MAX_BYTES);
+const BACKUP_IMPORT_MAX_BYTES = Number.isSafeInteger(configuredBackupImportMaxBytes) && configuredBackupImportMaxBytes > 0
+    ? configuredBackupImportMaxBytes
+    : DEFAULT_BACKUP_IMPORT_MAX_BYTES;
+// The streamed .bin policy is deliberately separate from the ZIP expansion
+// limit above: /api/backup/import streams a .bin straight into SQLite and
+// never expands it in memory, so existing large .bin backups must stay
+// restorable even when the ZIP cap is lower. RISU_BACKUP_STREAM_MAX_BYTES
+// overrides the finite default.
+const DEFAULT_BACKUP_STREAM_MAX_BYTES = 4 * 1024 * 1024 * 1024; // 4 GiB
+const configuredBackupStreamMaxBytes = Number(process.env.RISU_BACKUP_STREAM_MAX_BYTES);
+const BACKUP_STREAM_MAX_BYTES = Number.isSafeInteger(configuredBackupStreamMaxBytes) && configuredBackupStreamMaxBytes > 0
+    ? configuredBackupStreamMaxBytes
+    : DEFAULT_BACKUP_STREAM_MAX_BYTES;
 const BACKUP_ENTRY_NAME_MAX_BYTES = 1024;
 // Backup uploads are cut off once the client has sent nothing for this long
 // (upload-stall.cjs).
@@ -1570,6 +1743,42 @@ const BACKUP_NDJSON_HEARTBEAT_MS = Math.max(
 );
 
 let importInProgress = false;
+let backupCommitPending = false;
+// These operations read both SQLite and inlay files across awaits. Holding
+// the storage queue for an entire download would also block ordinary saves.
+let backupSourceUsers = 0;
+let inlayCompressUsers = 0;
+
+function reserveBackupSource(res, { yieldToImport = false } = {}) {
+    if (importInProgress) {
+        res.status(409).json({ error: 'A restore is in progress. Try again after it finishes.' });
+        return false;
+    }
+    backupSourceUsers++;
+    if (yieldToImport) inlayCompressUsers++;
+    return true;
+}
+
+function backupImportConflict({ allowYieldingCompress = false } = {}) {
+    if (importInProgress) return { error: 'Another import is already in progress' };
+    const blockingUsers = allowYieldingCompress
+        ? backupSourceUsers - inlayCompressUsers
+        : backupSourceUsers;
+    if (blockingUsers > 0) return { error: 'Wait for the current backup or inlay operation to finish before restoring.' };
+    const backupInlayDir = path.join(savePath, 'inlays_import_backup');
+    if (existsSync(backupInlayDir)) {
+        return {
+            error: `Previous inlay backup exists at ${backupInlayDir}; recover or remove it before retrying import`,
+            code: 'INLAY_BACKUP_PENDING',
+        };
+    }
+    try {
+        inlayRestore.checkReady();
+    } catch (error) {
+        return { error: error.message };
+    }
+    return null;
+}
 
 // ── Cloudflare Quick Tunnel ─────────────────────────────────────────────────
 const TUNNEL_DISABLED = process.env.RISU_TUNNEL_DISABLED === 'true';
@@ -1633,21 +1842,13 @@ async function downloadCloudflared() {
 
     if (asset.type === 'tgz') {
         const tmpPath = path.join(binDir, '_cloudflared.tgz');
-        await new Promise((resolve, reject) => {
-            const ws = require('fs').createWriteStream(tmpPath);
-            res.pipe(ws);
-            ws.on('finish', () => { ws.close(); resolve(); });
-            ws.on('error', reject);
-        });
-        execSync(`tar -xzf "${tmpPath}" -C "${binDir}"`, { stdio: 'pipe' });
+        const ws = require('fs').createWriteStream(tmpPath);
+        await pipeline(res, ws);
+        execFileSync('tar', ['-xzf', tmpPath, '-C', binDir], { stdio: 'pipe' });
         require('fs').unlinkSync(tmpPath);
     } else {
-        await new Promise((resolve, reject) => {
-            const ws = require('fs').createWriteStream(dest);
-            res.pipe(ws);
-            ws.on('finish', () => { ws.close(); resolve(); });
-            ws.on('error', reject);
-        });
+        const ws = require('fs').createWriteStream(dest);
+        await pipeline(res, ws);
     }
 
     if (process.platform !== 'win32') require('fs').chmodSync(dest, 0o755);
@@ -1829,7 +2030,8 @@ async function resolveInlayFilePath(id) {
         const match = entries.find((entry) => (
             entry.isFile() &&
             entry.name.startsWith(`${id}.`) &&
-            entry.name !== `${id}.meta.json`
+            entry.name !== `${id}.meta.json` &&
+            !entry.name.endsWith('.tmp')
         ));
         return match ? path.join(inlayDir, match.name) : null;
     } catch {
@@ -1852,7 +2054,8 @@ function resolveInlayFilePathSync(id) {
         const match = entries.find((entry) => (
             entry.isFile() &&
             entry.name.startsWith(`${id}.`) &&
-            entry.name !== `${id}.meta.json`
+            entry.name !== `${id}.meta.json` &&
+            !entry.name.endsWith('.tmp')
         ));
         return match ? path.join(inlayDir, match.name) : null;
     } catch {
@@ -1875,6 +2078,11 @@ async function readInlayFile(id) {
     };
 }
 
+let inlayTmpSeq = 0;
+function makeInlayTmpPath(targetPath) {
+    return `${targetPath}.${process.pid}.${Date.now()}.${++inlayTmpSeq}.tmp`;
+}
+
 async function writeInlaySidecar(id, info) {
     await ensureInlayDir();
     const sidecar = {
@@ -1884,7 +2092,15 @@ async function writeInlaySidecar(id, info) {
         height: typeof info?.height === 'number' ? info.height : undefined,
         width: typeof info?.width === 'number' ? info.width : undefined,
     };
-    await fs.writeFile(getInlaySidecarPath(id), JSON.stringify(sidecar));
+    const sidecarPath = getInlaySidecarPath(id);
+    const tmpPath = makeInlayTmpPath(sidecarPath);
+    try {
+        await fs.writeFile(tmpPath, JSON.stringify(sidecar));
+        await fs.rename(tmpPath, sidecarPath);
+    } catch (err) {
+        await fs.rm(tmpPath, { force: true }).catch(() => {});
+        throw err;
+    }
 }
 
 function writeInlaySidecarSync(id, info) {
@@ -1896,29 +2112,66 @@ function writeInlaySidecarSync(id, info) {
         height: typeof info?.height === 'number' ? info.height : undefined,
         width: typeof info?.width === 'number' ? info.width : undefined,
     };
-    writeFileSync(getInlaySidecarPath(id), JSON.stringify(sidecar));
+    const sidecarPath = getInlaySidecarPath(id);
+    const tmpPath = makeInlayTmpPath(sidecarPath);
+    try {
+        writeFileSync(tmpPath, JSON.stringify(sidecar));
+        require('fs').renameSync(tmpPath, sidecarPath);
+    } catch (err) {
+        try { unlinkSync(tmpPath); } catch {}
+        throw err;
+    }
 }
 
 async function writeInlayFile(id, ext, buffer, info = null) {
     await ensureInlayDir();
-    await deleteInlayRawFile(id);
+    const oldPath = await resolveInlayFilePath(id);
+    const oldStat = oldPath ? await fs.stat(oldPath).catch(() => null) : null;
     const normalizedExt = normalizeInlayExt(ext);
-    await fs.writeFile(getInlayFilePath(id, normalizedExt), Buffer.from(buffer));
+    const dest = getInlayFilePath(id, normalizedExt);
+    const tmpPath = makeInlayTmpPath(dest);
+    try {
+        await fs.writeFile(tmpPath, Buffer.from(buffer));
+        await fs.rename(tmpPath, dest);
+    } catch (err) {
+        await fs.rm(tmpPath, { force: true }).catch(() => {});
+        throw err;
+    }
     await writeInlaySidecar(id, {
         ...(info || {}),
         ext: normalizedExt,
     });
+    if (oldStat) await fs.unlink(getInlayThumbPath(id, inlaySourceVersion(oldStat))).catch(() => {});
+    if (oldPath && oldPath !== dest) await fs.unlink(oldPath).catch(() => {});
 }
 
 function writeInlayFileSync(id, ext, buffer, info = null) {
     ensureInlayDirSync();
-    deleteInlayRawFileSync(id);
+    const oldPath = resolveInlayFilePathSync(id);
+    let oldStat = null;
+    if (oldPath) {
+        try { oldStat = statSync(oldPath); } catch {}
+    }
     const normalizedExt = normalizeInlayExt(ext);
-    writeFileSync(getInlayFilePath(id, normalizedExt), Buffer.from(buffer));
+    const dest = getInlayFilePath(id, normalizedExt);
+    const tmpPath = makeInlayTmpPath(dest);
+    try {
+        writeFileSync(tmpPath, Buffer.from(buffer));
+        require('fs').renameSync(tmpPath, dest);
+    } catch (err) {
+        try { unlinkSync(tmpPath); } catch {}
+        throw err;
+    }
     writeInlaySidecarSync(id, {
         ...(info || {}),
         ext: normalizedExt,
     });
+    if (oldStat) {
+        try { unlinkSync(getInlayThumbPath(id, inlaySourceVersion(oldStat))); } catch {}
+    }
+    if (oldPath && oldPath !== dest) {
+        try { unlinkSync(oldPath); } catch {}
+    }
 }
 
 async function deleteInlayRawFile(id) {
@@ -1965,7 +2218,8 @@ async function listInlayFiles() {
         .filter((entry) => (
             entry.isFile() &&
             entry.name !== '.migrated_to_fs' &&
-            !entry.name.endsWith('.meta.json')
+            !entry.name.endsWith('.meta.json') &&
+            !entry.name.endsWith('.tmp')
         ))
         .map((entry) => {
             const ext = normalizeInlayExt(path.extname(entry.name).slice(1));
@@ -1975,8 +2229,7 @@ async function listInlayFiles() {
         .filter((entry) => isSafeInlayId(entry.id));
 }
 
-async function readInlayLegacyInfo(id) {
-    const value = kvGet(`inlay_info/${id}`);
+function parseInlayLegacyInfo(id, value) {
     if (!value) return null;
     try {
         const parsed = JSON.parse(value.toString('utf-8'));
@@ -1990,6 +2243,10 @@ async function readInlayLegacyInfo(id) {
     } catch {
         return null;
     }
+}
+
+async function readInlayLegacyInfo(id) {
+    return parseInlayLegacyInfo(id, kvGet(`inlay_info/${id}`));
 }
 
 async function readInlayInfoPayload(id) {
@@ -2020,6 +2277,94 @@ async function readInlayAssetPayload(id) {
     }));
 }
 
+// Parses one `inlay/<id>` kv value into its file record. Shared by the boot
+// migration and the save-folder import staging so both write identical bytes.
+function parseInlayKvRecord(value) {
+    const parsed = JSON.parse(value.toString('utf-8'));
+    const type = typeof parsed?.type === 'string' ? parsed.type : 'image';
+    const ext = normalizeInlayExt(parsed?.ext);
+    const buffer = type === 'signature'
+        ? Buffer.from(typeof parsed?.data === 'string' ? parsed.data : '', 'utf-8')
+        : decodeDataUri(parsed?.data).buffer;
+    return { type, ext, buffer, parsed };
+}
+
+// Writes incoming inlays directly from the import source into `stagingDir`
+// (file + sidecar) WITHOUT touching SQLite or the live inlay directory, then
+// validates every staged file. Returns the Set of staged inlay IDs so the
+// subsequent SQLite commit transaction drops only the rows that were staged.
+async function stageInlaysForImport(stagingDir, inlaySource = []) {
+    const resolvedStaging = path.resolve(stagingDir) + path.sep;
+    const staged = [];
+    const stagedIds = new Set();
+    for (const entry of inlaySource) {
+        const id = entry.id;
+        if (!isSafeInlayId(id)) continue;
+        const value = entry.getValue();
+        if (!value) continue;
+        const { type, ext, buffer, parsed } = parseInlayKvRecord(value);
+        const legacyValue = entry.getLegacyInfo ? entry.getLegacyInfo() : null;
+        const legacy = parseInlayLegacyInfo(id, legacyValue);
+        const info = legacy || {
+            ext,
+            name: typeof parsed?.name === 'string' ? parsed.name : id,
+            type,
+            height: parsed?.height,
+            width: parsed?.width,
+        };
+        const filePath = path.join(stagingDir, `${id}.${ext}`);
+        if (!path.resolve(filePath).startsWith(resolvedStaging)) {
+            throw new Error(`Path escapes inlay staging directory: ${filePath}`);
+        }
+        await fs.writeFile(filePath, buffer);
+        await fs.writeFile(path.join(stagingDir, `${id}.meta.json`), JSON.stringify({
+            ext: info.ext,
+            name: info.name,
+            type: info.type,
+            height: info.height,
+            width: info.width,
+        }));
+        staged.push({ filePath, bytes: buffer.length });
+        stagedIds.add(id);
+    }
+    // Validate before the swap: every staged file exists with its exact bytes.
+    for (const entry of staged) {
+        const stat = await fs.stat(entry.filePath);
+        if (!stat.isFile() || stat.size !== entry.bytes) {
+            throw new Error(`Staged inlay failed validation: ${entry.filePath}`);
+        }
+    }
+    return stagedIds;
+}
+
+function isStagedInlayKey(key, stagedIds) {
+    if (!stagedIds || stagedIds.size === 0) return false;
+    if (key.startsWith('inlay/')) return stagedIds.has(key.slice('inlay/'.length));
+    if (key.startsWith('inlay_thumb/')) return stagedIds.has(key.slice('inlay_thumb/'.length));
+    if (key.startsWith('inlay_info/')) return stagedIds.has(key.slice('inlay_info/'.length));
+    return false;
+}
+
+function readFileIfPresent(fullPath) {
+    try {
+        const stat = require('fs').statSync(fullPath);
+        if (!stat.isFile()) return null;
+        return readFileSync(fullPath);
+    } catch {
+        return null;
+    }
+}
+
+function assertNoPendingInlayBackup(backupInlayDir) {
+    if (existsSync(backupInlayDir)) {
+        throw backupImportError(
+            `Previous inlay backup exists at ${backupInlayDir}; recover or remove it before retrying import`,
+            'INLAY_BACKUP_PENDING',
+            409
+        );
+    }
+}
+
 async function migrateInlaysToFilesystem() {
     await ensureInlayDir();
     if (existsSync(inlayMigrationMarker)) return;
@@ -2038,15 +2383,7 @@ async function migrateInlaysToFilesystem() {
         const value = kvGet(key);
         if (!value) continue;
         try {
-            const parsed = JSON.parse(value.toString('utf-8'));
-            const type = typeof parsed?.type === 'string' ? parsed.type : 'image';
-            const ext = normalizeInlayExt(parsed?.ext);
-            let buffer;
-            if (type === 'signature') {
-                buffer = Buffer.from(typeof parsed?.data === 'string' ? parsed.data : '', 'utf-8');
-            } else {
-                buffer = decodeDataUri(parsed?.data).buffer;
-            }
+            const { type, ext, buffer, parsed } = parseInlayKvRecord(value);
             const info = (await readInlayLegacyInfo(id)) || {
                 ext,
                 name: typeof parsed?.name === 'string' ? parsed.name : id,
@@ -2180,6 +2517,9 @@ const { createSessionLock } = require('./session-lock.cjs');
 // The holder is stored so a restart keeps it (session-lock.cjs). A config/
 // key: backups neither export nor replace it.
 const SESSION_LOCK_KEY = 'config/session-lock';
+// The same asset id can refer to different bytes after a full restore.
+// Rotate with the DB commit, never just because a page or server restarted.
+const BACKUP_ASSET_VERSION_KEY = 'config/backup-asset-version';
 function readStoredSessionHolder() {
     try {
         const raw = kvGet(SESSION_LOCK_KEY);
@@ -2219,6 +2559,12 @@ async function whenSessionWritesIdle(onIdle) {
 }
 
 function checkActiveSession(req, res, { allowDuringAccountImport = false, changesData = true, replacesData = false } = {}) {
+    // A write admitted behind a queued restore would run after revokeAll(),
+    // with the old page's permission. Only close that gap at the final swap.
+    if (changesData && backupCommitPending) {
+        res.status(503).json({ error: 'Finishing a backup restore. Retry shortly.' });
+        return false;
+    }
     // A started RisuAI account import will replace all data: nothing may
     // write until it ends. Its own routes work from any open import screen.
     if (risuAccountImport.isBlocking()) {
@@ -2237,9 +2583,7 @@ function checkActiveSession(req, res, { allowDuringAccountImport = false, change
     }
     if (result.ok) {
         // Under way until the route answers, which it does once its write is
-        // applied (session-lock.cjs writeStarted). That answer comes with
-        // 'prefinish' even when the client has gone; 'close' fires as soon as
-        // the connection drops, while the route goes on writing. Routes that
+        // applied (session-lock.cjs writeStarted). Routes that
         // leave the data as it was (a backup copy, compacting the database)
         // can run for minutes and a page booting meanwhile reads the same
         // data, so they are not counted.
@@ -2256,7 +2600,14 @@ function checkActiveSession(req, res, { allowDuringAccountImport = false, change
             else sessionLock.writeEnded()
             state = 'ended'
         }
-        res.once('prefinish', end)
+        // Count until the route ends its response. A disconnected socket
+        // can emit 'close' before the write lands, but compression waiting
+        // for drain on that same socket may never emit 'prefinish'.
+        const endResponse = res.end
+        res.end = function (...args) {
+            try { return endResponse.apply(this, args) }
+            finally { end() }
+        }
         // A route that fails after its answer started never answers in full;
         // the error middleware ends it then.
         res.locals.endSessionWrite = end
@@ -2549,6 +2900,7 @@ function requestLocalTargetStream(targetUrl, arg) {
         }
 
         let settled = false;
+        let upstreamRes = null;
         let cleanupAbort = () => {};
         const finishReject = (error) => {
             if (settled) return;
@@ -2566,7 +2918,12 @@ function requestLocalTargetStream(targetUrl, arg) {
                 return;
             }
             settled = true;
-            cleanupAbort();
+            upstreamRes = res;
+            // Keep the abort listener active through the response body lifetime
+            // so cancelling a stream job stops reading from upstream.
+            res.once('end', cleanupAbort);
+            res.once('close', cleanupAbort);
+            res.once('error', cleanupAbort);
             resolve({
                 status: res.statusCode || 502,
                 headers: normalizeProxyResponseHeaders(res.headers),
@@ -2586,6 +2943,7 @@ function requestLocalTargetStream(targetUrl, arg) {
             const onAbort = () => {
                 const abortError = new Error('Proxy stream job aborted');
                 abortError.name = 'AbortError';
+                if (upstreamRes && !upstreamRes.destroyed) upstreamRes.destroy(abortError);
                 req.destroy(abortError);
             };
             if (arg.signal.aborted) {
@@ -3000,6 +3358,9 @@ function parseBackupChunk(buffer, onEntry) {
     let offset = 0;
     while (offset + 4 <= buffer.length) {
         const nameLength = buffer.readUInt32LE(offset);
+        if (nameLength === 0 || nameLength > BACKUP_ENTRY_NAME_MAX_BYTES) {
+            throw backupImportError(`Invalid backup entry name length: ${nameLength}`, 'BACKUP_CORRUPT');
+        }
         if (offset + 4 + nameLength > buffer.length) {
             break;
         }
@@ -3023,9 +3384,13 @@ function parseBackupChunk(buffer, onEntry) {
 
 // ─── Backup import guards ───────────────────────────────────────────────────
 
-function backupImportError(message, code) {
+function backupImportError(message, code, status) {
     const error = new Error(message);
     error.code = code;
+    if (typeof status === 'number') {
+        error.status = status;
+        error.statusCode = status;
+    }
     return error;
 }
 
@@ -3057,17 +3422,29 @@ async function assertBackupDatabaseDecodable(raw) {
 }
 
 // ─── Shared backup import logic ─────────────────────────────────────────────
-// Accepts any async iterable of Buffer chunks (HTTP request body, file stream, etc.)
-async function importBackupFromSource(dataSource, options) {
+const BACKUP_STAGING_TABLE = 'backup_import_kv_staging';
+function dropBackupStagingTable() {
     try {
-        return await importBackupFromSourceUnguarded(dataSource, options);
-    } finally {
-        // However the import ended, the pre-import snapshot rotates normally again.
-        preImportSnapshotKey = null;
+        sqliteDb.exec(`DROP TABLE IF EXISTS ${BACKUP_STAGING_TABLE}`);
+    } catch (cleanupError) {
+        logger.warn('[Backup Import] Could not drop staging table:', cleanupError);
     }
 }
 
-async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, totalBytes = 0, onProgress = null } = {}) {
+// Accepts any async iterable of Buffer chunks (HTTP request body, file stream, etc.)
+async function importBackupFromSource(dataSource, options) {
+    assertNoPendingInlayBackup(path.join(savePath, 'inlays_import_backup'));
+    const restore = await inlayRestore.begin();
+    try {
+        return await importBackupFromSourceUnguarded(dataSource, restore, options);
+    } finally {
+        // However the import ended, the pre-import snapshot rotates normally again.
+        preImportSnapshotKey = null;
+        await restore.cleanup();
+    }
+}
+
+async function importBackupFromSourceUnguarded(dataSource, restore, { maxBytes = 0, totalBytes = 0, onProgress = null } = {}) {
     const BATCH_SIZE = 5000;
     // Defer Buffer.concat until enough bytes for the next entry are buffered.
     // Concatenating on every chunk arrival is O(n²) when a single entry (e.g.
@@ -3097,19 +3474,15 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
     // a rejection later in the stream (duplicate entry, the encryption marker
     // upstream writes after every asset, a truncated upload, an undecodable
     // database) and left the old database without its images and cold items.
-    // Rows the import creates are removed again when it fails (createdKeys).
-    // Incoming rows overwrite same-named old rows on the way in and stay;
-    // asset names are content hashes and cold ids are UUIDs, so those carry
-    // the same data.
+    // Incoming KV rows are staged in a separate SQLite table once a batch
+    // flushes and are copied into `kv` only in the final transaction after
+    // database.risudat is received and validated. A failed or interrupted
+    // import therefore leaves both the old database and every existing row
+    // (including overwritten assets and cold items) untouched.
     const REPLACED_PREFIXES = ['assets/', 'inlay/', 'inlay_thumb/', 'inlay_meta/', 'inlay_info/', 'coldstorage/', 'drafts/', 'remotes/'];
     const importedKeys = new Set();
-    const createdKeys = new Set();
 
-    const stagingDir = path.join(savePath, 'inlays_import_staging');
-    const backupInlayDir = path.join(savePath, 'inlays_import_backup');
-    await fs.rm(stagingDir, { recursive: true, force: true });
-    await fs.rm(backupInlayDir, { recursive: true, force: true });
-    await fs.mkdir(stagingDir, { recursive: true });
+    const stagingDir = restore.staging;
 
     // Entry ids become file names here. Ids are validated before use, and
     // this check keeps a crafted name from writing outside the staging dir
@@ -3150,15 +3523,65 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
         writeFileSync(stagingSidecarPath(id), JSON.stringify(sidecar));
     }
 
-    await flushPendingDb();
+    await queueStorageOperation(async () => {
+        await flushPendingDb();
+    });
     // Always snapshot the live database right before it is replaced. The
     // default cooldown could skip this when an autosave snapshot landed
     // within the last few minutes, leaving no pre-import copy to restore.
     preImportSnapshotKey = createBackupAndRotate({ force: true }) ?? null;
 
-    sqliteDb.pragma('synchronous = OFF');
+    // Never hold an open SQLite BEGIN across `for await` or drop synchronous
+    // mode, and never write unvalidated entries into the live `kv` table.
+    // Small imports stay in `pendingKvBatch` (<= 16 MiB) and write straight
+    // to `kv` in the final transaction; larger imports spill batches into a
+    // dedicated staging table so memory stays bounded while live `kv` remains
+    // untouched until database.risudat is received and validated.
+    const BATCH_BYTES_LIMIT = 16 * 1024 * 1024;
+    let stagingTableUsed = false;
+    let insertStagingStmt = null;
+    const ensureStagingTable = () => {
+        if (stagingTableUsed) return;
+        sqliteDb.exec(`
+            DROP TABLE IF EXISTS ${BACKUP_STAGING_TABLE};
+            CREATE TABLE ${BACKUP_STAGING_TABLE} (
+                key        TEXT    PRIMARY KEY,
+                value      BLOB    NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+        `);
+        insertStagingStmt = sqliteDb.prepare(
+            `INSERT OR REPLACE INTO ${BACKUP_STAGING_TABLE} (key, value, updated_at) VALUES (?, ?, ?)`
+        );
+        stagingTableUsed = true;
+    };
 
-    sqliteDb.exec('BEGIN');
+    let pendingKvBatch = [];
+    let pendingKvBatchBytes = 0;
+    const applyPendingKvBatch = () => {
+        if (pendingKvBatch.length === 0) return;
+        const batch = pendingKvBatch;
+        pendingKvBatch = [];
+        pendingKvBatchBytes = 0;
+        for (const item of batch) {
+            kvSet(item.key, item.value);
+            importedKeys.add(item.key);
+        }
+    };
+    const flushKvBatch = () => {
+        if (pendingKvBatch.length === 0) return;
+        const batch = pendingKvBatch;
+        pendingKvBatch = [];
+        pendingKvBatchBytes = 0;
+        sqliteDb.transaction(() => {
+            ensureStagingTable();
+            const now = Date.now();
+            for (const item of batch) {
+                insertStagingStmt.run(item.key, item.value, now);
+                importedKeys.add(item.key);
+            }
+        })();
+    };
 
     try {
         for await (const chunk of dataSource) {
@@ -3275,17 +3698,16 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
                                 parseColdStorageJsonBuffer(data, name, { allowPlainJson: true }).coldData
                             )
                             : data;
-                        if (kvGetUpdatedAt(storageKey) === null) createdKeys.add(storageKey);
-                        kvSet(storageKey, storageValue);
-                        importedKeys.add(storageKey);
+                        // Copy out of the chunk slice so the upload buffer can be GC'd.
+                        pendingKvBatch.push({ key: storageKey, value: Buffer.from(storageValue) });
+                        pendingKvBatchBytes += storageValue.length;
                         assetsRestored += 1;
                     }
                 }
 
                 batchCount++;
-                if (batchCount >= BATCH_SIZE) {
-                    sqliteDb.exec('COMMIT');
-                    sqliteDb.exec('BEGIN');
+                if (batchCount >= BATCH_SIZE || pendingKvBatchBytes >= BATCH_BYTES_LIMIT) {
+                    flushKvBatch();
                     batchCount = 0;
                 }
             });
@@ -3299,6 +3721,9 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
                     nextEntryThreshold = 8;
                 } else {
                     const nameLen = remaining.readUInt32LE(0);
+                    if (nameLen === 0 || nameLen > BACKUP_ENTRY_NAME_MAX_BYTES) {
+                        throw backupImportError(`Invalid backup entry name length: ${nameLen}`, 'BACKUP_CORRUPT');
+                    }
                     const headerEnd = 4 + nameLen + 4;
                     if (remaining.length < headerEnd) {
                         nextEntryThreshold = headerEnd;
@@ -3325,81 +3750,52 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
         // left /api/read failing with 500 on every boot — infinite loading
         // with no way back from the UI.
         await assertBackupDatabaseDecodable(pendingDatabase);
-        kvSet('database/database.bin', pendingDatabase);
         for (const [id, info] of legacyInlayInfoMap.entries()) {
             if (importedInlayIds.has(id) && !importedSidecarIds.has(id)) {
                 writeStagingSidecarSync(id, info);
             }
         }
-        // Backup = full replace, same as assets/. The .bin carries plugin
-        // storage inside database.risudat (export reassembles it there, never
-        // as kv entries), so decodeDatabaseWithPersistentChatIds below
-        // re-splits it. Cleared only in the FINAL transaction, after the
-        // stream validated: entries are committed in BATCH_SIZE batches, so a
-        // delete in the first batch would survive a later truncation failure
-        // and leave the old database.bin with its plugin rows gone. Dropping
-        // the marker with the prefix makes the re-split a first migration
-        // (DB-wins), which is what a full replace means.
-        kvDelPrefix(pluginStorage.PREFIX);
-        // See REPLACED_PREFIXES. archive/ and archive-meta/ rows are
-        // deliberately NOT wiped: the imported database is inlined and
-        // references none of them, and the pre-import snapshot may still.
-        // They become orphan rows for the dashboard purge. Composer drafts are
-        // session/device-local and not carried in the backup, so stale ones
-        // go and an old snapshot's chats don't resurrect later drafts. Stale
-        // remote payloads go for the same reason as in clearExistingData
-        // (save-folder import): .bin backups never carry REMOTE blocks today,
-        // but keeping the two import paths consistent avoids a contamination
-        // regression if that ever changes.
-        for (const prefix of REPLACED_PREFIXES) {
-            for (const key of kvList(prefix)) {
-                if (!importedKeys.has(key)) kvDel(key);
-            }
-        }
-        // Allow remote-block migration to re-evaluate against the new
-        // database.bin — a fresh import is a clear "data changed" signal.
-        kvDel(REMOTE_MIGRATION_MARKER_KEY);
-        clearEntities();
-        sqliteDb.exec('COMMIT');
-    } catch (error) {
-        try { sqliteDb.exec('ROLLBACK'); } catch (_) {}
-        // Earlier batches are committed already: take back the rows they added.
-        if (createdKeys.size > 0) {
-            try {
-                sqliteDb.transaction(() => {
-                    for (const key of createdKeys) kvDel(key);
-                })();
-            } catch (cleanupError) {
-                logger.error(`[Backup Import] Could not remove ${createdKeys.size} row(s) of the failed import:`, cleanupError);
-            }
-        }
-        await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
-        await fs.rm(backupInlayDir, { recursive: true, force: true }).catch(() => {});
-        throw error;
+        const stamp = await restore.prepare();
+        backupCommitPending = true;
+        await queueStorageOperation(() => {
+            assertNoPendingInlayBackup(path.join(savePath, 'inlays_import_backup'));
+            restore.commit(stamp, () => {
+                // Apply earlier staged batches first so later entries in the
+                // tail batch win on duplicate normalized storage keys.
+                if (stagingTableUsed) {
+                    sqliteDb.exec(
+                        `INSERT OR REPLACE INTO kv (key, value, updated_at) SELECT key, value, updated_at FROM ${BACKUP_STAGING_TABLE}`
+                    );
+                }
+                applyPendingKvBatch();
+                kvSet('database/database.bin', pendingDatabase);
+                kvSet(BACKUP_ASSET_VERSION_KEY, nodeCrypto.randomBytes(16));
+                markSaveMigrationCompleted(stamp);
+                // Backup = full replace, same as assets/. The .bin carries plugin
+                // storage inside database.risudat (export reassembles it there, never
+                // as kv entries), so decodeDatabaseWithPersistentChatIds below
+                // re-splits it. Cleared only in the FINAL transaction, after the
+                // stream validated, so a failed or truncated import leaves the old
+                // database and all of its existing rows untouched. Dropping the
+                // marker with the prefix makes the re-split a first migration
+                // (DB-wins), which is what a full replace means.
+                kvDelPrefix(pluginStorage.PREFIX);
+                for (const prefix of REPLACED_PREFIXES) {
+                    for (const key of kvList(prefix)) {
+                        if (!importedKeys.has(key)) kvDel(key);
+                    }
+                }
+                kvDel(REMOTE_MIGRATION_MARKER_KEY);
+                assetManifestStore.clearAll();
+                clearEntities();
+            });
+            // The new database is committed: drop what describes the old one now.
+            invalidateDbCache();
+            sessionLock.revokeAll();
+        });
     } finally {
-        sqliteDb.pragma('synchronous = NORMAL');
-    }
-
-    // The new database is committed: drop what describes the old one now. A
-    // failure in the inlay swap below throws past the rest of this function,
-    // and a store left behind would be flushed back over the import.
-    invalidateDbCache();
-
-    await ensureInlayDir();
-    try {
-        if (existsSync(inlayDir)) {
-            await fs.rename(inlayDir, backupInlayDir);
-        }
-        await fs.rename(stagingDir, inlayDir);
-        await fs.writeFile(inlayMigrationMarker, new Date().toISOString(), 'utf-8');
-        await fs.rm(backupInlayDir, { recursive: true, force: true }).catch(() => {});
-    } catch (swapError) {
-        if (existsSync(backupInlayDir)) {
-            await fs.rm(inlayDir, { recursive: true, force: true }).catch(() => {});
-            await fs.rename(backupInlayDir, inlayDir).catch(() => {});
-        }
-        await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
-        throw swapError;
+        backupCommitPending = false;
+        if (stagingTableUsed) dropBackupStagingTable();
     }
 
     // Trigger cold storage migration now so import result includes failure count.
@@ -3456,7 +3852,7 @@ async function checkAuth(req, res, returnOnlyStatus = false, {allowExpired = fal
     try {
         const authHeader = req.headers['risu-auth'];
 
-        if(!authHeader){
+        if(typeof authHeader !== 'string' || !authHeader){
             console.log('No auth header')
             if(returnOnlyStatus){
                 return false;
@@ -3469,42 +3865,37 @@ async function checkAuth(req, res, returnOnlyStatus = false, {allowExpired = fal
 
 
         //jwt token
+        const parts = authHeader.split('.');
+        if (parts.length !== 3) {
+            if (returnOnlyStatus) return false;
+            res.status(400).send({ error: 'Invalid Signature' });
+            return false;
+        }
         const [
             jsonHeaderB64,
             jsonPayloadB64,
             signatureB64,
-        ] = authHeader.split('.');
+        ] = parts;
 
-        //alg, typ
-        const jsonHeader = JSON.parse(Buffer.from(jsonHeaderB64, 'base64url').toString('utf-8'));
-
-        //iat, exp
-        const jsonPayload = JSON.parse(Buffer.from(jsonPayloadB64, 'base64url').toString('utf-8'));
-
-        
-        //check expiration
-        if(!allowExpired){
-            const now = Math.floor(Date.now() / 1000);
-            if(jsonPayload.exp < now){
-                console.log('Token expired')
-                if(returnOnlyStatus){
-                    return false;
-                }
-                res.status(400).send({
-                    error:'Token Expired'
-                });
-                return false
-            }
+        //alg, typ & iat, exp
+        let jsonHeader, jsonPayload;
+        try {
+            jsonHeader = JSON.parse(Buffer.from(jsonHeaderB64, 'base64url').toString('utf-8'));
+            jsonPayload = JSON.parse(Buffer.from(jsonPayloadB64, 'base64url').toString('utf-8'));
+        } catch {
+            if (returnOnlyStatus) return false;
+            res.status(400).send({ error: 'Invalid Signature' });
+            return false;
         }
 
-        //check signature (HMAC-SHA256)
-        if(jsonHeader.alg !== "HS256"){
+        //check signature (HMAC-SHA256) before trusting payload claims
+        if (jsonHeader?.alg !== "HS256") {
             console.log('Unsupported algorithm')
-            if(returnOnlyStatus){
+            if (returnOnlyStatus) {
                 return false;
             }
             res.status(400).send({
-                error:'Unsupported Algorithm'
+                error: 'Unsupported Algorithm'
             });
             return false
         }
@@ -3514,13 +3905,31 @@ async function checkAuth(req, res, returnOnlyStatus = false, {allowExpired = fal
             .digest()
         const actualSig = Buffer.from(signatureB64, 'base64url')
 
-        if(expectedSig.length !== actualSig.length || !nodeCrypto.timingSafeEqual(expectedSig, actualSig)){
+        if (expectedSig.length !== actualSig.length || !nodeCrypto.timingSafeEqual(expectedSig, actualSig)) {
             console.log('Invalid signature')
-            if(returnOnlyStatus){
+            if (returnOnlyStatus) {
                 return false;
             }
             res.status(400).send({
-                error:'Invalid Signature'
+                error: 'Invalid Signature'
+            });
+            return false
+        }
+
+        if (typeof jsonPayload?.exp !== 'number' || !Number.isFinite(jsonPayload.exp)) {
+            if (returnOnlyStatus) return false;
+            res.status(400).send({ error: 'Token Expired' });
+            return false;
+        }
+
+        //check expiration
+        if (!allowExpired && jsonPayload.exp < Math.floor(Date.now() / 1000)) {
+            console.log('Token expired')
+            if (returnOnlyStatus) {
+                return false;
+            }
+            res.status(400).send({
+                error: 'Token Expired'
             });
             return false
         }
@@ -3541,8 +3950,14 @@ const reverseProxyFunc = async (req, res, next) => {
     if(!await checkAuth(req, res)){
         return;
     }
-    
-    const urlParam = req.headers['risu-url'] ? decodeURIComponent(req.headers['risu-url']) : req.query.url;
+
+    let urlParam;
+    try {
+        urlParam = req.headers['risu-url'] ? decodeURIComponent(req.headers['risu-url']) : req.query.url;
+    } catch {
+        res.status(400).send({ error: 'Invalid URL header' });
+        return;
+    }
 
     if (!urlParam) {
         res.status(400).send({
@@ -3559,7 +3974,23 @@ const reverseProxyFunc = async (req, res, next) => {
     abortUpstreamOnClientClose(res, idle);
     let originalResponse;
     try {
-    const header = req.headers['risu-header'] ? JSON.parse(decodeURIComponent(req.headers['risu-header'])) : req.headers;
+    let rawHeader = req.headers;
+    if (req.headers['risu-header']) {
+        try {
+            rawHeader = JSON.parse(decodeURIComponent(req.headers['risu-header']));
+        } catch {
+            res.status(400).send({ error: 'Invalid header JSON' });
+            return;
+        }
+    }
+    const header = normalizeForwardHeaders(rawHeader);
+    // Strip the browser's session cookie only on the req.headers fallback;
+    // explicit Cookie headers supplied in risu-header are kept intact.
+    if (!req.headers['risu-header']) {
+        for (const k of Object.keys(header)) {
+            if (k.toLowerCase() === 'cookie') delete header[k];
+        }
+    }
     if (req.headers['x-risu-tk'] && !header['x-risu-tk']) {
         header['x-risu-tk'] = req.headers['x-risu-tk'];
     }
@@ -3670,8 +4101,14 @@ const reverseProxyFunc_get = async (req, res, next) => {
     if(!await checkAuth(req, res)){
         return;
     }
-    
-    const urlParam = req.headers['risu-url'] ? decodeURIComponent(req.headers['risu-url']) : req.query.url;
+
+    let urlParam;
+    try {
+        urlParam = req.headers['risu-url'] ? decodeURIComponent(req.headers['risu-url']) : req.query.url;
+    } catch {
+        res.status(400).send({ error: 'Invalid URL header' });
+        return;
+    }
 
     if (!urlParam) {
         res.status(400).send({
@@ -3688,7 +4125,23 @@ const reverseProxyFunc_get = async (req, res, next) => {
     abortUpstreamOnClientClose(res, idle);
     let originalResponse;
     try {
-    const header = req.headers['risu-header'] ? JSON.parse(decodeURIComponent(req.headers['risu-header'])) : req.headers;
+    let rawHeader = req.headers;
+    if (req.headers['risu-header']) {
+        try {
+            rawHeader = JSON.parse(decodeURIComponent(req.headers['risu-header']));
+        } catch {
+            res.status(400).send({ error: 'Invalid header JSON' });
+            return;
+        }
+    }
+    const header = normalizeForwardHeaders(rawHeader);
+    // Strip the browser's session cookie only on the req.headers fallback;
+    // explicit Cookie headers supplied in risu-header are kept intact.
+    if (!req.headers['risu-header']) {
+        for (const k of Object.keys(header)) {
+            if (k.toLowerCase() === 'cookie') delete header[k];
+        }
+    }
     if (req.headers['x-risu-tk'] && !header['x-risu-tk']) {
         header['x-risu-tk'] = req.headers['x-risu-tk'];
     }
@@ -3867,55 +4320,60 @@ async function hubProxyFunc(req, res) {
         }
         
         
+        let requestBody = undefined;
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+            if (Buffer.isBuffer(req.body) || typeof req.body === 'string') {
+                requestBody = req.body;
+            } else if (req._body && req.body !== undefined) {
+                requestBody = JSON.stringify(req.body);
+            }
+        }
+
         const response = await fetch(externalURL, {
             method: req.method,
             headers: headersToSend,
-            body: req.method !== 'GET' && req.method !== 'HEAD' ? req.body : undefined,
+            body: requestBody,
             redirect: 'manual',
             duplex: 'half'
         });
-        
-        for (const [key, value] of response.headers.entries()) {
+
+        let finalResponse = response;
+        if (response.status >= 300 && response.status < 400 && response.headers.get('location')) {
+            const redirectUrl = new URL(response.headers.get('location'), externalURL);
+            response.body?.cancel().catch(() => {});
+            if (redirectUrl.origin !== hubOrigin) {
+                res.status(502).send({ error: 'Hub redirected to a different origin' });
+                return;
+            }
+            const switchToGet = response.status === 303
+                || ((response.status === 301 || response.status === 302) && req.method === 'POST');
+            const newHeaders = { ...headersToSend };
+            if (switchToGet) {
+                for (const k of Object.keys(newHeaders)) {
+                    const lower = k.toLowerCase();
+                    if (lower === 'content-type' || lower === 'content-length') delete newHeaders[k];
+                }
+            }
+            finalResponse = await fetch(redirectUrl, {
+                method: switchToGet ? 'GET' : req.method,
+                headers: newHeaders,
+                body: switchToGet ? undefined : requestBody,
+                redirect: 'manual',
+                ...(switchToGet ? {} : { duplex: 'half' })
+            });
+        }
+
+        for (const [key, value] of finalResponse.headers.entries()) {
             // Skip encoding-related headers to prevent double decoding
             if (excludedHeaders.includes(key.toLowerCase())) {
                 continue;
             }
             res.setHeader(key, value);
         }
-        res.status(response.status);
+        res.status(finalResponse.status);
 
-        if (response.status >= 300 && response.status < 400 && response.headers.get('location')) {
-            const redirectUrl = new URL(response.headers.get('location'), externalURL);
-            if (redirectUrl.origin !== hubOrigin) {
-                res.removeHeader('location');
-                res.status(502).send({ error: 'Hub redirected to a different origin' });
-                return;
-            }
-            const newHeaders = { ...headersToSend };
-            const redirectResponse = await fetch(redirectUrl, {
-                method: req.method,
-                headers: newHeaders,
-                body: req.method !== 'GET' && req.method !== 'HEAD' ? req.body : undefined,
-                redirect: 'manual',
-                duplex: 'half'
-            });
-            for (const [key, value] of redirectResponse.headers.entries()) {
-                if (excludedHeaders.includes(key.toLowerCase())) {
-                    continue;
-                }
-                res.setHeader(key, value);
-            }
-            res.status(redirectResponse.status);
-            if (redirectResponse.body) {
-                await pipeline(redirectResponse.body, res);
-            } else {
-                res.end();
-            }
-            return;
-        }
-        
-        if (response.body) {
-            await pipeline(response.body, res);
+        if (finalResponse.body) {
+            await pipeline(finalResponse.body, res);
         } else {
             res.end();
         }
@@ -3945,68 +4403,80 @@ app.delete('/proxy2', reverseProxyFunc);
 app.post('/hub-proxy/*', hubProxyFunc);
 
 // --- Proxy Stream Job endpoints ---
-app.post('/proxy-stream-jobs', async (req, res) => {
-    if (!await checkProxyAuth(req, res)) {
-        return;
-    }
+app.post('/proxy-stream-jobs', async (req, res, next) => {
+    try {
+        if (!await checkProxyAuth(req, res)) {
+            return;
+        }
 
-    const rawUrl = typeof req.body?.url === 'string' ? req.body.url : '';
-    const encodedUrl = encodeURIComponent(rawUrl);
-    const url = sanitizeTargetUrl(decodeURIComponent(encodedUrl));
-    if (!url) {
-        res.status(400).send({ error: 'Invalid target URL. Only local/private network http(s) endpoints are allowed.' });
-        return;
-    }
+        const rawUrl = typeof req.body?.url === 'string' ? req.body.url : '';
+        const encodedUrl = encodeURIComponent(rawUrl);
+        const url = sanitizeTargetUrl(decodeURIComponent(encodedUrl));
+        if (!url) {
+            res.status(400).send({ error: 'Invalid target URL. Only local/private network http(s) endpoints are allowed.' });
+            return;
+        }
 
-    const method = typeof req.body?.method === 'string' ? req.body.method.toUpperCase() : 'POST';
-    if (!['POST', 'GET', 'PUT', 'DELETE', 'PATCH'].includes(method)) {
-        res.status(400).send({ error: 'Invalid method' });
-        return;
-    }
+        const method = typeof req.body?.method === 'string' ? req.body.method.toUpperCase() : 'POST';
+        if (!['POST', 'GET', 'PUT', 'DELETE', 'PATCH'].includes(method)) {
+            res.status(400).send({ error: 'Invalid method' });
+            return;
+        }
 
-    const bodyBase64 = typeof req.body?.bodyBase64 === 'string' ? req.body.bodyBase64 : '';
-    if (bodyBase64.length > PROXY_STREAM_MAX_BODY_BASE64_BYTES) {
-        res.status(413).send({ error: 'Request body too large' });
-        return;
-    }
-    if (proxyStreamJobs.size >= PROXY_STREAM_MAX_ACTIVE_JOBS) {
-        res.status(429).send({ error: 'Too many active stream jobs. Retry shortly.' });
-        return;
-    }
-    const headers = normalizeForwardHeaders(req.body?.headers);
-    const heartbeatSec = normalizeHeartbeatSec(Number(req.body?.heartbeatSec));
-    const job = createProxyStreamJob({
-        heartbeatSec,
-        timeoutMs: req.body?.timeoutMs
-    });
+        const bodyBase64 = typeof req.body?.bodyBase64 === 'string' ? req.body.bodyBase64 : '';
+        if (bodyBase64.length > PROXY_STREAM_MAX_BODY_BASE64_BYTES) {
+            res.status(413).send({ error: 'Request body too large' });
+            return;
+        }
+        if (proxyStreamJobs.size >= PROXY_STREAM_MAX_ACTIVE_JOBS) {
+            res.status(429).send({ error: 'Too many active stream jobs. Retry shortly.' });
+            return;
+        }
+        const headers = normalizeForwardHeaders(req.body?.headers);
+        const heartbeatSec = normalizeHeartbeatSec(Number(req.body?.heartbeatSec));
+        const job = createProxyStreamJob({
+            heartbeatSec,
+            timeoutMs: req.body?.timeoutMs
+        });
 
-    void runProxyStreamJob(job, {
-        targetUrl: url,
-        headers,
-        method,
-        bodyBase64,
-        clientIp: req.ip
-    });
+        void runProxyStreamJob(job, {
+            targetUrl: url,
+            headers,
+            method,
+            bodyBase64,
+            clientIp: req.ip
+        });
 
-    res.send({
-        jobId: job.id,
-        heartbeatSec: job.heartbeatSec
-    });
+        res.send({
+            jobId: job.id,
+            heartbeatSec: job.heartbeatSec
+        });
+    } catch (error) {
+        if (error instanceof URIError) {
+            res.status(400).send({ error: 'Invalid URL encoding' });
+            return;
+        }
+        next(error);
+    }
 });
 
-app.delete('/proxy-stream-jobs/:jobId', async (req, res) => {
-    if (!await checkProxyAuth(req, res)) {
-        return;
-    }
-    const job = proxyStreamJobs.get(req.params.jobId);
-    if (!job) {
+app.delete('/proxy-stream-jobs/:jobId', async (req, res, next) => {
+    try {
+        if (!await checkProxyAuth(req, res)) {
+            return;
+        }
+        const job = proxyStreamJobs.get(req.params.jobId);
+        if (!job) {
+            res.send({ success: true });
+            return;
+        }
+        job.abortController.abort();
+        markJobDone(job);
+        cleanupJob(job.id);
         res.send({ success: true });
-        return;
+    } catch (error) {
+        next(error);
     }
-    job.abortController.abort();
-    markJobDone(job);
-    cleanupJob(job.id);
-    res.send({ success: true });
 });
 
 // --- Model Job endpoints (durable server-side model-preset relay) ---
@@ -4049,92 +4519,119 @@ app.get('/api/test_auth', async(req, res) => {
     }
 })
 
-app.post('/api/login', loginRouteLimiter, async (req, res) => {
-    if(password === ''){
-        res.status(400).send({error: 'Password not set'})
-        return;
-    }
-    if(req.body.password && req.body.password.trim() === password.trim()){
-        res.send({status:'success', token: createServerJwt()})
-    }
-    else{
-        res.status(400).send({error: 'Password incorrect'})
+app.post('/api/login', loginRouteLimiter, async (req, res, next) => {
+    try {
+        if (password === '') {
+            res.status(400).send({ error: 'Password not set' });
+            return;
+        }
+        if (typeof req.body?.password !== 'string') {
+            res.status(400).send({ error: 'Password incorrect' });
+            return;
+        }
+        const submittedHash = nodeCrypto.createHash('sha256').update(req.body.password.trim(), 'utf-8').digest();
+        const storedHash = nodeCrypto.createHash('sha256').update(password.trim(), 'utf-8').digest();
+        if (nodeCrypto.timingSafeEqual(submittedHash, storedHash)) {
+            res.send({ status: 'success', token: createServerJwt() });
+        } else {
+            res.status(400).send({ error: 'Password incorrect' });
+        }
+    } catch (error) {
+        next(error);
     }
 })
 
 // NodeOnly: token refresh endpoint (pairs with server-side JWT)
-app.post('/api/token/refresh', async (req, res) => {
-    if (!await checkAuth(req, res, false, {allowExpired: true})) return
-    res.json({ token: createServerJwt() })
+app.post('/api/token/refresh', async (req, res, next) => {
+    try {
+        if (!await checkAuth(req, res, false, {allowExpired: true})) return
+        res.json({ token: createServerJwt() })
+    } catch (error) {
+        next(error);
+    }
 })
 
 // Reload-on-return check: side-effect-free writer-lock state for this session.
 // The client calls it when the tab regains visibility/focus and reloads ONLY
 // on 'stale' — before the user has done anything, so nothing is lost.
-app.get('/api/session/lock-status', async (req, res) => {
-    if (!await checkAuth(req, res)) return
-    const id = req.headers['x-session-id']
-    // During an account import every open page reloads into the import screen.
-    res.json({ state: risuAccountImport.isBlocking() ? 'stale' : sessionLock.peek(typeof id === 'string' ? id : '') })
+app.get('/api/session/lock-status', async (req, res, next) => {
+    try {
+        if (!await checkAuth(req, res)) return
+        const id = req.headers['x-session-id']
+        // During an account import every open page reloads into the import screen.
+        res.json({ state: risuAccountImport.isBlocking() ? 'stale' : sessionLock.peek(typeof id === 'string' ? id : '') })
+    } catch (error) {
+        next(error);
+    }
 })
 
 // "Keep using this tab" from the deactivated dialog: hands the write lock to
 // the id the tab boots with after its reload (session-lock.cjs claim()).
-app.post('/api/session/claim', async (req, res) => {
-    if (!await checkAuth(req, res)) return
-    if (risuAccountImport.isBlocking()) {
-        res.status(423).json({ error: 'A RisuAI account import is in progress', code: 'ACCOUNT_IMPORT_ACTIVE' })
-        return
+app.post('/api/session/claim', async (req, res, next) => {
+    try {
+        if (!await checkAuth(req, res)) return
+        if (risuAccountImport.isBlocking()) {
+            res.status(423).json({ error: 'A RisuAI account import is in progress', code: 'ACCOUNT_IMPORT_ACTIVE' })
+            return
+        }
+        const id = req.headers['x-session-id']
+        if (typeof id !== 'string' || id === '') {
+            res.status(400).json({ error: 'Missing session id' })
+            return
+        }
+        if (!sessionLock.claim(id)) {
+            res.status(409).json({ error: 'Session id already in use' })
+            return
+        }
+        // Writes accepted before the claim may still be under way. Answer once
+        // they have landed, so the reload that follows reads them instead of a
+        // copy it would later save over them: it boots as the holder, so no
+        // stale check would stop it. If they take too long, refuse and give the
+        // lock back; the client then keeps its old id and that page stays stale.
+        if (!await whenSessionWritesIdle(() => {})) {
+            sessionLock.unclaim(id)
+            res.status(503).json({ error: 'Earlier writes are still in progress' })
+            return
+        }
+        await queueStorageOperation(async () => {})
+        console.log('[Session] Write lock claimed by user request')
+        res.json({ ok: true })
+    } catch (error) {
+        next(error);
     }
-    const id = req.headers['x-session-id']
-    if (typeof id !== 'string' || id === '') {
-        res.status(400).json({ error: 'Missing session id' })
-        return
-    }
-    if (!sessionLock.claim(id)) {
-        res.status(409).json({ error: 'Session id already in use' })
-        return
-    }
-    // Writes accepted before the claim may still be under way. Answer once
-    // they have landed, so the reload that follows reads them instead of a
-    // copy it would later save over them: it boots as the holder, so no
-    // stale check would stop it. If they take too long, refuse and give the
-    // lock back; the client then keeps its old id and that page stays stale.
-    if (!await whenSessionWritesIdle(() => {})) {
-        sessionLock.unclaim(id)
-        res.status(503).json({ error: 'Earlier writes are still in progress' })
-        return
-    }
-    await queueStorageOperation(async () => {})
-    console.log('[Session] Write lock claimed by user request')
-    res.json({ ok: true })
 })
 
 // ── Session cookie issuance (F-0) ──────────────────────────────────────────
 // Called once after JWT auth succeeds. Issues a long-lived cookie so that
 // <img src="/api/asset/..."> requests can be authenticated without JS.
-app.post('/api/session', async (req, res) => {
-    if (!await checkAuth(req, res)) return
-    const clientSessionId = req.headers['x-session-id']
-    if (typeof clientSessionId === 'string') {
-        // Registers the boot; takes the lock only if nobody holds it. The
-        // page reads its data after this answer, so writes still under way
-        // land first; if they take too long, the boot counts as stale.
-        const register = () => sessionLock.register(clientSessionId)
-        if (!await whenSessionWritesIdle(register)) sessionLock.register(clientSessionId, true)
-        console.log('[Session] Session boot registered')
+app.post('/api/session', async (req, res, next) => {
+    try {
+        if (!await checkAuth(req, res)) return
+        const clientSessionId = req.headers['x-session-id']
+        if (typeof clientSessionId === 'string') {
+            // Registers the boot; takes the lock only if nobody holds it. The
+            // page reads its data after this answer, so writes still under way
+            // land first; if they take too long, the boot counts as stale.
+            const register = () => sessionLock.register(clientSessionId)
+            if (!await whenSessionWritesIdle(register)) sessionLock.register(clientSessionId, true)
+            console.log('[Session] Session boot registered')
+        }
+        const token = nodeCrypto.randomBytes(32).toString('hex')
+        const expiresAt = Date.now() + 7 * 24 * 60 * 60 * 1000
+        sessions.set(token, expiresAt)
+        // Prune stale sessions (bounded by single-user usage, safe to do inline)
+        for (const [t, exp] of sessions) {
+            if (exp < Date.now()) sessions.delete(t)
+        }
+        saveSessions()
+        const maxAge = 7 * 24 * 60 * 60 // seconds
+        const assetVersion = kvGet(BACKUP_ASSET_VERSION_KEY)
+        if (assetVersion?.length === 16) res.setHeader('X-Asset-Version', assetVersion.toString('hex'))
+        res.setHeader('Set-Cookie', `risu-session=${token}; HttpOnly; SameSite=Strict; Max-Age=${maxAge}; Path=/`)
+        res.json({ ok: true })
+    } catch (error) {
+        next(error);
     }
-    const token = nodeCrypto.randomBytes(32).toString('hex')
-    const expiresAt = Date.now() + 7 * 24 * 60 * 60 * 1000
-    sessions.set(token, expiresAt)
-    // Prune stale sessions (bounded by single-user usage, safe to do inline)
-    for (const [t, exp] of sessions) {
-        if (exp < Date.now()) sessions.delete(t)
-    }
-    saveSessions()
-    const maxAge = 7 * 24 * 60 * 60 // seconds
-    res.setHeader('Set-Cookie', `risu-session=${token}; HttpOnly; SameSite=Strict; Max-Age=${maxAge}; Path=/`)
-    res.json({ ok: true })
 })
 
 // ── Direct asset serving (F-1) ─────────────────────────────────────────────
@@ -4225,9 +4722,17 @@ async function generateThumbnail(buffer) {
     }
 }
 
+const ASSET_ROUTE_PREFIXES = ['assets/', 'inlay/', 'inlay_thumb/'];
+
 app.get('/api/asset/:hexKey', sessionAuthMiddleware, async (req, res) => {
     try {
+        if (!isHex(req.params.hexKey)) {
+            return res.status(400).set('Cache-Control', 'no-store').end()
+        }
         const key = Buffer.from(req.params.hexKey, 'hex').toString('utf-8')
+        if (!ASSET_ROUTE_PREFIXES.some((prefix) => key.startsWith(prefix))) {
+            return res.status(403).set('Cache-Control', 'no-store').end()
+        }
 
         if (key.startsWith('inlay/')) {
             const id = key.slice('inlay/'.length)
@@ -4235,11 +4740,11 @@ app.get('/api/asset/:hexKey', sessionAuthMiddleware, async (req, res) => {
             if (file) {
                 const etag = `"${Math.floor(file.mtimeMs)}"`
                 if (req.headers['if-none-match'] === etag) {
-                    return res.status(304).set('Cache-Control', 'public, max-age=31536000, immutable').end()
+                    return res.status(304).set('Cache-Control', 'private, max-age=31536000, immutable').end()
                 }
                 res.set({
                     'Content-Type': file.mime,
-                    'Cache-Control': 'public, max-age=31536000, immutable',
+                    'Cache-Control': 'private, max-age=31536000, immutable',
                     'ETag': etag,
                 })
                 return res.send(file.buffer)
@@ -4258,12 +4763,12 @@ app.get('/api/asset/:hexKey', sessionAuthMiddleware, async (req, res) => {
             const stat = await fs.stat(filePath)
             const etag = `"thumb-${Math.floor(stat.mtimeMs)}"`
             if (req.headers['if-none-match'] === etag) {
-                return res.status(304).set('Cache-Control', 'public, max-age=31536000, immutable').end()
+                return res.status(304).set('Cache-Control', 'private, max-age=31536000, immutable').end()
             }
             const thumb = await getInlayThumbnail(id, filePath, inlaySourceVersion(stat))
             res.set({
                 'Content-Type': 'image/webp',
-                'Cache-Control': 'public, max-age=31536000, immutable',
+                'Cache-Control': 'private, max-age=31536000, immutable',
                 'ETag': etag,
             })
             return res.send(thumb)
@@ -4275,7 +4780,7 @@ app.get('/api/asset/:hexKey', sessionAuthMiddleware, async (req, res) => {
 
         const etag = `"${updatedAt}"`
         if (req.headers['if-none-match'] === etag) {
-            return res.status(304).set('Cache-Control', 'public, max-age=31536000, immutable').end()
+            return res.status(304).set('Cache-Control', 'private, max-age=31536000, immutable').end()
         }
 
         const data = kvGet(key)
@@ -4284,7 +4789,7 @@ app.get('/api/asset/:hexKey', sessionAuthMiddleware, async (req, res) => {
         const { binary, contentType } = resolveAssetPayload(key, data)
         res.set({
             'Content-Type': contentType,
-            'Cache-Control': 'public, max-age=31536000, immutable',
+            'Cache-Control': 'private, max-age=31536000, immutable',
             'ETag': etag,
         })
         res.send(binary)
@@ -4392,14 +4897,21 @@ app.post('/api/model-preset/google-service-account/token', async (req, res) => {
 })
 
 
-app.post('/api/set_password', async (req, res) => {
-    if(password === ''){
+app.post('/api/set_password', async (req, res, next) => {
+    try {
+        if (password !== '') {
+            res.status(400).send("already set")
+            return;
+        }
+        if (typeof req.body?.password !== 'string' || req.body.password.trim().length === 0) {
+            res.status(400).send({ error: 'Invalid password' })
+            return;
+        }
         password = req.body.password
         writeFileSync(passwordPath, password, 'utf-8')
         res.send({status: 'success'})
-    }
-    else{
-        res.status(400).send("already set")
+    } catch (error) {
+        next(error);
     }
 })
 
@@ -4419,9 +4931,10 @@ app.get('/api/read', async (req, res, next) => {
     }
     try {
         const key = Buffer.from(filePath, 'hex').toString('utf-8');
-        // Flush pending patches before reading database.bin
-        if (key === 'database/database.bin') {
-            await flushPendingDb();
+        // Flush pending patches before reading database.bin (only enter the
+        // storage queue when a persist timer or flush is actually active).
+        if (key === 'database/database.bin' && (saveTimers[DB_HEX_KEY] || dbFlushInFlight)) {
+            await queueStorageOperation(() => flushPendingDb());
         }
         let value = null;
         if (key.startsWith('inlay/')) {
@@ -4536,16 +5049,22 @@ app.get('/api/remove', async (req, res, next) => {
         if (key.startsWith('assets/') || key.startsWith('remotes/')) {
             return res.status(409).send({ error: 'asset removal must go through server-side cleanup' });
         }
-        if (key.startsWith('inlay/')) {
-            const id = key.slice('inlay/'.length)
-            await deleteInlayFile(id)
-            kvDel(key);
-            kvDel(`inlay_thumb/${id}`);
-            kvDel(`inlay_info/${id}`);
-            return res.send({ success: true });
-        }
-        if (key.startsWith('inlay_info/')) {
-            await fs.unlink(getInlaySidecarPath(key.slice('inlay_info/'.length))).catch(() => {});
+        if (key.startsWith('inlay/') || key.startsWith('inlay_info/')) {
+            if (!reserveBackupSource(res)) return;
+            try {
+                if (key.startsWith('inlay/')) {
+                    const id = key.slice('inlay/'.length);
+                    await deleteInlayFile(id);
+                    kvDel(`inlay_thumb/${id}`);
+                    kvDel(`inlay_info/${id}`);
+                } else {
+                    await fs.unlink(getInlaySidecarPath(key.slice('inlay_info/'.length))).catch(() => {});
+                }
+                kvDel(key);
+                return res.send({ success: true });
+            } finally {
+                backupSourceUsers--;
+            }
         }
         // A DB snapshot owns a plugin-storage map row + blobs; a raw kvDel
         // would orphan them (never GC'd, never counted).
@@ -4554,6 +5073,10 @@ app.get('/api/remove', async (req, res, next) => {
             return res.send({ success: true });
         }
         kvDel(key);
+        invalidateArchiveStatsForKey(key);
+        if (isCharacterStatsStorageKey(key)) {
+            setCharacterStatsHeaders(res, bumpCharacterStatsRevision());
+        }
         res.send({ success: true });
     } catch (error) {
         next(error);
@@ -4729,6 +5252,10 @@ app.post('/api/write', async (req, res, next) => {
                     // eslint-disable-next-line no-var
                     var persistedView;
                     const incomingDb = await decodeRisuSave(fileContent);
+                    if (!incomingDb || typeof incomingDb !== 'object' || Array.isArray(incomingDb)) {
+                        res.status(400).send({ error: 'Invalid database payload' });
+                        return;
+                    }
                     const archiveConflict = findArchiveConflicts(dbCache[DB_HEX_KEY], incomingDb, null);
                     if (archiveConflict) {
                         logger.warn(`[Write] Rejected: ${archiveConflict}`);
@@ -4817,7 +5344,7 @@ app.post('/api/write', async (req, res, next) => {
                         logger.info(`[PluginStorage] Split ${pluginMigration.keys} key(s) from a full database.bin write into kv`);
                     }
 
-                    const mergedContent = Buffer.from(encodeRisuSaveLegacy(fullDb));
+                    const mergedContent = encodeDatabase(fullDb, databaseSaveKV);
                     // Re-init chat store from merged result
                     initChatStore(fullDb);
                     kvSet(key, mergedContent);
@@ -4851,6 +5378,7 @@ app.post('/api/write', async (req, res, next) => {
                 }
             } else {
                 kvSet(key, fileContent);
+                invalidateArchiveStatsForKey(key);
             }
 
             // Update ETag, backup, and invalidate cache after database.bin write
@@ -4865,12 +5393,17 @@ app.post('/api/write', async (req, res, next) => {
                 } else {
                     delete dbCache[DB_HEX_KEY];
                 }
+                archiveStatsCache.clear();
                 if (saveTimers[DB_HEX_KEY]) {
                     clearTimeout(saveTimers[DB_HEX_KEY]);
                     delete saveTimers[DB_HEX_KEY];
                 }
                 dbEtag = persistedEtag;
                 createBackupAndRotate();
+            }
+
+            if (key === 'database/database.bin' || isCharacterStatsStorageKey(key)) {
+                setCharacterStatsHeaders(res, bumpCharacterStatsRevision());
             }
 
             res.send({
@@ -5112,8 +5645,8 @@ app.post('/api/patch', async (req, res, next) => {
             try {
                 result = applyPatch(snapshot, patch, true);
             } catch (patchErr) {
-                // Invalidate corrupted cache entry to force reload on next request
-                delete dbCache[filePath];
+                // applyPatch mutates `snapshot` (a clone), never dbCache[filePath],
+                // so keep the live cache intact to preserve earlier unflushed edits.
                 throw patchErr;
             }
             // Root-level ops (path "") replace the document instead of mutating
@@ -5182,44 +5715,36 @@ app.post('/api/patch', async (req, res, next) => {
             applyPluginKvOps();
 
             // Schedule save to KV (debounced) — merge full chats back for database.bin
-            if (saveTimers[filePath]) {
-                clearTimeout(saveTimers[filePath]);
-            }
-            saveTimers[filePath] = setTimeout(async () => {
-                let failed = false;
-                try {
-                    if (decodedKey === 'database/database.bin') {
-                        await persistDbCacheWithChats(filePath, decodedKey);
-                    } else {
-                        const data = Buffer.from(encodeRisuSaveLegacy(dbCache[filePath]));
-                        try {
-                            kvSet(decodedKey, data);
-                        } catch (err) {
-                            if (err && typeof err === 'object') {
-                                try { err.attemptedSize = data.length; } catch {}
-                            }
-                            throw err;
-                        }
-                    }
-                    // Persist succeeded — clear before backup so a backup-only
-                    // failure isn't attributed to data loss.
-                    clearPersistFailure();
-                    if (decodedKey === 'database/database.bin') {
-                        try {
-                            createBackupAndRotate();
-                        } catch (backupErr) {
-                            logger.warn(`[Patch] Backup rotation failed for ${decodedKey}:`, backupErr);
-                        }
-                    }
-                } catch (error) {
-                    logger.error(`[Patch] Error saving ${decodedKey}:`, error);
-                    recordPersistFailure(error, `patch:${decodedKey}`);
-                    failed = true;
-                } finally {
-                    delete saveTimers[filePath];
+            if (decodedKey === 'database/database.bin') {
+                scheduleDatabasePersist('patch');
+            } else {
+                if (saveTimers[filePath]) {
+                    clearTimeout(saveTimers[filePath]);
                 }
-                if (failed && decodedKey === 'database/database.bin') retryDatabasePersistLater('patch');
-            }, SAVE_INTERVAL);
+                const timer = setTimeout(() => {
+                    queueStorageOperation(async () => {
+                        if (saveTimers[filePath] !== timer) return;
+                        try {
+                            const data = Buffer.from(encodeRisuSaveLegacy(dbCache[filePath]));
+                            try {
+                                kvSet(decodedKey, data);
+                            } catch (err) {
+                                if (err && typeof err === 'object') {
+                                    try { err.attemptedSize = data.length; } catch {}
+                                }
+                                throw err;
+                            }
+                            clearPersistFailure();
+                        } catch (error) {
+                            logger.error(`[Patch] Error saving ${decodedKey}:`, error);
+                            recordPersistFailure(error, `patch:${decodedKey}`);
+                        } finally {
+                            if (saveTimers[filePath] === timer) delete saveTimers[filePath];
+                        }
+                    }).catch((error) => logger.error(`[Patch] Storage queue failed for ${decodedKey}:`, error));
+                }, SAVE_INTERVAL);
+                saveTimers[filePath] = timer;
+            }
 
             timings.applyMs = lap();
 
@@ -5241,6 +5766,9 @@ app.post('/api/patch', async (req, res, next) => {
             const persistWarning = currentPersistWarning();
             if (persistWarning) {
                 responsePayload.persistWarning = persistWarning;
+            }
+            if (decodedKey === 'database/database.bin' && patchAffectsCharacterStats(patch)) {
+                setCharacterStatsHeaders(res, bumpCharacterStatsRevision());
             }
             res.send(responsePayload);
         });
@@ -5506,6 +6034,7 @@ function stripToSettingsOnly(dbObj) {
         characters: [],
         characterOrder: [],
         nodeOnlyArchivedCharacters: [],
+        nodeOnlyPinnedCharacterIds: [],
     };
 }
 
@@ -5568,8 +6097,8 @@ async function buildSettingsOnlyPlan({ includeModuleAssets = true } = {}) {
  * pluginCustomStorage re-embedded from plugin-storage/ kv so the .bin decodes
  * to a complete DB in upstream RisuAI and in older NodeOnly builds.
  *
- * The blob is one msgpack document (encodeRisuSaveLegacy), not block-based,
- * so there is no "replace one block" path: this decodes and re-encodes the
+ * Most blobs are one MessagePack document. Databases carrying SaveKV
+ * use RisuSave blocks instead. Reassembly decodes and re-encodes the
  * whole DB and materializes every plugin value. Memory cost is roughly the
  * decoded DB plus plugin storage twice (object + encoded buffer). Skipped
  * entirely when kv holds no plugin keys, which keeps the raw-blob fast path
@@ -5588,7 +6117,9 @@ async function buildFullExportDbValue() {
     // A copied upstream folder can still hold split chats before the first
     // PocketRisu save. Older readers need ordinary inline chats in the export.
     if (!hasPluginRows && !hasArchive && !hasSplitChatBlocks(raw)) return raw;
-    const dbObj = await decodeRisuSave(raw);
+    // Pair the frames with this exact blob even if another save becomes live.
+    const saveKV = new Map();
+    const dbObj = await decodeRisuSave(raw, { saveKV });
     if (hasPluginRows) {
         const fromDb = dbObj.pluginCustomStorage;
         const merged = pluginStorage.readAll();
@@ -5602,13 +6133,33 @@ async function buildFullExportDbValue() {
         }
         dbObj.pluginCustomStorage = merged;
     }
-    // Deactivated characters travel inline: a .bin must be a complete legacy
+    // Deactivated characters travel inline: a .bin must be a complete
     // database for upstream RisuAI and older PocketRisu builds, which know
     // nothing about the archive. Throws when a payload is missing rather than
     // shipping a backup that would import as a lost character.
     await inlineArchivedCharacters(dbObj);
-    return Buffer.from(encodeRisuSaveLegacy(dbObj));
+    return encodeDatabase(dbObj, saveKV);
 }
+
+// Partial backups are assembled by the browser. Fetch only the preserved
+// frames at the end, without exposing namespaces in normal DB/plugin reads.
+app.get('/api/backup/export/save-kv', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    try {
+        const frames = await queueStorageOperation(async () => {
+            if (risuAccountImport.isBlocking() || sessionLock.peek(req.headers['x-session-id']) === 'stale') return null;
+            await ensureChatStore();
+            return Buffer.concat([...databaseSaveKV.values()]);
+        });
+        res.setHeader('Cache-Control', 'no-store');
+        if (!frames) return res.status(423).json({ error: 'Reload before exporting a backup.' });
+        if (!frames.length) return res.status(204).end();
+        res.setHeader('X-Save-KV-Bytes', String(frames.length));
+        res.type('application/octet-stream').send(frames);
+    } catch (error) {
+        next(error);
+    }
+});
 
 // Size breakdown for the settings-only confirm dialog. Kept separate from
 // /api/db/stats because it has to decode and re-encode the DB, which that
@@ -5616,7 +6167,7 @@ async function buildFullExportDbValue() {
 app.get('/api/backup/export/settings-estimate', async (req, res, next) => {
     if (!await checkAuth(req, res)) { return; }
     try {
-        await flushPendingDb();
+        await queueStorageOperation(() => flushPendingDb());
         const plan = await buildSettingsOnlyPlan({ includeModuleAssets: true });
         if (!plan) {
             res.status(500).json({ error: 'database.bin missing' });
@@ -5630,6 +6181,7 @@ app.get('/api/backup/export/settings-estimate', async (req, res, next) => {
 
 app.get('/api/backup/export', async (req, res, next) => {
     if(!await checkBackupDownloadAuth(req, res)){ return; }
+    if (!reserveBackupSource(res)) return;
     try {
         // ?target=upstream excludes NodeOnly-only inlay namespaces (inlay/,
         // inlay_sidecar/, inlay_meta/). Their entry names contain a slash,
@@ -5643,7 +6195,7 @@ app.get('/api/backup/export', async (req, res, next) => {
         const settingsOnly = req.query.mode === 'settings';
         const includeModuleAssets = req.query.moduleAssets !== '0';
         // Flush any pending patches to ensure export includes latest data
-        await flushPendingDb();
+        await queueStorageOperation(() => flushPendingDb());
 
         // Settings-only re-encodes a trimmed DB up front: its byte length is
         // needed for content-length, and the trimmed object drives the asset
@@ -5733,6 +6285,9 @@ app.get('/api/backup/export', async (req, res, next) => {
         // backup months later.
         const filenameBase = settingsOnly ? 'risu-settings' : 'risu-backup';
         const filenameSuffix = settingsOnly ? '' : target === 'upstream' ? '-upstream' : '';
+        // The client can disconnect while we scan. Its close event has
+        // already fired, so waiting for drain would block restores forever.
+        if (res.destroyed) return;
         res.setHeader('content-type', 'application/octet-stream');
         res.setHeader('content-disposition', `attachment; filename="${filenameBase}-${Date.now()}${filenameSuffix}.bin"`);
         res.setHeader('content-length', totalBytes);
@@ -5783,6 +6338,8 @@ app.get('/api/backup/export', async (req, res, next) => {
         if (!closed) res.end();
     } catch (error) {
         next(error);
+    } finally {
+        backupSourceUsers--;
     }
 });
 
@@ -5791,14 +6348,14 @@ app.post('/api/backup/import/prepare', async (req, res, next) => {
     if (!await checkAuth(req, res)) { return; }
     if (!checkActiveSession(req, res)) return;
     try {
-        if (importInProgress) {
-            res.status(409).json({ error: 'Another import is already in progress' });
-            return;
-        }
+        const conflict = backupImportConflict();
+        if (conflict) return res.status(409).json(conflict);
 
         const size = Number(req.body?.size ?? 0);
-        if (BACKUP_IMPORT_MAX_BYTES > 0 && size > BACKUP_IMPORT_MAX_BYTES) {
-            res.status(413).json({ error: `Backup exceeds max allowed size (${BACKUP_IMPORT_MAX_BYTES} bytes)` });
+        // Preflight for the streamed .bin policy only — the ZIP expansion
+        // limit (BACKUP_IMPORT_MAX_BYTES) applies to save-folder uploads.
+        if (BACKUP_STREAM_MAX_BYTES > 0 && size > BACKUP_STREAM_MAX_BYTES) {
+            res.status(413).json({ error: `Backup exceeds max allowed size (${BACKUP_STREAM_MAX_BYTES} bytes)` });
             return;
         }
 
@@ -5824,9 +6381,15 @@ app.post('/api/backup/import', async (req, res, next) => {
     if(!await checkAuth(req, res)){ return; }
     if (!checkActiveSession(req, res, { replacesData: true })) return;
 
-    if (importInProgress) {
-        res.status(409).json({ error: 'Another import is already in progress' });
-        return;
+    const conflict = backupImportConflict();
+    if (conflict) {
+        if (String(req.headers['accept'] ?? '').includes('application/x-ndjson') && conflict.code === 'INLAY_BACKUP_PENDING') {
+            res.status(409);
+            res.setHeader('content-type', 'application/x-ndjson');
+            res.end(JSON.stringify({ type: 'error', message: conflict.error, error: conflict.error, code: conflict.code }) + '\n');
+            return;
+        }
+        return res.status(409).json(conflict);
     }
     importInProgress = true;
 
@@ -5856,8 +6419,8 @@ app.post('/api/backup/import', async (req, res, next) => {
         }
 
         const contentLength = Number(req.headers['content-length'] ?? '0');
-        if (BACKUP_IMPORT_MAX_BYTES > 0 && Number.isFinite(contentLength) && contentLength > BACKUP_IMPORT_MAX_BYTES) {
-            res.status(413).json({ error: `Backup exceeds max allowed size (${BACKUP_IMPORT_MAX_BYTES} bytes)` });
+        if (BACKUP_STREAM_MAX_BYTES > 0 && Number.isFinite(contentLength) && contentLength > BACKUP_STREAM_MAX_BYTES) {
+            res.status(413).json({ error: `Backup exceeds max allowed size (${BACKUP_STREAM_MAX_BYTES} bytes)` });
             return;
         }
 
@@ -5877,7 +6440,7 @@ app.post('/api/backup/import', async (req, res, next) => {
             let lastProgressWrite = 0;
             const totalBytes = Number.isFinite(contentLength) ? contentLength : 0;
             const result = await importBackupFromSource(req, {
-                maxBytes: BACKUP_IMPORT_MAX_BYTES,
+                maxBytes: BACKUP_STREAM_MAX_BYTES,
                 totalBytes,
                 onProgress: (received, total) => {
                     stall.received();
@@ -5896,7 +6459,7 @@ app.post('/api/backup/import', async (req, res, next) => {
             }) + '\n');
             res.end();
         } else {
-            const result = await importBackupFromSource(req, { maxBytes: BACKUP_IMPORT_MAX_BYTES, onProgress: stall.received });
+            const result = await importBackupFromSource(req, { maxBytes: BACKUP_STREAM_MAX_BYTES, onProgress: stall.received });
             res.json({
                 ok: true,
                 assetsRestored: result.assetsRestored,
@@ -5938,15 +6501,14 @@ const risuAccountImport = createRisuAccountImport({
     stagingDir: path.join(savePath, 'account_import_staging'),
     logger,
     decodeRisuSave,
-    encodeRisuSaveLegacy,
+    encodeDatabase,
     checkDiskSpace,
     applyEntries: applyRisuAccountEntries,
 });
 
 async function applyRisuAccountEntries(entries, { totalBytes, onProgress }) {
-    if (importInProgress) {
-        throw new AccountImportError('Another import is already in progress', 'ACCOUNT_IMPORT_BUSY', 409);
-    }
+    const conflict = backupImportConflict();
+    if (conflict) throw new AccountImportError(conflict.error, conflict.code || 'ACCOUNT_IMPORT_BUSY', 409);
     importInProgress = true;
     try {
         // Writes accepted before the import started may still wait in the
@@ -5961,8 +6523,7 @@ async function applyRisuAccountEntries(entries, { totalBytes, onProgress }) {
             return await importBackupFromSource(entries, { totalBytes, onProgress });
         } finally {
             // Every page loaded before the swap holds the old data in memory.
-            // Also after a failure, which may come after the new data was
-            // committed (inlay folder swap).
+            // Keep the account import lock semantics on failure as well.
             sessionLock.revokeAll();
         }
     } finally {
@@ -6046,8 +6607,9 @@ app.post('/api/risu-account/apply', async (req, res, next) => {
 app.post('/api/backup/server/save', async (req, res, next) => {
     if (!await checkAuth(req, res)) { return; }
     if (!checkActiveSession(req, res, { changesData: false })) return;
+    if (!reserveBackupSource(res)) return;
     try {
-        await flushPendingDb();
+        await queueStorageOperation(() => flushPendingDb());
 
         // Pre-flight disk check — bail before streaming if the target dir
         // can't fit the backup. Avoids wasted minutes + half-written tmp files.
@@ -6095,6 +6657,7 @@ app.post('/api/backup/server/save', async (req, res, next) => {
         const totalBytes = namespacedEntries.reduce((sum, e) => sum + e.size, 0);
 
         // Stream progress as NDJSON
+        if (res.destroyed) return;
         res.setHeader('content-type', 'application/x-ndjson');
         res.flushHeaders();
 
@@ -6109,6 +6672,20 @@ app.post('/api/backup/server/save', async (req, res, next) => {
         res.once('close', () => { closed = true; });
 
         try {
+            const waitForDrain = () => new Promise((resolve, reject) => {
+                if (writeStream.destroyed) { reject(new Error('Backup write stream closed')); return; }
+                const cleanup = () => {
+                    writeStream.off('drain', onDrain);
+                    writeStream.off('close', onClose);
+                    writeStream.off('error', onError);
+                };
+                const onDrain = () => { cleanup(); resolve(); };
+                const onClose = () => { cleanup(); reject(new Error('Backup write stream closed')); };
+                const onError = (err) => { cleanup(); reject(err); };
+                writeStream.once('drain', onDrain);
+                writeStream.once('close', onClose);
+                writeStream.once('error', onError);
+            });
             await new Promise((resolve, reject) => {
                 writeStream.on('error', reject);
 
@@ -6124,7 +6701,7 @@ app.post('/api/backup/server/save', async (req, res, next) => {
                                 : await fs.readFile(entry.sourcePath);
                         if (value) {
                             const ok = writeStream.write(encodeBackupEntry(entry.backupName, value));
-                            if (!ok) await new Promise(r => writeStream.once('drain', r));
+                            if (!ok) await waitForDrain();
                             bytesWritten += value.length;
                         }
                         written++;
@@ -6138,7 +6715,7 @@ app.post('/api/backup/server/save', async (req, res, next) => {
                     const dbValue = await buildFullExportDbValue();
                     if (dbValue) {
                         const ok = writeStream.write(encodeBackupEntry('database.risudat', dbValue));
-                        if (!ok) await new Promise(r => writeStream.once('drain', r));
+                        if (!ok) await waitForDrain();
                         bytesWritten += dbValue.length;
                     }
                     res.write(JSON.stringify({ type: 'progress', current: totalEntries, total: totalEntries, bytes: bytesWritten, totalBytes }) + '\n');
@@ -6155,8 +6732,13 @@ app.post('/api/backup/server/save', async (req, res, next) => {
             res.write(JSON.stringify({ type: 'done', ok: true, filename, size: stat.size, dir: backupsDir }) + '\n');
             res.end();
         } catch (innerError) {
-            // Clean up incomplete temp file
+            // Destroy handle and wait for close before unlinking so Windows doesn't fail with EBUSY.
             if (!writeComplete) {
+                if (!writeStream.closed) {
+                    const closedPromise = new Promise((r) => writeStream.once('close', r));
+                    writeStream.destroy();
+                    await Promise.race([closedPromise, new Promise((r) => setTimeout(r, 1000))]);
+                }
                 await fs.unlink(tmpPath).catch(() => {});
             }
             throw innerError;
@@ -6165,9 +6747,11 @@ app.post('/api/backup/server/save', async (req, res, next) => {
         if (!res.headersSent) {
             next(error);
         } else {
-            res.write(JSON.stringify({ type: 'error', message: error.message }) + '\n');
+            res.write(JSON.stringify({ type: 'error', message: error.message, code: error?.code }) + '\n');
             res.end();
         }
+    } finally {
+        backupSourceUsers--;
     }
 });
 
@@ -6205,10 +6789,8 @@ app.post('/api/backup/server/restore', async (req, res, next) => {
     if (!await checkAuth(req, res)) { return; }
     if (!checkActiveSession(req, res, { replacesData: true })) return;
 
-    if (importInProgress) {
-        res.status(409).json({ error: 'Another import is already in progress' });
-        return;
-    }
+    const conflict = backupImportConflict();
+    if (conflict) return res.status(409).json(conflict);
     importInProgress = true;
 
     try {
@@ -6241,8 +6823,12 @@ app.post('/api/backup/server/restore', async (req, res, next) => {
 
         let lastProgressWrite = 0;
         const { createReadStream } = require('fs');
-        const stream = createReadStream(filePath, { highWaterMark: 256 * 1024 });
-        const result = await importBackupFromSource(stream, {
+        // Open only after staging is ready. A failed preflight must not
+        // leave an unconsumed file stream (or an unhandled open error).
+        async function* backupFile() {
+            yield* createReadStream(filePath, { highWaterMark: 256 * 1024 });
+        }
+        const result = await importBackupFromSource(backupFile(), {
             totalBytes: fileStat.size,
             onProgress: (received, total) => {
                 const now = Date.now();
@@ -6263,7 +6849,7 @@ app.post('/api/backup/server/restore', async (req, res, next) => {
         if (!res.headersSent) {
             next(error);
         } else {
-            res.write(JSON.stringify({ type: 'error', message: error.message }) + '\n');
+            res.write(JSON.stringify({ type: 'error', message: error.message, code: error?.code }) + '\n');
             res.end();
         }
     } finally {
@@ -6318,7 +6904,11 @@ app.get('/api/backup/server/download/:filename', async (req, res, next) => {
         res.setHeader('content-disposition', `attachment; filename="${filename}"`);
         res.setHeader('content-length', stat.size);
         const { createReadStream } = require('fs');
-        createReadStream(filePath).pipe(res);
+        try {
+            await pipeline(createReadStream(filePath), res);
+        } catch (streamErr) {
+            if (streamErr?.code !== 'ERR_STREAM_PREMATURE_CLOSE') throw streamErr;
+        }
     } catch (error) {
         next(error);
     }
@@ -6340,15 +6930,25 @@ function restoreColdStorageCharacter(character) {
         return false;
     }
     try {
-        const coldData = entry.coldData;
-        if (coldData?.character) {
-            Object.assign(character, coldData.character);
-            delete character.coldstorage;
-            delete character.coldStoragedChats;
-        } else {
-            logger.error(`[ColdStorage] unexpected character cold data format for key: ${key}`);
+        const body = entry.coldData?.character;
+        if (!body || typeof body !== 'object' || Array.isArray(body) || body.chaId !== character.chaId) {
+            logger.error(`[ColdStorage] missing or mismatched character for key: ${key}`);
             return false;
         }
+        // Since upstream 2026.12.241 the list retains lastInteraction even
+        // when restoring from trash removes trashTime. Older stubs omitted
+        // both fields, so their body is the only record of the trash state.
+        const { lastInteraction, trashTime } = character;
+        const hasActivity = Number.isFinite(lastInteraction) && lastInteraction >= 0;
+        const hasTrashState = hasActivity || Object.hasOwn(character, 'trashTime');
+        Object.assign(character, body);
+        if (hasActivity) character.lastInteraction = lastInteraction;
+        if (hasTrashState) {
+            if (Number.isFinite(trashTime) && trashTime > 0) character.trashTime = trashTime;
+            else delete character.trashTime;
+        }
+        delete character.coldstorage;
+        delete character.coldStoragedChats;
         return true;
     } catch (err) {
         logger.error(`[ColdStorage] character restore failed for key ${key}:`, err.message);
@@ -6513,15 +7113,20 @@ function restoreColdStorageChat(chat) {
     }
     try {
         const coldData = entry.coldData;
-        if (Array.isArray(coldData)) {
-            chat.message = coldData;
-        } else if (coldData?.message) {
-            chat.message = coldData.message;
+        const messages = Array.isArray(coldData) ? coldData : coldData?.message;
+        if (!Array.isArray(messages)) return false;
+        chat.message = messages;
+        if (!Array.isArray(coldData)) {
             if (coldData.hypaV3Data) chat.hypaV3Data = coldData.hypaV3Data;
             if (coldData.scriptstate) chat.scriptstate = coldData.scriptstate;
             if (coldData.localLore) chat.localLore = coldData.localLore;
         }
-        chat.lastDate = Date.now();
+        // A read is not activity. Older cold chats can lack the list timestamp.
+        let lastDate = Number.isFinite(chat.lastDate) ? chat.lastDate : 0;
+        for (const msg of messages) {
+            if (Number.isFinite(msg?.time) && msg.time > lastDate) lastDate = msg.time;
+        }
+        if (lastDate > 0) chat.lastDate = lastDate;
         return true;
     } catch (err) {
         logger.error(`[ColdStorage] restore failed for key ${key}:`, err.message);
@@ -6659,54 +7264,12 @@ app.post('/api/chat-content/:chaId/:chatIndex', async (req, res, next) => {
             }
             fullChatStore.get(chaId).set(expectedChatId, chatData);
             recordChatPost(chaId, expectedChatId);
+            invalidateArchiveStatsForChar(chaId);
 
-            // Schedule debounced persist (reuses existing timer mechanism)
-            if (saveTimers[DB_HEX_KEY]) {
-                clearTimeout(saveTimers[DB_HEX_KEY]);
-            }
-            saveTimers[DB_HEX_KEY] = setTimeout(async () => {
-                let failed = false;
-                const cold = !dbCache[DB_HEX_KEY];
-                try {
-                    // If dbCache has stripped DB, persist with merged chats
-                    if (dbCache[DB_HEX_KEY]) {
-                        await persistDbCacheWithChats(DB_HEX_KEY, 'database/database.bin');
-                    } else {
-                        // No stripped cache — load, merge, save
-                        const raw = kvGet('database/database.bin');
-                        if (raw) {
-                            const dbObj = normalizeJSON(await decodeRisuSave(raw));
-                            const fullDb = hydrateDatabaseForDisk(stripDatabaseForClient(dbObj, { reconcileManifests: true }));
-                            const encoded = Buffer.from(encodeRisuSaveLegacy(fullDb));
-                            try {
-                                kvSet('database/database.bin', encoded);
-                            } catch (err) {
-                                if (err && typeof err === 'object') {
-                                    try { err.attemptedSize = encoded.length; } catch {}
-                                }
-                                throw err;
-                            }
-                        }
-                    }
-                    // Persist succeeded — clear before backup so a backup-only
-                    // failure isn't attributed to data loss.
-                    clearPersistFailure();
-                    try {
-                        createBackupAndRotate();
-                    } catch (backupErr) {
-                        logger.warn('[ChatContent] Backup rotation failed:', backupErr);
-                    }
-                } catch (error) {
-                    logger.error('[ChatContent] Error persisting chat:', error);
-                    recordPersistFailure(error, 'chat-content');
-                    failed = true;
-                } finally {
-                    delete saveTimers[DB_HEX_KEY];
-                }
-                if (failed && cold) retryColdPersistLater('chat-content');
-                else if (failed) retryDatabasePersistLater('chat-content');
-            }, SAVE_INTERVAL);
+            // Schedule debounced persist through the unified storage-queued timer.
+            scheduleDatabasePersist('chat-content');
 
+            setCharacterStatsHeaders(res, bumpCharacterStatsRevision());
             res.json({ success: true });
         });
     } catch (error) {
@@ -6724,14 +7287,17 @@ function scanHexFilesInDir(dirPath) {
     } catch {
         return { hexFiles: [], count: 0, totalSize: 0, hasDatabase: false };
     }
-    const hexFiles = files.filter(f => hexRegex.test(f));
+    const hexFiles = [];
     let totalSize = 0;
     let hasDatabase = false;
-    for (const f of hexFiles) {
+    for (const f of files) {
+        if (!hexRegex.test(f)) continue;
         try {
             const stat = require('fs').statSync(path.join(dirPath, f));
+            if (!stat.isFile()) continue;
+            hexFiles.push(f);
             totalSize += stat.size;
-        } catch { /* skip unreadable files */ }
+        } catch { continue; /* skip unreadable files */ }
         try {
             if (Buffer.from(f, 'hex').toString('utf-8') === 'database/database.bin') hasDatabase = true;
         } catch { /* invalid hex */ }
@@ -6773,6 +7339,111 @@ function clearExistingData() {
     // to re-evaluate against the new contents on the next ensureChatStore.
     kvDel(REMOTE_MIGRATION_MARKER_KEY);
     clearEntities();
+    assetManifestStore.clearAll();
+}
+
+async function replaceWithHexImport(dbValue, writeRows, inlaySource = []) {
+    await assertBackupDatabaseDecodable(dbValue);
+    if (backupSourceUsers > 0) {
+        throw backupImportError(
+            'Wait for the current backup or inlay operation to finish before restoring.',
+            'BACKUP_OPERATION_ACTIVE',
+            409
+        );
+    }
+    assertNoPendingInlayBackup(path.join(savePath, 'inlays_import_backup'));
+    const restore = await inlayRestore.begin();
+    let imported = 0;
+    try {
+        await queueStorageOperation(async () => {
+            await flushPendingDb();
+            preImportSnapshotKey = createBackupAndRotate({ force: true }) ?? null;
+        });
+
+        const stagedIds = await stageInlaysForImport(restore.staging, inlaySource);
+        // Fence new writes before writing the install marker and queuing the
+        // final replacement so an old tab cannot queue behind revokeAll() and
+        // overwrite imported inlays.
+        backupCommitPending = true;
+        const stamp = await restore.prepare();
+        await queueStorageOperation(() => {
+            assertNoPendingInlayBackup(path.join(savePath, 'inlays_import_backup'));
+            restore.commit(stamp, () => {
+                const insert = sqliteDb.prepare(
+                    `INSERT OR REPLACE INTO kv (key, value, updated_at) VALUES (?, ?, ?)`
+                );
+                const now = Date.now();
+                clearExistingData();
+                imported = writeRows(insert, now, stagedIds);
+                kvSet(BACKUP_ASSET_VERSION_KEY, nodeCrypto.randomBytes(16));
+                markSaveMigrationCompleted(stamp);
+            });
+            invalidateDbCache();
+            sessionLock.revokeAll();
+        });
+    } finally {
+        backupCommitPending = false;
+        preImportSnapshotKey = null;
+        await restore.cleanup();
+    }
+
+    let migrationMarkerWritten = true;
+    let warning = null;
+    try {
+        writeFileSync(migrationMarkerPath, new Date().toISOString(), 'utf-8');
+    } catch (markerError) {
+        migrationMarkerWritten = false;
+        warning = `Import committed, but failed to write migration marker at ${migrationMarkerPath}: ${markerError?.message || markerError}`;
+        logger.warn(`[Import] ${warning}`);
+    }
+    return warning
+        ? { imported, committed: true, migrationMarkerWritten, warning }
+        : { imported, committed: true, migrationMarkerWritten };
+}
+
+async function importHexEntries(entries) {
+    const filtered = entries.filter((e) => !e.key.startsWith('config/'));
+    if (filtered.length === 0) return { imported: 0 };
+    // Two ZIP subdirectories can decode to the same normalized key (e.g. hex
+    // file names differing only in case). Reject duplicates BEFORE any write:
+    // the bytes validated for the database must be the exact bytes installed,
+    // or a later corrupt entry silently overwrites the validated database.
+    const seenKeys = new Set();
+    for (const entry of filtered) {
+        if (seenKeys.has(entry.key)) {
+            throw new Error(`Duplicate normalized key in save folder: ${entry.key}`);
+        }
+        seenKeys.add(entry.key);
+    }
+    const dbEntry = filtered.find((e) => e.key === DB_BLOB_KEY);
+    if (!dbEntry) throw new Error('Data does not contain database/database.bin');
+
+    const inlayInfoById = new Map();
+    const inlaySource = [];
+    for (const entry of filtered) {
+        if (entry.key.startsWith('inlay_info/')) {
+            inlayInfoById.set(entry.key.slice('inlay_info/'.length), entry.value);
+        }
+    }
+    for (const entry of filtered) {
+        if (entry.key.startsWith('inlay/')) {
+            const id = entry.key.slice('inlay/'.length);
+            inlaySource.push({
+                id,
+                getValue: () => entry.value,
+                getLegacyInfo: () => inlayInfoById.get(id) ?? null,
+            });
+        }
+    }
+
+    return replaceWithHexImport(dbEntry.value, (insert, now, stagedIds) => {
+        for (const { key, value } of filtered) {
+            if (isStagedInlayKey(key, stagedIds)) continue;
+            if (key === DB_BLOB_KEY) { kvSet(key, value); continue; }
+            insert.run(key, value, now);
+        }
+        return filtered.length;
+    }, inlaySource);
 }
 
 async function importHexFilesFromDir(dirPath) {
@@ -6780,59 +7451,58 @@ async function importHexFilesFromDir(dirPath) {
     if (hexFiles.length === 0) return { imported: 0 };
     if (!hasDatabase) throw new Error('Save folder does not contain database/database.bin');
 
-    await flushPendingDb();
-    createBackupAndRotate();
-    invalidateDbCache();
+    const dbHexFile = hexFiles.find((f) => Buffer.from(f, 'hex').toString('utf-8') === DB_BLOB_KEY);
+    if (!dbHexFile) throw new Error('Save folder does not contain database/database.bin');
+    // Same duplicate-key guard as importHexEntries: two hex file names can
+    // decode to one normalized key; the last writer would otherwise install
+    // unvalidated bytes over the validated database.
+    const seenKeys = new Set();
+    const inlayInfoPathById = new Map();
+    const inlaySource = [];
+    for (const hexFile of hexFiles) {
+        let key;
+        try { key = Buffer.from(hexFile, 'hex').toString('utf-8'); } catch { continue; }
+        if (key.startsWith('config/')) continue;
+        if (seenKeys.has(key)) {
+            throw new Error(`Duplicate normalized key in save folder: ${key}`);
+        }
+        seenKeys.add(key);
+        if (key.startsWith('inlay_info/')) {
+            inlayInfoPathById.set(key.slice('inlay_info/'.length), path.join(dirPath, hexFile));
+        } else if (key.startsWith('inlay/')) {
+            const id = key.slice('inlay/'.length);
+            const fullPath = path.join(dirPath, hexFile);
+            inlaySource.push({
+                id,
+                getValue: () => readFileIfPresent(fullPath),
+                getLegacyInfo: () => {
+                    const infoPath = inlayInfoPathById.get(id);
+                    return infoPath ? readFileIfPresent(infoPath) : null;
+                },
+            });
+        }
+    }
+    const dbValue = readFileSync(path.join(dirPath, dbHexFile));
 
-    const insert = sqliteDb.prepare(
-        `INSERT OR REPLACE INTO kv (key, value, updated_at) VALUES (?, ?, ?)`
-    );
-    const now = Date.now();
-
-    const run = sqliteDb.transaction(() => {
-        clearExistingData();
+    // Stream one hex file at a time inside the transaction instead of buffering
+    // multi-GB save folders into RAM.
+    return replaceWithHexImport(dbValue, (insert, now, stagedIds) => {
+        let count = 0;
         for (const hexFile of hexFiles) {
             const key = Buffer.from(hexFile, 'hex').toString('utf-8');
-            const value = readFileSync(path.join(dirPath, hexFile));
-            // Chunk the DB blob so an oversized database.bin imports instead of
-            // failing the BLOB bind limit; other keys keep the bulk fast path.
-            if (key === DB_BLOB_KEY) { kvSet(key, value); continue; }
-            insert.run(key, value, now);
+            if (key.startsWith('config/')) continue;
+            const fullPath = path.join(dirPath, hexFile);
+            let stat;
+            try { stat = require('fs').statSync(fullPath); } catch { continue; }
+            if (!stat.isFile()) continue;
+            if (isStagedInlayKey(key, stagedIds)) { count += 1; continue; }
+            const value = key === DB_BLOB_KEY ? dbValue : readFileSync(fullPath);
+            if (key === DB_BLOB_KEY) { kvSet(key, value); }
+            else { insert.run(key, value, now); }
+            count += 1;
         }
-    });
-    run();
-
-    writeFileSync(migrationMarkerPath, new Date().toISOString(), 'utf-8');
-    return { imported: hexFiles.length };
-}
-
-async function importHexEntries(entries) {
-    if (entries.length === 0) return { imported: 0 };
-    const hasDb = entries.some(e => e.key === 'database/database.bin');
-    if (!hasDb) throw new Error('Data does not contain database/database.bin');
-
-    await flushPendingDb();
-    createBackupAndRotate();
-    invalidateDbCache();
-
-    const insert = sqliteDb.prepare(
-        `INSERT OR REPLACE INTO kv (key, value, updated_at) VALUES (?, ?, ?)`
-    );
-    const now = Date.now();
-
-    const run = sqliteDb.transaction(() => {
-        clearExistingData();
-        for (const { key, value } of entries) {
-            // Chunk the DB blob so an oversized database.bin imports instead of
-            // failing the BLOB bind limit; other keys keep the bulk fast path.
-            if (key === DB_BLOB_KEY) { kvSet(key, value); continue; }
-            insert.run(key, value, now);
-        }
-    });
-    run();
-
-    writeFileSync(migrationMarkerPath, new Date().toISOString(), 'utf-8');
-    return { imported: entries.length };
+        return count;
+    }, inlaySource);
 }
 
 app.post('/api/migrate/save-folder/scan', async (req, res, next) => {
@@ -6860,9 +7530,10 @@ app.post('/api/migrate/save-folder/scan', async (req, res, next) => {
 
 app.post('/api/migrate/save-folder/execute', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
-    if (!checkActiveSession(req, res)) return;
-    if (importInProgress) {
-        res.status(409).json({ error: 'Another import is already in progress' });
+    if (!checkActiveSession(req, res, { replacesData: true })) return;
+    const conflict = backupImportConflict();
+    if (conflict) {
+        res.status(409).json(conflict);
         return;
     }
     importInProgress = true;
@@ -6880,19 +7551,167 @@ app.post('/api/migrate/save-folder/execute', async (req, res, next) => {
             return;
         }
         const result = await importHexFilesFromDir(resolved);
-        res.json({ ok: true, imported: result.imported });
+        if (result.migrationMarkerWritten === false) {
+            res.json({
+                ok: true,
+                imported: result.imported,
+                committed: true,
+                migrationMarkerWritten: false,
+                warning: result.warning,
+            });
+        } else {
+            res.json({ ok: true, imported: result.imported });
+        }
     } catch (error) {
-        res.status(400).json({ error: error.message || 'Import failed' });
+        const status = error?.status || (error?.code === 'INLAY_BACKUP_PENDING' ? 409 : 400);
+        const body = { error: error.message || 'Import failed' };
+        if (error?.code === 'INLAY_BACKUP_PENDING' || error?.code === 'BACKUP_OPERATION_ACTIVE') body.code = error.code;
+        res.status(status).json(body);
     } finally {
         importInProgress = false;
     }
 });
 
+/**
+ * Pre-validates ZIP Local File Headers (0x04034b50) before feeding bytes to
+ * fflate.Unzip. fflate@0.8.2's z64e() walks extra fields without a bounds check,
+ * so a malformed LFH with compressedSize === 0xFFFFFFFF (and bit 3 clear) plus a
+ * missing or truncated ZIP64 extra field (0x0001) loops infinitely.
+ */
+function validateZipLocalFileHeaders(zipBuffer, maxUnzippedBytes) {
+    const len = zipBuffer.length;
+    const maxUnzippedBig = maxUnzippedBytes > 0 ? BigInt(maxUnzippedBytes) : 0n;
+    let declaredTotalBig = 0n;
+    // Mirrors fflate.Unzip's scan state:
+    //   0  -> scanning for the next LFH (0x04034b50)
+    //  -1  -> inside a non-ZIP64 data-descriptor (bit 3) entry
+    //  -2  -> inside a ZIP64 data-descriptor (bit 3) entry
+    let ddState = 0;
+    let pos = 0;
+
+    while (pos + 4 <= len) {
+        const sig = zipBuffer.readUInt32LE(pos);
+        if (sig === 0x04034b50) {
+            if (pos + 30 > len) {
+                return { ok: false, status: 400, error: 'Invalid or corrupted zip file' };
+            }
+            const flags = zipBuffer.readUInt16LE(pos + 6);
+            const compression = zipBuffer.readUInt16LE(pos + 8);
+            const rawCompSize = zipBuffer.readUInt32LE(pos + 18);
+            const rawUncompSize = zipBuffer.readUInt32LE(pos + 22);
+            const nameLen = zipBuffer.readUInt16LE(pos + 26);
+            const extraLen = zipBuffer.readUInt16LE(pos + 28);
+            const extraStart = pos + 30 + nameLen;
+            const dataStart = extraStart + extraLen;
+            if (dataStart > len) {
+                return { ok: false, status: 400, error: 'Invalid or corrupted zip file' };
+            }
+
+            const hasDataDescriptor = (flags & 0x08) !== 0;
+            if (!hasDataDescriptor && (rawCompSize === 0xFFFFFFFF || rawUncompSize === 0xFFFFFFFF)) {
+                let cursor = extraStart;
+                let foundZip64 = false;
+                let uncomp64 = BigInt(rawUncompSize);
+                let comp64 = BigInt(rawCompSize);
+                const minZip64DataBytes = rawCompSize === 0xFFFFFFFF ? 16 : 8;
+
+                while (cursor < dataStart) {
+                    if (cursor + 4 > dataStart) {
+                        return { ok: false, status: 400, error: 'Invalid or corrupted zip file' };
+                    }
+                    const fieldId = zipBuffer.readUInt16LE(cursor);
+                    const fieldSize = zipBuffer.readUInt16LE(cursor + 2);
+                    const fieldDataStart = cursor + 4;
+                    const fieldEnd = fieldDataStart + fieldSize;
+                    if (fieldEnd > dataStart) {
+                        return { ok: false, status: 400, error: 'Invalid or corrupted zip file' };
+                    }
+                    if (fieldId === 0x0001) {
+                        if (fieldSize < minZip64DataBytes) {
+                            return { ok: false, status: 400, error: 'Invalid or corrupted zip file' };
+                        }
+                        uncomp64 = zipBuffer.readBigUInt64LE(fieldDataStart);
+                        if (rawCompSize === 0xFFFFFFFF) {
+                            comp64 = zipBuffer.readBigUInt64LE(fieldDataStart + 8);
+                        }
+                        foundZip64 = true;
+                        break;
+                    }
+                    cursor = fieldEnd;
+                }
+                if (!foundZip64) {
+                    return { ok: false, status: 400, error: 'Invalid or corrupted zip file' };
+                }
+
+                const declared64 = compression === 0 && comp64 > uncomp64 ? comp64 : uncomp64;
+                if (maxUnzippedBig > 0n) {
+                    declaredTotalBig += declared64;
+                    if (declared64 > maxUnzippedBig || declaredTotalBig > maxUnzippedBig) {
+                        return {
+                            ok: false,
+                            status: 413,
+                            error: `Uncompressed zip exceeds max allowed size (${maxUnzippedBytes} bytes)`,
+                        };
+                    }
+                }
+                if (comp64 > BigInt(len - dataStart)) {
+                    return { ok: false, status: 400, error: 'Invalid or corrupted zip file' };
+                }
+                pos = dataStart + Number(comp64);
+                ddState = 0;
+                continue;
+            }
+
+            if (hasDataDescriptor) {
+                ddState = rawCompSize === 0xFFFFFFFF ? -2 : -1;
+                pos = dataStart;
+                continue;
+            }
+
+            const declared = Math.max(rawUncompSize, compression === 0 ? rawCompSize : 0);
+            if (maxUnzippedBig > 0n) {
+                declaredTotalBig += BigInt(declared);
+                if (BigInt(declared) > maxUnzippedBig || declaredTotalBig > maxUnzippedBig) {
+                    return {
+                        ok: false,
+                        status: 413,
+                        error: `Uncompressed zip exceeds max allowed size (${maxUnzippedBytes} bytes)`,
+                    };
+                }
+            }
+            if (dataStart + rawCompSize > len) {
+                return { ok: false, status: 400, error: 'Invalid or corrupted zip file' };
+            }
+            pos = dataStart + rawCompSize;
+            ddState = 0;
+            continue;
+        }
+
+        if (ddState < 0) {
+            if (sig === 0x08074b50) {
+                pos += ddState === -2 ? 20 : 12;
+                ddState = 0;
+                continue;
+            }
+            if (sig === 0x02014b50) {
+                pos += 4;
+                ddState = 0;
+                continue;
+            }
+        }
+
+        pos += 1;
+    }
+
+    return { ok: true };
+}
+
 app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res, { replacesData: true })) return;
-    if (importInProgress) {
-        res.status(409).json({ error: 'Another import is already in progress' });
+    const conflict = backupImportConflict({ allowYieldingCompress: true });
+    if (conflict) {
+        res.status(409).json(conflict);
         return;
     }
     importInProgress = true;
@@ -6920,22 +7739,149 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
         const zipBuffer = Buffer.concat(chunks);
 
         const fflate = require('fflate');
-        let unzipped;
+        const maxUnzippedBytes = BACKUP_IMPORT_MAX_BYTES > 0 ? BACKUP_IMPORT_MAX_BYTES : DEFAULT_BACKUP_IMPORT_MAX_BYTES;
+
+        let hasZipEocd = false;
+        if (zipBuffer.length >= 22) {
+            const minOffset = Math.max(0, zipBuffer.length - 65558);
+            for (let i = zipBuffer.length - 22; i >= minOffset; i--) {
+                if (zipBuffer.readUInt32LE(i) === 0x06054b50) {
+                    hasZipEocd = true;
+                    break;
+                }
+            }
+        }
+        if (!hasZipEocd) {
+            res.status(400).json({ error: 'Invalid or corrupted zip file' });
+            return;
+        }
+
+        const lfhValidation = validateZipLocalFileHeaders(zipBuffer, maxUnzippedBytes);
+        if (!lfhValidation.ok) {
+            res.status(lfhValidation.status).json({ error: lfhValidation.error });
+            return;
+        }
+
+        const unzippedEntries = new Map();
+        const seenEntryNames = new Set();
+        const seenNormalizedKeys = new Set();
+        let estimatedUnzipped = 0;
+        let actualUnzipped = 0;
+        let zipTooLarge = false;
+        let zipError = null;
+        let zipDuplicateError = null;
+
+        const unzipper = new fflate.Unzip((file) => {
+            if (zipTooLarge || zipError || zipDuplicateError) return;
+            const origSize = Number.isFinite(file.originalSize) ? file.originalSize : 0;
+            const storedSize = file.compression === 0 && Number.isFinite(file.size) ? file.size : 0;
+            const declaredSize = Math.max(origSize, storedSize);
+            if (maxUnzippedBytes > 0) {
+                estimatedUnzipped += declaredSize;
+                if (declaredSize > maxUnzippedBytes || estimatedUnzipped > maxUnzippedBytes) {
+                    zipTooLarge = true;
+                    unzippedEntries.clear();
+                    return;
+                }
+            }
+
+            const basename = path.basename(file.name);
+            const isHexEntry = hexRegex.test(basename);
+            let normalizedKey = null;
+            if (isHexEntry) {
+                try {
+                    normalizedKey = Buffer.from(basename, 'hex').toString('utf-8');
+                } catch { /* invalid hex filename */ }
+            }
+            if (normalizedKey && !normalizedKey.startsWith('config/')) {
+                if (seenNormalizedKeys.has(normalizedKey)) {
+                    zipDuplicateError = `Duplicate normalized key in save folder: ${normalizedKey}`;
+                    unzippedEntries.clear();
+                    return;
+                }
+                seenNormalizedKeys.add(normalizedKey);
+            }
+            if (!file.name.endsWith('/')) {
+                if (seenEntryNames.has(file.name)) {
+                    zipDuplicateError = `Duplicate entry in zip file: ${file.name}`;
+                    unzippedEntries.clear();
+                    return;
+                }
+                seenEntryNames.add(file.name);
+            }
+
+            const fileChunks = isHexEntry ? [] : null;
+            let fileBytes = 0;
+
+            file.ondata = (err, data, final) => {
+                if (zipTooLarge || zipError || zipDuplicateError) return;
+                if (err) {
+                    zipError = err;
+                    return;
+                }
+                if (data && data.length > 0) {
+                    actualUnzipped += data.length;
+                    if (maxUnzippedBytes > 0 && actualUnzipped > maxUnzippedBytes) {
+                        zipTooLarge = true;
+                        if (fileChunks) fileChunks.length = 0;
+                        unzippedEntries.clear();
+                        if (typeof file.terminate === 'function') {
+                            file.terminate();
+                        }
+                        return;
+                    }
+                    if (fileChunks) {
+                        fileChunks.push(Buffer.from(data));
+                        fileBytes += data.length;
+                    }
+                }
+                if (final && fileChunks && fileBytes > 0) {
+                    if (unzippedEntries.has(file.name)) {
+                        zipDuplicateError = zipDuplicateError || `Duplicate entry in zip file: ${file.name}`;
+                        unzippedEntries.clear();
+                        return;
+                    }
+                    unzippedEntries.set(file.name, Buffer.concat(fileChunks, fileBytes));
+                }
+            };
+            file.start();
+        });
+        unzipper.register(fflate.UnzipPassThrough);
+        unzipper.register(fflate.UnzipInflate);
+
+        const zipBytes = new Uint8Array(zipBuffer.buffer, zipBuffer.byteOffset, zipBuffer.byteLength);
+        const unzipChunkBytes = maxUnzippedBytes > 0
+            ? Math.max(128, Math.min(4096, Math.floor(maxUnzippedBytes / 512)))
+            : 65536;
         try {
-            unzipped = fflate.unzipSync(new Uint8Array(zipBuffer));
-        } catch {
+            for (let offset = 0; offset < zipBytes.length; offset += unzipChunkBytes) {
+                const end = Math.min(offset + unzipChunkBytes, zipBytes.length);
+                unzipper.push(zipBytes.subarray(offset, end), end === zipBytes.length);
+                if (zipTooLarge || zipError || zipDuplicateError) break;
+            }
+        } catch (err) {
+            if (!zipTooLarge && !zipDuplicateError) zipError = err;
+        }
+        if (zipTooLarge) {
+            res.status(413).json({ error: `Uncompressed zip exceeds max allowed size (${maxUnzippedBytes} bytes)` });
+            return;
+        }
+        if (zipDuplicateError) {
+            res.status(400).json({ error: zipDuplicateError });
+            return;
+        }
+        if (zipError) {
             res.status(400).json({ error: 'Invalid or corrupted zip file' });
             return;
         }
 
         const entries = [];
-        for (const [entryPath, data] of Object.entries(unzipped)) {
-            if (data.length === 0) continue;
+        for (const [entryPath, data] of unzippedEntries.entries()) {
             const basename = path.basename(entryPath);
             if (!hexRegex.test(basename)) continue;
             try {
                 const key = Buffer.from(basename, 'hex').toString('utf-8');
-                entries.push({ key, value: Buffer.from(data) });
+                entries.push({ key, value: data });
             } catch { /* invalid hex filename */ }
         }
 
@@ -6945,9 +7891,22 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
         }
 
         const result = await importHexEntries(entries);
-        res.json({ ok: true, imported: result.imported });
+        if (result.migrationMarkerWritten === false) {
+            res.json({
+                ok: true,
+                imported: result.imported,
+                committed: true,
+                migrationMarkerWritten: false,
+                warning: result.warning,
+            });
+        } else {
+            res.json({ ok: true, imported: result.imported });
+        }
     } catch (error) {
-        res.status(400).json({ error: error.message || 'Import failed' });
+        const status = error?.status || (error?.code === 'INLAY_BACKUP_PENDING' ? 409 : 400);
+        const body = { error: error.message || 'Import failed' };
+        if (error?.code === 'INLAY_BACKUP_PENDING' || error?.code === 'BACKUP_OPERATION_ACTIVE') body.code = error.code;
+        res.status(status).json(body);
     } finally {
         stall.stop();
         importInProgress = false;
@@ -7065,12 +8024,32 @@ function hasAnyArchivePayload(chaId) {
     return listArchivePayloadKeysFor(chaId).length > 0;
 }
 
+function validateArchiveMetaSchema(meta, chaId, archivedAt) {
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return false;
+    if (meta.chaId !== chaId || meta.archivedAt !== archivedAt) return false;
+    if (Object.hasOwn(meta, 'v') && meta.v !== ARCHIVE_FORMAT_VERSION) return false;
+    if (!Array.isArray(meta.assetRefs) || !meta.assetRefs.every((r) => typeof r === 'string')) return false;
+    if (Object.hasOwn(meta, 'bytes') && (typeof meta.bytes !== 'number' || !Number.isInteger(meta.bytes) || meta.bytes < 0)) {
+        return false;
+    }
+    if (Object.hasOwn(meta, 'chatCount') && (typeof meta.chatCount !== 'number' || !Number.isInteger(meta.chatCount) || meta.chatCount < 0)) {
+        return false;
+    }
+    if (Object.hasOwn(meta, 'chatIds') && (!Array.isArray(meta.chatIds) || !meta.chatIds.every((id) => typeof id === 'string'))) {
+        return false;
+    }
+    if (Object.hasOwn(meta, 'recentActivity') && (typeof meta.recentActivity !== 'number' || !Number.isFinite(meta.recentActivity) || meta.recentActivity < 0)) {
+        return false;
+    }
+    return true;
+}
+
 // Parsed archive-meta row, or null when absent. Throws on a malformed row.
 function readArchiveMeta(chaId, archivedAt) {
     const raw = kvGet(archiveMetaKey(chaId, archivedAt));
     if (!raw) return null;
     const meta = JSON.parse(Buffer.from(raw).toString('utf-8'));
-    if (!meta || typeof meta !== 'object' || meta.chaId !== chaId || meta.archivedAt !== archivedAt || !Array.isArray(meta.assetRefs)) {
+    if (!validateArchiveMetaSchema(meta, chaId, archivedAt)) {
         throw new Error(`archive index malformed: ${archiveRowId(chaId, archivedAt)}`);
     }
     return meta;
@@ -7185,6 +8164,8 @@ function purgeOrphanArchiveRows(dbObj) {
         for (const it of orphan.payloads) kvDel(it.key);
         for (const key of orphan.metas) kvDel(key);
     })();
+    for (const it of orphan.payloads) invalidateArchiveStatsForKey(it.key);
+    for (const key of orphan.metas) invalidateArchiveStatsForKey(key);
     return { deleted: orphan.payloads.length, metas: orphan.metas.length, bytes: orphan.bytes };
 }
 
@@ -7265,6 +8246,11 @@ function patchTouchesCharacterLists(patch) {
         && (op.path === '' || op.path.startsWith('/characters') || op.path.startsWith('/nodeOnlyArchivedCharacters')));
 }
 
+function hasPendingArchiveWork(character) {
+    return Array.isArray(character?.chats)
+        && character.chats.some((chat) => chat?.id && modelJobs.hasPendingChatWork(chat.id));
+}
+
 // Returns a human-readable conflict, or null. `prev` may be undefined (cold
 // write). `patch` null means "assume the lists were touched".
 function findArchiveConflicts(prev, next, patch) {
@@ -7277,7 +8263,16 @@ function findArchiveConflicts(prev, next, patch) {
             if (c?.chaId && archived.has(c.chaId)) return `character ${c.chaId} is both active and deactivated`;
         }
     }
-    const prevIds = new Set((Array.isArray(prev?.characters) ? prev.characters : []).map((c) => c?.chaId).filter(Boolean));
+    const prevIds = new Set();
+    for (const c of Array.isArray(prev?.characters) ? prev.characters : []) {
+        if (!c?.chaId) continue;
+        prevIds.add(c.chaId);
+        // The client commits the move in a separate request. Work may have
+        // started since the archive row was verified.
+        if (archived.has(c.chaId) && hasPendingArchiveWork(c)) {
+            return 'character has an unfinished send or an unrecovered response';
+        }
+    }
     for (const c of nextChars) {
         if (!c?.chaId || prevIds.has(c.chaId)) continue;
         if (!hasAnyArchivePayload(c.chaId)) continue;
@@ -7377,7 +8372,7 @@ async function restoreArchivedChatsForDisk(fullDb, source) {
 }
 
 function jsonLength(value) {
-    try { return JSON.stringify(value).length; } catch { return 0; }
+    return jsonUtf8Bytes(value) ?? 0;
 }
 
 // `{{inlay::id}}` / `{{inlayed::id}}` / `{{inlayeddata::id}}` references in
@@ -7386,12 +8381,13 @@ const INLAY_REF_RE = /\{\{(?:inlay|inlayed|inlayeddata)::(.+?)\}\}/g;
 
 // Bump when addInlayRefCounts reads more fields: archive index rows counted
 // by an older version are counted again from their payload.
-const INLAY_REFS_VERSION = 2;
+const INLAY_REFS_VERSION = 3;
 
 // Counts every place a chat keeps an inlay token: each message's text and its
 // other swipes, and the chat's script variables (image-generation triggers
-// store the token there). Mirrors scanLocalInlayReferences in inlays.ts.
-function addInlayRefCounts(refCounts, chats) {
+// store the token there), including unopened cold-storage chats. Mirrors
+// scanLocalInlayReferences in inlays.ts.
+function addInlayRefCounts(refCounts, chats, { failOnMissingCold = false } = {}) {
     let messages = 0;
     const scan = (text) => {
         if (typeof text !== 'string') return;
@@ -7401,12 +8397,9 @@ function addInlayRefCounts(refCounts, chats) {
             refCounts[m[1]] = (refCounts[m[1]] ?? 0) + 1;
         }
     };
-    for (const chat of Array.isArray(chats) ? chats : []) {
-        if (chat?.scriptstate && typeof chat.scriptstate === 'object') {
-            for (const value of Object.values(chat.scriptstate)) scan(value);
-        }
-        if (!Array.isArray(chat?.message)) continue;
-        for (const msg of chat.message) {
+    const scanMessages = (list) => {
+        if (!Array.isArray(list)) return;
+        for (const msg of list) {
             if (typeof msg?.data !== 'string') continue;
             messages++;
             scan(msg.data);
@@ -7414,6 +8407,38 @@ function addInlayRefCounts(refCounts, chats) {
                 for (const swipe of msg.swipes) scan(swipe);
             }
         }
+    };
+    for (const chat of Array.isArray(chats) ? chats : []) {
+        if (chat?.scriptstate && typeof chat.scriptstate === 'object') {
+            for (const value of Object.values(chat.scriptstate)) scan(value);
+        }
+        if (isColdStorageChat(chat)) {
+            const key = chat.message[0].data.slice(COLD_STORAGE_HEADER.length);
+            let entry;
+            try {
+                entry = readColdStorageJsonEntry(key, { allowPlainJsonFallback: true });
+            } catch (err) {
+                if (failOnMissingCold) throw new Error(`cold-storage chat unreadable: ${key} (${err?.message || err})`);
+                logger.warn(`[Inlay] cold-storage chat unreadable: ${key}: ${err?.message || err}`);
+                continue;
+            }
+            if (!entry) {
+                if (failOnMissingCold) throw new Error(`cold-storage chat missing: ${key}`);
+                logger.warn(`[Inlay] cold-storage chat missing: ${key}`);
+                continue;
+            }
+            const coldData = entry.coldData;
+            if (Array.isArray(coldData)) {
+                scanMessages(coldData);
+            } else {
+                if (coldData?.scriptstate && typeof coldData.scriptstate === 'object') {
+                    for (const value of Object.values(coldData.scriptstate)) scan(value);
+                }
+                scanMessages(coldData?.message);
+            }
+            continue;
+        }
+        scanMessages(chat?.message);
     }
     return messages;
 }
@@ -7436,7 +8461,7 @@ app.get('/api/inlays/references', async (req, res, next) => {
             for (const charChats of fullChatStore.values()) {
                 const list = Array.from(charChats.values());
                 chats += list.length;
-                totalMessages += addInlayRefCounts(refCounts, list);
+                totalMessages += addInlayRefCounts(refCounts, list, { failOnMissingCold: true });
             }
             let archived = 0;
             for (const meta of listArchiveMetas()) {
@@ -7448,15 +8473,16 @@ app.get('/api/inlays/references', async (req, res, next) => {
                     throw new Error(`archive index lacks inlay references: ${archiveRowId(meta.chaId, meta.archivedAt)}`);
                 }
                 if (meta.inlayRefsVersion !== INLAY_REFS_VERSION) {
-                    // Counted by an older scanner that missed swipes and script
-                    // variables: count again from the payload, once. An
+                    // Counted by an older scanner that missed swipes, script
+                    // variables or cold-storage chats: count again once. An
                     // unreadable payload keeps its old counts, as before.
                     try {
                         const decoded = await decodeArchivePayload(meta.chaId, meta.archivedAt);
                         if (decoded) {
-                            refs = Object.create(null);
-                            addInlayRefCounts(refs, decoded.payload.character.chats);
-                            kvSet(archiveMetaKey(meta.chaId, meta.archivedAt), Buffer.from(JSON.stringify({ ...meta, inlayRefs: refs, inlayRefsVersion: INLAY_REFS_VERSION }), 'utf-8'));
+                            const rescanned = Object.create(null);
+                            addInlayRefCounts(rescanned, decoded.payload.character.chats, { failOnMissingCold: true });
+                            kvSet(archiveMetaKey(meta.chaId, meta.archivedAt), Buffer.from(JSON.stringify({ ...meta, inlayRefs: rescanned, inlayRefsVersion: INLAY_REFS_VERSION }), 'utf-8'));
+                            refs = rescanned;
                         }
                     } catch (err) {
                         logger.warn(`[Inlay] archive ${archiveRowId(meta.chaId, meta.archivedAt)} kept its old inlay counts: ${err?.message || err}`);
@@ -7497,6 +8523,9 @@ async function writeArchiveRow(db, chaId, { acceptLostChats = false } = {}) {
         }
         throw err;
     }
+    if (hasPendingArchiveWork(full)) {
+        return { ok: false, status: 409, code: 'ARCHIVE_CHAT_BUSY', error: 'Finish the pending send or recover the response before deactivating this character.' };
+    }
     // The trash marker lives on the stub (`trashedAt`), never in the row:
     // a legacy-trashed character migrating into the archive must come
     // back clean when activated.
@@ -7521,6 +8550,22 @@ async function writeArchiveRow(db, chaId, { acceptLostChats = false } = {}) {
         return { ok: false, status: 500, error: `Archive verification failed: ${err?.message || err}`, code: 'ARCHIVE_VERIFY_FAILED' };
     }
     const { chats: fullChats, ...card } = full;
+    // Scan with fail-closed cold storage: a cold body that is unavailable
+    // while the row is written must not stamp its (possibly empty) counts as
+    // a complete version-3 index — /api/inlays/references then rescans the
+    // row once the body returns, and an incomplete scan stays retryable.
+    const inlayCounts = Object.create(null);
+    let inlayRefsComplete = true;
+    try {
+        addInlayRefCounts(inlayCounts, fullChats, { failOnMissingCold: true });
+    } catch (err) {
+        inlayRefsComplete = false;
+        logger.warn(`[Inlay] archive ${archiveRowId(chaId, archivedAt)} scanned without all chat bodies: ${err?.message || err}`);
+    }
+    const coldStorageKeys = collectColdStorageKeys(full);
+    const activityResult = computeCharacterRecentActivity(full, (chat) => chat, readColdStorageJsonEntry);
+    const cardBytes = estimateCharacterCardUtf8Bytes(full) ?? 0;
+    const chatSizeRes = estimateCharacterChatsUtf8Bytes(full, (chat) => chat, readColdStorageJsonEntry);
     const meta = {
         v: ARCHIVE_FORMAT_VERSION,
         chaId,
@@ -7530,16 +8575,21 @@ async function writeArchiveRow(db, chaId, { acceptLostChats = false } = {}) {
         bytes: encoded.length,
         chatCount: Array.isArray(fullChats) ? fullChats.length : 0,
         chatIds: (Array.isArray(fullChats) ? fullChats : []).map((c) => c?.id).filter((id) => typeof id === 'string'),
-        cardBytes: jsonLength(card),
-        chatBytes: jsonLength(fullChats),
+        cardBytes,
+        chatBytes: chatSizeRes.bytes ?? 0,
+        coldStorageKeys,
+        ...(typeof activityResult.recentActivity === 'number' && coldStorageKeys.length === 0
+            ? { recentActivity: activityResult.recentActivity }
+            : {}),
         // Same walker as the live sweep, so the two can never disagree
         // about which fields hold asset references.
         assetRefs: Array.from(buildUncleanableSet({ characters: [full] })),
         // Inlay references of the archived chats, for /api/inlays/references.
-        inlayRefs: (() => { const counts = Object.create(null); addInlayRefCounts(counts, fullChats); return counts; })(),
-        inlayRefsVersion: INLAY_REFS_VERSION,
+        inlayRefs: inlayCounts,
+        inlayRefsVersion: inlayRefsComplete ? INLAY_REFS_VERSION : INLAY_REFS_VERSION - 1,
     };
     kvSet(archiveMetaKey(chaId, archivedAt), Buffer.from(JSON.stringify(meta), 'utf-8'));
+    invalidateArchiveStatsForChar(chaId);
     logger.info(`[Archive] deactivated ${chaId}@${archivedAt} (${encoded.length} bytes, ${meta.chatCount} chats, ${meta.assetRefs.length} asset refs)`);
     return { ok: true, stub: buildArchivedCharacterStub(full, { archivedAt, bytes: encoded.length }) };
 }
@@ -7564,6 +8614,7 @@ app.post('/api/characters/:chaId/archive', async (req, res, next) => {
                 const { ok: _ok, status, ...body } = result;
                 return res.status(status).json(body);
             }
+            setCharacterStatsHeaders(res, bumpCharacterStatsRevision());
             res.json({ ok: true, stub: result.stub });
         });
     } catch (err) { next(err); }
@@ -7608,6 +8659,7 @@ app.post('/api/characters/archive-batch', async (req, res, next) => {
                     results.push({ chaId, ok: false, code: 'ARCHIVE_FAILED', error: String(error?.message || error) });
                 }
             }
+            setCharacterStatsHeaders(res, bumpCharacterStatsRevision());
             res.json({ ok: true, results });
         });
     } catch (err) { next(err); }
@@ -7677,10 +8729,12 @@ app.post('/api/characters/:chaId/activate', async (req, res, next) => {
             }
             fullChatStore.set(chaId, charChats);
             pendingActivations.set(chaId, archivedAt);
+            invalidateArchiveStatsForChar(chaId);
             // Client view: chats as stubs, asset array as a manifest descriptor.
             // `reconcile` reuses the live manifest when the content is unchanged.
             const clientView = stripDatabaseForClient({ characters: [full] }, { reconcileManifests: true }).characters[0];
             logger.info(`[Archive] activated ${chaId}@${archivedAt} (${charChats.size} chats registered); row retained`);
+            setCharacterStatsHeaders(res, bumpCharacterStatsRevision());
             res.json({ ok: true, character: normalizeJSON(clientView) });
         });
     } catch (err) { next(err); }
@@ -7725,6 +8779,7 @@ app.post('/api/db/archive/purge-orphans', async (req, res, next) => {
         });
         if (result.error) return res.status(400).json(result);
         logger.info(`[Archive] purged ${result.deleted} orphan row(s), ${result.metas} index row(s), ${result.bytes} bytes`);
+        setCharacterStatsHeaders(res, bumpCharacterStatsRevision());
         res.json(result);
     } catch (err) { next(err); }
 });
@@ -7756,10 +8811,12 @@ app.delete('/api/characters/:chaId/archive', async (req, res, next) => {
                 for (const key of payloadKeys) kvDel(key);
                 for (const key of metaKeys) kvDel(key);
             })();
+            invalidateArchiveStatsForChar(chaId);
             return { ok: true, deleted: payloadKeys.length, metas: metaKeys.length, bytes };
         });
         if (result.error) return res.status(result.status).json({ error: result.error, code: result.code });
         logger.info(`[Archive] deleted ${chaId}: ${result.deleted} row(s), ${result.metas} index row(s), ${result.bytes} bytes`);
+        setCharacterStatsHeaders(res, bumpCharacterStatsRevision());
         res.json(result);
     } catch (err) { next(err); }
 });
@@ -7885,6 +8942,9 @@ function buildUncleanableSet(dbObj, { includeModuleAssets = true } = {}) {
     };
     if (!dbObj) return set;
     add(dbObj.customBackground);
+    if (Array.isArray(dbObj.themePresets)) {
+        for (const preset of dbObj.themePresets) add(preset?.customBackground);
+    }
     add(dbObj.userIcon);
     // Notification sounds. Bundled-preset values (e.g. "bell") are not asset
     // paths and just add a basename that matches no stored asset.
@@ -8319,9 +9379,571 @@ app.get('/api/db/stats', async (req, res, next) => {
     } catch (err) { next(err); }
 });
 
+const STATS_YIELD_CHUNK = 16;
+const yieldEventLoop = () => new Promise((resolve) => setImmediate(resolve));
+
+function resolveActiveChatForStats(chat, charChats) {
+    if (!chat || typeof chat !== 'object') return null;
+    if (chat._stub === true) {
+        return chat.id ? (charChats?.get(chat.id) ?? null) : null;
+    }
+    if (chat.id && charChats?.has(chat.id)) {
+        return charChats.get(chat.id);
+    }
+    return Array.isArray(chat.message) ? chat : null;
+}
+
+function resolveCharacterManifestItemsForStats(cha) {
+    const descriptor = cha?.additionalAssetManifest;
+    if (!descriptor || typeof descriptor !== 'object') {
+        return { ok: true, items: null, rawBytes: 0 };
+    }
+    if (typeof descriptor.id !== 'string' || !descriptor.id) {
+        return { ok: false, items: null, rawBytes: 0 };
+    }
+    try {
+        const verified = assetManifestStore.verifyManifest(descriptor.id);
+        if (!verified.ok) return { ok: false, items: null, rawBytes: 0 };
+        if (descriptor.version !== undefined && verified.version !== descriptor.version) return { ok: false, items: null, rawBytes: 0 };
+        if (descriptor.count !== undefined && verified.count !== descriptor.count) return { ok: false, items: null, rawBytes: 0 };
+        if (descriptor.sha256 && verified.sha256 !== descriptor.sha256) return { ok: false, items: null, rawBytes: 0 };
+        if (descriptor.ownerKind && verified.ownerKind !== descriptor.ownerKind) return { ok: false, items: null, rawBytes: 0 };
+        if (descriptor.ownerId && verified.ownerId !== descriptor.ownerId) return { ok: false, items: null, rawBytes: 0 };
+        const items = assetManifestStore.loadItems(descriptor.id);
+        if (!Array.isArray(items)) return { ok: false, items: null, rawBytes: 0 };
+        return { ok: true, items, rawBytes: typeof verified.rawBytes === 'number' ? verified.rawBytes : 0 };
+    } catch {
+        return { ok: false, items: null, rawBytes: 0 };
+    }
+}
+
+/**
+ * Verify archive payload integrity + metadata/stub cross-checks and compute
+ * canonical recentActivity and UTF-8 byte sizes for a deactivated character.
+ *
+ * Uses a content-addressed scalar-only cache keyed on both raw payload and
+ * archive-meta SHA-256 hashes (plus stub byte/chat counts) so any 1-bit
+ * corruption or metadata tamper misses cache and fails closed as
+ * `ARCHIVE_UNAVAILABLE`.
+ */
+async function inspectArchivedCharacterForStats(stub) {
+    let meta = null;
+    let metaRaw = null;
+    try {
+        metaRaw = kvGet(archiveMetaKey(stub.chaId, stub.archivedAt));
+    } catch {
+        metaRaw = null;
+    }
+    if (metaRaw) {
+        try {
+            const parsed = JSON.parse(Buffer.from(metaRaw).toString('utf-8'));
+            if (validateArchiveMetaSchema(parsed, stub.chaId, stub.archivedAt)) {
+                meta = parsed;
+            }
+        } catch {
+            meta = null;
+        }
+    }
+    let raw = null;
+    try {
+        raw = kvGet(archiveKey(stub.chaId, stub.archivedAt));
+    } catch {
+        raw = null;
+    }
+    if (!meta || !raw || raw.length === 0) {
+        return { ok: false, meta, unavailable: 'ARCHIVE_UNAVAILABLE', decodedAttempted: false };
+    }
+
+    const rawHash = sha256Hex(raw);
+    const metaHash = sha256Hex(metaRaw);
+    const stubBytesTag = typeof stub.bytes === 'number' ? stub.bytes : '';
+    const stubChatCountTag = typeof stub.chatCount === 'number' ? stub.chatCount : '';
+    const cacheKey = `${archiveRowId(stub.chaId, stub.archivedAt)}:${rawHash}:${metaHash}:${stubBytesTag}:${stubChatCountTag}`;
+    const cached = archiveStatsCache.get(cacheKey);
+    if (cached) {
+        return { ok: true, meta, ...cached, cacheHit: true, decodedAttempted: false };
+    }
+
+    let decoded;
+    try {
+        decoded = await decodeArchivePayload(stub.chaId, stub.archivedAt);
+    } catch {
+        return { ok: false, meta, unavailable: 'ARCHIVE_UNAVAILABLE', decodedAttempted: true };
+    }
+    if (!decoded) {
+        return { ok: false, meta, unavailable: 'ARCHIVE_UNAVAILABLE', decodedAttempted: true };
+    }
+
+    const full = decoded.payload.character;
+    const fullChats = full.chats;
+
+    // Cross-check decoded payload against archive-meta and DB stub.
+    // Omitted legacy fields are permitted; present fields must have valid types and match.
+    if (Object.hasOwn(meta, 'bytes')) {
+        if (typeof meta.bytes !== 'number' || !Number.isInteger(meta.bytes) || meta.bytes < 0 || decoded.bytes !== meta.bytes) {
+            return { ok: false, meta, unavailable: 'ARCHIVE_UNAVAILABLE', decodedAttempted: true };
+        }
+    }
+    if (Object.hasOwn(meta, 'chatCount')) {
+        if (typeof meta.chatCount !== 'number' || !Number.isInteger(meta.chatCount) || meta.chatCount < 0 || fullChats.length !== meta.chatCount) {
+            return { ok: false, meta, unavailable: 'ARCHIVE_UNAVAILABLE', decodedAttempted: true };
+        }
+    }
+    if (Object.hasOwn(meta, 'chatIds')) {
+        if (!Array.isArray(meta.chatIds) || !meta.chatIds.every((id) => typeof id === 'string')) {
+            return { ok: false, meta, unavailable: 'ARCHIVE_UNAVAILABLE', decodedAttempted: true };
+        }
+        const actualChatIds = fullChats.map((c) => c?.id).filter((id) => typeof id === 'string');
+        if (actualChatIds.length !== meta.chatIds.length || actualChatIds.some((id, idx) => id !== meta.chatIds[idx])) {
+            return { ok: false, meta, unavailable: 'ARCHIVE_UNAVAILABLE', decodedAttempted: true };
+        }
+    }
+    if (typeof stub.bytes === 'number' && stub.bytes > 0 && decoded.bytes !== stub.bytes) {
+        return { ok: false, meta, unavailable: 'ARCHIVE_UNAVAILABLE', decodedAttempted: true };
+    }
+    if (typeof stub.chatCount === 'number' && fullChats.length !== stub.chatCount) {
+        return { ok: false, meta, unavailable: 'ARCHIVE_UNAVAILABLE', decodedAttempted: true };
+    }
+
+    const actRes = computeCharacterRecentActivity(full, (chat) => chat, readColdStorageJsonEntry);
+    if (Object.hasOwn(meta, 'recentActivity')) {
+        if (
+            typeof meta.recentActivity !== 'number'
+            || !Number.isFinite(meta.recentActivity)
+            || meta.recentActivity < 0
+            || (actRes.recentActivity !== null && actRes.recentActivity !== meta.recentActivity)
+        ) {
+            return { ok: false, meta, unavailable: 'ARCHIVE_UNAVAILABLE', decodedAttempted: true };
+        }
+    }
+
+    const cardBytes = estimateCharacterCardUtf8Bytes(full);
+    const chatSizeRes = estimateCharacterChatsUtf8Bytes(full, (chat) => chat, readColdStorageJsonEntry);
+    const coldStorageKeys = collectColdStorageKeys(full);
+    // Release decoded payload reference immediately; cache only safe scalar results.
+    decoded = null;
+
+    if (
+        coldStorageKeys.length === 0
+        && actRes.recentActivity !== null
+        && cardBytes !== null
+        && chatSizeRes.bytes !== null
+    ) {
+        setArchiveStatsCache(cacheKey, {
+            recentActivity: actRes.recentActivity,
+            cardBytes,
+            chatBytes: chatSizeRes.bytes,
+        });
+    }
+
+    return {
+        ok: true,
+        meta,
+        recentActivity: actRes.recentActivity,
+        activityUnavailable: actRes.unavailable,
+        cardBytes,
+        chatBytes: chatSizeRes.bytes,
+        sizeUnavailable: chatSizeRes.unavailable,
+        decodedAttempted: true,
+    };
+}
+
+async function handleCharacterStatsView(view, res) {
+    let clientClosed = false;
+    const onClose = () => {
+        if (!res.writableEnded) clientClosed = true;
+    };
+    res.on('close', onClose);
+    try {
+    const captured = await queueStorageOperation(async () => {
+        const revision = characterStatsRevision;
+        const dbSnapshot = dbCache[DB_HEX_KEY];
+        if (dbSnapshot && typeof dbSnapshot === 'object') {
+            await ensureChatStore();
+            const rawChars = Array.isArray(dbSnapshot.characters) ? dbSnapshot.characters : [];
+            const activeList = rawChars.map((c) => (
+                c && typeof c === 'object'
+                    ? { ...c, chats: Array.isArray(c.chats) ? c.chats.slice() : c.chats }
+                    : c
+            ));
+            const archivedList = archivedStubsOf(dbSnapshot).map((s) => ({ ...s }));
+            const chatMapSnapshot = new Map();
+            if (fullChatStore) {
+                for (const cha of activeList) {
+                    if (!cha?.chaId || chatMapSnapshot.has(cha.chaId)) continue;
+                    const charChats = fullChatStore.get(cha.chaId);
+                    if (charChats) chatMapSnapshot.set(cha.chaId, new Map(charChats));
+                }
+            }
+            return { kind: 'warm', revision, activeList, archivedList, chatMapSnapshot };
+        }
+
+        // Cold path: strictly read-only — never call loadDbCacheIfMissing(),
+        // never flush saveTimers, and never trigger KV migrations.
+        const raw = kvGet(DB_BLOB_KEY);
+        if (!raw) return { kind: 'empty', revision };
+        const inMemoryChatSnapshot = new Map();
+        if (fullChatStore) {
+            for (const [chaId, charChats] of fullChatStore.entries()) {
+                if (charChats) inMemoryChatSnapshot.set(chaId, new Map(charChats));
+            }
+        }
+        return { kind: 'cold', revision, raw, inMemoryChatSnapshot };
+    });
+
+    if (clientClosed) return;
+
+    const revision = captured.revision;
+    setCharacterStatsHeaders(res, revision);
+
+    if (captured.kind === 'empty') {
+        if (view === 'activity') {
+            return res.json({ view: 'activity', epoch: serverStatsEpoch, revision, characters: [] });
+        }
+        return res.json({ view: 'size', estimated: true, epoch: serverStatsEpoch, revision, characters: [] });
+    }
+
+    let activeList;
+    let archivedList;
+    let chatMapSnapshot;
+    const failedColdChars = new WeakSet();
+
+    if (captured.kind === 'warm') {
+        activeList = [];
+        let warmIdx = 0;
+        for (const c of captured.activeList) {
+            if (clientClosed) return;
+            if (isColdStorageCharacter(c)) {
+                const expanded = expandColdStorageCharacterReadOnly(c, readColdStorageJsonEntry);
+                if (!expanded) {
+                    failedColdChars.add(c);
+                    activeList.push(c);
+                } else {
+                    activeList.push(expanded);
+                }
+            } else {
+                activeList.push(c);
+            }
+            if (++warmIdx % STATS_YIELD_CHUNK === 0) await yieldEventLoop();
+        }
+        archivedList = captured.archivedList;
+        chatMapSnapshot = captured.chatMapSnapshot;
+    } else {
+        const decoded = normalizeJSON(await decodeRisuSave(captured.raw));
+        if (clientClosed) return;
+        if (!decoded || typeof decoded !== 'object') {
+            if (view === 'activity') {
+                return res.json({ view: 'activity', epoch: serverStatsEpoch, revision, characters: [] });
+            }
+            return res.json({ view: 'size', estimated: true, epoch: serverStatsEpoch, revision, characters: [] });
+        }
+        const rawChars = Array.isArray(decoded.characters) ? decoded.characters : [];
+        // Keep decoded chat entries intact as the authoritative metadata (stub)
+        // input; expand whole-character cold-storage stubs strictly read-only
+        // without mutating KV or triggering legacy migrations, and simulate
+        // first-load chat ID normalization in memory so pre-open and post-open
+        // byte counts match identically.
+        activeList = [];
+        let coldIdx = 0;
+        for (const c of rawChars) {
+            if (clientClosed) return;
+            if (!c || typeof c !== 'object') {
+                activeList.push(c);
+            } else if (isColdStorageCharacter(c)) {
+                const expanded = expandColdStorageCharacterReadOnly(c, readColdStorageJsonEntry);
+                if (!expanded) {
+                    const stubCopy = { ...c, chats: Array.isArray(c.chats) ? c.chats.slice() : c.chats };
+                    failedColdChars.add(stubCopy);
+                    activeList.push(stubCopy);
+                } else {
+                    activeList.push(expanded);
+                }
+            } else {
+                const validFolderIds = new Set((c.chatFolders ?? []).map((f) => f?.id).filter(Boolean));
+                const chats = Array.isArray(c.chats)
+                    ? c.chats.map((chat) => {
+                        if (chat && typeof chat === 'object' && chat.folderId && !validFolderIds.has(chat.folderId)) {
+                            return { ...chat, folderId: null };
+                        }
+                        return chat;
+                    })
+                    : c.chats;
+                activeList.push({ ...c, chats });
+            }
+            if (++coldIdx % STATS_YIELD_CHUNK === 0) await yieldEventLoop();
+        }
+        const seenIds = new Set();
+        for (const cha of activeList) {
+            if (!cha || typeof cha !== 'object') continue;
+            if (cha.chaId) seenIds.add(cha.chaId);
+            if (!Array.isArray(cha.chats)) continue;
+            if (failedColdChars.has(cha)) {
+                for (const chat of cha.chats) {
+                    if (chat && typeof chat === 'object' && chat.id) seenIds.add(chat.id);
+                }
+                continue;
+            }
+            cha.chats = cha.chats.map((chat) => {
+                if (!chat || typeof chat !== 'object') return chat;
+                if (!chat.id || seenIds.has(chat.id)) {
+                    const id = nodeCrypto.randomUUID();
+                    seenIds.add(id);
+                    return { ...chat, id };
+                }
+                seenIds.add(chat.id);
+                return chat;
+            });
+        }
+        archivedList = archivedStubsOf(decoded).map((s) => ({ ...s }));
+        chatMapSnapshot = captured.inMemoryChatSnapshot;
+    }
+
+    if (view === 'activity') {
+        const characters = [];
+        let processed = 0;
+
+        for (const cha of activeList) {
+            if (clientClosed) return;
+            if (!cha) continue;
+            if (failedColdChars.has(cha)) {
+                characters.push({
+                    chaId: cha.chaId || '',
+                    archivedAt: null,
+                    recentActivity: null,
+                    unavailable: 'COLD_STORAGE_UNAVAILABLE',
+                });
+                if (++processed % STATS_YIELD_CHUNK === 0) await yieldEventLoop();
+                continue;
+            }
+            const charChats = chatMapSnapshot.get(cha.chaId);
+            const result = computeCharacterRecentActivity(
+                cha,
+                (chat) => resolveActiveChatForStats(chat, charChats),
+                readColdStorageJsonEntry,
+            );
+            if (result.recentActivity === null) {
+                characters.push({
+                    chaId: cha.chaId || '',
+                    archivedAt: null,
+                    recentActivity: null,
+                    unavailable: result.unavailable,
+                });
+            } else {
+                characters.push({
+                    chaId: cha.chaId || '',
+                    archivedAt: null,
+                    recentActivity: result.recentActivity,
+                });
+            }
+            if (++processed % STATS_YIELD_CHUNK === 0) await yieldEventLoop();
+        }
+
+        for (const stub of archivedList) {
+            if (clientClosed) return;
+            const inspected = await inspectArchivedCharacterForStats(stub);
+            if (!inspected.ok) {
+                characters.push({
+                    chaId: stub.chaId,
+                    archivedAt: stub.archivedAt,
+                    recentActivity: null,
+                    unavailable: 'ARCHIVE_UNAVAILABLE',
+                });
+            } else if (inspected.recentActivity === null) {
+                characters.push({
+                    chaId: stub.chaId,
+                    archivedAt: stub.archivedAt,
+                    recentActivity: null,
+                    unavailable: inspected.activityUnavailable || 'ARCHIVE_UNAVAILABLE',
+                });
+            } else {
+                characters.push({
+                    chaId: stub.chaId,
+                    archivedAt: stub.archivedAt,
+                    recentActivity: inspected.recentActivity,
+                });
+            }
+            await yieldEventLoop();
+        }
+
+        if (clientClosed) return;
+        return res.json({ view: 'activity', epoch: serverStatsEpoch, revision, characters });
+    }
+
+    // view === 'size': unified UTF-8 JSON byte estimation across active,
+    // cold-storage, and integrity-verified archived characters without the
+    // global orphan asset scan.
+    const assetSize = new Map();
+    for (const it of kvListWithSizes('assets/')) {
+        assetSize.set(statsBasename(it.key), it.size);
+    }
+    const remoteSize = new Map();
+    for (const it of kvListWithSizes('remotes/')) {
+        const bn = statsBasename(it.key).replace(/\.meta$/, '');
+        const chaId = bn.replace(/\.local\.bin$/, '');
+        if (chaId) remoteSize.set(chaId, (remoteSize.get(chaId) || 0) + it.size);
+    }
+
+    const claimed = new Set();
+    const characters = [];
+    let processed = 0;
+
+    for (const cha of activeList) {
+        if (clientClosed) return;
+        if (!cha) continue;
+        const manifestRes = resolveCharacterManifestItemsForStats(cha);
+
+        // Claim independently resolvable shared asset refs in DB order BEFORE
+        // exiting on unavailable manifest or chat so later characters never
+        // absorb an earlier owner's shared assets.
+        const refs = [];
+        const collect = (v) => { if (v) refs.push(statsBasename(v)); };
+        collect(cha.image);
+        if (Array.isArray(cha.emotionImages)) for (const em of cha.emotionImages) collect(em?.[1]);
+        if (Array.isArray(cha.additionalAssets)) for (const em of cha.additionalAssets) collect(em?.[1]);
+        if (manifestRes.ok && Array.isArray(manifestRes.items)) for (const em of manifestRes.items) collect(em?.[1]);
+        if (cha.vits?.files) for (const k of Object.keys(cha.vits.files)) collect(cha.vits.files[k]);
+        if (Array.isArray(cha.ccAssets)) for (const a of cha.ccAssets) collect(a?.uri);
+        collect(cha.gptSoVitsConfig?.ref_audio_data?.assetId);
+
+        let imgBytes = 0;
+        for (const bn of refs) {
+            if (!bn || claimed.has(bn)) continue;
+            const sz = assetSize.get(bn);
+            if (sz != null) {
+                imgBytes += sz;
+                claimed.add(bn);
+            }
+        }
+
+        if (failedColdChars.has(cha)) {
+            characters.push({
+                chaId: cha.chaId || '',
+                archivedAt: null,
+                totalBytes: null,
+                unavailable: 'COLD_STORAGE_UNAVAILABLE',
+            });
+            if (++processed % STATS_YIELD_CHUNK === 0) await yieldEventLoop();
+            continue;
+        }
+
+        if (!manifestRes.ok) {
+            characters.push({
+                chaId: cha.chaId || '',
+                archivedAt: null,
+                totalBytes: null,
+                unavailable: 'ASSET_MANIFEST_UNAVAILABLE',
+            });
+            if (++processed % STATS_YIELD_CHUNK === 0) await yieldEventLoop();
+            continue;
+        }
+
+        const charChats = chatMapSnapshot.get(cha.chaId);
+        const chatSizeRes = estimateCharacterChatsUtf8Bytes(
+            cha,
+            (chat) => resolveActiveChatForStats(chat, charChats),
+            readColdStorageJsonEntry,
+        );
+        if (chatSizeRes.bytes === null) {
+            characters.push({
+                chaId: cha.chaId || '',
+                archivedAt: null,
+                totalBytes: null,
+                unavailable: chatSizeRes.unavailable,
+            });
+            if (++processed % STATS_YIELD_CHUNK === 0) await yieldEventLoop();
+            continue;
+        }
+
+        const remoteBytes = remoteSize.get(cha.chaId) || 0;
+        const cardBytes = estimateCharacterCardUtf8Bytes(cha, { manifestItems: manifestRes.items });
+        if (cardBytes === null) {
+            characters.push({
+                chaId: cha.chaId || '',
+                archivedAt: null,
+                totalBytes: null,
+                unavailable: 'CHAT_MISSING',
+            });
+            if (++processed % STATS_YIELD_CHUNK === 0) await yieldEventLoop();
+            continue;
+        }
+
+        characters.push({
+            chaId: cha.chaId || '',
+            archivedAt: null,
+            totalBytes: cardBytes + imgBytes + remoteBytes + chatSizeRes.bytes,
+        });
+        if (++processed % STATS_YIELD_CHUNK === 0) await yieldEventLoop();
+    }
+
+    for (const stub of archivedList) {
+        if (clientClosed) return;
+        const inspected = await inspectArchivedCharacterForStats(stub);
+        let imgBytes = remoteSize.get(stub.chaId) || 0;
+        // Claim shared asset refs in DB order whenever archive-meta is valid
+        // BEFORE failing closed on missing/corrupt payload.
+        if (inspected.meta && Array.isArray(inspected.meta.assetRefs)) {
+            for (const ref of inspected.meta.assetRefs) {
+                const bn = statsBasename(ref);
+                if (!bn || claimed.has(bn)) continue;
+                const sz = assetSize.get(bn);
+                if (sz != null) {
+                    imgBytes += sz;
+                    claimed.add(bn);
+                }
+            }
+        }
+        if (!inspected.ok) {
+            characters.push({
+                chaId: stub.chaId,
+                archivedAt: stub.archivedAt,
+                totalBytes: null,
+                unavailable: 'ARCHIVE_UNAVAILABLE',
+            });
+        } else if (inspected.cardBytes === null || inspected.chatBytes === null) {
+            characters.push({
+                chaId: stub.chaId,
+                archivedAt: stub.archivedAt,
+                totalBytes: null,
+                unavailable: inspected.sizeUnavailable || 'ARCHIVE_UNAVAILABLE',
+            });
+        } else {
+            characters.push({
+                chaId: stub.chaId,
+                archivedAt: stub.archivedAt,
+                totalBytes: inspected.cardBytes + imgBytes + inspected.chatBytes,
+            });
+        }
+        await yieldEventLoop();
+    }
+
+    if (clientClosed) return;
+    return res.json({ view: 'size', estimated: true, epoch: serverStatsEpoch, revision, characters });
+    } finally {
+        res.off('close', onClose);
+    }
+}
+
 app.get('/api/db/stats/characters', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     try {
+        const rawView = req.query?.view;
+        const hasView = rawView !== undefined;
+        if (hasView) {
+            res.setHeader('Cache-Control', 'no-store');
+            if (rawView === 'revision') {
+                setCharacterStatsHeaders(res, characterStatsRevision);
+                return res.json({
+                    view: 'revision',
+                    epoch: serverStatsEpoch,
+                    revision: characterStatsRevision,
+                });
+            }
+            if (rawView !== 'activity' && rawView !== 'size') {
+                return res.status(400).json({ error: 'Invalid stats view', code: 'INVALID_STATS_VIEW' });
+            }
+            return await handleCharacterStatsView(rawView, res);
+        }
+
         await ensureChatStore();
         const raw = kvGet(DB_BLOB_KEY);
         if (!raw) {
@@ -8371,17 +9993,14 @@ app.get('/api/db/stats/characters', async (req, res, next) => {
             const charChats = fullChatStore?.get(cha.chaId);
             if (charChats) {
                 for (const chat of charChats.values()) {
-                    try { chatBytes += JSON.stringify(chat).length; } catch { /* skip un-serializable */ }
+                    const est = estimateChatUtf8Bytes(chat, readColdStorageJsonEntry);
+                    chatBytes += est.bytes ?? (jsonUtf8Bytes(chat) ?? 0);
                 }
             }
 
             // Card body = the character row minus chats (which we count separately).
             // Asset URIs themselves are tiny strings — leaving them in card body is fine.
-            let cardBytes = 0;
-            try {
-                const { chats: _drop, ...body } = cha;
-                cardBytes = JSON.stringify(body).length;
-            } catch { /* skip un-serializable */ }
+            const cardBytes = estimateCharacterCardUtf8Bytes(cha) ?? 0;
 
             characters.push({
                 chaId: cha.chaId || '',
@@ -8552,9 +10171,20 @@ app.post('/api/db/assets/auto-sweep', async (req, res, next) => {
     } catch (err) { next(err); }
 });
 
+// Shared maintenance lock for /api/db/optimize and /api/db/chunks/purge-orphans.
+// Acquired synchronously before any await so the two never overlap.
+let dbMaintenance = null; // null | 'chunk-gc' | 'optimize'
+
 app.post('/api/db/optimize', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res, { changesData: false })) return;
+    if (dbMaintenance) {
+        return res.status(409).json({
+            error: 'Another database maintenance operation is running',
+            code: 'DB_MAINTENANCE_BUSY',
+        });
+    }
+    dbMaintenance = 'optimize';
     try {
         const saveDir = path.join(process.cwd(), 'save');
         const dbFilePath = path.join(saveDir, 'risuai.db');
@@ -8607,6 +10237,125 @@ app.post('/api/db/optimize', async (req, res, next) => {
         });
         res.json(result);
     } catch (err) { next(err); }
+    finally {
+        dbMaintenance = null;
+    }
+});
+
+// Manual batched orphan chunk cleanup decoupled from VACUUM. Each batch runs
+// inside its own short storage-queue slice with an explicit event-loop yield
+// between batches so normal saves and reads interleave cleanly.
+app.post('/api/db/chunks/purge-orphans', async (req, res) => {
+    if (!await checkAuth(req, res)) return;
+    if (!checkActiveSession(req, res, { changesData: false })) return;
+    if (dbMaintenance) {
+        return res.status(409).json({
+            error: 'Another database maintenance operation is running',
+            code: 'DB_MAINTENANCE_BUSY',
+        });
+    }
+    dbMaintenance = 'chunk-gc';
+
+    let aborted = false;
+    const onClose = () => {
+        if (!res.writableEnded) aborted = true;
+    };
+    res.on('close', onClose);
+
+    const t0 = Date.now();
+    let deleted = 0;
+    let bytes = 0;
+    let staleManifestRows = 0;
+    let scanned = 0;
+
+    try {
+        let cursor = await queueStorageOperation(() => beginChunkGc());
+        let blockedByImport = false;
+
+        while (cursor.phase !== 'done') {
+            if (aborted) break;
+            if (risuAccountImport.isBlocking()) {
+                blockedByImport = true;
+                break;
+            }
+            const batch = await queueStorageOperation(() => {
+                if (aborted) return { stopped: 'aborted' };
+                if (risuAccountImport.isBlocking()) return { stopped: 'import' };
+                return gcChunkBatch(cursor);
+            });
+            if (batch.stopped === 'aborted') break;
+            if (batch.stopped === 'import') {
+                blockedByImport = true;
+                break;
+            }
+            deleted += batch.deleted;
+            bytes += batch.bytes;
+            staleManifestRows += batch.staleManifestRows;
+            scanned += batch.scanned;
+            cursor = batch.cursor;
+
+            if (cursor.phase !== 'done') {
+                await new Promise((resolve) => setImmediate(resolve));
+            }
+        }
+
+        const elapsedMs = Date.now() - t0;
+
+        if (blockedByImport) {
+            if (!res.writableEnded && !res.headersSent) {
+                return res.status(423).json({
+                    error: 'A RisuAI account import is in progress',
+                    code: 'ACCOUNT_IMPORT_ACTIVE',
+                    partial: { deleted, bytes, staleManifestRows, elapsedMs },
+                });
+            }
+            return;
+        }
+
+        if (aborted || res.writableEnded) {
+            logger.info(`[ChunkGC] stopped early (client disconnected): deleted=${deleted}, bytes=${bytes}, staleManifestRows=${staleManifestRows}, scanned=${scanned}, elapsedMs=${elapsedMs}`);
+            return;
+        }
+
+        logger.info(`[ChunkGC] purged deleted=${deleted}, bytes=${bytes}, staleManifestRows=${staleManifestRows}, scanned=${scanned}, elapsedMs=${elapsedMs}`);
+        return res.json({
+            ok: true,
+            deleted,
+            bytes,
+            staleManifestRows,
+            elapsedMs,
+        });
+    } catch (err) {
+        const elapsedMs = Date.now() - t0;
+        const partial = { deleted, bytes, staleManifestRows, elapsedMs };
+        const code = typeof err?.code === 'string' ? err.code : '';
+        logger.error('[ChunkGC] failed:', err?.message || err);
+
+        if (aborted || res.writableEnded || res.headersSent) return;
+
+        if (code.startsWith('SQLITE_BUSY') || code.startsWith('SQLITE_LOCKED')) {
+            return res.status(503).json({
+                error: 'Database is busy; please try again shortly',
+                code: 'CHUNK_GC_BUSY',
+                partial,
+            });
+        }
+        if (code.startsWith('SQLITE_FULL')) {
+            return res.status(507).json({
+                error: 'Not enough disk space to continue chunk cleanup',
+                code: 'CHUNK_GC_DISK_FULL',
+                partial,
+            });
+        }
+        return res.status(500).json({
+            error: 'Chunk cleanup failed',
+            code: 'CHUNK_GC_FAILED',
+            partial,
+        });
+    } finally {
+        res.off('close', onClose);
+        dbMaintenance = null;
+    }
 });
 
 app.post('/api/db/wal-checkpoint', async (req, res, next) => {
@@ -8754,49 +10503,15 @@ app.post('/api/db/snapshots/restore', async (req, res, next) => {
             // A delete may have run while this waited in the queue. Copying a
             // missing snapshot is a silent no-op that would still wipe the
             // live plugin storage below, so stop here instead.
-            if (kvSize(key) === null) {
+            if (!await applySnapshotToLiveDb(key)) {
                 snapshotMissing = true;
                 return;
-            }
-            // Blob and plugin rows come back together: the live plugin set is
-            // replaced by exactly the snapshot's (empty for a pre-split
-            // snapshot, whose data the decode below re-splits from the blob).
-            sqliteDb.transaction(() => {
-                kvCopyValue(key, DB_BLOB_KEY);
-                pluginStorage.restoreFrom(snapshotPluginId(key));
-            })();
-            // The flush above may have left one snapshot over the limits
-            // while the restored one was protected.
-            trimSnapshotsToLimits();
-            invalidateDbCache();
-            // Snapshot may pre-date the remote-block migration. Clear the marker
-            // so migrateRemoteBlocksIfNeeded re-evaluates against the restored
-            // bytes instead of skipping based on the prior post-migration state.
-            kvDel(REMOTE_MIGRATION_MARKER_KEY);
-            // Pre-warm chat store from the just-restored blob so subsequent
-            // /api/read fetches and patch-sync baselines see the new data.
-            // Use decodeDatabaseWithPersistentChatIds so it runs the migration
-            // (now unmarked) and refreshes stale raw if the snapshot was a
-            // REMOTE-block format.
-            try {
-                const raw = kvGet(DB_BLOB_KEY);
-                if (raw) {
-                    const dbObj = await decodeDatabaseWithPersistentChatIds(raw, {
-                        createBackup: false,
-                    });
-                    await initChatStoreFromDisk(dbObj);
-                    // Migration may have rewritten database.bin — etag must
-                    // reflect the post-migration bytes the next /api/read sends.
-                    const finalRaw = kvGet(DB_BLOB_KEY);
-                    if (finalRaw) dbEtag = computeBufferEtag(Buffer.from(finalRaw));
-                }
-            } catch (e) {
-                logger.warn('[Snapshot restore] post-restore decode failed:', e?.message || e);
             }
         });
         if (snapshotMissing) {
             return res.status(404).json({ error: 'Snapshot not found' });
         }
+        setCharacterStatsHeaders(res, characterStatsRevision);
         res.json({ ok: true });
     } catch (err) { next(err); }
 });
@@ -8887,19 +10602,22 @@ const COMPRESS_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'bmp']);
 
 app.post('/api/inlays/compress', sessionAuthMiddleware, async (req, res) => {
     if (!checkActiveSession(req, res)) return;
-    const quality = typeof req.body?.quality === 'number' ? req.body.quality : 85;
-
-    res.writeHead(200, {
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
-        'Connection': 'keep-alive',
-    });
+    if (!reserveBackupSource(res, { yieldToImport: true })) return;
+    const rawQuality = req.body?.quality;
+    const quality = typeof rawQuality === 'number' && Number.isFinite(rawQuality)
+        ? Math.min(100, Math.max(1, Math.round(rawQuality)))
+        : 85;
 
     const send = (data) => {
         res.write(`data: ${JSON.stringify(data)}\n\n`);
     };
 
     try {
+        res.writeHead(200, {
+            'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache',
+            'Connection': 'keep-alive',
+        });
         const files = await listInlayFiles();
         const imageFiles = [];
 
@@ -8918,6 +10636,11 @@ app.post('/api/inlays/compress', sessionAuthMiddleware, async (req, res) => {
         const vips = await getVips()
 
         for (let i = 0; i < imageFiles.length; i++) {
+            if (importInProgress) {
+                send({ type: 'error', message: 'Compression stopped because an import started' });
+                res.end();
+                return;
+            }
             const entry = imageFiles[i];
             try {
                 const original = await fs.readFile(entry.filePath);
@@ -8952,6 +10675,9 @@ app.post('/api/inlays/compress', sessionAuthMiddleware, async (req, res) => {
         send({ type: 'done', total, compressed, skipped, totalSaved });
     } catch (err) {
         send({ type: 'error', message: err?.message || 'Unknown error' });
+    } finally {
+        backupSourceUsers--;
+        inlayCompressUsers--;
     }
 
     res.end();
@@ -9016,6 +10742,10 @@ app.post('/api/self-update', async (req, res) => {
         res.status(400).json({ error: 'Self-update is only available for portable deployments' });
         return;
     }
+    if (importInProgress || risuAccountImport.isBlocking()) {
+        res.status(409).json({ error: 'Cannot self-update while an import is in progress' });
+        return;
+    }
     if (selfUpdateInProgress) {
         res.status(409).json({ error: 'Update already in progress' });
         return;
@@ -9054,6 +10784,9 @@ app.post('/api/self-update', async (req, res) => {
         }
 
         const targetVersion = updateInfo.latestVersion;
+        if (typeof targetVersion !== 'string' || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(targetVersion)) {
+            throw new Error(`Invalid release version string: ${String(targetVersion)}`);
+        }
         const assetInfo = getSelfUpdateAssetInfo(targetVersion);
         if (!assetInfo) {
             throw new Error(`No release asset for ${process.platform}-${process.arch}`);
@@ -9100,15 +10833,16 @@ app.post('/api/self-update', async (req, res) => {
         if (process.platform === 'win32') {
             try {
                 // Windows 10 1803+ has tar.exe built-in, handles zip, much faster than PowerShell
-                execSync(`tar -xf "${archivePath}" -C "${extractDir}"`, { timeout: 300000 });
+                execFileSync('tar', ['-xf', archivePath, '-C', extractDir], { timeout: 300000 });
             } catch {
-                execSync(
-                    `powershell -NoProfile -Command "Expand-Archive -Force -Path '${archivePath}' -DestinationPath '${extractDir}'"`,
-                    { timeout: 300000 },
+                execFileSync(
+                    'powershell',
+                    ['-NoProfile', '-Command', 'Expand-Archive -Force -LiteralPath $env:PR_ZIP -DestinationPath $env:PR_DEST'],
+                    { timeout: 300000, env: { ...process.env, PR_ZIP: archivePath, PR_DEST: extractDir } },
                 );
             }
         } else {
-            execSync(`tar -xzf "${archivePath}" -C "${extractDir}"`, { timeout: 300000 });
+            execFileSync('tar', ['-xzf', archivePath, '-C', extractDir], { timeout: 300000 });
         }
 
         // Resolve possibly nested root directory (same as updater.cjs resolveExtractedRoot)
@@ -9315,7 +11049,7 @@ app.post('/api/self-update', async (req, res) => {
         setTimeout(async () => {
             try {
             console.log(`[Update] Self-update to v${targetVersion} complete. Restarting...`);
-            try { await flushPendingDb(); } catch {}
+            try { await queueStorageOperation(() => flushPendingDb('self-update')); } catch {}
             try { checkpointWal('TRUNCATE'); } catch {}
 
             const port = process.env.PORT || 6001;
@@ -9562,8 +11296,14 @@ app.use((err, req, res, next) => {
     if (res.headersSent) return next(err);
     // Body parsers reject an oversized body with type 'entity.too.large'; keep
     // its 413 so the client can show the size message instead of a generic one.
-    const status = err?.type === 'entity.too.large' ? 413 : 500;
-    res.status(status).json({ error: err?.message || 'internal server error' });
+    const status = err?.type === 'entity.too.large'
+        ? 413
+        : (typeof err?.status === 'number' && err.status >= 400 && err.status < 600
+            ? err.status
+            : (typeof err?.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 600 ? err.statusCode : 500));
+    const body = { error: err?.message || 'internal server error' };
+    if (err?.code && typeof err.code === 'string') body.code = err.code;
+    res.status(status).json(body);
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -9598,6 +11338,10 @@ async function getHttpsOptions() {
 
 async function startServer() {
     try {
+        // Recover before migration can create an empty inlays directory,
+        // and before stale tabs can write to a newly committed database.
+        await inlayRestore.recover(() => sessionLock.revokeAll());
+        dropBackupStagingTable();
         await migrateInlaysToFilesystem();
         await migrateRemoteBlocksIfNeeded();
         const port = process.env.PORT || 6001;
@@ -9630,11 +11374,14 @@ async function startServer() {
 // Graceful shutdown: flush pending patches and checkpoint WAL before exit.
 // SIGHUP comes when the window or terminal closes (Windows console, Termux
 // session); without a listener Node dies on it at once, even under nohup.
+let shuttingDown = false;
 for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
     process.on(sig, async () => {
+        if (shuttingDown) return;
+        shuttingDown = true;
         console.log(`[Server] Received ${sig}, flushing pending data...`);
         stopTunnel();
-        try { await flushPendingDb(); } catch (e) { logger.error('[Server] Flush error:', e); }
+        try { await queueStorageOperation(() => flushPendingDb()); } catch (e) { logger.error('[Server] Flush error:', e); }
         try { checkpointWal('TRUNCATE'); } catch { /* non-fatal */ }
         process.exit(0);
     });

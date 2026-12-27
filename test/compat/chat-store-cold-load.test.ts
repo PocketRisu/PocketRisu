@@ -6,7 +6,7 @@
  * store from disk and dropped it. A chat whose body arrives before the patch
  * that adds its entry has no copy on disk at all.
  */
-import { describe, test, expect, beforeAll, afterAll } from 'vitest'
+import { describe, test, expect, beforeAll, afterAll, vi } from 'vitest'
 import { fileURLToPath } from 'node:url'
 import { writeFile, rm, access } from 'node:fs/promises'
 import path from 'node:path'
@@ -261,7 +261,7 @@ describe('writes that replace database.bin', () => {
     expect(await lastMessageOnDisk()).toBe('Message 1 in chat 0 of char 0')
   })
 
-  test('an import that fails after committing its database leaves no older chat in memory', async () => {
+  test('a failed inlay install keeps the original chat both in memory and on disk', async () => {
     await coldStart()
     expect(await lastMessage()).toBe('Message 1 in chat 0 of char 0')
 
@@ -270,9 +270,37 @@ describe('writes that replace database.bin', () => {
       expect(result.ok).not.toBe(true)
     })
 
-    // The imported database is on disk; the chat must come from it.
-    expect(await lastMessage()).toBe('Message 2 in chat 0 of char 0')
+    expect(await lastMessage()).toBe('Message 1 in chat 0 of char 0')
     expect((await stalePatch()).status).toBe(409)
+    expect(await lastMessageOnDisk()).toBe('Message 1 in chat 0 of char 0')
+
+    expect((await client.importBackup(createSeedBackup({ characterCount: 1, messagesPerChat: 3 }))).ok).toBe(true)
+    expect(await lastMessage()).toBe('Message 2 in chat 0 of char 0')
     expect(await lastMessageOnDisk()).toBe('Message 2 in chat 0 of char 0')
+  })
+
+  test('an old tab closing during a compressed patch conflict does not lock out the restored page', async () => {
+    // Enough character hashes for compression to kick in on the 409.
+    expect((await client.importBackup(createSeedBackup({ characterCount: 100 }))).ok).toBe(true)
+    const entered = path.join(srv.cwd, 'decode-entered')
+    await rm(entered, { force: true })
+    await withFlag('slow-decode', async () => {
+      const controller = new AbortController()
+      const pending = client.fetch('/api/patch', {
+        method: 'POST', signal: controller.signal,
+        headers: { 'content-type': 'application/json', 'file-path': DB_KEY_HEX, 'accept-encoding': 'gzip' },
+        body: JSON.stringify({ patch: [], expectedHash: 'stale' }),
+      })
+      await vi.waitFor(() => access(entered), { timeout: 3000 })
+      controller.abort()
+      await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    })
+    await coldStart(3)
+    const headers = { 'x-session-id': 'after-restore' }
+    const session = await client.fetch('/api/session', { method: 'POST', headers, signal: AbortSignal.timeout(3000) })
+    expect(session.ok).toBe(true)
+    const lock = await client.fetch('/api/session/lock-status', { headers })
+    expect(await lock.json()).toMatchObject({ state: 'fresh' })
+    expect(await lastMessage()).toBe('Message 2 in chat 0 of char 0')
   })
 })

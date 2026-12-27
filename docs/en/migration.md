@@ -92,4 +92,18 @@ Suitable for large datasets (several GB or more). Requires direct filesystem acc
 
 ---
 
+## Import Size Limits
+
+Streamed `.bin` backup imports and save-folder ZIP uploads use separate environment variables (values in bytes, positive safe integers):
+
+| Variable | Default | Applies to |
+| --- | --- | --- |
+| `RISU_BACKUP_STREAM_MAX_BYTES` | `4294967296` (4 GiB) | Streamed `.bin` backup imports (`/api/backup/import`, `/api/backup/import/prepare`) |
+| `RISU_BACKUP_IMPORT_MAX_BYTES` | `536870912` (512 MiB) | Save-folder ZIP uploads and uncompressed expansion (`/api/migrate/save-folder/upload`) |
+
+If you previously raised or lowered `RISU_BACKUP_IMPORT_MAX_BYTES` to control `.bin` backup imports, move that value to `RISU_BACKUP_STREAM_MAX_BYTES` and restart the server. Invalid, zero, negative, or non-integer values fall back to the default limit.
+
+
+---
+
 ← [Back to README](../../README.md)

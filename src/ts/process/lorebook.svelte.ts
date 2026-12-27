@@ -110,7 +110,15 @@ export async function loadLoreBookV3Prompt(){
     const chatLore = char.chats[page].localLore ?? []
     const moduleLorebook = getModuleLorebooks()
     const fullLore = safeStructuredClone(characterLore.concat(chatLore).concat(moduleLorebook))
-    const currentChat = char.chats[page].message
+    const chat = char.chats[page]
+    const currentChat = chat.message
+    // Scan the selected raw greeting just like a normal message. Never run
+    // CBS or edit scripts a second time, or modify the stored chat.
+    const index = chat.fmIndex
+    const greeting = char.loreSettings?.nodeOnlyScanGreeting === true && !chat.firstMessageDisabled &&
+        Number.isInteger(index) && index >= -1 && !currentChat.some(msg => msg.disabled === 'allBefore')
+        ? (index === -1 ? char.firstMessage : char.alternateGreetings?.[index])
+        : undefined
     const loreDepth = char.loreSettings?.scanDepth ?? DBState.db.loreBookDepth
     const loreToken = char.loreSettings?.tokenBudget ?? DBState.db.loreBookToken
     const fullWordMatchingSetting = char.loreSettings?.fullWordMatching ?? false
@@ -135,7 +143,11 @@ export async function loadLoreBookV3Prompt(){
         all?:boolean
         dontSearchWhenRecursive: boolean
     }) => {
-        const sliced = messages.slice(messages.length - arg.searchDepth,messages.length)
+        const sliced = messages.slice(Math.max(0, messages.length - arg.searchDepth))
+        // Each entry can override the character's scan depth via @@scan_depth.
+        if (typeof greeting === 'string' && greeting && arg.searchDepth > messages.length) {
+            sliced.unshift({ role: 'char', data: greeting })
+        }
         const newKeys = []
         for (const key of arg.keys) {
             const trimmed = key.trim()

@@ -31,6 +31,8 @@ interface BasicScriptingEngineState {
     code?: string;
     mutex: Mutex;
     chat?: Chat;
+    char?: character | simpleCharacterArgument;
+    stopSending?: boolean;
     setVar?: (key:string, value:string) => boolean|void,
     getVar?: (key:string) => string,
     /**
@@ -91,6 +93,8 @@ export async function runScripted(code:string, arg:{
     return await ScriptingEngineState.mutex.runExclusive(async () => {
         ScriptingEngineState.moduleId = arg.moduleId
         ScriptingEngineState.chat = chat
+        ScriptingEngineState.char = char
+        ScriptingEngineState.stopSending = false
         ScriptingEngineState.setVar = setVar
         ScriptingEngineState.getVar = getVar
         if (code !== ScriptingEngineState.code) {
@@ -143,7 +147,7 @@ export async function runScripted(code:string, arg:{
                 if(!ScriptingSafeIds.has(id)){
                     return
                 }
-                stopSending = true
+                ScriptingEngineState.stopSending = true
             })
             declareAPI('alertError', (id:string, value:string) => {
                 if(!ScriptingSafeIds.has(id)){
@@ -457,7 +461,11 @@ export async function runScripted(code:string, arg:{
                 }
 
                 try {
-                    const gen = await generateAIImage(value, char as character, negValue, 'inlay', options)
+                    const activeChar = ScriptingEngineState.char as character | undefined
+                    if (!activeChar) {
+                        return 'Error: Image generation failed'
+                    }
+                    const gen = await generateAIImage(value, activeChar, negValue, 'inlay', options)
                     if(!gen){
                         return 'Error: Image generation failed'
                     }
@@ -753,18 +761,18 @@ export async function runScripted(code:string, arg:{
                 const db = getDatabase()
                 const selectedChar = get(selectedCharID)
                 const char =db.characters[selectedChar]
-                if(typeof data !== 'string'){
+                if(typeof desc !== 'string'){
                     throw('Invalid data type')
                 }
                 char.desc = desc
                 db.characters[selectedChar] = char
             })
 
-            declareAPI('getCharacterFirstMessage', (id:string) => {
+            declareAPI('getCharacterFirstMessage', (id:string, index?:number) => {
                 const db = getDatabase()
                 const selectedChar = get(selectedCharID)
                 const char = db.characters[selectedChar]
-                return char.firstMessage
+                return index == null || index === -1 ? char.firstMessage : (char.alternateGreetings?.[index] ?? '')
             })
 
             declareAPI('setCharacterFirstMessage', (id:string, data:string) => {
@@ -860,7 +868,8 @@ export async function runScripted(code:string, arg:{
                     return
                 }
 
-                if (char.type !== 'character') {
+                const activeChar = ScriptingEngineState.char
+                if (!activeChar || activeChar.type !== 'character') {
                     return
                 }
 
@@ -872,7 +881,7 @@ export async function runScripted(code:string, arg:{
                     secondKey = '',
                 } = options
 
-                const currentChat = char.chats[char.chatPage]
+                const currentChat = ScriptingEngineState.chat ?? activeChar.chats[activeChar.chatPage]
 
                 const newLocalLoreBooks = currentChat.localLore.filter((book) => book.comment !== name)
                 newLocalLoreBooks.push({
@@ -1070,7 +1079,8 @@ export async function runScripted(code:string, arg:{
                     pointer--
                 }
 
-                return selchar.firstMessage
+                const fmIndex = chat.fmIndex ?? -1
+                return fmIndex === -1 ? selchar.firstMessage : (selchar.alternateGreetings?.[fmIndex] ?? '')
             })
 
             declareAPI('getUserLastMessage', (id: string) => {
@@ -1088,44 +1098,6 @@ export async function runScripted(code:string, arg:{
                     pointer--
                 }
 
-                return ''
-            })
-
-            declareAPI('getCharacterLastMessage', (id: string) => {
-                const chat = ScriptingEngineState.chat
-                if (!chat) {
-                    return ''
-                }
-
-                const db = getDatabase()
-                const selchar = db.characters[get(selectedCharID)]
-
-                let pointer = chat.message.length - 1
-                while (pointer >= 0) {
-                    if (chat.message[pointer].role === 'char') {
-                        const messageData = chat.message[pointer].data
-                        return messageData
-                    }
-                    pointer--
-                }
-
-                return selchar.firstMessage
-            })
-
-            declareAPI('getUserLastMessage', (id: string) => {
-                const chat = ScriptingEngineState.chat
-                if (!chat) {
-                    return ''
-                }
-
-                let pointer = chat.message.length - 1
-                while (pointer >= 0) {
-                    if (chat.message[pointer].role === 'user') {
-                        const messageData = chat.message[pointer].data
-                        return messageData
-                    }
-                    pointer--
-                }
                 return ''
             })
 
@@ -1219,7 +1191,7 @@ export async function runScripted(code:string, arg:{
                     }
                 }   
                 if(res === false){
-                    stopSending = true
+                    ScriptingEngineState.stopSending = true
                 }
             } catch (error) {
                 console.error(error)
@@ -1258,8 +1230,10 @@ export async function runScripted(code:string, arg:{
             }
         }
         ScriptingSafeIds.delete(accessKey)
+        ScriptingEditDisplayIds.delete(accessKey)
         ScriptingLowLevelIds.delete(accessKey)
         chat = ScriptingEngineState.chat
+        stopSending = ScriptingEngineState.stopSending ?? false
 
         return {
             stopSending, chat, res
@@ -1533,10 +1507,7 @@ export async function runLuaEditTrigger<T extends string|OpenAIChat[]>(char:char
     try {
         let data = content
 
-        const triggers = char.triggerscript.map((v) => {
-            v.lowLevelAccess = false
-            return v
-        }).concat(getModuleTriggers())
+        const triggers = char.triggerscript.map<triggerscript>((v) => ({ ...v, lowLevelAccess: false })).concat(getModuleTriggers())
     
         for(let trigger of triggers){
             if(trigger?.effect?.[0]?.type === 'triggerlua'){

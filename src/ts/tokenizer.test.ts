@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { LLMTokenizer } from "./model/types";
 
@@ -41,7 +42,7 @@ vi.mock("./storage/persistentKv", () => ({
 // attaches itself to globalThis.tokenizers instead, and needs a file URL
 // location to find its wasm binding.
 vi.mock("@mlc-ai/web-tokenizers", async (importOriginal) => {
-    vi.stubGlobal("location", { href: "file:///" });
+    vi.stubGlobal("location", { href: pathToFileURL(process.cwd() + path.sep).href });
     await importOriginal();
     return (globalThis as unknown as { tokenizers: unknown }).tokenizers;
 });

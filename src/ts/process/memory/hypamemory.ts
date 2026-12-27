@@ -1,3 +1,4 @@
+import { batchByTokenBudget, getEmbeddingTokenCounter } from "./embeddingBatch";
 import { globalFetch } from "src/ts/globalApi.svelte";
 import { runEmbedding } from "../transformers";
 import { appendLastPath } from "src/ts/util";
@@ -127,7 +128,12 @@ export class HypaProcesser{
     }
 
     async embedDocuments(texts: string[]): Promise<VectorArray[]> {
-        const subPrompts = chunkArray(texts,50);
+        let subPrompts = chunkArray(texts,50);
+        if(!Object.keys(localModels.models).includes(this.model) && !isContextModel(this.model)){
+            const countTokens = getEmbeddingTokenCounter(this.model, getDatabase().hypaCustomSettings?.model);
+            const counts = await Promise.all(texts.map(text => countTokens(text)));
+            subPrompts = batchByTokenBudget(texts, counts, 50);
+        }
     
         const embeddings: VectorArray[] = [];
     
@@ -278,21 +284,22 @@ export class HypaProcesser{
 
     private similaritySearchVectorWithScore(
         query: VectorArray,
-      ): [string, number][] {
-          const memoryVectors = this.vectors
-          const searches = memoryVectors
-                .map((vector, index) => ({
-                    similarity: similarity(query, vector.embedding),
-                    index,
-                }))
-                .sort((a, b) => (a.similarity > b.similarity ? -1 : 0))
-      
-          const result: [string, number][] = searches.map((search) => [
-              memoryVectors[search.index].content,
-              search.similarity,
-          ]);
-      
-          return result;
+    ): [string, number][] {
+        const memoryVectors = this.vectors
+        const sim = similarity
+        const searches = memoryVectors
+            .map((vector, index) => ({
+                similarity: sim(query, vector.embedding),
+                index,
+            }))
+            .sort((a, b) => b.similarity - a.similarity)
+
+        const result: [string, number][] = searches.map((search) => [
+            memoryVectors[search.index].content,
+            search.similarity,
+        ]);
+
+        return result;
     }
 
     similarityCheck(query1:number[],query2: number[]) {

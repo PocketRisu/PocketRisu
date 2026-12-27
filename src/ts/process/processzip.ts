@@ -11,6 +11,7 @@ const CHUNK_SIZE_BYTES = 1024 * 1024; // 1MB
 
 // Queue management constants
 const MAX_CONCURRENT_ASSET_SAVES = 10;
+const MAX_PENDING_ASSET_BYTES = 32 * 1024 * 1024; // 32MB
 
 // HTTP status code ranges
 const HTTP_STATUS_OK_MIN = 200;
@@ -179,6 +180,14 @@ export class CharXImporter{
     private errors: Error[] = []
     private onProgress?: (done: number, total: number) => void
 
+    // Bytes of assets queued for saving, and the parser waiting for them to drain
+    private pendingAssetBytes: number = 0
+    private resumeParsing?: () => void
+
+    // Parsing is held back by saving, so only the input size tells how far along it is
+    private inputBytes?: number
+    private savedAssetBytes: number = 0
+
     // Results: filename -> saved asset ID mapping
     assets:{[key:string]:string} = {}
 
@@ -206,7 +215,17 @@ export class CharXImporter{
 
         this.semaphore = new Semaphore(MAX_CONCURRENT_ASSET_SAVES)
         this.onProgress = (done, total) => {
-            if(this.alertInfo){
+            if(!this.alertInfo){
+                return
+            }
+            if(this.inputBytes){
+                alertStore.set({
+                    type: 'progress',
+                    msg: `Loading... (Saving Assets ${done})`,
+                    submsg: Math.min(this.savedAssetBytes / this.inputBytes * 100, 100).toFixed(2)
+                })
+            }
+            else{
                 alertStore.set({
                     type: 'wait',
                     msg: `Loading... (Saving Assets ${done}/${total})`
@@ -223,9 +242,11 @@ export class CharXImporter{
      * - Uint8Array: Automatically converted to stream
      * - File: Uses built-in stream() method
      *
+     * parse() pauses while too many asset bytes are waiting to be saved.
+     *
      * After parse() completes:
      * - cardData and moduleData are immediately available
-     * - Asset saving continues in the background
+     * - The last assets may still be saving in the background
      * - MUST call done() to wait for all assets to finish saving
      *
      * Usage:
@@ -239,6 +260,13 @@ export class CharXImporter{
     async parse(data:Uint8Array|File|ReadableStream<Uint8Array>){
         // Create completion promise at the start of parsing
         this.completionPromise = this.#awaitCompletion()
+
+        if(data instanceof File){
+            this.inputBytes = data.size
+        }
+        else if(data instanceof Uint8Array){
+            this.inputBytes = data.byteLength
+        }
 
         // Convert all input types to ReadableStream for uniform processing
         const stream = this.#toStream(data)
@@ -263,20 +291,38 @@ export class CharXImporter{
     async #feedChunk(data:Uint8Array, final:boolean = false){
         this.unzip.push(data, final)
 
+        // Saving is slower than unzipping, so wait or the whole archive queues up in memory
+        while(this.pendingAssetBytes > MAX_PENDING_ASSET_BYTES){
+            await new Promise<void>((resolve) => {
+                this.resumeParsing = resolve
+            })
+        }
+
         if(final){
-            await this.#finalize()
+            this.#finalize()
         }
     }
 
     /**
-     * Returns a promise that resolves when all assets have been processed.
+     * Returns a promise that resolves when all assets have been processed
+     * and the hash signal, if any, has been saved.
      * Must be called after parse() has been invoked.
      */
     async done(){
         if (!this.completionPromise) {
             throw new Error('parse() must be called before done()')
         }
-        return this.completionPromise
+        await this.completionPromise
+
+        // The signal tells the server every asset exists, so it must come after them
+        if(this.hashSignal){
+            try {
+                await saveAsset(new TextEncoder().encode(this.hashSignal))
+            } catch (error) {
+                // The assets are safe, the next import just cannot skip them
+                console.error(error)
+            }
+        }
     }
 
     #awaitCompletion(): Promise<void> {
@@ -338,14 +384,35 @@ export class CharXImporter{
      */
     #handleFile(file: fflate.UnzipFile) {
         const assetIndex = file.name
-        this.assetBuffers[assetIndex] = new AppendableBuffer()
 
-        file.ondata = (_err, dat, final) => this.#handleFileData(assetIndex, dat, final)
-
-        // Only process files smaller than MAX_ASSET_SIZE_BYTES (50MB)
-        if(file.originalSize ?? 0 < MAX_ASSET_SIZE_BYTES){
-            file.start()
+        // Reject files exceeding MAX_ASSET_SIZE_BYTES (50 MiB) before allocating a buffer
+        if((file.originalSize ?? 0) > MAX_ASSET_SIZE_BYTES){
+            this.excludedFiles.push(assetIndex)
+            return
         }
+
+        this.assetBuffers[assetIndex] = new AppendableBuffer()
+        let receivedBytes = 0
+        let aborted = false
+
+        file.ondata = (_err, dat, final) => {
+            if(aborted){
+                return
+            }
+            if(dat){
+                receivedBytes += dat.byteLength
+                if(receivedBytes > MAX_ASSET_SIZE_BYTES){
+                    aborted = true
+                    this.excludedFiles.push(assetIndex)
+                    delete this.assetBuffers[assetIndex]
+                    file.terminate?.()
+                    return
+                }
+            }
+            this.#handleFileData(assetIndex, dat, final)
+        }
+
+        file.start()
     }
 
     /**
@@ -394,6 +461,7 @@ export class CharXImporter{
      */
     async #processAssetQueue(asset:{id:string, data:Uint8Array}){
         this.totalEnqueued += 1
+        this.pendingAssetBytes += asset.data.byteLength
         let acquired = false
         try {
             await this.semaphore.acquire()
@@ -409,6 +477,10 @@ export class CharXImporter{
             if (acquired) {
                 this.semaphore.release()
             }
+            this.pendingAssetBytes -= asset.data.byteLength
+            this.savedAssetBytes += asset.data.byteLength
+            this.resumeParsing?.()
+            this.resumeParsing = undefined
             this.totalCompleted += 1
             this.onProgress?.(this.totalCompleted, this.totalEnqueued)
             this.#checkCompletion()
@@ -417,14 +489,9 @@ export class CharXImporter{
 
     /**
      * Finalizes processing when all ZIP data has been pushed.
-     * Saves hash signal if needed and marks the queue as complete.
+     * Marks the queue as complete.
      */
-    async #finalize(){
-        // Save hash signal for server sync if needed
-        if(this.hashSignal){
-            await saveAsset(new TextEncoder().encode(this.hashSignal))
-        }
-
+    #finalize(){
         this.isFinalized = true
         this.#checkCompletion()
     }

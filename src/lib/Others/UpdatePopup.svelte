@@ -1,5 +1,6 @@
 <script lang="ts">
     import { updatePopupStore, dismissUpdatePopup, selfUpdateProgressStore, executeSelfUpdate, type UpdateInfo, type SelfUpdateProgress } from "src/ts/update";
+    import { reloadAfterConfirmation } from "src/ts/leaveGuard";
     import { openURL } from "src/ts/globalApi.svelte";
     import { SaveServerBackup } from "src/ts/drive/backuplocal";
     import { language } from "src/lang";
@@ -41,7 +42,7 @@
         selfUpdateProgressStore.set(null)
         dismissUpdatePopup()
         if (isDone) {
-            location.reload()
+            reloadAfterConfirmation()
         }
     }
 

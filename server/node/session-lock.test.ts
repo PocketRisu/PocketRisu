@@ -463,5 +463,22 @@ describe('session-lock', () => {
                 expect(lock.checkWrite('phone').ok).toBe(true)  // a free lock, as on a new install
             }
         })
+
+        it('keeps stamps monotonic on same-ms boots and backward clock jumps', () => {
+            let wallClock = 10_000
+            const lock = createSessionLock({ now: () => wallClock })
+            lock.register('pc')
+            expect(lock.checkWrite('pc', true).ok).toBe(true)
+            // Same millisecond boot must still count as fresh after the write.
+            lock.register('phone')
+            expect(lock.peek('phone')).toBe('fresh')
+            // Clock jumps backward after pc writes: stale tab must stay stale.
+            lock.register('stale-tab')
+            expect(lock.checkWrite('pc', true).ok).toBe(true)
+            wallClock = 5_000
+            expect(lock.checkWrite('pc', true).ok).toBe(true)
+            expect(lock.peek('stale-tab')).toBe('stale')
+            expect(lock.checkWrite('stale-tab', true).ok).toBe(false)
+        })
     })
 })

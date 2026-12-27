@@ -1,16 +1,17 @@
 <script lang="ts">
-	import { requestChatData } from "src/ts/process/request/request";
+	import { tooltip } from "src/ts/gui/tooltip";
+import { requestChatData } from "src/ts/process/request/request";
     import { doingChat, type OpenAIChat } from "../../ts/process/index.svelte";
     import { syncDoingChat } from "../../ts/process/generationState";
     import { setDatabase, type character, type Message, type Database } from "../../ts/storage/database.svelte";
 	import { DBState } from 'src/ts/stores.svelte';
     import { selectedCharID } from "../../ts/stores.svelte";
     import { translate } from "src/ts/translator/translator";
-    import { CopyIcon, LanguagesIcon, RefreshCcwIcon } from "@lucide/svelte";
+    import { CornerDownLeft, LanguagesIcon, RefreshCcwIcon } from "@lucide/svelte";
     import { alertConfirm } from "src/ts/alert";
     import { language } from "src/lang";
     import { getUserName, replacePlaceholders } from "../../ts/util";
-    import { onDestroy } from 'svelte';
+    import { onDestroy, untrack } from 'svelte';
     import { ParseMarkdown } from "src/ts/parser/parser.svelte";
     import {defaultAutoSuggestPrompt} from "../../ts/storage/defaultPrompts.js";
 
@@ -24,18 +25,26 @@
     let suggestMessagesTranslated:string[] = $state()
     let toggleTranslate:boolean = $state(DBState.db.autoTranslate)
     let progress:boolean = $state();
-    let progressChatPage=-1;
+    let progressChaId = '';
+    let progressChatId: string | undefined;
+    let progressChatPage = -1;
     let abortController:AbortController;
     let chatPage:number = $state()
 
     const updateSuggestions = () => {
         if($selectedCharID > -1 && !$doingChat) {
-            if(progressChatPage > 0 && progressChatPage != chatPage){
-                progress=false
-                abortController?.abort()
-            }
             let currentChar = DBState.db.characters[$selectedCharID];
-            suggestMessages = currentChar?.chats[currentChar.chatPage].suggestMessages
+            const currentChat = currentChar?.chats?.[currentChar.chatPage]
+            const inProgress = untrack(() => progress)
+            if(inProgress){
+                if(progressChaId !== (currentChar?.chaId ?? '') || progressChatId !== currentChat?.id || progressChatPage !== currentChar.chatPage){
+                    progress=false
+                    abortController?.abort()
+                } else {
+                    return
+                }
+            }
+            suggestMessages = currentChat?.suggestMessages
         }
     }
     
@@ -48,9 +57,14 @@
         }
         if(!v && $selectedCharID > -1 && (!suggestMessages || suggestMessages.length === 0) && !progress){
             let currentChar:character = DBState.db.characters[$selectedCharID];
+            const startChat = currentChar?.chats?.[currentChar.chatPage]
+            if(!startChat) return
+            const startChaId = currentChar.chaId
+            const startChatId = startChat.id
+            const startChatPage = currentChar.chatPage
             let messages:Message[] = []
             
-            messages = [...messages, ...currentChar.chats[currentChar.chatPage].message];
+            messages = [...messages, ...startChat.message];
             let lastMessages:Message[] = messages.slice(Math.max(messages.length - 10, 0));
             if(lastMessages.length === 0)
                 return
@@ -80,20 +94,28 @@
             }
 
             progress = true
-            progressChatPage = chatPage
+            progressChaId = startChaId
+            progressChatId = startChatId
+            progressChatPage = startChatPage
             abortController = new AbortController()
+            const myController = abortController
             requestChatData({
                 formated: promptbody,
                 bias: {},
                 currentChar : currentChar as character
-            }, 'submodel', abortController.signal).then(rq2=>{
-                if(rq2.type !== 'fail' && rq2.type !== 'streaming' && rq2.type !== 'multiline' && progress){
-                    var suggestMessagesNew = rq2.result.split('\n').filter(msg => msg.startsWith('-')).map(msg => msg.replace('-','').trim())
-                    const db:Database = DBState.db;
-                    db.characters[$selectedCharID].chats[currentChar.chatPage].suggestMessages = suggestMessagesNew
-                    suggestMessages = suggestMessagesNew
+            }, 'submodel', myController.signal).then(rq2=>{
+                if(rq2.type !== 'fail' && rq2.type !== 'streaming' && rq2.type !== 'multiline' && progress && !myController.signal.aborted){
+                    const liveChar = DBState.db.characters[$selectedCharID]
+                    const liveChat = liveChar?.chats?.[liveChar.chatPage]
+                    if(liveChar?.chaId === startChaId && liveChat?.id === startChatId && liveChar?.chatPage === startChatPage){
+                        const suggestMessagesNew = rq2.result.split('\n').filter(msg => msg.startsWith('-')).map(msg => msg.replace('-','').trim())
+                        liveChat.suggestMessages = suggestMessagesNew
+                        suggestMessages = suggestMessagesNew
+                    }
                 }
-                progress = false
+                if (abortController === myController) progress = false
+            }).catch(() => {
+                if (abortController === myController) progress = false
             })
             }
     })
@@ -122,15 +144,15 @@
     $effect.pre(() => {translateSuggest(toggleTranslate, suggestMessages)});
 </script>
 
-<div class="ml-4 flex flex-wrap">
+<div class="mx-4 mb-2 flex min-w-0 flex-col gap-2">
     {#if progress}
-        <div class="flex bg-textcolor2 p-2 rounded-lg items-center">
+        <div class="flex self-start bg-textcolor2 p-2 rounded-lg items-center">
             <div class="loadmove mx-2"></div>
             <div>{language.creatingSuggestions}</div>
         </div>        
     {:else if !$doingChat}
-        {#if DBState.db.translator !== ''}
-            <div class="flex mr-2 mb-2">
+        <div class="flex gap-2">
+            {#if DBState.db.translator !== ''}
                 <button class={"bg-textcolor2 hover:bg-darkbutton font-bold py-2 px-4 rounded-sm " + (toggleTranslate ? 'text-green-500' : 'text-textcolor')}
                     onclick={() => {
                         toggleTranslate = !toggleTranslate
@@ -138,11 +160,7 @@
                 >
                     <LanguagesIcon/>
                 </button>
-            </div>    
-        {/if}
-        
-
-        <div class="flex mr-2 mb-2">
+            {/if}
             <button class="bg-textcolor2 hover:bg-darkbutton font-bold py-2 px-4 rounded-sm text-textcolor"
                 onclick={() => {
                     alertConfirm(language.askReRollAutoSuggestions).then((result) => {
@@ -162,8 +180,8 @@
             </button>
         </div>
         {#each suggestMessages??[] as suggest, i}
-            <div class="flex mr-2 mb-2">
-                <button class="bg-textcolor2 hover:bg-darkbutton text-textcolor font-bold py-2 px-4 rounded-sm" onclick={() => {
+            <div class="flex w-full min-w-0 gap-1">
+                <button class="suggestion-text min-w-0 flex-1 bg-textcolor2 hover:bg-darkbutton text-textcolor text-left font-normal wrap-anywhere py-2 px-4 rounded-sm" onclick={() => {
                     suggestMessages = []
                     messageInput(suggest)
                     send()
@@ -172,10 +190,10 @@
                     {@html md}
                 {/await}
                 </button>
-                <button class="bg-textcolor2 hover:bg-darkbutton text-textcolor font-bold py-2 px-4 rounded-sm ml-1" onclick={() => {
+                <button class="shrink-0 bg-textcolor2 hover:bg-darkbutton text-textcolor py-2 px-4 rounded-sm" use:tooltip={language.insertSuggestionToInput} aria-label={language.insertSuggestionToInput} onclick={() => {
                     messageInput(suggest)
                 }}>
-                    <CopyIcon/>
+                    <CornerDownLeft aria-hidden="true"/>
                 </button>
             </div>
         {/each}

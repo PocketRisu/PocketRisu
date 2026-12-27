@@ -7,7 +7,7 @@
 // The collector wraps a `typeof fetch` — the same seam the model-preset path
 // already uses for its transport (makeProxiedFetch / makeJobFetch), so direct
 // requests and server-side job requests are recorded identically without
-// either transport knowing about logging. The response body is tee'd and
+// either transport knowing about logging. The response body is observed and
 // assembled as it streams, so a streamed response is logged with its real
 // text and its real timings.
 //
@@ -381,10 +381,11 @@ export async function fetchRequestLogStats(): Promise<RequestLogStorageStats | n
 /** Clears stored request bodies. Usage statistics are kept unless `withUsage`. */
 export async function clearRequestLogs(withUsage = false): Promise<boolean> {
     try {
-        const res = await fetch(`/api/request-logs${withUsage ? '?usage=1' : ''}`, {
-            method: 'DELETE',
-            headers: await authHeaders(),
-        })
+        const { forageStorage } = await import('./globalApi.svelte')
+        const url = `/api/request-logs${withUsage ? '?usage=1' : ''}`
+        const res = typeof forageStorage.authFetch === 'function'
+            ? await forageStorage.authFetch(url, { method: 'DELETE' }, true, false)
+            : await fetch(url, { method: 'DELETE', headers: await authHeaders() })
         return res.ok
     } catch {
         return false
@@ -471,13 +472,13 @@ export function createRequestLogScope(init: RequestLogScopeInit): RequestLogScop
             entry.success = response.ok
             entry.responseType = response.headers.get('content-type') ?? undefined
 
-            if (!response.body) {
+            if (!response.body || response.body.locked || response.bodyUsed) {
                 entry.durationMs = Date.now() - started
                 return response
             }
 
             // Audio, images and other binaries are recorded as metadata only.
-            // Returning the original response also avoids the tee, so nothing
+            // Returning the original response also avoids buffering, so nothing
             // accumulates in memory while a large download runs.
             if (!isTextLikeResponse(entry.responseType)) {
                 entry.durationMs = Date.now() - started
@@ -485,12 +486,10 @@ export function createRequestLogScope(init: RequestLogScopeInit): RequestLogScop
                 return response
             }
 
-            // Tee so the caller gets an untouched stream. Our branch must be
-            // drained continuously — an unread branch applies backpressure and
-            // would stall the caller's branch.
-            const [forCaller, forLog] = response.body.tee()
-            settling.push(assemble(forLog, entry, started, reqInit?.signal ?? undefined))
-            return new Response(forCaller, {
+            // Keep the entry tied to this fetch, independent of other requests.
+            // A single reader also carries backpressure and cancellation upstream.
+            const signal = reqInit?.signal ?? (input instanceof Request ? input.signal : undefined)
+            return new Response(observeBody(response.body, entry, started, signal), {
                 status: response.status,
                 statusText: response.statusText,
                 headers: response.headers,
@@ -498,63 +497,81 @@ export function createRequestLogScope(init: RequestLogScopeInit): RequestLogScop
         }) as typeof fetch
     }
 
-    // `signal` is the caller's abort signal. tee() only cancels the source when
-    // BOTH branches cancel, so without watching it a user pressing stop would
-    // leave this branch pulling the provider connection to completion — and the
-    // entry would be filed as a success, since the HTTP response itself was 200.
-    async function assemble(
+    function observeBody(
         stream: ReadableStream<Uint8Array>,
         entry: PendingEntry,
         started: number,
         signal?: AbortSignal,
-    ) {
+    ): ReadableStream<Uint8Array> {
         const reader = stream.getReader()
         const decoder = new TextDecoder()
         let text = ''
         let overflowed = false
-        let onAbort: (() => void) | undefined
-        try {
-            if (signal) {
-                if (signal.aborted) reader.cancel().catch(() => {})
-                else {
-                    onAbort = () => { reader.cancel().catch(() => {}) }
-                    signal.addEventListener('abort', onAbort, { once: true })
-                }
-            }
-            while (true) {
-                const { done, value } = await reader.read()
-                if (done) break
-                if (entry.firstTokenMs === undefined) entry.firstTokenMs = Date.now() - started
-                if (!overflowed) {
-                    text += decoder.decode(value, { stream: true })
-                    if (text.length > MAX_ASSEMBLED_CHARS) {
-                        text = text.slice(0, MAX_ASSEMBLED_CHARS)
-                        overflowed = true
-                    }
-                }
-            }
-            if (!overflowed) text += decoder.decode()
-        } catch (err) {
-            entry.errorMessage ??= (err as Error)?.message ?? String(err)
-        } finally {
+        let finished = false
+        let settle: () => void
+        settling.push(new Promise<void>(resolve => { settle = resolve }))
+        let onAbort: () => void
+
+        function finish() {
+            if (finished) return
+            finished = true
             if (onAbort) signal?.removeEventListener('abort', onAbort)
-            reader.cancel().catch(() => {})
-            // A generation the user cancelled mid-stream is not a success, even
-            // though its HTTP response was 200 and partial text arrived.
-            if (signal?.aborted) {
-                entry.aborted = true
-                entry.success = false
-            }
-            // Image providers return base64 payloads inside JSON, so the same
-            // stripping the request body gets applies here — otherwise a single
-            // generated image would occupy megabytes of the byte budget.
-            // OpenRouter pads a non-streaming response with kilobytes of
-            // keep-alive whitespace before the JSON; kept verbatim it fills the
-            // viewer's response box with blank lines and looks like no response.
+            if (!overflowed) text += decoder.decode()
             const stripped = stripInlineMedia(text.trimStart())
             entry.responseBody = overflowed ? stripped + '\n...[truncated by client]' : stripped
             entry.durationMs = Date.now() - started
+            reader.releaseLock()
+            settle()
         }
+
+        function cancel(reason: unknown) {
+            if (finished) return
+            entry.aborted = true
+            entry.success = false
+            const cancelled = reader.cancel(reason)
+            finish()
+            return cancelled.catch(() => {})
+        }
+
+        return new ReadableStream<Uint8Array>({
+            start(controller) {
+                if (!signal) return
+                onAbort = () => {
+                    controller.error(signal.reason)
+                    void cancel(signal.reason)
+                }
+                if (signal.aborted) onAbort()
+                else signal.addEventListener('abort', onAbort, { once: true })
+            },
+            async pull(controller) {
+                try {
+                    const { done, value } = await reader.read()
+                    if (finished) return
+                    if (done) {
+                        finish()
+                        controller.close()
+                        return
+                    }
+                    entry.firstTokenMs ??= Date.now() - started
+                    if (!overflowed) {
+                        text += decoder.decode(value, { stream: true })
+                        if (text.length > MAX_ASSEMBLED_CHARS) {
+                            text = text.slice(0, MAX_ASSEMBLED_CHARS)
+                            overflowed = true
+                        }
+                    }
+                    controller.enqueue(value)
+                } catch (error) {
+                    if (finished) return
+                    entry.success = false
+                    entry.aborted = (error as Error)?.name === 'AbortError'
+                    entry.errorMessage = (error as Error)?.message ?? String(error)
+                    finish()
+                    controller.error(error)
+                }
+            },
+            cancel,
+        })
     }
 
     return {
@@ -582,13 +599,8 @@ export function createRequestLogScope(init: RequestLogScopeInit): RequestLogScop
         async close() {
             if (closed) return
             closed = true
-            // Wait for body assembly with NO timeout. close() is called
-            // fire-and-forget the moment headers arrive on the classic path
-            // (fetchNative's finally), so any deadline here would fire while a
-            // normal generation is still streaming and post an empty response —
-            // the exact defect this system exists to fix. assemble() always
-            // settles: its read loop ends on done, on error, or on abort, and
-            // its finally records whatever was collected.
+            // Classic requests close the scope at headers. Wait until each
+            // consumer has finished, cancelled, or received a transport error.
             if (settling.length > 0) {
                 await Promise.allSettled(settling)
             }

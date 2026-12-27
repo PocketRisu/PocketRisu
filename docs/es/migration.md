@@ -94,4 +94,18 @@ Apropiado para grandes conjuntos de datos (varios GB o más). Requiere acceso di
 
 ---
 
+## Límites de tamaño de importación
+
+Las importaciones de copias `.bin` en streaming y las subidas ZIP de carpetas `save` usan variables de entorno separadas (en bytes, enteros seguros positivos):
+
+| Variable | Valor predeterminado | Se aplica a |
+| --- | --- | --- |
+| `RISU_BACKUP_STREAM_MAX_BYTES` | `4294967296` (4 GiB) | Importaciones `.bin` en streaming (`/api/backup/import`, `/api/backup/import/prepare`) |
+| `RISU_BACKUP_IMPORT_MAX_BYTES` | `536870912` (512 MiB) | Subidas ZIP de carpetas `save` y expansión descomprimida (`/api/migrate/save-folder/upload`) |
+
+Si antes configuraste `RISU_BACKUP_IMPORT_MAX_BYTES` para controlar las copias `.bin`, mueve ese valor a `RISU_BACKUP_STREAM_MAX_BYTES` y reinicia el servidor. Los valores inválidos, no enteros o ≤ 0 vuelven al límite predeterminado.
+
+
+---
+
 ← [Volver al README](../../i18n/README.es.md)

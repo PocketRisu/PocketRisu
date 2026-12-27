@@ -1,9 +1,11 @@
+import { applyHiddenImageTheme, hiddenImageDataUri, hiddenImageSrc, hideCssImageUrls, hideStyleRuleImages, hideStyleSheetImages, isSpacerImage } from './hideImages'
 import DOMPurify from 'dompurify';
 import markdownit from 'markdown-it'
 import { appVer, getCurrentCharacter, getDatabase, type Database, type character, type customscript, type triggerscript } from '../storage/database.svelte';
 import { DBState, selIdState } from '../stores.svelte';
 import { aiWatermarkingLawApplies, getFileSrc, prefetchAssetManifests, resolvePrioritizedAssetManifestNames } from '../globalApi.svelte';
 import { hydrateAssetListsForCbs } from './assetListHydration';
+import { assetUrl } from '../storage/assetUrl';
 import { isNodeServer } from "src/ts/platform"
 import { getChatVar, setChatVar, getGlobalChatVar } from './chatVar.svelte';
 import { processScriptFull } from '../process/scripts';
@@ -18,6 +20,7 @@ import { getModuleAssets, getModuleLorebooks, getModules } from '../process/modu
 import hljs from 'highlight.js/lib/core'
 import 'highlight.js/styles/atom-one-dark.min.css'
 import { language } from 'src/lang';
+import { replaceThoughtBlocks } from './thoughts';
 import katex from 'katex'
 import { getModelInfo } from '../model/modellist';
 import { registerCBS, type matcherArg, type RegisterCallback } from '../cbs';
@@ -53,18 +56,10 @@ DOMPurify.addHook("uponSanitizeElement", (node: HTMLElement, data) => {
           return node.parentNode.removeChild(node);
        }
     }
+    if(DBState.db?.hideAllImages){
+        hideElementImages(node, data.tagName)
+    }
     if(data.tagName === 'img'){
-        // Hide external images when hideAllImages is enabled
-        if(DBState.db?.hideAllImages){
-            const src = node.getAttribute("src") || "";
-            // Replace with placeholder if it's an external/loaded image
-            if(src && !src.startsWith('data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP')){
-                node.setAttribute("src", "/none.webp");
-                node.setAttribute("alt", "?");
-            }
-            return;
-        }
-        
         const loading = node.getAttribute("loading")
         if(!loading){
             node.setAttribute("loading","lazy")
@@ -76,18 +71,59 @@ DOMPurify.addHook("uponSanitizeElement", (node: HTMLElement, data) => {
     }
 });
 
-DOMPurify.addHook("uponSanitizeAttribute", (node, data) => {
-    switch(data.attrName){
-        case 'style':{
-            // Remove background-image URLs when hideAllImages is enabled
-            if(DBState.db?.hideAllImages && data.attrValue){
-                // Remove background-image property from inline styles
-                data.attrValue = data.attrValue.replace(/background(-image)?:\s*url\([^)]*\);?/gi, '')
-                // Also remove background property if it contains url()
-                data.attrValue = data.attrValue.replace(/background:\s*[^;]*url\([^)]*\)[^;]*;?/gi, '')
-            }
-            break
+/**
+ * Swaps image sources on an element for the hidden image placeholder. Runs
+ * before the element's attributes are sanitized, so attribute-level sources
+ * are left to hideAttributeImage.
+ */
+function hideElementImages(node:Element, tagName:string){
+    const isImageInput = tagName === 'input' && node.getAttribute('type')?.toLowerCase() === 'image'
+    if(tagName === 'img' || isImageInput){
+        if(!isSpacerImage(node.getAttribute('src') ?? '') || node.hasAttribute('srcset')){
+            node.setAttribute('src', hiddenImageSrc)
+            node.setAttribute('alt', '')
+            // picked up by styles.css for a default size
+            node.setAttribute('data-risu-hidden-image', '')
         }
+    }
+    else if(tagName === 'style'){
+        // Raw <style> blocks that skipped encodeStyle, e.g. <style type="text/css">
+        node.textContent = hideStyleSheetImages(node.textContent ?? '')
+    }
+}
+
+/** Returns true when the attribute was fully handled and needs no further processing. */
+function hideAttributeImage(node:Element, data:{attrName:string, attrValue:string, keepAttr:boolean}){
+    const tagName = node.nodeName.toLowerCase()
+    switch(data.attrName){
+        case 'style':
+            data.attrValue = hideCssImageUrls(data.attrValue)
+            return false
+        case 'srcset':
+        case 'imagesrcset':
+            // a srcset candidate always wins over the placeholder in src
+            data.keepAttr = false
+            return true
+        case 'poster':
+        case 'background':
+            data.attrValue = hiddenImageSrc
+            return true
+        case 'href':
+        case 'xlink:href':
+            if(tagName === 'image' || tagName === 'feimage'){
+                data.attrValue = hiddenImageSrc
+                return true
+            }
+            return false
+    }
+    return false
+}
+
+DOMPurify.addHook("uponSanitizeAttribute", (node, data) => {
+    if(DBState.db?.hideAllImages && hideAttributeImage(node, data)){
+        return
+    }
+    switch(data.attrName){
         case 'class':{
             if(data.attrValue){
                 data.attrValue = data.attrValue.split(' ').map((v) => {
@@ -156,7 +192,7 @@ export function risuEscape(text:string){
     })
 }
 
-function renderMarkdown(md:markdownit, data:string){
+function renderMarkdown(md:markdownit, data:string, inline = false){
     let quotes = ['“', '”', '‘', '’']
     if(DBState.db?.customQuotes){
         quotes = DBState.db.customQuotesData ?? quotes
@@ -183,7 +219,7 @@ function renderMarkdown(md:markdownit, data:string){
             return match
         }
     })
-    let text = risuUnescape(md.render(data.replace(/“|”/g, '"').replace(/‘|’/g, "'")))
+    let text = risuUnescape(md[inline ? 'renderInline' : 'render'](data.replace(/“|”/g, '"').replace(/‘|’/g, "'")))
 
     if(DBState.db?.unformatQuotes){
         text = text.replace(/\uE9b0/gu, quotes[0]).replace(/\uE9b1/gu, quotes[1])
@@ -497,7 +533,7 @@ $effect.root(() => {
     })
 })
 
-const imageCBS = ['img', 'image', 'emotion', 'asset', 'bg', 'raw', 'path']
+const imageCBS = ['img', 'image', 'emotion', 'asset', 'bg', 'raw', 'path', 'source']
 const videoExtensions = ['mp4', 'webm', 'avi', 'm4p', 'm4v']
 
 async function parseAdditionalAssets(data:string, char:simpleCharacterArgument|character, mode:'normal'|'back', arg:{ch:number}){
@@ -546,10 +582,21 @@ async function parseAdditionalAssets(data:string, char:simpleCharacterArgument|c
     data = await replaceAsync(data, assetRegex, async (full:string, type:string, name:string) => {
         name = name.toLocaleLowerCase()
 
-        // Skip image-related assets when hideAllImages is enabled
-        // raw and path are also included as they're used in CSS background-image
+        // Swap image-related assets for the hidden image placeholder when hideAllImages is enabled.
+        // raw, path and source are bare urls that end up in src attributes or CSS url()s
         if(DBState.db.hideAllImages && imageCBS.includes(type)){
-            return ''  // Hide the image asset
+            switch(type){
+                case 'raw':
+                case 'path':
+                case 'source':
+                    return hiddenImageSrc
+                case 'bg':
+                    return ''
+                case 'image':
+                    return `<div class="risu-inlay-image"><img src="${hiddenImageSrc}" alt="" style="${assetWidthString}"/></div>\n`
+                default:
+                    return `<img src="${hiddenImageSrc}" alt="" style="${assetWidthString} "/>`
+            }
         }
 
         if(type === 'emotion'){
@@ -718,11 +765,6 @@ type InlayDimensions = { width: number; height: number }
 const blobUrlCache = new Map<string, InlayCacheEntry>()
 const inlayImageExts = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif']
 
-/** Build a direct-serve URL for a KV key via /api/asset/ */
-function assetUrl(kvKey: string): string {
-    return `/api/asset/${Buffer.from(kvKey, 'utf-8').toString('hex')}`
-}
-
 function getInlayDimensions(source: { width?: number; height?: number } | undefined): InlayDimensions | undefined {
     const width = Math.round(source?.width ?? 0)
     const height = Math.round(source?.height ?? 0)
@@ -828,7 +870,7 @@ export function parseInlayAssets(data:string){
                 case 'image':
                     // Hide inlay images when hideAllImages is enabled
                     if(DBState.db.hideAllImages){
-                        data = data.replace(inlay, '')
+                        data = data.replace(inlay, `${prefix}<img src="${hiddenImageSrc}" alt=""/>${postfix}`)
                         break
                     }
                     // No dimensions yet but a lookup in flight: mark the
@@ -904,8 +946,14 @@ async function processInlayQueue() {
 
                 switch (type) {
                     case 'image':
-                        if (DBState.db.hideAllImages) { el.remove(); break }
                         const img = document.createElement('img')
+                        if (DBState.db.hideAllImages) {
+                            img.src = hiddenImageDataUri(DBState.db.colorScheme)
+                            img.alt = ''
+                            img.dataset.risuHiddenImage = ''
+                            el.replaceWith(img)
+                            break
+                        }
                         img.src = url
                         sizeInlayImage(img, id)
                         img.style.animation = 'risu-fade-in 0.3s ease-out'
@@ -1014,23 +1062,9 @@ export interface simpleCharacterArgument{
 }
 
 function parseThoughtsAndTools(data:string){
-    let result = '', i = 0
-    while (i < data.length) {
-        if (data.slice(i, i + 10) === '<Thoughts>') {
-            let j = i + 10, depth = 1
-            while (j < data.length && depth > 0) {
-                if (data.slice(j, j + 10) === '<Thoughts>') depth++
-                if (data.slice(j, j + 11) === '</Thoughts>') depth--
-                j++
-            }
-            if (depth === 0) {
-                result += `<details><summary>${language.cot}</summary>${data.substring(i + 10, j - 1)}</details>`
-                i = j + 10
-                continue
-            }
-        }
-        result += data[i++]
-    }
+    const result = replaceThoughtBlocks(data, (content) => {
+        return `<details><summary>${language.cot}</summary>${content}</details>`
+    })
     return result.replace(/<tool_call>(.+?)<\/tool_call>/gms, (full, txt:string) => {
         return `<div class="x-risu-tool-call">🛠️ ${language.toolCalled.replace('{{tool}}',txt.split('\uf100')?.[1] ?? 'unknown')}</div>\n\n`
     })
@@ -1080,7 +1114,9 @@ export async function ParseMarkdown(
             return data
         }
     }
-    return trimMarkdown(data)
+    // pretranslate output is the LLM translation input and its cache key, so it
+    // keeps the short placeholder path. The display pass themes it afterwards.
+    return trimMarkdown(data, { themeHiddenImages: mode !== 'pretranslate' })
 }
 
 const trimPurifyConfig = {
@@ -1093,15 +1129,20 @@ const trimPurifyConfig = {
 const trimCache = new Map<string, string>()
 const TRIM_CACHE_MAX = 200
 
-export function trimMarkdown(data:string){
+export function trimMarkdown(data:string, { themeHiddenImages = true } = {}){
     if(!data){
         return ''
     }
-    // Include hideAllImages in cache key — DOMPurify hook rewrites <img> based on this flag
-    const cacheKey = (DBState.db?.hideAllImages ? '1|' : '0|') + data
+    // Translation uses a short placeholder. A displayed copy also depends on the active palette.
+    const hidden = !!DBState.db?.hideAllImages
+    const themeImages = hidden && themeHiddenImages
+    const colors = themeImages ? DBState.db.colorScheme : undefined
+    const cacheKey = (themeImages
+        ? JSON.stringify([colors?.darkbg, colors?.darkBorderc, colors?.textcolor2])
+        : hidden ? '1|' : '0|') + data
     let cached = trimCache.get(cacheKey)
     if (cached !== undefined) return cached
-    cached = trimMarkdownUncached(data)
+    cached = trimMarkdownUncached(data, themeImages)
     if (trimCache.size >= TRIM_CACHE_MAX) {
         // evict oldest entry
         const firstKey = trimCache.keys().next().value
@@ -1111,12 +1152,12 @@ export function trimMarkdown(data:string){
     return cached
 }
 
-function trimMarkdownUncached(data:string){
+function trimMarkdownUncached(data:string, themeImages:boolean){
     // Without a <risu-style> there is nothing to decode, so the plain string
     // result is already final. Note the tag itself is not trusted input:
     // risu-style is in ADD_TAGS, so cards, model output and user scripts can
     // author one directly. Only its position in the parsed tree is relied on.
-    if(!data.includes('<risu-style')){
+    if(!data.includes('<risu-style') && !themeImages){
         return DOMPurify.sanitize(data, trimPurifyConfig)
     }
 
@@ -1150,6 +1191,10 @@ function trimMarkdownUncached(data:string){
         // parsed again ('\/' is still '/' inside CSS).
         style.textContent = decoded.css.replaceAll(/<\/(?=style)/gi, '<\\/')
         el.replaceWith(style)
+    }
+
+    if(themeImages){
+        applyHiddenImageTheme(root, DBState.db.colorScheme)
     }
 
     return root.innerHTML
@@ -1311,6 +1356,9 @@ function decodeStyleContent(hexText:string):{css?:string, fallback?:string}{
         if(rules){
             for(let i=0;i<rules.length;i++){
                 rules[i] = decodeStyleRule(rules[i])
+                if(DBState.db?.hideAllImages){
+                    hideStyleRuleImages(rules[i])
+                }
             }
             ast.stylesheet.rules = rules
         }
@@ -2171,7 +2219,7 @@ export function applyMarkdownToNode(node: Node) {
     if (node.nodeType === Node.TEXT_NODE) {
         const text = node.textContent;
         if (text) {
-            let markdown = renderMarkdown(md, text);
+            let markdown = renderMarkdown(md, text, true);
             if (markdown !== text) {
                 const span = node.ownerDocument.createElement('span');
                 span.innerHTML = markdown;

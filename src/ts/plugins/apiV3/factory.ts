@@ -492,6 +492,7 @@ export class SandboxHost {
     private refIdCounter = 0;
     private abortControllers = new Map<string, AbortController>();
     private messageHandlerRef: ((event: MessageEvent) => void) | null = null;
+    private pendingExecCleanups = new Set<(error: Error) => void>();
     private callbackWrapperCache = new Map<string, Function>();
 
     private pendingCallbacks = new Map<string, { resolve: Function, reject: Function, call?: Promise<unknown> }>();
@@ -507,15 +508,25 @@ export class SandboxHost {
     }
 
     public executeInIframe(code: string): Promise<any> {
+        if (this.terminated) return quietSandboxTerminated();
+        const win = this.iframe?.contentWindow;
+        if (!win) return Promise.reject(new Error('Sandbox iframe is not available'));
         return new Promise((resolve, reject) => {
             const reqId = 'exec_' + Math.random().toString(36).substring(2);
 
+            const cleanup = (error?: Error) => {
+                window.removeEventListener('message', handler);
+                this.pendingExecCleanups.delete(cleanup);
+                if (error) reject(error);
+            };
+
             const handler = (event: MessageEvent) => {
-                if (event.source !== this.iframe.contentWindow) return;
+                if (event.source !== this.iframe?.contentWindow) return;
                 const data = event.data;
+                if (!data || typeof data !== 'object') return;
 
                 if (data.type === 'EXEC_RESULT' && data.reqId === reqId) {
-                    window.removeEventListener('message', handler);
+                    cleanup();
                     if (data.error) {
                         reject(new Error(data.error));
                     } else {
@@ -524,13 +535,18 @@ export class SandboxHost {
                 }
             };
 
+            this.pendingExecCleanups.add(cleanup);
             window.addEventListener('message', handler);
 
-            this.iframe.contentWindow?.postMessage({
-                type: 'EXECUTE_CODE',
-                reqId,
-                code
-            }, '*');
+            try {
+                win.postMessage({
+                    type: 'EXECUTE_CODE',
+                    reqId,
+                    code
+                }, '*');
+            } catch (err) {
+                cleanup(err instanceof Error ? err : new Error(String(err)));
+            }
         });
     }
 
@@ -990,7 +1006,7 @@ export class SandboxHost {
                 ${GUEST_BRIDGE_SCRIPT}
                     
                 (async () => {
-                    ${userCode}
+                    ${userCode.replace(/<\/(script)/gi, '<\\/$1')}
                 })()
             })();
         </script>
@@ -1024,6 +1040,10 @@ export class SandboxHost {
             pending.call?.catch(() => {});
             pending.reject(new Error('Sandbox terminated'));
         }
+        for (const cleanup of [...this.pendingExecCleanups]) {
+            cleanup(new Error('Sandbox terminated'));
+        }
+        this.pendingExecCleanups.clear();
         this.pendingCallbacks.clear();
         this.abortControllers.clear();
         this.callbackWrapperCache.clear();

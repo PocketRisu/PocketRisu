@@ -5,11 +5,14 @@
  * While the import is started every data write is refused.
  */
 import { afterAll, describe, expect, test } from 'vitest'
-import { access } from 'node:fs/promises'
+import { access, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { spawnServer, type ServerHandle } from './helpers/spawnServer.js'
 import { createClient, type RisuClient } from './helpers/client.js'
 import { decodeBackup } from './helpers/decode.js'
+import { encodeBackup } from './helpers/encode.js'
+import { createSeedBackup } from './helpers/seed.js'
 import { decodeRisuDat } from './helpers/normalize.js'
 import { assetFor, createFakeAccount, startFakeAccountServer, type FakeAccount, type FakeAccountServer } from './helpers/fakeRisuAccount.js'
 
@@ -18,11 +21,11 @@ afterAll(async () => {
   await Promise.allSettled(cleanups.map((cleanup) => cleanup()))
 })
 
-async function setup(account: FakeAccount) {
+async function setup(account: FakeAccount, env: Record<string, string> = {}) {
   const fake: FakeAccountServer = await startFakeAccountServer(account)
   cleanups.push(fake.close)
   const srv: ServerHandle = await spawnServer({
-    env: { POCKETRISU_RISU_ACCOUNT_URL: fake.url, POCKETRISU_RISU_ACCOUNT_GAP_MS: '0' },
+    env: { POCKETRISU_RISU_ACCOUNT_URL: fake.url, POCKETRISU_RISU_ACCOUNT_GAP_MS: '0', ...env },
   })
   cleanups.push(srv.cleanup)
   const client = await createClient(srv.port, srv.password)
@@ -70,6 +73,36 @@ function writeSetting(client: RisuClient, sessionId: string) {
 }
 
 describe('RisuAI account import', () => {
+  test('failed inlay install keeps local data and the staged account until apply succeeds', async () => {
+    const account = createFakeAccount()
+    const preload = fileURLToPath(new URL('./helpers/fail-import-swap-preload.cjs', import.meta.url))
+    const { srv, client } = await setup(account, { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` })
+    const flag = path.join(srv.cwd, 'fail-import-swap')
+    const local = Buffer.concat([
+      createSeedBackup({ characterCount: 1 }),
+      encodeBackup([{ name: 'inlay/local.png', data: Buffer.from('local image') }]),
+    ])
+    expect((await client.importBackup(local)).ok).toBe(true)
+    await prepare(client, account.token, account.id)
+    expect((await post(client, '/api/risu-account/download')).status).toBe(200)
+    expect(await waitForDownload(client)).toMatchObject({ state: 'downloaded', blocking: true })
+
+    await writeFile(flag, 'install')
+    expect(await apply(client)).toMatchObject({
+      state: 'downloaded', blocking: true, error: { message: 'injected rename failure' },
+    })
+    const before = decodeBackup(await client.exportBackup())
+    expect((decodeRisuDat(before.find(e => e.name === 'database.risudat')!.data) as any).characters).toHaveLength(1)
+    expect(before.find(e => e.name === 'inlay/local.png')?.data.toString()).toBe('local image')
+
+    await rm(flag)
+    expect(await apply(client)).toMatchObject({ state: 'idle', blocking: false })
+    const after = decodeBackup(await client.exportBackup())
+    const db = decodeRisuDat(after.find(e => e.name === 'database.risudat')!.data) as any
+    expect(db.characters.map((c: any) => c.name).sort()).toEqual(account.expected.characterNames)
+    expect(after.some(e => e.name === 'inlay/local.png')).toBe(false)
+  })
+
   test('imports characters, cold storage, plugin storage and images from the account', async () => {
     const account = createFakeAccount()
     const { fake, srv, client } = await setup(account)

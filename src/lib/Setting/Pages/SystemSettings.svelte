@@ -270,11 +270,9 @@
         const ok = await alertConfirm(language.systemLogsClearConfirm)
         if (!ok) return
         try {
-            const auth = await forageStorage.createAuth()
-            const res = await fetch('/api/logs', {
+            const res = await forageStorage.authFetch('/api/logs', {
                 method: 'DELETE',
-                headers: { 'risu-auth': auth },
-            })
+            }, true, false)
             if (!res.ok) throw new Error(`HTTP ${res.status}`)
             // Ignore page and detail reads issued before the successful clear.
             fetchGen++

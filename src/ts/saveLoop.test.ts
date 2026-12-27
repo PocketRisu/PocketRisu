@@ -23,10 +23,11 @@ vi.doMock('./storage/database.svelte', () => ({
     getCurrentCharacter: () => null,
 }))
 vi.doMock('./alert', () => ({ alertError: vi.fn(), notifyError: vi.fn(), notifyInfo: vi.fn() }))
+vi.doMock('./log', () => ({ addLog: vi.fn() }))
 for (const id of [
     'streamsaver', './plugins/plugins.svelte', './parser/parser.svelte',
     './characterCards', './update', './gui/animation', './gui/colorscheme', './gui/guisize',
-    './observer.svelte', './characters', './hotkey', './process/modules', './log', './requestLog',
+    './observer.svelte', './characters', './hotkey', './process/modules', './requestLog',
 ]) vi.doMock(id, () => ({}))
 vi.doMock('./util', () => ({ sleep: (ms: number) => new Promise(r => setTimeout(r, ms)) }))
 vi.doMock('./platform', () => ({ supportsPatchSync: true }))
@@ -38,14 +39,17 @@ type Route = 'patch' | 'write' | 'read'
  * network-error: fetch rejects (authFetch retries it up to three times).
  * own-conflict: /api/patch refuses the client's own revision (hash diverged),
  * which sends the save to the full-write fallback.
+ * archive-reject: /api/patch refuses the client's own revision with
+ * ARCHIVE_GUARD_REJECTED and the current etag.
  */
-type Fault = 'hang' | 'apply-then-hang' | 'network-error' | 'own-conflict'
+type Fault = 'hang' | 'apply-then-hang' | 'network-error' | 'own-conflict' | 'archive-reject'
 
 async function fakeServer(start: Db) {
     const { calculateHash, decodeRisuSave, encodeRisuSaveLegacy } = await import('./storage/risuSave')
     const { applyPatch } = await import('fast-json-patch')
     const server = { db: structuredClone(start), etag: 'e0', rev: 0 }
     const faults: Record<Route, Fault[]> = { patch: [], write: [], read: [] }
+    const patchDelays: Promise<void>[] = []
     const calls: { route: Route, fault?: Fault, ifMatch?: string | null }[] = []
     const bump = () => { server.etag = `e${++server.rev}` }
     const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
@@ -55,6 +59,9 @@ async function fakeServer(start: Db) {
     async function answer(route: Route, fault: Fault | undefined, init: RequestInit): Promise<Response> {
         if (route === 'patch') {
             const body = JSON.parse(String(init.body))
+            if (fault === 'archive-reject') {
+                return json(409, { error: 'archive guard rejected', code: 'ARCHIVE_GUARD_REJECTED', currentEtag: server.etag })
+            }
             if (fault === 'own-conflict' || body.expectedHash !== calculateHash(server.db).toString(16)) {
                 return json(409, { error: 'hash mismatch', currentEtag: server.etag })
             }
@@ -84,7 +91,9 @@ async function fakeServer(start: Db) {
             : null
         if (!route) return json(404, { error: `unexpected ${url}` })
         const fault = faults[route].shift()
+        const delay = route === 'patch' ? patchDelays.shift() : undefined
         calls.push({ route, fault, ifMatch: new Headers(init.headers).get('x-if-match') })
+        if (delay) await delay
         if (fault === 'hang') return hang(init)
         if (fault === 'network-error') throw new TypeError('Failed to fetch')
         const response = await answer(route, fault, init)
@@ -93,7 +102,7 @@ async function fakeServer(start: Db) {
     }
     /** Another device saves a change. */
     const foreign = (mutate: (db: Db) => void) => { mutate(server.db); bump() }
-    return { server, faults, calls, fetchImpl, foreign }
+    return { server, faults, patchDelays, calls, fetchImpl, foreign }
 }
 
 async function boot(start: Db = initialDb()) {
@@ -264,6 +273,40 @@ describe('autosave deadline (#114)', () => {
         expect(await settle(api.flushSaves())).toBe(true)
         expect(fake.server.db).toMatchObject({ remote: 2, items: ['a', 'b'] })
         expect(state.db).toMatchObject({ remote: 2, items: ['a', 'b'] })
+    })
+
+    test('a newer edit made while a rejected patch is in flight still saves after 409 ARCHIVE_GUARD_REJECTED', async () => {
+        vi.useFakeTimers()
+        const { api, fake } = await boot()
+        let releasePatch!: () => void
+        fake.patchDelays.push(new Promise<void>((r) => { releasePatch = r }))
+        fake.faults.patch.push('archive-reject')
+
+        await edit((db) => { db.first = 1 })
+        expect(fake.calls.filter((call) => call.route === 'patch')).toHaveLength(1)
+
+        await edit((db) => { db.first = 0; db.later = 2 })
+        releasePatch()
+        await settle(new Promise((r) => setTimeout(r, 10_000)))
+
+        expect(fake.calls.filter((call) => call.route === 'patch')).toHaveLength(2)
+        expect(fake.server.db).toMatchObject({ first: 0, later: 2 })
+        expect(state.db).toMatchObject({ first: 0, later: 2 })
+        expect(api.saving.state).toBe(false)
+    })
+
+    test('a 409 ARCHIVE_GUARD_REJECTED with the same ETag and no further edits stops retrying', async () => {
+        vi.useFakeTimers()
+        const { api, fake } = await boot()
+        fake.faults.patch.push('archive-reject')
+
+        await edit((db) => { db.first = 1 })
+        await settle(new Promise((r) => setTimeout(r, 60_000)))
+
+        expect(fake.calls.filter((call) => call.route === 'patch')).toHaveLength(1)
+        expect(fake.calls.filter((call) => call.route === 'write')).toEqual([])
+        expect(fake.server.db.first).toBe(0)
+        expect(api.saving.state).toBe(false)
     })
 })
 

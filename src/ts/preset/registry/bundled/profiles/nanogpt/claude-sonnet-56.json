@@ -1,0 +1,88 @@
+{
+  "id": "nanogpt:claude-sonnet-56",
+  "version": 1,
+  "updatedAt": 1797959579201,
+  "displayName": "Claude Sonnet 5.6",
+  "displayNameI18n": {
+    "ko": "Claude Sonnet 5.6"
+  },
+  "providerBaseId": "nanogpt",
+  "description": "Claude Sonnet 5.6 via NanoGPT (anthropic/claude-sonnet-5.6).",
+  "descriptionI18n": {
+    "ko": "Claude Sonnet 5.6 (NanoGPT, anthropic/claude-sonnet-5.6)."
+  },
+  "tags": [
+    "nanogpt",
+    "claude",
+    "sonnet"
+  ],
+  "sortOrder": 563,
+  "modelId": "anthropic/claude-sonnet-5.6",
+  "endpoint": {
+    "kind": "static",
+    "url": "https://nano-gpt.com/api/v1/chat/completions"
+  },
+  "auth": {
+    "kind": "bearer",
+    "fields": [
+      "apiKey"
+    ]
+  },
+  "defaults": {},
+  "schema": [
+    {
+      "key": "reasoning_effort",
+      "type": "string",
+      "label": "Reasoning Effort",
+      "mapsTo": {
+        "target": "body",
+        "path": "reasoning_effort"
+      },
+      "enum": [
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "medium",
+          "label": "Medium"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        },
+        {
+          "value": "xhigh",
+          "label": "Extra High"
+        },
+        {
+          "value": "max",
+          "label": "Max"
+        }
+      ]
+    }
+  ],
+  "uiSchema": {
+    "groups": [],
+    "fields": []
+  },
+  "capabilities": [
+    "streaming",
+    "reasoning",
+    "tools"
+  ],
+  "sourceUrls": [
+    "https://nano-gpt.com/api/v1/models?detailed=true",
+    "https://nano-gpt.com/docs"
+  ],
+  "limits": {
+    "known": true,
+    "contextWindowTokens": 1000000,
+    "sourceUrls": [
+      "https://nano-gpt.com/api/v1/models?detailed=true"
+    ],
+    "maxOutputTokens": 128000
+  },
+  "recommendedTokenizer": "claude",
+  "profileStatus": "current"
+}

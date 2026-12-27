@@ -8,7 +8,10 @@ let initPromise: Promise<void> | null = null;
 
 async function ensureStorageReady() {
     if (!initPromise) {
-        initPromise = forageStorage.Init();
+        initPromise = forageStorage.Init().catch((err) => {
+            initPromise = null;
+            throw err;
+        });
     }
     await initPromise;
 }

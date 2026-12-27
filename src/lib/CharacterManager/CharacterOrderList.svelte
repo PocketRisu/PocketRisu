@@ -26,6 +26,7 @@
         selectable?: boolean;
         selectedIds?: ReadonlySet<string>;
         activeChaId?: string;
+        activityLoaded?: boolean;
         onOpen: (entry: ManagerEntry) => void;
         onToggleSelect?: (entry: ManagerEntry) => void;
         onLayoutChange: (layout: OrderLayoutItem[]) => void;
@@ -35,7 +36,7 @@
 
     let {
         order, entries, visible, dragDisabled = false, selectable = false, selectedIds,
-        activeChaId, onOpen, onToggleSelect, onLayoutChange, rowMenu, folderMenu,
+        activeChaId, activityLoaded = false, onOpen, onToggleSelect, onLayoutChange, rowMenu, folderMenu,
     }: Props = $props();
 
     const STORAGE_KEY = 'risu-character-manager-collapsed';
@@ -125,7 +126,7 @@
         {#if isFolderEntry(entry)}
             {@const isCollapsed = collapsed.has(entry.id)}
             {@const count = folderVisibleCount(entry)}
-            {@const FolderGlyph = (folderDisplayMode(entry) === 'icon' ? folderIconComponent(entry.nodeOnlyIcon) : undefined) ?? FolderIcon}
+            {@const FolderGlyph = (folderDisplayMode(entry) === 'icon' ? folderIconComponent(entry.nodeOnlyIcon ?? entry.icon) : undefined) ?? FolderIcon}
             <div data-order-key={`folder:${entry.id}`} data-folder-id={entry.id} data-sortable-no-scale
                 class="rounded-md border border-darkborderc bg-darkbg">
                 <div class="flex items-center gap-2 px-2 py-2 text-textcolor cursor-pointer select-none"
@@ -183,6 +184,7 @@
                 {selectable}
                 selected={selectedIds?.has(chaId) ?? false}
                 active={activeChaId === chaId}
+                {activityLoaded}
                 {onOpen}
                 {onToggleSelect}
                 menu={rowMenu}

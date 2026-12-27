@@ -68,8 +68,8 @@
             }}
             onkeydown={async (e) => {
                 if(
-                    (e.ctrlKey || e.shiftKey || e.altKey)
-                    && hotkeyMatches((DBState.db.hotkeys ?? []).find(hk => hk.action === 'popupEditor'), e)
+                    hasAnyHotkeyModifier(e, modifierOptions)
+                    && hotkeyMatches((DBState.db.hotkeys ?? []).find(hk => hk.action === 'popupEditor'), e, modifierOptions)
                 ){
                     e.preventDefault()
                     popUpEditorStore.value = value
@@ -78,31 +78,14 @@
                     popUpEditorStore.open = true
 
                     //lazy wait
-                    while(popUpEditorStore.open){
-                        await sleep(100)
-                    }
-
-                    value = popUpEditorStore.value
-                    onInput()
+                    watchPopupEditor()
                 }
             }}
 
             oncontextmenu={(e) => {
                 if(DBState.db.longPressToPopupEditor){
                     e.preventDefault()
-                    popUpEditorStore.value = value
-                    popUpEditorStore.mode = 'default'
-                    popUpEditorStore.language = popupLanguage
-                    popUpEditorStore.open = true
-
-                    //lazy wait
-                    const checkInterval = setInterval(() => {
-                        if(!popUpEditorStore.open){
-                            value = popUpEditorStore.value
-                            onInput()
-                            clearInterval(checkInterval)
-                        }
-                    }, 100)
+                    openPopupEditor()
                 }
             }}
 ></textarea>
@@ -113,8 +96,8 @@
         bind:textContent={value}
         onkeydown={async (e) => {
             if(
-                (e.ctrlKey || e.shiftKey || e.altKey)
-                && hotkeyMatches((DBState.db.hotkeys ?? []).find(hk => hk.action === 'popupEditor'), e)
+                hasAnyHotkeyModifier(e, modifierOptions)
+                && hotkeyMatches((DBState.db.hotkeys ?? []).find(hk => hk.action === 'popupEditor'), e, modifierOptions)
             ){
                 e.preventDefault()
                 popUpEditorStore.value = value
@@ -122,12 +105,7 @@
                 popUpEditorStore.language = popupLanguage
                 popUpEditorStore.open = true
 
-                while(popUpEditorStore.open){
-                    await sleep(100)
-                }
-
-                value = popUpEditorStore.value
-                onInput()
+                watchPopupEditor()
                 return
             }
             handleKeyDown(e)
@@ -136,18 +114,7 @@
         oncontextmenu={(e) => {
             if(DBState.db.longPressToPopupEditor){
                 e.preventDefault()
-                popUpEditorStore.value = value
-                popUpEditorStore.mode = 'default'
-                popUpEditorStore.language = popupLanguage
-                popUpEditorStore.open = true
-
-                const checkInterval = setInterval(() => {
-                    if(!popUpEditorStore.open){
-                        value = popUpEditorStore.value
-                        onInput()
-                        clearInterval(checkInterval)
-                    }
-                }, 100)
+                openPopupEditor()
             }
         }}
         role="textbox"
@@ -195,11 +162,14 @@
     import { onDestroy, onMount } from 'svelte';
   import { DBState, disableHighlight, popUpEditorStore } from 'src/ts/stores.svelte';
   import { isMobile } from 'src/ts/platform'
+    import { hasAnyHotkeyModifier } from 'src/ts/hotkeyModifiers'
     import { hotkeyMatches } from 'src/ts/hotkey';
     import { Maximize2, CopyIcon, CheckIcon, RefreshCwIcon } from '@lucide/svelte'
     import { alertConfirm } from 'src/ts/alert'
     import { isSecureContext } from 'src/ts/secureContext'
     import { language } from 'src/lang'
+    const modifierOptions = $derived({ useLegacyMacOSCtrlHotkeys: DBState.db?.useLegacyMacOSCtrlHotkeys })
+
     interface Props {
         size?: 'xs'|'sm'|'md'|'lg'|'xl'|'default';
         autocomplete?: 'on'|'off';
@@ -241,6 +211,37 @@
     const showActionBar = $derived(actionBar ?? DBState.db.showInputActionBar ?? true)
     let copied = $state(false)
     let copiedTimer: ReturnType<typeof setTimeout> | null = null
+    let popupWatchTimer: ReturnType<typeof setInterval> | null = null
+    let unmounted = false
+
+    const clearPopupWatch = () => {
+        if (popupWatchTimer !== null) {
+            clearInterval(popupWatchTimer)
+            popupWatchTimer = null
+        }
+    }
+
+    const watchPopupEditor = () => {
+        clearPopupWatch()
+        popupWatchTimer = setInterval(() => {
+            if (unmounted) {
+                clearPopupWatch()
+                return
+            }
+            if (!popUpEditorStore.open) {
+                clearPopupWatch()
+                value = popUpEditorStore.value
+                onInput()
+            }
+        }, 100)
+    }
+
+    onDestroy(() => {
+        unmounted = true
+        clearPopupWatch()
+        if (copiedTimer) clearTimeout(copiedTimer)
+        if (hlTimer) clearTimeout(hlTimer)
+    })
     let selectingAutoComplete = $state(0)
     // TODO: Review if highlight prop can change dynamically - if so, this needs to be reactive
     // svelte-ignore state_referenced_locally
@@ -345,14 +346,7 @@
         popUpEditorStore.mode = 'default'
         popUpEditorStore.language = popupLanguage
         popUpEditorStore.open = true
-
-        const checkInterval = setInterval(() => {
-            if(!popUpEditorStore.open){
-                value = popUpEditorStore.value
-                onInput()
-                clearInterval(checkInterval)
-            }
-        }, 100)
+        watchPopupEditor()
     }
 
     const copyValue = async () => {

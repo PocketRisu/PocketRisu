@@ -8,6 +8,8 @@
  */
 import { describe, test, expect, beforeAll, afterAll } from 'vitest'
 import { Packr } from 'msgpackr'
+import Database from 'better-sqlite3'
+import { join } from 'node:path'
 import { spawnServer, type ServerHandle } from './helpers/spawnServer.js'
 import { createClient, type RisuClient } from './helpers/client.js'
 import { createSeedBackup } from './helpers/seed.js'
@@ -125,6 +127,41 @@ describe('character archive', () => {
     expect(scan.totalMessages).toBe(12)
   })
 
+  test('single and batch archive reject unsettled work, even when trash accepts lost chats', async () => {
+    const jobs = new Database(join(srv.cwd, 'save', 'model-jobs.db'), { fileMustExist: true })
+    try {
+      const add = jobs.prepare('INSERT INTO model_jobs (id, chat_id, kind, status, claimed, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      const now = Date.now()
+      add.run('main', 'a-chat-1', 'main', 'running', 0, now)
+      const setStatus = jobs.prepare("UPDATE model_jobs SET status = ? WHERE id = 'main'")
+      for (const status of ['running', 'done', 'failed']) {
+        setStatus.run(status)
+        const res = await client.fetch('/api/characters/' + ARCH + '/archive', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ acceptLostChats: true }),
+        })
+        expect(res.status).toBe(409)
+        expect(await res.json()).toMatchObject({ code: 'ARCHIVE_CHAT_BUSY' })
+      }
+      jobs.prepare("INSERT INTO pending_sends (chat_id, created_at) VALUES ('b-chat-0', ?)").run(now)
+      const res = await client.fetch('/api/characters/archive-batch', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ chaIds: [ARCH, KEEP], acceptLostChats: true }),
+      })
+      expect(res.status).toBe(200)
+      expect((await res.json() as any).results).toEqual([ARCH, KEEP].map(chaId =>
+        expect.objectContaining({ chaId, ok: false, code: 'ARCHIVE_CHAT_BUSY' })))
+      expect((await stats()).prefixes['archive/']?.count ?? 0).toBe(0)
+      // These must no longer block the next test's normal deactivation.
+      jobs.prepare("UPDATE model_jobs SET claimed = 1 WHERE id = 'main'").run()
+      add.run('aux', 'a-chat-0', 'aux', 'done', 0, now)
+      add.run('aborted', 'a-chat-0', 'main', 'aborted', 0, now)
+    } finally {
+      jobs.prepare("DELETE FROM pending_sends WHERE chat_id = 'b-chat-0'").run()
+      jobs.close()
+    }
+  })
+
   test('archive writes a verified payload without touching the client view', async () => {
     const before = await readDb()
     const res = await client.fetch(`/api/characters/${ARCH}/archive`, { method: 'POST' })
@@ -143,6 +180,24 @@ describe('character archive', () => {
     // Rows are versioned: a repeated call would write a second (orphan) row,
     // so the client calls this exactly once per deactivation.
     expect((await stats()).prefixes['archive/'].count).toBe(1)
+  })
+
+  test('a new send between writing the archive and saving the move keeps the character active', async () => {
+    const jobs = new Database(join(srv.cwd, 'save', 'model-jobs.db'), { fileMustExist: true })
+    try {
+      const before = await readDb()
+      jobs.prepare("INSERT INTO pending_sends (chat_id, created_at) VALUES ('a-chat-0', ?)").run(Date.now())
+      const res = await sendPatch([
+        { op: 'remove', path: '/characters/0' },
+        { op: 'add', path: '/nodeOnlyArchivedCharacters', value: [stub] },
+      ], before.hash)
+      expect(res.status).toBe(409)
+      expect(await res.json()).toMatchObject({ code: 'ARCHIVE_GUARD_REJECTED' })
+      expect((await readDb()).hash).toBe(before.hash)
+    } finally {
+      jobs.prepare("DELETE FROM pending_sends WHERE chat_id = 'a-chat-0'").run()
+      jobs.close()
+    }
   })
 
   test('the client moves the character to the stub list through /api/patch', async () => {
