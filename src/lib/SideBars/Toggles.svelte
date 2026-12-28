@@ -200,7 +200,7 @@
             {@render sep()}
         {/if}
         {#if toggle.type === 'group' && toggle.children.length > 0}
-            <ShAccordion class="w-full mt-1" name={toggle.value}>
+            <ShAccordion class="w-full mt-1 shrink-0" name={toggle.value}>
                 {@render toggles((toggle as sidebarToggleGroup).children, reverse)}
             </ShAccordion>
         {:else if toggle.type === 'select'}
