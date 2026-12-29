@@ -107,7 +107,7 @@
                     </div>
                     {#if showToggles}
                         <div class="w-64 border-l border-darkborderc overflow-y-auto p-2">
-                            <Toggles chara={getCurrentCharacter()} />
+                            <Toggles chara={getCurrentCharacter()} noContainer />
                         </div>
                     {/if}
                 </div>
